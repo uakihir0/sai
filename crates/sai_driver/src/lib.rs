@@ -13743,6 +13743,10 @@ fn check_function_body_primitive_local_block(
     let mut constructor_sites: HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> =
         HashMap::new();
     let mut constructor_record_names: HashMap<HirId, String> = HashMap::new();
+    // Enum declarations: normalized enum name → unit variant names.
+    // Payload-carrying variants stay unconstructible in this slice.
+    let mut enum_unit_variants: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut enum_variant_sites: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     // The record scan serves both nominal-parameter projections and
     // construction sites, so it runs for every block body — the walks
     // are cheap AST scans and every use stays conditional on what it
@@ -13771,6 +13775,37 @@ fn check_function_body_primitive_local_block(
                 ),
             > = HashMap::new();
             for item in source_file.items() {
+                if let ast::Item::Enum(enumeration) = &item {
+                    if let Some(enum_name) = enumeration
+                        .name()
+                        .and_then(|name| name.token())
+                        .map(|token| token.text().to_owned())
+                    {
+                        let normalized_enum = sai_syntax::normalize_identifier(
+                            enum_name.strip_prefix("r#").unwrap_or(&enum_name),
+                        );
+                        let mut unit_variants = HashSet::new();
+                        if let Some(variants) = enumeration.variants() {
+                            for variant in variants.variants() {
+                                if variant.tuple_shape().is_some()
+                                    || variant.record_shape().is_some()
+                                {
+                                    continue;
+                                }
+                                if let Some(variant_name) = variant
+                                    .name()
+                                    .and_then(|name| name.token())
+                                    .map(|token| token.text().to_owned())
+                                {
+                                    unit_variants.insert(sai_syntax::normalize_identifier(
+                                        variant_name.strip_prefix("r#").unwrap_or(&variant_name),
+                                    ));
+                                }
+                            }
+                        }
+                        enum_unit_variants.insert(normalized_enum, unit_variants);
+                    }
+                }
                 if let ast::Item::Type(type_decl) = item {
                     if let Some(parsed) = parse_inherent_method_record(&type_decl, inputs) {
                         let mut fields = HashMap::new();
@@ -14111,6 +14146,52 @@ fn check_function_body_primitive_local_block(
                     constructor_record_names.insert(expression.hir_id, normalized_type.clone());
                 });
             }
+            // Unit variant constructions: `Color.Red` — a field expression
+            // whose base is a plain single-segment path naming a scanned enum
+            // and whose member names one of its unit variants.
+            if !enum_unit_variants.is_empty() {
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Field { base, name, .. } = expression.kind else {
+                        return;
+                    };
+                    let ExprKind::Path(path) = base.kind else {
+                        return;
+                    };
+                    if path.root != PathRoot::Plain || path.segments.len() != 1 {
+                        return;
+                    }
+                    let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                        return;
+                    };
+                    let normalized_type = sai_syntax::normalize_identifier(
+                        type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                    );
+                    let Some(unit_variants) = enum_unit_variants.get(&normalized_type) else {
+                        return;
+                    };
+                    let Ok(variant_name) = symbols.resolve(name.sym) else {
+                        return;
+                    };
+                    let normalized_variant = sai_syntax::normalize_identifier(
+                        variant_name
+                            .strip_prefix("r#")
+                            .unwrap_or(variant_name.as_ref()),
+                    );
+                    if !unit_variants.contains(&normalized_variant) {
+                        return;
+                    }
+                    let Some(def) = inputs
+                        .record_type_defs
+                        .borrow()
+                        .as_ref()
+                        .and_then(|defs| defs.get(&normalized_type).copied())
+                    else {
+                        return;
+                    };
+                    enum_variant_sites.insert(expression.hir_id, def);
+                });
+            }
+
             if !records.is_empty() {
                 visit_block_expressions(body_block, &mut |expression| {
                     let ExprKind::Field { base, name, .. } = expression.kind else {
@@ -14177,6 +14258,11 @@ fn check_function_body_primitive_local_block(
             }
         }
     }
+    *inputs.enum_unit_variant_sites.borrow_mut() = if enum_variant_sites.is_empty() {
+        None
+    } else {
+        Some(enum_variant_sites.clone())
+    };
     // Publish the merged `Str` projections so admission — which
     // consults the inputs side-channel — accepts record `Str` field
     // reads like method `self` projections.
@@ -14295,7 +14381,12 @@ fn check_function_body_primitive_local_block(
     let is_supported_field_tail = tail.is_some_and(|tail| {
         matches!(tail.kind, ExprKind::Field { .. })
             && (self_field_projections.is_some_and(|fields| fields.contains_key(&tail.hir_id))
-                || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id)))
+                || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id))
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id)))
     });
     let is_supported_call_tail = tail.is_some_and(|tail| {
         let constructor_site = inputs
@@ -14796,6 +14887,7 @@ fn check_function_body_primitive_local_block(
             nominal_initial_bindings: Some(&nominal_initial_bindings),
             nominal_return_def,
             record_constructor_sites: Some(&constructor_sites),
+            enum_unit_variant_sites: Some(&enum_variant_sites),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
             primitive_types: &primitive_types,
@@ -16054,6 +16146,11 @@ fn primitive_value_expression_shape_is_supported(
         ExprKind::Field { .. }
             if self_field_projections.is_some_and(|fields| fields.contains_key(&init.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&init.hir_id))
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&init.hir_id))
                 || str_self_field_projected_family(init, inputs) == Some("`Str`") => {}
         // Record construction admits through its site map: the kernel
         // checks every field initializer itself, so admission only
@@ -36776,6 +36873,7 @@ struct CurrentOwnerInputs {
     record_constructor_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
+    enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
 }
 
 fn index_top_level_owner_descriptors(
@@ -44162,6 +44260,7 @@ impl RootDatabase {
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
+            enum_unit_variant_sites: std::cell::RefCell::new(None),
         })
     }
 
@@ -46057,8 +46156,10 @@ impl RootDatabase {
                                                 .scope
                                                 .iter()
                                                 .filter_map(|(sym, binding)| {
-                                                    if let Res::Def(DefKind::Struct, def) =
-                                                        binding.res
+                                                    if let Res::Def(
+                                                        DefKind::Struct | DefKind::Enum,
+                                                        def,
+                                                    ) = binding.res
                                                     {
                                                         self.symbols.resolve(*sym).ok().map(
                                                             |name| {
@@ -77071,6 +77172,7 @@ property "shared"() {}
                 nominal_initial_bindings: None,
                 nominal_return_def: None,
                 record_constructor_sites: None,
+                enum_unit_variant_sites: None,
                 str_bindings: None,
                 str_annotations: None,
                 primitive_types: &std::collections::HashMap::new(),
