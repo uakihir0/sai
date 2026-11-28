@@ -10905,6 +10905,16 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1254 — unknown enum variants diagnose in match patterns
+
+`Color.Blue` in a match-arm pattern — naming no declared variant of the
+scanned enum — diagnoses `UNKNOWN_VARIANT` with edit-distance
+candidates and recovers as a match-nothing constructor (`variant:
+usize::MAX` in the pattern site): it never counts toward exhaustiveness
+(a missing declared variant still reports `NON_EXHAUSTIVE_MATCH`),
+arity noise is suppressed, and payload bindings recover as error so the
+arm body still typechecks without cascading.
+
 ## IR-1253 — unknown enum variants diagnose in construction positions
 
 `Color.Purple` — a field path whose base names a scanned enum but whose
