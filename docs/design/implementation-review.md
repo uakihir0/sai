@@ -10905,6 +10905,17 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1253 — unknown enum variants diagnose in construction positions
+
+`Color.Purple` — a field path whose base names a scanned enum but whose
+member names none of its declared variants — is `UNKNOWN_VARIANT`
+rather than an unsupported shape: the construction scan detects the
+mismatch, emits the diagnostic with edit-distance variant candidates
+(mirroring `UNKNOWN_FIELD` on records), and recovers the path as the
+enum type so valid positions still typecheck. This covers tail,
+initializer, and call-argument positions; match patterns and the
+tuple-call form `Color.Blue(1)` remain gated frontiers.
+
 ## IR-1252 — nominal record fields compose
 
 Record fields typed as enums or other records now compose end to end:

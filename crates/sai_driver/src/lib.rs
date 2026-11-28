@@ -13602,6 +13602,96 @@ fn unknown_self_field_diagnostic(
         .map_err(|_| OwnerControlFlowResolutionError::InvalidSourceLocation(owner))
 }
 
+fn unknown_enum_variant_diagnostic(
+    owner: OwnerId,
+    type_name: &str,
+    candidate_names: &[String],
+    name: Name,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+) -> Result<Diagnostic, OwnerControlFlowResolutionError> {
+    let written_variant = inputs
+        .source
+        .text()
+        .get(name.span.range.start().to_usize()..name.span.range.end().to_usize())
+        .ok_or(OwnerControlFlowResolutionError::InvalidSourceLocation(
+            owner,
+        ))?;
+    let variant = written_variant
+        .strip_prefix("r#")
+        .unwrap_or(written_variant);
+    let include_all = candidate_names.len() <= 5;
+    let threshold = (variant.chars().count() / 3).max(1);
+    let mut candidates = candidate_names
+        .iter()
+        .enumerate()
+        .filter_map(|(declaration_order, candidate)| {
+            let distance = unicode_damerau_levenshtein(variant, candidate);
+            (include_all || distance <= threshold).then_some((
+                distance,
+                declaration_order,
+                candidate,
+            ))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(distance, declaration_order, _)| (*distance, *declaration_order));
+    candidates.truncate(10);
+    let candidate_names = candidates
+        .into_iter()
+        .map(|(_, _, candidate)| candidate.clone())
+        .collect::<Vec<_>>();
+    let primary = sai_diagnostics::Location::from_decoded_source(
+        inputs.source_ref.clone(),
+        sai_diagnostics::Span::new(name.span.file, name.span.range),
+        &inputs.source,
+    )
+    .ok_or(OwnerControlFlowResolutionError::InvalidSourceLocation(
+        owner,
+    ))?;
+    let node = name_node_id_for_span(&inputs.root, name.span).ok_or(
+        OwnerControlFlowResolutionError::InvalidSourceLocation(owner),
+    )?;
+    let mut diagnostic = Diagnostic::new(
+        sai_diagnostics::Code::UnknownVariant,
+        sai_diagnostics::Severity::Error,
+        format!("`{type_name}` has no variant `{variant}`"),
+        Some(primary),
+    );
+    diagnostic.primary_label = "unknown variant".to_owned();
+    diagnostic.node = Some(node);
+    diagnostic.package = inputs.source_ref.package.clone();
+    diagnostic.data.insert(
+        "type_name".to_owned(),
+        sai_diagnostics::Value::String(type_name.to_owned()),
+    );
+    diagnostic.data.insert(
+        "variant".to_owned(),
+        sai_diagnostics::Value::String(written_variant.to_owned()),
+    );
+    diagnostic.data.insert(
+        "candidates".to_owned(),
+        sai_diagnostics::Value::Array(
+            candidate_names
+                .iter()
+                .cloned()
+                .map(sai_diagnostics::Value::String)
+                .collect(),
+        ),
+    );
+    if !candidate_names.is_empty() {
+        diagnostic
+            .push_child(Child {
+                kind: ChildKind::Help,
+                message: format!("available variants:\n{}", candidate_names.join("\n")),
+                location: None,
+            })
+            .map_err(|_| OwnerControlFlowResolutionError::InvalidSourceLocation(owner))?;
+    }
+    diagnostic
+        .with_workspace_snapshot(snapshot)
+        .map_err(|_| OwnerControlFlowResolutionError::InvalidSourceLocation(owner))
+}
+
 fn check_function_body_primitive_local_block(
     owner: &HirOwner<'_>,
     sig: sai_hir::body::FnSig<'_>,
@@ -14248,9 +14338,6 @@ fn check_function_body_primitive_local_block(
                     } else {
                         None
                     };
-                    if !is_unit && tuple_payload.is_none() {
-                        return;
-                    }
                     let Some(def) = inputs
                         .record_type_defs
                         .borrow()
@@ -14259,6 +14346,34 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
+                    if !is_unit && tuple_payload.is_none() {
+                        // `Color.Blue` — the base names a scanned enum but
+                        // the member names none of its declared variants.
+                        // That is `UNKNOWN_VARIANT` rather than an
+                        // unsupported shape: recover the path as the enum
+                        // type so valid positions still typecheck.
+                        if matches!(expression.kind, ExprKind::Field { .. })
+                            && enum_variant_order
+                                .get(&normalized_type)
+                                .is_some_and(|variants| !variants.contains(&normalized_variant))
+                        {
+                            enum_variant_sites.insert(site_hir_id, def);
+                            if let Some(candidates) = enum_variant_order.get(&normalized_type) {
+                                match unknown_enum_variant_diagnostic(
+                                    owner.id,
+                                    &normalized_type,
+                                    candidates,
+                                    name,
+                                    inputs,
+                                    snapshot,
+                                ) {
+                                    Ok(diagnostic) => driver_diagnostics.push(diagnostic),
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if let Some(payload) = tuple_payload {
                         enum_tuple_variant_sites.insert(site_hir_id, (def, payload));
                     } else {

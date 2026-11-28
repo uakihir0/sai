@@ -27902,12 +27902,20 @@ fn enum_unit_variants_construct_as_nominal_values() {
             "pub enum Color { Red, Green, Blue }\npub fn f() -> Color {\n    Color.Blue\n}\npub fn g() {\n    var c = f()\n}\n",
             &[],
         ),
-        // Bounded gaps: unknown variants and enum mismatches stay gated
-        // rather than misdiagnosed, matching the record nominal display
-        // frontier.
+        // Unknown variants diagnose as `UNKNOWN_VARIANT` with recovery
+        // as the enum type; enum mismatches stay gated rather than
+        // misdiagnosed, matching the record nominal display frontier.
         (
             "pub enum Color { Red, Green }\npub fn f() {\n    var c = Color.Purple\n}\n",
-            &[("FEATURE_NOT_IMPLEMENTED", 1)],
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f() -> Color {\n    Color.Purple\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn take(c: Color) {\n}\npub fn f() {\n    take(Color.Purple)\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
         ),
     ];
     for (source, code_counts) in cases {
