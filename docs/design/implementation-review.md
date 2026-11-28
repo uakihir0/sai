@@ -10905,6 +10905,15 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1251 — enum matches in unit, statement and initializer positions
+
+The enum match arm loop parameterizes over its body-checking mode, so
+unit tails, statement-position discards and literal-join initializers
+(`var x = match c { .. }`) share the variant-pattern checking of
+IR-1250. Inferred initializers join arm bodies literal-wise exactly like
+primitive scrutinees — path-shaped arm bodies in join position stay
+gated with the shared primitive frontier.
+
 ## IR-1250 — match on enums in tail position
 
 `match c` over an enum-typed binding now checks in the kernel: unit and

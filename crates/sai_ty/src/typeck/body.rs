@@ -1505,7 +1505,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if matches!(scrutinee.kind, ExprKind::Path(_))
             && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
         {
-            return self.check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit).map(|_| ());
+            return self
+                .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
+                .map(|_| ());
         }
         let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
         let mut catch_all = false;
@@ -5521,7 +5523,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if matches!(scrutinee.kind, ExprKind::Path(_))
             && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
         {
-            return self.check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit).map(|_| ());
+            return self
+                .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
+                .map(|_| ());
         }
         let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
         let mut catch_all = false;
@@ -8251,7 +8255,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     .guard
                     .map(|guard| self.check_if_condition(guard))
                     .unwrap_or(Ok(()))
-                    .and_then(|_| self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined));
+                    .and_then(|_| {
+                        self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined)
+                    });
                 self.restore_installed_bindings(&mut installed);
                 body_result?;
                 continue;
@@ -8332,7 +8338,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .guard
                 .map(|guard| self.check_if_condition(guard))
                 .unwrap_or(Ok(()))
-                .and_then(|_| self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined));
+                .and_then(|_| {
+                    self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined)
+                });
             self.restore_installed_bindings(&mut installed);
             body_result?;
         }
