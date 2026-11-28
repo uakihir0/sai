@@ -10905,6 +10905,15 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1249 — unit-output function calls in unit positions
+
+`pub fn take(s: Shape) { }` declared without a return type now types as
+a unit-output call: statement and tail positions in unit bodies check
+its arguments against the callee signature (arity, primitive payload
+types, enum/record constructor arguments), while value positions —
+where a unit value has no representable type — stay bounded-gated
+rather than misdiagnosed.
+
 ## IR-1183: Unit positions discard literal if-branch tails
 
 **Decision.** `if` branch tails checked against `()` in composite literal

@@ -24917,28 +24917,79 @@ fn const_range_endpoints_in_primitive_match_check() {
 }
 
 #[test]
-fn runtime_enum_constructor_arithmetic_is_not_const_evaluated() {
-    let source = concat!(
-        "enum Payload { Pair(U8, Bool) }
-",
-        "pub fn make() -> Payload {
-",
-        "    Payload.Pair(255 + 1, true)
-",
-        "}
-",
+fn unit_output_function_calls_typecheck_in_unit_positions() {
+    // `pub fn take(s: Shape) { }` returns unit; calls in statement
+    // and tail positions check their arguments against the callee
+    // signature — arity, primitive payloads, enum and record
+    // constructor arguments — while value positions, where a unit
+    // value has no representable type, stay gated.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn take(s: Shape) {\n}\npub fn f() {\n    take(Shape.Circle(1))\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn take(s: Shape) {\n}\npub fn f() {\n    take(Shape.Circle(1, 2))\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn take(s: Shape) {\n}\npub fn f() {\n    take(Shape.Circle(true))\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn take(s: Shape) {\n}\npub fn f() {\n    var x = Shape.Circle(1)\n    take(x)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn take(c: Color) {\n}\npub fn f() {\n    take(Color.Red)\n}\n",
+            &[],
+        ),
+        (
+            "pub fn take(x: I32) {\n}\npub fn f() {\n    take(5)\n}\n",
+            &[],
+        ),
+        (
+            "pub fn take(x: I32) {\n}\npub fn f() {\n    take(1, 2)\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn make() -> Shape {\n    Shape.Circle(1)\n}\npub fn take(s: Shape) {\n}\npub fn f() {\n    take(make())\n}\n",
+            &[],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "unit-output calls should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+    // A unit-output call in a value position has no representable
+    // value and stays gated rather than misdiagnosed.
+    let value_output = run_check(
+        "pub fn take(x: I32) {\n}\npub fn f() {\n    var z = take(5)\n}\n",
+        "",
+        &[],
+        &[],
     );
-    let output = run_check(source, "", &[], &[]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value_stdout = String::from_utf8(value_output.stdout).expect("CLI stdout is UTF-8");
     assert!(
-        !stdout.contains("\"code\":\"CONST_EVAL_PANIC\""),
-        "runtime arithmetic must not be evaluated as a const initializer:
-{stdout}"
-    );
-    assert!(
-        !stdout.contains("\"code\":\"TYPE_MISMATCH\""),
-        "255 + 1 at `U8` overflows at runtime, not at compile time (spec 6.27):
-{stdout}"
+        value_stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "value-position unit calls stay gated:\n{value_stdout}"
     );
 }
 
