@@ -8249,7 +8249,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             EnumMatchMode::Expected(expected) => expected,
             _ => LocalType::Error(None),
         };
-        let unit = matches!(mode, EnumMatchMode::Unit);
         let mut joined: Option<LocalType> = None;
         let mut catch_all = false;
         let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
