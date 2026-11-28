@@ -151,6 +151,16 @@ pub struct EnumPatternSite {
     pub payload: Vec<PrimTy>,
 }
 
+/// Body-checking mode for enum match arms: primitive-return tails check
+/// against the expected type, unit positions check statement-shaped
+/// bodies, and inferred initializers join arm bodies literal-wise.
+#[derive(Clone, Copy)]
+enum EnumMatchMode {
+    Expected(LocalType),
+    Unit,
+    LiteralJoin,
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordConstructorSite {
     pub def: sai_hir::DefId,
@@ -1491,6 +1501,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<(), ()> {
         if !matches!(source, MatchSource::Normal) {
             return Err(());
+        }
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
+        {
+            return self
+                .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
+                .map(|_| ());
         }
         let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
         let mut catch_all = false;
@@ -5503,6 +5520,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if !matches!(source, MatchSource::Normal) {
             return Err(());
         }
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
+        {
+            return self
+                .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
+                .map(|_| ());
+        }
         let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
         let mut catch_all = false;
         let mut bool_cover = (false, false);
@@ -8197,6 +8221,26 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         enum_def: sai_hir::DefId,
         expected: LocalType,
     ) -> Result<LocalType, ()> {
+        self.check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Expected(expected))?;
+        Ok(expected)
+    }
+
+    /// Shared arm loop for enum matches: `unit` selects statement-style
+    /// arm bodies (unit tails and statement positions) over expected-type
+    /// bodies (primitive return tails).
+    fn check_enum_match_arms(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+        enum_def: sai_hir::DefId,
+        mode: EnumMatchMode,
+    ) -> Result<Option<LocalType>, ()> {
+        let expected = match mode {
+            EnumMatchMode::Expected(expected) => expected,
+            _ => LocalType::Error(None),
+        };
+        let unit = matches!(mode, EnumMatchMode::Unit);
+        let mut joined: Option<LocalType> = None;
         let mut catch_all = false;
         let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for arm in arms {
@@ -8211,7 +8255,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     .guard
                     .map(|guard| self.check_if_condition(guard))
                     .unwrap_or(Ok(()))
-                    .and_then(|_| self.check_match_arm_body_expected(arm.body, expected));
+                    .and_then(|_| {
+                        self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined)
+                    });
                 self.restore_installed_bindings(&mut installed);
                 body_result?;
                 continue;
@@ -8292,7 +8338,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .guard
                 .map(|guard| self.check_if_condition(guard))
                 .unwrap_or(Ok(()))
-                .and_then(|_| self.check_match_arm_body_expected(arm.body, expected));
+                .and_then(|_| {
+                    self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined)
+                });
             self.restore_installed_bindings(&mut installed);
             body_result?;
         }
@@ -8310,7 +8358,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 });
             }
         }
-        Ok(expected)
+        Ok(joined)
+    }
+
+    fn check_enum_match_arm_body(
+        &mut self,
+        body: &'hir Expr<'hir>,
+        mode: EnumMatchMode,
+        expected: LocalType,
+        joined: &mut Option<LocalType>,
+    ) -> Result<(), ()> {
+        match mode {
+            EnumMatchMode::Unit => self.check_unit_match_arm_body(body),
+            EnumMatchMode::Expected(_) => self.check_match_arm_body_expected(body, expected),
+            EnumMatchMode::LiteralJoin => self.join_literal_arm_site(body, joined),
+        }
     }
 
     fn install_enum_arm_bindings(
@@ -8715,6 +8777,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<LocalType, ()> {
         if !matches!(source, MatchSource::Normal) {
             return Err(());
+        }
+        // An enum scrutinee joins the arm bodies through the same
+        // literal-site machinery — the join never depends on the
+        // scrutinee's type, only the pattern checking does.
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
+        {
+            return self
+                .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::LiteralJoin)
+                .map(|joined| joined.unwrap_or(LocalType::Error(None)));
         }
         let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
         let mut catch_all = false;
