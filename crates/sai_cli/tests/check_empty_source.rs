@@ -25062,6 +25062,20 @@ fn enum_matches_check_variant_patterns() {
             "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        _ => 2,\n        Color.Red => 1,\n    }\n}\n",
             &[("UNREACHABLE_PATTERN", 1)],
         ),
+        // A constructor for an already-covered variant can never
+        // match — guarded or not.
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n        Color.Red => 3,\n    }\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Red if true => 2,\n        Color.Green => 3,\n    }\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color, x: I32) -> I32 {\n    match c {\n        Color.Red if x > 0 => 1,\n        Color.Red => 2,\n        Color.Green => 3,\n    }\n}\n",
+            &[],
+        ),
         (
             "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r, x) => r,\n        Shape.Dot => 0,\n    }\n}\n",
             &[("WRONG_ARGUMENT_COUNT", 1)],

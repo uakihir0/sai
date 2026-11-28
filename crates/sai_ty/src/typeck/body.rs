@@ -8344,6 +8344,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         body_result?;
                         continue;
                     }
+
+                    // A constructor for an already-covered variant can
+                    // never match — `UNREACHABLE_PATTERN` on the arm
+                    // (spec 6.22.4), whether or not it carries a guard.
+                    if covered.contains(&site.variant) {
+                        self.errors.push(PrimitiveBodyError {
+                            node: arm.pat.hir_id,
+                            kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                        });
+                    }
                     if arm.guard.is_none() {
                         covered.insert(site.variant);
                     }
