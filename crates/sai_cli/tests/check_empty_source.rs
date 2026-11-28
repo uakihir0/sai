@@ -24930,10 +24930,14 @@ fn runtime_enum_constructor_arithmetic_is_not_const_evaluated() {
     );
     let output = run_check(source, "", &[], &[]);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_check_stays_gated(&output, "runtime enum constructor arithmetic");
     assert!(
         !stdout.contains("\"code\":\"CONST_EVAL_PANIC\""),
         "runtime arithmetic must not be evaluated as a const initializer:
+{stdout}"
+    );
+    assert!(
+        !stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "255 + 1 at `U8` overflows at runtime, not at compile time (spec 6.27):
 {stdout}"
     );
 }
@@ -27710,6 +27714,83 @@ fn enum_unit_variants_construct_as_nominal_values() {
             gate_count > 0,
             expects_gate,
             "enum construction gating mismatch:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
+fn enum_tuple_variants_construct_with_checked_payloads() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `Shape.Circle(1)` constructs a tuple variant as the enum's
+        // nominal value; primitive payload arguments check leaf-wise
+        // in every position.
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() {\n    var s = Shape.Circle(1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() -> Shape {\n    Shape.Circle(5)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() -> Shape {\n    var s = Shape.Circle(1)\n    s\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32, Bool), Dot }\npub fn f() -> Shape {\n    Shape.Circle(1, true)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(x: I32) {\n    var s = Shape.Circle(x + 1)\n    var t = s\n}\n",
+            &[],
+        ),
+        // Wrong payload types and out-of-range literals diagnose
+        // exactly once; arity mismatches report the argument count
+        // instead of gating.
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() {\n    var s = Shape.Circle(1.5)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(x: F64) {\n    var s = Shape.Circle(x)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(U8), Dot }\npub fn f() {\n    var s = Shape.Circle(300)\n}\n",
+            &[("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() {\n    var s = Shape.Circle(1, 2)\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() -> Shape {\n    Shape.Circle(5, 6)\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f() -> Shape {\n    Shape.Circle(1.5)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "tuple variant construction should check, not gate:\n{stdout}"
         );
         let expected_exit = if code_counts.is_empty() {
             Some(0)

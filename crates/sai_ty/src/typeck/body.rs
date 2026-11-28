@@ -74,6 +74,7 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// Unit enum variant constructions (`Color.Red`): the field
     /// expression's hir id keys the enum's nominal identity.
     pub enum_unit_variant_sites: Option<&'a HashMap<HirId, sai_hir::DefId>>,
+    pub enum_tuple_variant_sites: Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<PrimTy>)>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -883,6 +884,37 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .cloned()
             {
                 self.check_record_constructor_call(args, base, &site)?;
+                self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                self.default_unresolved_literals(literal_floor);
+                return Ok(());
+            }
+            // `-> Shape { Shape.Circle(1) }` — a tuple variant tail of
+            // the same enum checks its payload arguments leaf-wise.
+            if let Some((def, payload)) = self
+                .input
+                .enum_tuple_variant_sites
+                .and_then(|sites| sites.get(&tail.hir_id))
+                .filter(|(def, _)| *def == expected)
+                .cloned()
+            {
+                if base.is_some() {
+                    return Err(());
+                }
+                if args.len() != payload.len() {
+                    self.errors.push(PrimitiveBodyError {
+                        node: tail.hir_id,
+                        kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                            expected: payload.len(),
+                            found: args.len(),
+                        },
+                    });
+                }
+                for (argument, primitive) in args.iter().zip(payload.iter()) {
+                    if argument.name.is_some() {
+                        return Err(());
+                    }
+                    self.check_expr_expected(argument.expr, *primitive)?;
+                }
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 self.default_unresolved_literals(literal_floor);
                 return Ok(());
@@ -8849,6 +8881,39 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             .cloned()
         {
             return self.check_record_constructor_call(args, base, &site);
+        }
+        // `Shape.Circle(1)` — a tuple variant construction checks its
+        // positional arguments against the payload types and types as
+        // the enum's nominal identity. Arity mismatches stay gated:
+        // their diagnostic needs enum display, a later slice.
+        if let Some((def, payload)) = self
+            .input
+            .enum_tuple_variant_sites
+            .and_then(|sites| sites.get(&expression.hir_id))
+            .cloned()
+        {
+            if base.is_some() {
+                return Err(());
+            }
+            // Arity mismatches diagnose like function calls and the
+            // shared positional prefix still checks — the construction
+            // itself recovers as the enum type.
+            if args.len() != payload.len() {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                        expected: payload.len(),
+                        found: args.len(),
+                    },
+                });
+            }
+            for (argument, expected) in args.iter().zip(payload.iter()) {
+                if argument.name.is_some() {
+                    return Err(());
+                }
+                self.check_expr_expected(argument.expr, *expected)?;
+            }
+            return Ok(LocalType::Nominal(def));
         }
         // A non-construction call never carries an update base.
         if base.is_some() {

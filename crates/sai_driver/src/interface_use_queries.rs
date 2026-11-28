@@ -7228,6 +7228,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         record_constructor_sites: std::cell::RefCell::new(None),
         record_type_defs: std::cell::RefCell::new(None),
         enum_unit_variant_sites: std::cell::RefCell::new(None),
+        enum_tuple_variant_sites: std::cell::RefCell::new(None),
     }
 }
 

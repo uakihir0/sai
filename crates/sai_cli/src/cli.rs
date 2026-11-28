@@ -10119,15 +10119,53 @@ fn report_check_diagnostics(
 fn report_check_outcome(
     parsed: &ParsedArgs,
     mut diagnostics: Vec<CheckDiagnostic>,
-    total_error_count: usize,
-    total_warning_count: usize,
-    total_info_count: usize,
+    mut total_error_count: usize,
+    mut total_warning_count: usize,
+    mut total_info_count: usize,
     root_identity: Option<&str>,
     result_record: Option<&CheckSuccessRecord>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
     diagnostics.sort_by(compare_check_diagnostics);
+    // Independent validation layers can emit the same diagnostic for
+    // one offending expression — an enum constructor argument checked
+    // by both the kernel and the variant-call resolution walk reports
+    // the identical mismatch twice. Exact duplicates (same severity,
+    // code, message, and primary location) carry no additional
+    // information, so they collapse to one report.
+    let mut duplicates = Vec::new();
+    diagnostics.dedup_by(|right, left| {
+        let duplicate = left.severity == right.severity
+            && left.diagnostic.code == right.diagnostic.code
+            && match (
+                left.diagnostic.primary.as_ref(),
+                right.diagnostic.primary.as_ref(),
+            ) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    left.path == right.path
+                        && left.start.byte == right.start.byte
+                        && left.end.byte == right.end.byte
+                }
+                _ => false,
+            };
+        if duplicate {
+            duplicates.push(right.severity);
+        }
+        duplicate
+    });
+    for severity in duplicates {
+        match severity {
+            sai_diagnostics::Severity::Error => {
+                total_error_count = total_error_count.saturating_sub(1)
+            }
+            sai_diagnostics::Severity::Warning => {
+                total_warning_count = total_warning_count.saturating_sub(1)
+            }
+            _ => total_info_count = total_info_count.saturating_sub(1),
+        }
+    }
     let mut shown_error_count = 0usize;
     let diagnostics = diagnostics
         .into_iter()
