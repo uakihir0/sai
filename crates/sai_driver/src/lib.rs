@@ -14415,9 +14415,6 @@ fn check_function_body_primitive_local_block(
                             .get(&normalized_type)
                             .and_then(|variants| variants.get(&normalized_variant))
                             .cloned();
-                        if !is_unit && tuple_payload.is_none() {
-                            continue;
-                        }
                         let Some(def) = inputs
                             .record_type_defs
                             .borrow()
@@ -14432,8 +14429,35 @@ fn check_function_body_primitive_local_block(
                         let Some(variant_index) =
                             order.iter().position(|name| *name == normalized_variant)
                         else {
+                            // `Color.Blue` in a pattern names no declared
+                            // variant — `UNKNOWN_VARIANT` with the pattern
+                            // recovering as a match-nothing constructor so
+                            // exhaustiveness and the arm body still check.
+                            enum_variant_counts.insert(def, order.len());
+                            enum_pattern_sites.insert(
+                                arm.pat.hir_id,
+                                sai_ty::typeck::body::EnumPatternSite {
+                                    def,
+                                    variant: usize::MAX,
+                                    payload: Vec::new(),
+                                },
+                            );
+                            match unknown_enum_variant_diagnostic(
+                                owner.id,
+                                &normalized_type,
+                                order,
+                                path.segments[1].name,
+                                inputs,
+                                snapshot,
+                            ) {
+                                Ok(diagnostic) => driver_diagnostics.push(diagnostic),
+                                Err(_) => {}
+                            }
                             continue;
                         };
+                        if !is_unit && tuple_payload.is_none() {
+                            continue;
+                        }
                         enum_variant_counts.insert(def, order.len());
                         enum_pattern_sites.insert(
                             arm.pat.hir_id,

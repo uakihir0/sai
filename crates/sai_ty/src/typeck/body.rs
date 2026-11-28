@@ -8305,6 +8305,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // display; gate rather than misreport.
                         return Err(());
                     }
+                    if site.variant == usize::MAX {
+                        // `UNKNOWN_VARIANT` was diagnosed by the scan —
+                        // the pattern matches nothing: it must not count
+                        // toward exhaustiveness, and payload bindings
+                        // recover as error so the arm body still checks
+                        // without cascading.
+                        if let Some(args) = args {
+                            for arg in args {
+                                let PatKind::Binding {
+                                    mode: BindingMode::Value,
+                                    binding,
+                                    sub: None,
+                                    ..
+                                } = arg.pat.kind
+                                else {
+                                    return Err(());
+                                };
+                                installed.push((
+                                    binding,
+                                    self.known_bindings.insert(binding, LocalType::Error(None)),
+                                ));
+                            }
+                        }
+                        let body_result = arm
+                            .guard
+                            .map(|guard| self.check_if_condition(guard))
+                            .unwrap_or(Ok(()))
+                            .and_then(|_| {
+                                self.check_enum_match_arm_body(
+                                    arm.body,
+                                    mode,
+                                    expected,
+                                    &mut joined,
+                                )
+                            });
+                        self.restore_installed_bindings(&mut installed);
+                        body_result?;
+                        continue;
+                    }
                     if arm.guard.is_none() {
                         covered.insert(site.variant);
                     }

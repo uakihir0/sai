@@ -25043,6 +25043,21 @@ fn enum_matches_check_variant_patterns() {
             "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n    }\n}\n",
             &[("NON_EXHAUSTIVE_MATCH", 1)],
         ),
+        // Unknown variant patterns diagnose `UNKNOWN_VARIANT` and
+        // recover as match-nothing: they never count toward
+        // exhaustiveness, so a missing declared variant still reports.
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Blue => 1,\n        Color.Red => 2,\n        Color.Green => 3,\n    }\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Blue => 1,\n        Color.Red => 2,\n    }\n}\n",
+            &[("UNKNOWN_VARIANT", 1), ("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Square(x) => x,\n        Shape.Circle(r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
         (
             "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        _ => 2,\n        Color.Red => 1,\n    }\n}\n",
             &[("UNREACHABLE_PATTERN", 1)],
