@@ -24917,6 +24917,56 @@ fn const_range_endpoints_in_primitive_match_check() {
 }
 
 #[test]
+fn enum_and_record_fields_compose_in_records() {
+    // Records compose nominals: enum and record typed fields
+    // construct in place, read as their nominal identity, and the
+    // read value matches/projects like any other binding.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub fn f() {\n    var b = Badge(color: Color.Red, level: 1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub type Badge { shape: Shape, level: U8 }\npub fn f() {\n    var b = Badge(shape: Shape.Circle(1), level: 1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub fn f() -> I32 {\n    var b = Badge(color: Color.Red, level: 1)\n    var c = b.color\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub type Pos { x: I32, y: I32 }\npub type Wrap { pos: Pos, tag: U8 }\npub fn f() {\n    var w = Wrap(pos: Pos(x: 1, y: 2), tag: 1)\n    var p = w.pos\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub fn f() {\n    var b = Badge(color: Color.Red, level: true)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "nominal record fields should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn enum_matches_check_in_unit_and_initializer_positions() {
     // Enum matches beyond primitive-return tails: unit tails,
     // statement-position discards and literal-join initializers all

@@ -10905,6 +10905,17 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1252 — nominal record fields compose
+
+Record fields typed as enums or other records now compose end to end:
+the constructor scan admits nominal field types
+(`Badge(color: Color.Red, level: 1)`), field reads project as the
+nominal identity through a `nominal_field_projections` side-channel
+(`var c = b.color` then `match c`), and record-valued fields read as
+pass-through record values (`var p = w.pos`). Wrong-typed primitive
+initializers against nominal fields diagnose `TYPE_MISMATCH` where the
+families are comparable.
+
 ## IR-1251 — enum matches in unit, statement and initializer positions
 
 The enum match arm loop parameterizes over its body-checking mode, so
