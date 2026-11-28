@@ -170,6 +170,7 @@ pub enum PrimitiveCallOutput {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+    Unit,
 }
 
 /// What a direct call's explicit parameter accepts: a primitive literal
@@ -890,7 +891,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             // `-> Shape { Shape.Circle(1) }` — a tuple variant tail of
             // the same enum checks its payload arguments leaf-wise.
-            if let Some((def, payload)) = self
+            if let Some((_def, payload)) = self
                 .input
                 .enum_tuple_variant_sites
                 .and_then(|sites| sites.get(&tail.hir_id))
@@ -1438,6 +1439,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             ExprKind::Continue { label } => self.check_continue(tail.hir_id, label),
             ExprKind::Return(value) => self.check_return(tail.hir_id, value),
             _ => {
+                if self.check_unit_output_call(tail)? {
+                    return Ok(());
+                }
                 let check = self.check_initializer_value(tail, None)?;
                 self.record_expression_type(tail.hir_id, check.local_type);
                 Ok(())
@@ -4770,6 +4774,34 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         Ok(())
     }
 
+    /// A unit-output signed call discards in statement and unit-tail
+    /// positions: the arguments check against the signature exactly
+    /// like a value-position call, but no result type is needed.
+    /// Returns `Ok(false)` when the expression is not a unit-output
+    /// call so the caller falls through to the general path.
+    fn check_unit_output_call(&mut self, expression: &Expr<'hir>) -> Result<bool, ()> {
+        let ExprKind::Call {
+            callee,
+            args,
+            base: None,
+        } = expression.kind
+        else {
+            return Ok(false);
+        };
+        let Some(signature) = self
+            .input
+            .call_signatures
+            .and_then(|signatures| signatures.get(&expression.hir_id))
+            .filter(|signature| signature.callee == callee.hir_id)
+            .filter(|signature| signature.output == PrimitiveCallOutput::Unit)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        self.check_signature_call_args(expression, args, &signature, false)?;
+        Ok(true)
+    }
+
     fn check_expr_stmt(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
         // Statement-position `if`/`match` expressions discard their result;
         // branches and arms admit only statement blocks so the discarded
@@ -4793,6 +4825,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             ExprKind::Return(value) => return self.check_return(expression.hir_id, value),
             ExprKind::Block(_) => return Err(()),
             _ => {}
+        }
+        // A unit-output call in statement position checks its arguments
+        // against the signature and discards the result — the unit value
+        // needs no representation (spec 6.11.1). Value positions keep
+        // gating until unit types exist in the kernel.
+        if self.check_unit_output_call(expression)? {
+            return Ok(());
         }
         // Expression statements discard their value wherever the enclosing
         // function returns (spec 6.11.1/6.25.2): they synthesize without
@@ -8927,6 +8966,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             .cloned()
             .ok_or(())?;
 
+        self.check_signature_call_args(expression, args, &signature, nested)?;
+
+        match signature.output {
+            PrimitiveCallOutput::Primitive(output) => Ok(LocalType::Concrete(output)),
+            PrimitiveCallOutput::Str => Ok(LocalType::Str),
+            PrimitiveCallOutput::Record(def) => Ok(LocalType::Nominal(def)),
+            // Unit-output calls have no representable value type —
+            // statement positions intercept them before this conversion,
+            // so value positions stay gated with the unit-type slice.
+            PrimitiveCallOutput::Unit => Err(()),
+        }
+    }
+
+    /// The argument-checking half of a signed direct call: arity,
+    /// named-argument errors, and per-argument parameter checks. Shared
+    /// by value-position calls (whose output converts to a `LocalType`)
+    /// and statement-position unit-output calls, which discard the
+    /// result and need no representation.
+    fn check_signature_call_args(
+        &mut self,
+        expression: &Expr<'hir>,
+        args: &'hir [sai_hir::expressions::Arg<'hir>],
+        signature: &PrimitiveCallSignature,
+        nested: bool,
+    ) -> Result<(), ()> {
         if args.len() != signature.parameters.len() {
             self.errors.push(PrimitiveBodyError {
                 node: expression.hir_id,
@@ -9001,6 +9065,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .copied()
                     {
                         LocalType::Concrete(field_type)
+                    } else if let Some(def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&argument.expr.hir_id))
+                    {
+                        // `take(Color.Red)` — a unit variant argument
+                        // types as its enum's nominal identity.
+                        LocalType::Nominal(*def)
                     } else if self
                         .input
                         .str_self_field_projections
@@ -9220,11 +9292,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 _ => return Err(()),
             }
         }
-        Ok(match signature.output {
-            PrimitiveCallOutput::Primitive(output) => LocalType::Concrete(output),
-            PrimitiveCallOutput::Str => LocalType::Str,
-            PrimitiveCallOutput::Record(def) => LocalType::Nominal(def),
-        })
+        Ok(())
     }
 
     fn check_bitwise_not_path(

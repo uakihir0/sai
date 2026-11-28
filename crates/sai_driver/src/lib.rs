@@ -15175,6 +15175,11 @@ fn is_supported_direct_call_argument_shape(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&expression.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&expression.hir_id))
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&expression.hir_id))
                 || str_self_field_projected_family(expression, inputs).is_some()
         }
         ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
@@ -15267,7 +15272,12 @@ fn is_supported_direct_call_argument_shape(
                 .record_constructor_sites
                 .borrow()
                 .as_ref()
-                .is_some_and(|sites| sites.contains_key(&expression.hir_id)) =>
+                .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || inputs
+                    .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&expression.hir_id)) =>
         {
             true
         }
@@ -21715,7 +21725,7 @@ fn direct_primitive_call_site(
                     sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive)
                 }
                 FunctionDirectType::Str => sai_ty::typeck::body::PrimitiveCallOutput::Str,
-                FunctionDirectType::Unit => return None,
+                FunctionDirectType::Unit => sai_ty::typeck::body::PrimitiveCallOutput::Unit,
                 FunctionDirectType::Record(def) => {
                     sai_ty::typeck::body::PrimitiveCallOutput::Record(def)
                 }
@@ -25307,6 +25317,9 @@ fn str_expr_family(
                     }
                     sai_ty::typeck::body::PrimitiveCallOutput::Str => Some("`Str`"),
                     sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => Some("`Record`"),
+                    // Unit-output calls yield no value to mirror — the
+                    // kernel owns their statement-position checking.
+                    sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
                 }) else {
                     return Ok(None);
                 };
@@ -30480,6 +30493,8 @@ fn str_pure_init_family(
                         }
                         sai_ty::typeck::body::PrimitiveCallOutput::Str => "`Str`",
                         sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => "`Record`",
+                        // Unit-output calls yield no value to mirror.
+                        sai_ty::typeck::body::PrimitiveCallOutput::Unit => return None,
                     },
                 )
             } else if let Some(signature) = str_self_method_call(init, inputs) {
@@ -44871,28 +44886,33 @@ impl RootDatabase {
             else {
                 continue;
             };
-            let Some(return_ty) = sig.ret else {
-                continue;
-            };
-            let output = match resolve_function_direct_type(
-                *return_ty,
-                Some(&type_paths),
-                &self.symbols,
-                &inputs,
-            ) {
-                Some(FunctionDirectType::Primitive(primitive))
-                    if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
-                {
-                    FunctionDirectType::Primitive(primitive)
-                }
-                // `-> Str` callees project `PrimitiveCallOutput::Str` —
-                // `let t = make_str()` binds a `Str` local.
-                Some(FunctionDirectType::Str) => FunctionDirectType::Str,
-                None => match resolve_record_type_def(*return_ty, Some(&type_paths)) {
-                    Some(def) => FunctionDirectType::Record(def),
-                    None => continue,
+            // No return annotation is the unit output — `pub fn take(x:
+            // I32) { .. }` seeds a signature so statement-position calls
+            // check their arguments. An explicit `-> ()` resolves to the
+            // same kind.
+            let output = match sig.ret {
+                None => FunctionDirectType::Unit,
+                Some(return_ty) => match resolve_function_direct_type(
+                    *return_ty,
+                    Some(&type_paths),
+                    &self.symbols,
+                    &inputs,
+                ) {
+                    Some(FunctionDirectType::Primitive(primitive))
+                        if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
+                    {
+                        FunctionDirectType::Primitive(primitive)
+                    }
+                    // `-> Str` callees project `PrimitiveCallOutput::Str` —
+                    // `let t = make_str()` binds a `Str` local.
+                    Some(FunctionDirectType::Str) => FunctionDirectType::Str,
+                    Some(FunctionDirectType::Unit) => FunctionDirectType::Unit,
+                    None => match resolve_record_type_def(*return_ty, Some(&type_paths)) {
+                        Some(def) => FunctionDirectType::Record(def),
+                        None => continue,
+                    },
+                    _ => continue,
                 },
-                _ => continue,
             };
 
             let signature = PrimitiveFunctionCallSignature {
