@@ -11651,6 +11651,36 @@ recurse. Trait-based indexing, projections of scalar bases
 - Gate: annotated destructuring, non-tuple subpatterns, and refutable
   subpatterns remain future slices.
 
+## IR-1247: Enum unit variant construction
+
+- Slice: `Color.Red` constructs a unit variant as the enum's nominal
+  value. The driver scans enum declarations for payloadless variants,
+  maps `Enum.Variant` field expressions in function bodies to their
+  enum `DefId` through the type-definition scan, and publishes the
+  sites through a new `enum_unit_variant_sites` input; the kernel
+  synthesizes the construction as `LocalType::Nominal` in operand,
+  initializer, and nominal return-tail positions. Bindings copy and
+  pass through like record nominals (IR-1233 onward), and function
+  results construct through the call slice: `var c = f()` where `f()
+  -> Color { Color.Blue }` types as the enum identity. Payload-carrying
+  mixed enums construct their unit variants the same way; tuple
+  variants (`Shape.Circle(1)`) stay outside this slice.
+- Bounded: unknown variants (`Color.Purple`) and cross-enum mismatches
+  gate rather than misdiagnose — nominal mismatch diagnostics cannot
+  display enum types yet, the same frontier as record nominals — and
+  the implicit-member `.Red` form plus variant field access are later
+  slices.
+
+## IR-1246: Enum parameters as opaque nominals
+
+- Slice: the source scanner admits enum declarations whose variant
+  payloads use primitive, `Str`, or declared/imported nominal types,
+  and nominal type resolution covers `DefKind::Enum` — so enum-typed
+  parameters seed opaque nominal bindings like records, pass-through
+  returns and copies check, and payload-carrying enums behave the
+  same. Construction (`Color.Red`), matching, and variant field
+  access remain gated for the next enum slices.
+
 ## IR-1245: `Str` field reads on record values
 
 - Slice: the merged `Str` projection map publishes into the inputs

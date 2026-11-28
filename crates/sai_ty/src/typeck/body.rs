@@ -71,6 +71,9 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// Direct `self.field` projection types resolved by the owner-aware
     /// driver. Other field expressions remain outside this body slice.
     pub self_field_projections: Option<&'a HashMap<HirId, PrimTy>>,
+    /// Unit enum variant constructions (`Color.Red`): the field
+    /// expression's hir id keys the enum's nominal identity.
+    pub enum_unit_variant_sites: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -884,6 +887,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.default_unresolved_literals(literal_floor);
                 return Ok(());
             }
+        }
+        // A unit variant tail of the same enum — `-> Color { Color.Red
+        // }` — types as the enum's nominal identity.
+        if let ExprKind::Field { .. } = tail.kind {
+            let matches_expected = self
+                .input
+                .enum_unit_variant_sites
+                .and_then(|sites| sites.get(&tail.hir_id))
+                .copied()
+                .is_some_and(|def| def == expected);
+            if matches_expected {
+                self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                self.default_unresolved_literals(literal_floor);
+                return Ok(());
+            }
+            return Err(());
         }
         let ExprKind::Path(path) = tail.kind else {
             return Err(());
@@ -5598,6 +5617,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .and_then(|fields| fields.get(&expression.hir_id))
                     {
                         LocalType::Concrete(*primitive)
+                    } else if let Some(def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&expression.hir_id))
+                    {
+                        // `Color.Red` — a unit variant construction
+                        // types as its enum's nominal identity.
+                        LocalType::Nominal(*def)
                     } else {
                         match self
                             .input
@@ -7822,6 +7849,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .copied()
                     {
                         LocalType::Concrete(field_type)
+                    } else if let Some(def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&init.hir_id))
+                    {
+                        LocalType::Nominal(*def)
                     } else {
                         match self
                             .input
