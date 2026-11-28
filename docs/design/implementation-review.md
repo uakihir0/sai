@@ -11651,6 +11651,29 @@ recurse. Trait-based indexing, projections of scalar bases
 - Gate: annotated destructuring, non-tuple subpatterns, and refutable
   subpatterns remain future slices.
 
+## IR-1248: Enum tuple variant construction
+
+- Slice: `Shape.Circle(1)` constructs a tuple variant as the enum's
+  nominal value. The driver scan collects tuple variants whose
+  payloads are all primitive (enum → variant → `Vec<PrimTy>`), maps
+  `Enum.Variant(args)` call expressions in bodies to their enum
+  `DefId`, and publishes the sites through `enum_tuple_variant_sites`;
+  the kernel checks positional arguments leaf-wise with
+  `check_expr_expected` in operand, initializer, and nominal
+  return-tail positions. Arity mismatches report
+  `WRONG_ARGUMENT_COUNT` and recover as the enum type instead of
+  gating; copies, pass-through returns, and mixed unit/tuple enums
+  compose with the unit-construction slice.
+- Exact-duplicate output collapse: independent validation layers —
+  the kernel and the resolution-based variant-call walk — can emit
+  the same diagnostic for one constructor call. Reports dedupe
+  diagnostics identical in severity, code, and primary span, since a
+  repeated copy carries no information; this also keeps the
+  resolution walk's diagnostics authoritative when the kernel gates.
+- Bounded: non-primitive or mixed payloads, record variants, named
+  constructor arguments, and statement-position constructions stay
+  gated; cross-enum mismatches share the nominal display frontier.
+
 ## IR-1247: Enum unit variant construction
 
 - Slice: `Color.Red` constructs a unit variant as the enum's nominal

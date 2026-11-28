@@ -13746,7 +13746,18 @@ fn check_function_body_primitive_local_block(
     // Enum declarations: normalized enum name → unit variant names.
     // Payload-carrying variants stay unconstructible in this slice.
     let mut enum_unit_variants: HashMap<String, HashSet<String>> = HashMap::new();
+    // Normalized enum name → variant name → primitive payload types,
+    // for tuple variants whose payloads are all primitive. Mixed or
+    // non-primitive payloads stay outside this slice.
+    let mut enum_tuple_variants: HashMap<
+        String,
+        HashMap<String, Vec<sai_resolve::prelude::PrimTy>>,
+    > = HashMap::new();
     let mut enum_variant_sites: HashMap<HirId, sai_hir::DefId> = HashMap::new();
+    let mut enum_tuple_variant_sites: HashMap<
+        HirId,
+        (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>),
+    > = HashMap::new();
     // The record scan serves both nominal-parameter projections and
     // construction sites, so it runs for every block body — the walks
     // are cheap AST scans and every use stays conditional on what it
@@ -13785,25 +13796,53 @@ fn check_function_body_primitive_local_block(
                             enum_name.strip_prefix("r#").unwrap_or(&enum_name),
                         );
                         let mut unit_variants = HashSet::new();
+                        let mut tuple_variants: HashMap<String, Vec<sai_resolve::prelude::PrimTy>> =
+                            HashMap::new();
                         if let Some(variants) = enumeration.variants() {
                             for variant in variants.variants() {
-                                if variant.tuple_shape().is_some()
-                                    || variant.record_shape().is_some()
-                                {
-                                    continue;
-                                }
-                                if let Some(variant_name) = variant
+                                let Some(variant_name) = variant
                                     .name()
                                     .and_then(|name| name.token())
                                     .map(|token| token.text().to_owned())
-                                {
-                                    unit_variants.insert(sai_syntax::normalize_identifier(
-                                        variant_name.strip_prefix("r#").unwrap_or(&variant_name),
-                                    ));
+                                else {
+                                    continue;
+                                };
+                                let normalized_variant = sai_syntax::normalize_identifier(
+                                    variant_name.strip_prefix("r#").unwrap_or(&variant_name),
+                                );
+                                if let Some(shape) = variant.tuple_shape() {
+                                    use sai_syntax::ast::AstNode as _;
+                                    let payload: Option<Vec<sai_resolve::prelude::PrimTy>> = shape
+                                        .types()
+                                        .map(|ty| {
+                                            let range = ty.syntax().text_range();
+                                            let text = inputs.source.text().get(
+                                                range.start().to_usize()..range.end().to_usize(),
+                                            )?;
+                                            let trimmed: String = text
+                                                .chars()
+                                                .filter(|c| !c.is_whitespace())
+                                                .collect();
+                                            primitive_method_field_type(&trimmed)
+                                        })
+                                        .collect();
+                                    if let Some(payload) = payload {
+                                        if !payload.is_empty() {
+                                            tuple_variants.insert(normalized_variant, payload);
+                                        }
+                                    }
+                                    continue;
                                 }
+                                if variant.record_shape().is_some() {
+                                    continue;
+                                }
+                                unit_variants.insert(normalized_variant);
                             }
                         }
-                        enum_unit_variants.insert(normalized_enum, unit_variants);
+                        enum_unit_variants.insert(normalized_enum.clone(), unit_variants);
+                        if !tuple_variants.is_empty() {
+                            enum_tuple_variants.insert(normalized_enum, tuple_variants);
+                        }
                     }
                 }
                 if let ast::Item::Type(type_decl) = item {
@@ -14149,10 +14188,21 @@ fn check_function_body_primitive_local_block(
             // Unit variant constructions: `Color.Red` — a field expression
             // whose base is a plain single-segment path naming a scanned enum
             // and whose member names one of its unit variants.
-            if !enum_unit_variants.is_empty() {
+            if !enum_unit_variants.is_empty() || !enum_tuple_variants.is_empty() {
                 visit_block_expressions(body_block, &mut |expression| {
-                    let ExprKind::Field { base, name, .. } = expression.kind else {
-                        return;
+                    // Tuple variant constructions are calls whose callee
+                    // is the `Enum.Variant` field path — `Shape.Circle(1)`.
+                    let (base, name, site_hir_id) = match expression.kind {
+                        ExprKind::Field { base, name, .. } => (base, name, expression.hir_id),
+                        ExprKind::Call {
+                            callee, base: None, ..
+                        } => {
+                            let ExprKind::Field { base, name, .. } = callee.kind else {
+                                return;
+                            };
+                            (base, name, expression.hir_id)
+                        }
+                        _ => return,
                     };
                     let ExprKind::Path(path) = base.kind else {
                         return;
@@ -14166,9 +14216,6 @@ fn check_function_body_primitive_local_block(
                     let normalized_type = sai_syntax::normalize_identifier(
                         type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
                     );
-                    let Some(unit_variants) = enum_unit_variants.get(&normalized_type) else {
-                        return;
-                    };
                     let Ok(variant_name) = symbols.resolve(name.sym) else {
                         return;
                     };
@@ -14177,7 +14224,19 @@ fn check_function_body_primitive_local_block(
                             .strip_prefix("r#")
                             .unwrap_or(variant_name.as_ref()),
                     );
-                    if !unit_variants.contains(&normalized_variant) {
+                    let is_unit = matches!(expression.kind, ExprKind::Field { .. })
+                        && enum_unit_variants
+                            .get(&normalized_type)
+                            .is_some_and(|variants| variants.contains(&normalized_variant));
+                    let tuple_payload = if matches!(expression.kind, ExprKind::Call { .. }) {
+                        enum_tuple_variants
+                            .get(&normalized_type)
+                            .and_then(|variants| variants.get(&normalized_variant))
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if !is_unit && tuple_payload.is_none() {
                         return;
                     }
                     let Some(def) = inputs
@@ -14188,7 +14247,11 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
-                    enum_variant_sites.insert(expression.hir_id, def);
+                    if let Some(payload) = tuple_payload {
+                        enum_tuple_variant_sites.insert(site_hir_id, (def, payload));
+                    } else {
+                        enum_variant_sites.insert(site_hir_id, def);
+                    }
                 });
             }
 
@@ -14262,6 +14325,11 @@ fn check_function_body_primitive_local_block(
         None
     } else {
         Some(enum_variant_sites.clone())
+    };
+    *inputs.enum_tuple_variant_sites.borrow_mut() = if enum_tuple_variant_sites.is_empty() {
+        None
+    } else {
+        Some(enum_tuple_variant_sites.clone())
     };
     // Publish the merged `Str` projections so admission — which
     // consults the inputs side-channel — accepts record `Str` field
@@ -14394,7 +14462,12 @@ fn check_function_body_primitive_local_block(
             .borrow()
             .as_ref()
             .is_some_and(|sites| sites.contains_key(&tail.hir_id));
-        (constructor_site && matches!(tail.kind, ExprKind::Call { .. }))
+        let tuple_variant_site = inputs
+            .enum_tuple_variant_sites
+            .borrow()
+            .as_ref()
+            .is_some_and(|sites| sites.contains_key(&tail.hir_id));
+        ((constructor_site || tuple_variant_site) && matches!(tail.kind, ExprKind::Call { .. }))
             || (matches!(tail.kind, ExprKind::Call { base: None, .. })
                 && direct_call_signatures
                     .is_some_and(|signatures| signatures.contains_key(&tail.hir_id)))
@@ -14768,7 +14841,12 @@ fn check_function_body_primitive_local_block(
                 .record_constructor_sites
                 .borrow()
                 .as_ref()
-                .is_some_and(|sites| sites.contains_key(&tail.hir_id));
+                .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+                || inputs
+                    .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id));
             if constructor_tail {
                 // Nothing to mirror — the kernel owns the check.
             } else {
@@ -14888,6 +14966,7 @@ fn check_function_body_primitive_local_block(
             nominal_return_def,
             record_constructor_sites: Some(&constructor_sites),
             enum_unit_variant_sites: Some(&enum_variant_sites),
+            enum_tuple_variant_sites: Some(&enum_tuple_variant_sites),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
             primitive_types: &primitive_types,
@@ -16160,7 +16239,12 @@ fn primitive_value_expression_shape_is_supported(
                 .record_constructor_sites
                 .borrow()
                 .as_ref()
-                .is_some_and(|sites| sites.contains_key(&init.hir_id)) => {}
+                .is_some_and(|sites| sites.contains_key(&init.hir_id))
+                || inputs
+                    .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&init.hir_id)) => {}
         ExprKind::Call {
             args, base: None, ..
         } if direct_call_signatures
@@ -36874,6 +36958,9 @@ struct CurrentOwnerInputs {
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
+    enum_tuple_variant_sites: std::cell::RefCell<
+        Option<HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>>,
+    >,
 }
 
 fn index_top_level_owner_descriptors(
@@ -44259,6 +44346,7 @@ impl RootDatabase {
             str_self_method_calls: std::cell::RefCell::new(None),
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
+            enum_tuple_variant_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
         })
@@ -77173,6 +77261,7 @@ property "shared"() {}
                 nominal_return_def: None,
                 record_constructor_sites: None,
                 enum_unit_variant_sites: None,
+                enum_tuple_variant_sites: None,
                 str_bindings: None,
                 str_annotations: None,
                 primitive_types: &std::collections::HashMap::new(),
