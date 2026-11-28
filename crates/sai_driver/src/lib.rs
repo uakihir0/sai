@@ -13632,6 +13632,7 @@ fn check_function_body_primitive_local_block(
     // them and the kernel reads the same type it would for a field.
     let mut merged_fields = self_field_projections.cloned().unwrap_or_default();
     let mut merged_str_fields = str_self_field_projections.cloned().unwrap_or_default();
+    let mut merged_nominal_fields: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     if let Some(types) = const_path_types {
         for (hir_id, ty) in types {
             match ty {
@@ -14005,9 +14006,10 @@ fn check_function_body_primitive_local_block(
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
                             || composite_fields.is_some_and(|composite| {
-                                composite
-                                    .get(field.as_str())
-                                    .is_some_and(|ty| records.contains_key(ty.as_str()))
+                                composite.get(field.as_str()).is_some_and(|ty| {
+                                    records.contains_key(ty.as_str())
+                                        || enum_variant_order.contains_key(ty.as_str())
+                                })
                             })
                     }) {
                         return;
@@ -14073,7 +14075,10 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorFieldType::Str
                             } else if let Some(field_def) = composite_fields
                                 .and_then(|composite| composite.get(normalized_field.as_str()))
-                                .filter(|ty| records.contains_key(ty.as_str()))
+                                .filter(|ty| {
+                                    records.contains_key(ty.as_str())
+                                        || enum_variant_order.contains_key(ty.as_str())
+                                })
                                 .and_then(|ty| {
                                     inputs
                                         .record_type_defs
@@ -14364,6 +14369,24 @@ fn check_function_body_primitive_local_block(
                     );
                     if let Some(primitive) = fields.get(normalized.as_str()) {
                         merged_fields.insert(expression.hir_id, *primitive);
+                    } else if let Some(nominal_def) = record_composite_fields
+                        .get(record_name)
+                        .and_then(|composite| composite.get(normalized.as_str()))
+                        .filter(|ty| {
+                            records.contains_key(ty.as_str())
+                                || enum_variant_order.contains_key(ty.as_str())
+                        })
+                        .and_then(|ty| {
+                            inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(ty.as_str()).copied())
+                        })
+                    {
+                        // `b.color` — an enum/record-typed field reads
+                        // as its nominal identity (spec 6.7.1).
+                        merged_nominal_fields.insert(expression.hir_id, nominal_def);
                     } else if let Some((type_name_span, candidates, all_fields, str_fields)) =
                         record_meta.get(record_name)
                     {
@@ -14416,6 +14439,11 @@ fn check_function_body_primitive_local_block(
     // Publish the merged `Str` projections so admission — which
     // consults the inputs side-channel — accepts record `Str` field
     // reads like method `self` projections.
+    *inputs.nominal_field_projections.borrow_mut() = if merged_nominal_fields.is_empty() {
+        None
+    } else {
+        Some(merged_nominal_fields.clone())
+    };
     if !merged_str_fields.is_empty() {
         *inputs.str_self_field_projections.borrow_mut() = Some(merged_str_fields.clone());
     }
@@ -15051,6 +15079,7 @@ fn check_function_body_primitive_local_block(
             enum_tuple_variant_sites: Some(&enum_tuple_variant_sites),
             enum_pattern_sites: Some(&enum_pattern_sites),
             enum_variant_counts: Some(&enum_variant_counts),
+            nominal_field_projections: Some(&merged_nominal_fields),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
             primitive_types: &primitive_types,
@@ -16324,6 +16353,11 @@ fn primitive_value_expression_shape_is_supported(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&init.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&init.hir_id))
                 || str_self_field_projected_family(init, inputs) == Some("`Str`") => {}
         // Record construction admits through its site map: the kernel
         // checks every field initializer itself, so admission only
@@ -37091,6 +37125,7 @@ struct CurrentOwnerInputs {
     enum_pattern_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
+    nominal_field_projections: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
 }
 
 fn index_top_level_owner_descriptors(
@@ -44479,6 +44514,7 @@ impl RootDatabase {
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
             enum_pattern_sites: std::cell::RefCell::new(None),
             enum_variant_counts: std::cell::RefCell::new(None),
+            nominal_field_projections: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
         })
@@ -77401,6 +77437,7 @@ property "shared"() {}
                 enum_tuple_variant_sites: None,
                 enum_pattern_sites: None,
                 enum_variant_counts: None,
+                nominal_field_projections: None,
                 str_bindings: None,
                 str_annotations: None,
                 primitive_types: &std::collections::HashMap::new(),

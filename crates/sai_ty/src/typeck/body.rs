@@ -77,6 +77,7 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_tuple_variant_sites: Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<PrimTy>)>>,
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
+    pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -7962,6 +7963,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .and_then(|sites| sites.get(&init.hir_id))
                     {
                         LocalType::Nominal(*def)
+                    } else if let Some(def) = self
+                        .input
+                        .nominal_field_projections
+                        .and_then(|fields| fields.get(&init.hir_id))
+                    {
+                        // `b.color` reads an enum/record-typed record
+                        // field as its nominal identity (spec 6.7.1).
+                        self.record_expression_type(init.hir_id, LocalType::Nominal(*def));
+                        LocalType::Nominal(*def)
                     } else {
                         match self
                             .input
@@ -9145,6 +9155,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     let found = match argument.expr.kind {
                         ExprKind::Call { .. } => self.check_direct_call(argument.expr, false)?,
                         ExprKind::Path(_) => self.check_local_path(argument.expr)?,
+                        // `Badge(color: Color.Red, ..)` — a unit variant
+                        // construction types as its enum's nominal
+                        // identity like any other field expression.
+                        ExprKind::Field { .. } => match self
+                            .input
+                            .enum_unit_variant_sites
+                            .and_then(|sites| sites.get(&argument.expr.hir_id))
+                        {
+                            Some(variant_def) => LocalType::Nominal(*variant_def),
+                            None => return Err(()),
+                        },
                         _ => return Err(()),
                     };
                     if found != LocalType::Nominal(def) {
