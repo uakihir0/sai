@@ -10905,6 +10905,14 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1255 — duplicate variant coverage is unreachable
+
+An enum match arm whose constructor names an already-covered variant
+can never match: `covered` is consulted before insertion, so a second
+unguarded `Color.Red` — or a guarded one after the unguarded arm —
+reports `UNREACHABLE_PATTERN` on the arm (spec 6.22.4). Guarded-first
+sequences stay valid because only unguarded arms insert coverage.
+
 ## IR-1254 — unknown enum variants diagnose in match patterns
 
 `Color.Blue` in a match-arm pattern — naming no declared variant of the
