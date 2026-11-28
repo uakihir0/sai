@@ -18984,6 +18984,34 @@ fn primitive_match_tail_shape_is_supported(
                 extended.insert(binding);
                 arm_bindings = Some(extended);
             }
+            // Enum variant patterns: `Color.Red` and `Shape.Circle(r)`
+            // resolve through the driver's pattern-site scan; positional
+            // payload patterns must be plain value bindings, which join
+            // the arm body's visible set like the kernel installs them.
+            PatKind::Ctor { args, .. }
+                if inputs
+                    .enum_pattern_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&arm.pat.hir_id)) =>
+            {
+                let mut extended = preceding_bindings.clone();
+                if let Some(args) = args {
+                    for arg in args {
+                        let PatKind::Binding {
+                            mode: sai_hir::patterns::BindingMode::Value,
+                            binding,
+                            sub: None,
+                            ..
+                        } = arg.pat.kind
+                        else {
+                            return false;
+                        };
+                        extended.insert(binding);
+                    }
+                }
+                arm_bindings = Some(extended);
+            }
             _ => return false,
         }
         // The guard's condition sees the arm's binding when the pattern
