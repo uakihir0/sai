@@ -13746,6 +13746,7 @@ fn check_function_body_primitive_local_block(
     // Enum declarations: normalized enum name → unit variant names.
     // Payload-carrying variants stay unconstructible in this slice.
     let mut enum_unit_variants: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut enum_variant_order: HashMap<String, Vec<String>> = HashMap::new();
     // Normalized enum name → variant name → primitive payload types,
     // for tuple variants whose payloads are all primitive. Mixed or
     // non-primitive payloads stay outside this slice.
@@ -13754,6 +13755,9 @@ fn check_function_body_primitive_local_block(
         HashMap<String, Vec<sai_resolve::prelude::PrimTy>>,
     > = HashMap::new();
     let mut enum_variant_sites: HashMap<HirId, sai_hir::DefId> = HashMap::new();
+    let mut enum_pattern_sites: HashMap<HirId, sai_ty::typeck::body::EnumPatternSite> =
+        HashMap::new();
+    let mut enum_variant_counts: HashMap<sai_hir::DefId, usize> = HashMap::new();
     let mut enum_tuple_variant_sites: HashMap<
         HirId,
         (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>),
@@ -13798,6 +13802,7 @@ fn check_function_body_primitive_local_block(
                         let mut unit_variants = HashSet::new();
                         let mut tuple_variants: HashMap<String, Vec<sai_resolve::prelude::PrimTy>> =
                             HashMap::new();
+                        let mut variant_order: Vec<String> = Vec::new();
                         if let Some(variants) = enumeration.variants() {
                             for variant in variants.variants() {
                                 let Some(variant_name) = variant
@@ -13810,6 +13815,7 @@ fn check_function_body_primitive_local_block(
                                 let normalized_variant = sai_syntax::normalize_identifier(
                                     variant_name.strip_prefix("r#").unwrap_or(&variant_name),
                                 );
+                                variant_order.push(normalized_variant.clone());
                                 if let Some(shape) = variant.tuple_shape() {
                                     use sai_syntax::ast::AstNode as _;
                                     let payload: Option<Vec<sai_resolve::prelude::PrimTy>> = shape
@@ -13839,6 +13845,7 @@ fn check_function_body_primitive_local_block(
                                 unit_variants.insert(normalized_variant);
                             }
                         }
+                        enum_variant_order.insert(normalized_enum.clone(), variant_order);
                         enum_unit_variants.insert(normalized_enum.clone(), unit_variants);
                         if !tuple_variants.is_empty() {
                             enum_tuple_variants.insert(normalized_enum, tuple_variants);
@@ -14253,6 +14260,71 @@ fn check_function_body_primitive_local_block(
                         enum_variant_sites.insert(site_hir_id, def);
                     }
                 });
+                // Match arm patterns: `Color.Red` and `Shape.Circle(r)`
+                // lower as constructor patterns whose two-segment plain
+                // path names a scanned enum and one of its variants.
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Match { arms, .. } = expression.kind else {
+                        return;
+                    };
+                    for arm in arms {
+                        let sai_hir::patterns::PatKind::Ctor { path, .. } = arm.pat.kind else {
+                            continue;
+                        };
+                        if path.root != PathRoot::Plain || path.segments.len() != 2 {
+                            continue;
+                        }
+                        let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                            continue;
+                        };
+                        let normalized_type = sai_syntax::normalize_identifier(
+                            type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                        );
+                        let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym) else {
+                            continue;
+                        };
+                        let normalized_variant = sai_syntax::normalize_identifier(
+                            variant_name
+                                .strip_prefix("r#")
+                                .unwrap_or(variant_name.as_ref()),
+                        );
+                        let is_unit = enum_unit_variants
+                            .get(&normalized_type)
+                            .is_some_and(|variants| variants.contains(&normalized_variant));
+                        let tuple_payload = enum_tuple_variants
+                            .get(&normalized_type)
+                            .and_then(|variants| variants.get(&normalized_variant))
+                            .cloned();
+                        if !is_unit && tuple_payload.is_none() {
+                            continue;
+                        }
+                        let Some(def) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(&normalized_type).copied())
+                        else {
+                            continue;
+                        };
+                        let Some(order) = enum_variant_order.get(&normalized_type) else {
+                            continue;
+                        };
+                        let Some(variant_index) =
+                            order.iter().position(|name| *name == normalized_variant)
+                        else {
+                            continue;
+                        };
+                        enum_variant_counts.insert(def, order.len());
+                        enum_pattern_sites.insert(
+                            arm.pat.hir_id,
+                            sai_ty::typeck::body::EnumPatternSite {
+                                def,
+                                variant: variant_index,
+                                payload: tuple_payload.unwrap_or_default(),
+                            },
+                        );
+                    }
+                });
             }
 
             if !records.is_empty() {
@@ -14330,6 +14402,16 @@ fn check_function_body_primitive_local_block(
         None
     } else {
         Some(enum_tuple_variant_sites.clone())
+    };
+    *inputs.enum_pattern_sites.borrow_mut() = if enum_pattern_sites.is_empty() {
+        None
+    } else {
+        Some(enum_pattern_sites.clone())
+    };
+    *inputs.enum_variant_counts.borrow_mut() = if enum_variant_counts.is_empty() {
+        None
+    } else {
+        Some(enum_variant_counts.clone())
     };
     // Publish the merged `Str` projections so admission — which
     // consults the inputs side-channel — accepts record `Str` field
@@ -14967,6 +15049,8 @@ fn check_function_body_primitive_local_block(
             record_constructor_sites: Some(&constructor_sites),
             enum_unit_variant_sites: Some(&enum_variant_sites),
             enum_tuple_variant_sites: Some(&enum_tuple_variant_sites),
+            enum_pattern_sites: Some(&enum_pattern_sites),
+            enum_variant_counts: Some(&enum_variant_counts),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
             primitive_types: &primitive_types,
@@ -36976,6 +37060,10 @@ struct CurrentOwnerInputs {
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>>,
     >,
+    enum_pattern_sites: std::cell::RefCell<
+        Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>,
+    >,
+    enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
 }
 
 fn index_top_level_owner_descriptors(
@@ -44362,6 +44450,8 @@ impl RootDatabase {
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
+            enum_pattern_sites: std::cell::RefCell::new(None),
+            enum_variant_counts: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
         })
@@ -77282,6 +77372,8 @@ property "shared"() {}
                 record_constructor_sites: None,
                 enum_unit_variant_sites: None,
                 enum_tuple_variant_sites: None,
+                enum_pattern_sites: None,
+                enum_variant_counts: None,
                 str_bindings: None,
                 str_annotations: None,
                 primitive_types: &std::collections::HashMap::new(),

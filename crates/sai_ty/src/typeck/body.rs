@@ -75,6 +75,8 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// expression's hir id keys the enum's nominal identity.
     pub enum_unit_variant_sites: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     pub enum_tuple_variant_sites: Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<PrimTy>)>>,
+    pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
+    pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -139,6 +141,16 @@ fn intern_composite_shape(
 /// A record construction site's shape: the constructed record's
 /// identity and its primitive field types keyed by field name. The
 /// driver keys sites by the call expression's `HirId`.
+/// A resolved enum variant pattern in a `match` arm: `Color.Red` or
+/// `Shape.Circle(r)`. `variant` is the declaration-order index used for
+/// exhaustiveness coverage; `payload` is empty for unit variants.
+#[derive(Clone, Debug)]
+pub struct EnumPatternSite {
+    pub def: sai_hir::DefId,
+    pub variant: usize,
+    pub payload: Vec<PrimTy>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordConstructorSite {
     pub def: sai_hir::DefId,
@@ -8174,6 +8186,168 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// patterns, arms after the catch-all (unreachable, warning-gated), and
     /// non-`match` desugarings (`if let`, loops) stay outside. Arm bodies
     /// unify with the return type through `check_expr`, like `if` branches.
+    /// `match c` where `c` types as a nominal enum: unit and tuple
+    /// variant patterns resolve through the driver's pattern-site table,
+    /// positional payload bindings install per arm, and exhaustiveness
+    /// requires every declared variant or a catch-all (spec 6.22).
+    fn check_enum_match_tail(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+        enum_def: sai_hir::DefId,
+        expected: LocalType,
+    ) -> Result<LocalType, ()> {
+        let mut catch_all = false;
+        let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for arm in arms {
+            let mut installed: Vec<(BindingId, Option<LocalType>)> = Vec::new();
+            if catch_all {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                });
+                self.install_enum_arm_bindings(arm, enum_def, &mut installed)?;
+                let body_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()))
+                    .and_then(|_| self.check_match_arm_body_expected(arm.body, expected));
+                self.restore_installed_bindings(&mut installed);
+                body_result?;
+                continue;
+            }
+            match arm.pat.kind {
+                PatKind::Wild => {
+                    if arm.guard.is_none() {
+                        catch_all = true;
+                    }
+                }
+                PatKind::Binding {
+                    mode: BindingMode::Value,
+                    binding,
+                    sub: None,
+                    ..
+                } => {
+                    if arm.guard.is_none() {
+                        catch_all = true;
+                    }
+                    installed.push((
+                        binding,
+                        self.known_bindings
+                            .insert(binding, LocalType::Nominal(enum_def)),
+                    ));
+                }
+                PatKind::Ctor { args, .. } => {
+                    let Some(site) = self
+                        .input
+                        .enum_pattern_sites
+                        .and_then(|sites| sites.get(&arm.pat.hir_id))
+                    else {
+                        return Err(());
+                    };
+                    if site.def != enum_def {
+                        // Wrong-enum patterns misdiagnose without nominal
+                        // display; gate rather than misreport.
+                        return Err(());
+                    }
+                    if arm.guard.is_none() {
+                        covered.insert(site.variant);
+                    }
+                    let payload = site.payload.clone();
+                    let arg_count = args.map(|args| args.len()).unwrap_or(0);
+                    if arg_count != payload.len() {
+                        self.errors.push(PrimitiveBodyError {
+                            node: arm.pat.hir_id,
+                            kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                                expected: payload.len(),
+                                found: arg_count,
+                            },
+                        });
+                    }
+                    if let Some(args) = args {
+                        for (index, arg) in args.iter().enumerate() {
+                            let Some(payload_type) = payload.get(index).copied() else {
+                                break;
+                            };
+                            let PatKind::Binding {
+                                mode: BindingMode::Value,
+                                binding,
+                                sub: None,
+                                ..
+                            } = arg.pat.kind
+                            else {
+                                return Err(());
+                            };
+                            installed.push((
+                                binding,
+                                self.known_bindings
+                                    .insert(binding, LocalType::Concrete(payload_type)),
+                            ));
+                        }
+                    }
+                }
+                _ => return Err(()),
+            }
+            let body_result = arm
+                .guard
+                .map(|guard| self.check_if_condition(guard))
+                .unwrap_or(Ok(()))
+                .and_then(|_| self.check_match_arm_body_expected(arm.body, expected));
+            self.restore_installed_bindings(&mut installed);
+            body_result?;
+        }
+        if !catch_all {
+            let variant_count = self
+                .input
+                .enum_variant_counts
+                .and_then(|counts| counts.get(&enum_def))
+                .copied()
+                .unwrap_or(usize::MAX);
+            if covered.len() != variant_count {
+                self.errors.push(PrimitiveBodyError {
+                    node: scrutinee.hir_id,
+                    kind: PrimitiveBodyErrorKind::NonExhaustiveMatch,
+                });
+            }
+        }
+        Ok(expected)
+    }
+
+    fn install_enum_arm_bindings(
+        &mut self,
+        arm: &'hir Arm<'hir>,
+        enum_def: sai_hir::DefId,
+        installed: &mut Vec<(BindingId, Option<LocalType>)>,
+    ) -> Result<(), ()> {
+        if let PatKind::Binding {
+            mode: BindingMode::Value,
+            binding,
+            sub: None,
+            ..
+        } = arm.pat.kind
+        {
+            installed.push((
+                binding,
+                self.known_bindings
+                    .insert(binding, LocalType::Nominal(enum_def)),
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore_installed_bindings(&mut self, installed: &mut Vec<(BindingId, Option<LocalType>)>) {
+        for (binding, previous) in installed.drain(..) {
+            match previous {
+                Some(previous) => {
+                    self.known_bindings.insert(binding, previous);
+                }
+                None => {
+                    self.known_bindings.remove(&binding);
+                }
+            }
+        }
+    }
+
     fn check_match_tail(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
@@ -8183,6 +8357,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<LocalType, ()> {
         if !matches!(source, MatchSource::Normal) {
             return Err(());
+        }
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
+        {
+            return self.check_enum_match_tail(scrutinee, arms, enum_def, expected);
         }
         let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
         let mut catch_all = false;
