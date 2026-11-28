@@ -24917,6 +24917,65 @@ fn const_range_endpoints_in_primitive_match_check() {
 }
 
 #[test]
+fn enum_matches_check_variant_patterns() {
+    // `match c` over an enum types variant patterns through the
+    /// driver's pattern-site table: unit and tuple variants with
+    // positional payload bindings, exhaustiveness over the declared
+    // variants, and unreachable arms after a catch-all.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n        _ => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f() -> I32 {\n    var c = Color.Red\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n    }\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        _ => 2,\n        Color.Red => 1,\n    }\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r, x) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "enum matches should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn unit_output_function_calls_typecheck_in_unit_positions() {
     // `pub fn take(s: Shape) { }` returns unit; calls in statement
     // and tail positions check their arguments against the callee

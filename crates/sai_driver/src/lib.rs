@@ -37088,9 +37088,8 @@ struct CurrentOwnerInputs {
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>>,
     >,
-    enum_pattern_sites: std::cell::RefCell<
-        Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>,
-    >,
+    enum_pattern_sites:
+        std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
 }
 
