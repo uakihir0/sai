@@ -664,6 +664,7 @@ pub fn check_primitive_local_block_body(input: PrimitiveBodyInput<'_, '_>) -> Pr
         composite_return_type,
         loop_stack: Vec::new(),
         errors: Vec::new(),
+        projection_bases_validated: false,
     };
     let ExprKind::Block(block) = context.input.body.value.kind else {
         return PrimitiveBodyCheck::Unsupported;
@@ -729,6 +730,7 @@ struct FnCtxt<'a, 'hir> {
     composite_return_type: Option<LocalType>,
     loop_stack: Vec<LoopFrame>,
     errors: Vec<PrimitiveBodyError>,
+    projection_bases_validated: bool,
 }
 
 /// One entry of the `Γ.loops` stack (§6.15): the enclosing loop's label and
@@ -9439,6 +9441,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// projection base recurses. Unsupported base shapes return early
     /// without diagnostics — their own positions gate them.
     fn validate_projection_base_chains(&mut self) {
+        if self.projection_bases_validated {
+            return;
+        }
+        self.projection_bases_validated = true;
         let mut projection_ids: Vec<HirId> = Vec::new();
         if let Some(fields) = self.input.self_field_projections {
             projection_ids.extend(fields.keys().copied());
@@ -11487,6 +11493,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn default_unresolved_literals(&mut self, literal_floor: usize) {
+        // Projection base chains validate before the first defaulting:
+        // an unannotated integer local passed through a projection's
+        // call base (`let n = 1; make(n).v`) must still infer from the
+        // call's parameter types rather than the integer default.
+        self.validate_projection_base_chains();
         let symbols = self.input.symbols;
         let pointer_width = self.input.pointer_width;
         let mut deferred_errors = Vec::new();
