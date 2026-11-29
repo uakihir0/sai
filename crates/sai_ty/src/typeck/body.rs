@@ -9544,6 +9544,33 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         Ok(())
     }
 
+    /// The interior of a method call's receiver expression: local
+    /// paths carry nothing to check; constructor, method, and
+    /// function calls check through the shared direct-call entry
+    /// (which recurses into receiver interiors of its own); a
+    /// projection receiver recurses into its base chain so a
+    /// constructor mid-chain (`N(v: 1).inner.get()`) is still
+    /// reached. Anything else gates.
+    fn check_method_receiver_interior(&mut self, base: &'hir Expr<'hir>) -> Result<(), ()> {
+        match base.kind {
+            // Paths and literals carry no interior to check — a
+            // literal receiver (`"a".len()`) validates by construction.
+            ExprKind::Path(_) | ExprKind::Lit(_) => Ok(()),
+            // Receiver depth is not argument nesting — the receiver
+            // call's own arguments check exactly like a projection
+            // base's do, so this passes `nested: false` like the
+            // base-chain validation.
+            ExprKind::Call { .. } => self.check_direct_call(base, false).map(|_| ()),
+            ExprKind::Field { .. } => {
+                let ExprKind::Field { base: inner, .. } = base.kind else {
+                    return Err(());
+                };
+                self.check_method_receiver_interior(inner)
+            }
+            _ => Err(()),
+        }
+    }
+
     fn check_direct_call(
         &mut self,
         expression: &Expr<'hir>,
@@ -9604,6 +9631,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             .filter(|signature| signature.callee == callee.hir_id)
             .cloned()
             .ok_or(())?;
+
+        // A method call's receiver is not among the call's arguments,
+        // so nothing else checks its interior — `N(v: true).get()`
+        // would otherwise accept the constructor's mismatched fields
+        // silently. The receiver expression checks recursively here:
+        // constructor and method-call receivers check their own
+        // interiors through the same entry point, and a projection
+        // receiver's chain validates through its base.
+        if let ExprKind::Field {
+            base: receiver_base,
+            args: None,
+            ..
+        } = callee.kind
+        {
+            self.check_method_receiver_interior(receiver_base)?;
+        }
 
         self.check_signature_call_args(expression, args, &signature, nested)?;
 
