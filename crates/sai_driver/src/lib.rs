@@ -18463,7 +18463,9 @@ fn primitive_let_statement_shape_is_supported(
         // divergence neither walk models; those stay gated rather
         // than risk a wrong error. The scan walks the whole tree —
         // a `loop {}` inside a `let` initializer counts too.
-        if !diverges {
+        if !diverges && constructor_pattern {
+            // Irrefutable binding/wildcard patterns diagnose in the
+            // kernel before divergence matters, so they always admit.
             let mut has_control_flow = false;
             visit_block_expressions(else_block, &mut |inner| {
                 if matches!(

@@ -8013,7 +8013,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             let mut has_control_flow = false;
             let mut has_diverging_leaf = false;
             visit_block_exprs(else_block, &mut |expression| match expression.kind {
-                ExprKind::If { .. } | ExprKind::Loop { .. } | ExprKind::Match { .. } => {
+                ExprKind::If { .. }
+                | ExprKind::Loop { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Block(_) => {
                     has_control_flow = true;
                 }
                 ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => {
@@ -8021,7 +8024,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 _ => {}
             });
-            if has_control_flow {
+            // A nested `let`-`else` diverts conditionally — its inner
+            // `return` only runs when the inner pattern fails — so it
+            // must not count as this block's divergence. Any nesting
+            // position inside control flow already gated above, so a
+            // top-level scan suffices.
+            let has_nested_let_else = else_block
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }));
+            if has_control_flow || has_nested_let_else {
                 return Err(());
             }
             if !has_diverging_leaf {
