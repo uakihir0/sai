@@ -676,7 +676,12 @@ pub fn check_primitive_local_block_body(input: PrimitiveBodyInput<'_, '_>) -> Pr
     // statement/tail hooks do not reach validate here — their integer
     // literals may already be locked, so a late validation errs on the
     // conservative side rather than skipping the base check entirely.
-    context.validate_projection_bases_in(&context.input.body.value.clone());
+    if context
+        .validate_projection_bases_in_mode(&context.input.body.value.clone(), true)
+        .is_err()
+    {
+        return PrimitiveBodyCheck::Unsupported;
+    }
     let type_results = context.primitive_body_type_results();
     PrimitiveBodyCheck::Supported {
         errors: context.errors,
@@ -907,7 +912,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let Some(tail) = block.tail else {
             return Err(());
         };
-        self.validate_projection_bases_in(tail);
+        self.validate_projection_bases_in(tail)?;
         let result = self.check_nominal_tail_expr(tail, expected);
         if result.is_ok() {
             self.default_unresolved_literals(literal_floor);
@@ -926,7 +931,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         tail: &'hir Expr<'hir>,
         expected: sai_hir::DefId,
     ) -> Result<(), ()> {
-        self.validate_projection_bases_in(tail);
+        self.validate_projection_bases_in(tail)?;
         // An `if` tail checks branch-wise: both branches must yield
         // the record type, so each branch block recurses against the
         // same nominal expectation.
@@ -1135,7 +1140,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         for stmt in block.stmts {
             self.check_stmt(stmt)?;
         }
-        self.validate_projection_bases_in(tail);
+        self.validate_projection_bases_in(tail)?;
         self.check_composite_expr_expected(tail, expected)?;
         self.default_unresolved_literals(literal_floor);
         Ok(())
@@ -1151,7 +1156,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         expression: &'hir Expr<'hir>,
         expected: LocalType,
     ) -> Result<(), ()> {
-        self.validate_projection_bases_in(expression);
+        self.validate_projection_bases_in(expression)?;
         if matches!(expression.kind, ExprKind::Tuple(_) | ExprKind::Array(_)) {
             return self.check_composite_literal_value(expression, expected);
         }
@@ -1540,7 +1545,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             self.default_unresolved_literals(literal_floor);
             return Ok(());
         };
-        self.validate_projection_bases_in(tail);
+        self.validate_projection_bases_in(tail)?;
         self.check_unit_tail_expression(tail)?;
         self.default_unresolved_literals(literal_floor);
         Ok(())
@@ -1838,7 +1843,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         }
 
-        self.validate_projection_bases_in(tail);
+        self.validate_projection_bases_in(tail)?;
         if self.check_expr_expected(tail, expected).is_err() {
             return Err(());
         }
@@ -1847,7 +1852,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_stmt(&mut self, stmt: &Stmt<'hir>) -> Result<(), ()> {
-        self.validate_projection_bases_in_stmt(stmt);
+        self.validate_projection_bases_in_stmt(stmt)?;
         if let StmtKind::Expr(expression) = stmt.kind {
             return self.check_expr_stmt(expression);
         }
@@ -6060,7 +6065,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_expr_expected(&mut self, expression: &Expr<'hir>, expected: PrimTy) -> Result<(), ()> {
-        self.validate_projection_bases_in(expression);
+        self.validate_projection_bases_in(expression)?;
         let local_type = self.check_expr_value(expression, expected)?;
         match local_type {
             // Composite tails against primitive expectations are a later
@@ -6899,7 +6904,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // block/`if` whose own tail qualifies. Other shapes report the
     // `Str` mismatch the primary checker would, or stay gated.
     fn check_str_branch_tail(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
-        self.validate_projection_bases_in(expression);
+        self.validate_projection_bases_in(expression)?;
         match expression.kind {
             ExprKind::Lit(Lit::Str(_)) => {
                 self.record_expression_type(expression.hir_id, LocalType::Str);
@@ -9235,6 +9240,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_if_condition(&mut self, condition: &'hir Expr<'hir>) -> Result<(), ()> {
+        self.validate_projection_bases_in(condition)?;
         let local_type = match condition.kind {
             ExprKind::Path(_) => self.check_local_path(condition)?,
             // A known self field in condition position — `if self.flag` —
@@ -9453,7 +9459,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// checks with the bindings and inference state of its source
     /// position — never earlier (unknown bindings) and never after
     /// literals lock.
-    fn validate_projection_bases_in(&mut self, expression: &Expr<'hir>) {
+    fn validate_projection_bases_in(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
+        self.validate_projection_bases_in_mode(expression, false)
+    }
+
+    fn validate_projection_bases_in_mode(
+        &mut self,
+        expression: &Expr<'hir>,
+        deep: bool,
+    ) -> Result<(), ()> {
         let mut projection_ids: Vec<HirId> = Vec::new();
         if let Some(fields) = self.input.self_field_projections {
             projection_ids.extend(fields.keys().copied());
@@ -9465,10 +9479,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             projection_ids.extend(fields.keys().copied());
         }
         if projection_ids.is_empty() {
-            return;
+            return Ok(());
         }
         let mut nodes = HashMap::new();
-        collect_primitive_expression_nodes(expression, &mut nodes);
+        if deep {
+            collect_primitive_expression_nodes(expression, &mut nodes);
+        } else {
+            collect_primitive_expression_nodes_shallow(expression, &mut nodes);
+        }
         for hir_id in projection_ids {
             if self.validated_projection_bases.contains(&hir_id) || !nodes.contains_key(&hir_id) {
                 continue;
@@ -9477,39 +9495,47 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             let Some(projection) = self.expression_nodes.get(&hir_id).copied() else {
                 continue;
             };
-            self.check_projection_base_chain(&projection);
+            // A base chain that fails validation is never checked at
+            // all — the kernel does not descend into projection bases —
+            // so accepting the body would silently admit unchecked
+            // call arguments. Validation failure is fatal instead.
+            self.check_projection_base_chain(&projection)?;
         }
+        Ok(())
     }
 
-    fn validate_projection_bases_in_stmt(&mut self, stmt: &Stmt<'hir>) {
+    fn validate_projection_bases_in_stmt(&mut self, stmt: &Stmt<'hir>) -> Result<(), ()> {
         match stmt.kind {
             StmtKind::Let { init, .. } | StmtKind::Expr(init) => {
                 self.validate_projection_bases_in(init)
             }
             StmtKind::Assert { cond, msg, .. } => {
-                self.validate_projection_bases_in(cond);
+                self.validate_projection_bases_in(cond)?;
                 if let Some(msg) = msg {
-                    self.validate_projection_bases_in(msg);
+                    self.validate_projection_bases_in(msg)?;
                 }
+                Ok(())
             }
             StmtKind::Assign { lhs, rhs } | StmtKind::AssignOp { lhs, rhs, .. } => {
-                self.validate_projection_bases_in(lhs);
-                self.validate_projection_bases_in(rhs);
+                self.validate_projection_bases_in(lhs)?;
+                self.validate_projection_bases_in(rhs)?;
+                Ok(())
             }
         }
     }
 
-    fn check_projection_base_chain(&mut self, expression: &Expr<'hir>) {
+    fn check_projection_base_chain(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
         let ExprKind::Field { base, .. } = expression.kind else {
-            return;
+            return Ok(());
         };
         match base.kind {
             ExprKind::Call { .. } => {
-                let _ = self.check_direct_call(base, false);
+                self.check_direct_call(base, false)?;
             }
-            ExprKind::Field { .. } => self.check_projection_base_chain(base),
+            ExprKind::Field { .. } => self.check_projection_base_chain(base)?,
             _ => {}
         }
+        Ok(())
     }
 
     fn check_direct_call(
@@ -11896,6 +11922,61 @@ fn collect_primitive_expression_nodes<'hir>(
             }
             if let Some(base) = base {
                 collect_primitive_expression_nodes(base, nodes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shallow collection for projection-base validation: nested blocks,
+/// `if`/`match` branch bodies, and loop bodies introduce their own
+/// binding scopes, so projections inside them validate when the checker
+/// reaches those positions — collecting them here would validate branch
+/// interiors before their own `let` bindings exist.
+fn collect_primitive_expression_nodes_shallow<'hir>(
+    expression: &'hir Expr<'hir>,
+    nodes: &mut HashMap<HirId, Expr<'hir>>,
+) {
+    nodes.insert(expression.hir_id, *expression);
+    match expression.kind {
+        ExprKind::Block(_) | ExprKind::Loop { .. } => {}
+        ExprKind::If { cond, els, .. } => {
+            collect_primitive_expression_nodes_shallow(cond, nodes);
+            if let Some(els) = els {
+                collect_primitive_expression_nodes_shallow(els, nodes);
+            }
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_primitive_expression_nodes_shallow(scrutinee, nodes);
+            for arm in arms {
+                if let Some(guard) = arm.guard {
+                    collect_primitive_expression_nodes_shallow(guard, nodes);
+                }
+            }
+        }
+        ExprKind::Break {
+            value: Some(value), ..
+        } => collect_primitive_expression_nodes_shallow(value, nodes),
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Unary(_, base)
+        | ExprKind::Borrow(_, base)
+        | ExprKind::Try(base)
+        | ExprKind::Await(base)
+        | ExprKind::Return(Some(base)) => collect_primitive_expression_nodes_shallow(base, nodes),
+        ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
+            collect_primitive_expression_nodes_shallow(left, nodes);
+            collect_primitive_expression_nodes_shallow(right, nodes);
+        }
+        ExprKind::Call { callee, args, base } => {
+            collect_primitive_expression_nodes_shallow(callee, nodes);
+            for argument in args {
+                collect_primitive_expression_nodes_shallow(argument.expr, nodes);
+            }
+            if let Some(base) = base {
+                collect_primitive_expression_nodes_shallow(base, nodes);
             }
         }
         _ => {}
