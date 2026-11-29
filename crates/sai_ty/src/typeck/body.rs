@@ -996,7 +996,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let ExprKind::Path(path) = tail.kind else {
             return Err(());
         };
-        if path.root != PathRoot::Plain || path.segments.len() != 1 {
+        // Type arguments on a value path are meaningless here — a
+        // plain single-segment local binding carries no generics, so
+        // `n<I32>` is not a pass-through.
+        if path.root != PathRoot::Plain
+            || path.segments.len() != 1
+            || path.segments[0].args.is_some()
+        {
             return Err(());
         }
         let Some(binding) = self.input.local_paths.get(&path.hir_id).copied() else {
