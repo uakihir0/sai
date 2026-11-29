@@ -10947,6 +10947,18 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1271 — record-typed `let` annotations
+
+`let n: N = ..` now checks: the annotation resolves by name through
+the scanned record table into a `nominal_annotations` map keyed by
+the type node, and the kernel checks the initializer against the
+record type through the same nominal shapes record returns use
+(constructors, record-returning calls, copies, if/match/block
+tails). The binding seeds `LocalType::Nominal`, so projections and
+pass-through returns work. Payload mismatches diagnose
+(`TYPE_MISMATCH`); initializers outside the nominal shapes — wrong
+record constructors included — gate conservatively.
+
 ## IR-1270 — constructor syntax in nested-block tails
 
 `-> N { { N(v: 0) } }` now checks: the nested-block tail admission
