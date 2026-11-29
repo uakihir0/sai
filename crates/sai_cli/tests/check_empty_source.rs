@@ -12165,8 +12165,6 @@ fn unsupported_match_tail_shapes_remain_gated() {
     for source in [
         "pub fn choose(value: I32) -> I32 { match value { 0 | n => 1, _ => 0 } }\n",
         "pub fn choose(value: I32) -> I32 { match 0 { 0 => 1, _ => 2 } }\n",
-        "pub fn choose(value: I32) -> Bool { match value { 0 => 1, _ => 2 }\n true }\n",
-        "pub fn choose(value: I32) -> I32 { match value { _ => 1 }\n 0 }\n",
         "pub fn choose(flag: Bool) -> I32 { var x = 1\n x += flag\n x }\n",
         "pub fn choose() -> I32 { var a = 1\n    var b = 2.5\n    let sum = a + b\n    sum\n }\n",
         "pub fn choose() -> F64 { var x = 0.5\n    var y = 0.25\n    x %= y\n    x\n }\n",
@@ -12177,6 +12175,15 @@ fn unsupported_match_tail_shapes_remain_gated() {
         "pub fn choose(flag: Bool, a: I32) -> I32 { let x = if flag { 1 } else { a }\n x }\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
+    }
+    // A match statement in a value-returning body is unit-expected
+    // (spec 6.25.1), so its bare arm bodies check against `()` and
+    // discard — the following tail still supplies the return value.
+    for source in [
+        "pub fn choose(value: I32) -> Bool { match value { 0 => 1, _ => 2 }\n true }\n",
+        "pub fn choose(value: I32) -> I32 { match value { _ => 1 }\n 0 }\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
 }
 
@@ -28178,6 +28185,91 @@ fn transparent_aliases_expand_in_direct_call_signatures() {
                 .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
                 .count();
             assert_eq!(actual, *count, "{code} count mismatch in\n{stdout}");
+        }
+    }
+}
+
+#[test]
+fn unit_typed_bare_match_arm_bodies_check_in_statement_position() {
+    // Statement-position matches check bare arm bodies against `()`:
+    // statement position is unit-expected (spec 6.25.1), so every arm
+    // checks against it directly (spec 6.15.1 rule 1) and any value
+    // discards per 6.25.2 — unit literals, unit-output calls and even
+    // valued bodies all check, while errors inside the bodies still
+    // diagnose.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => (),\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) -> I32 {\n    match x {\n        1 => (),\n        _ => (),\n    }\n    x\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => {},\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "fn take(x: I32) {}\npub fn f(x: I32) {\n    match x {\n        1 => take(1),\n        _ => take(2),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => (),\n        n if n > 5 => (),\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        _ => (),\n        1 => (),\n    }\n    let y = 1\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => (),\n    }\n    let y = 1\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "fn take(x: I32) {}\npub fn f(x: I32) {\n    match x {\n        1 => take(true),\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            // Valued bare bodies check against `()` too — statement
+            // position is unit-expected (spec 6.25.1), so arms check
+            // against it directly (spec 6.15.1 rule 1) and the values
+            // discard per 6.25.2; no cross-arm unification is needed.
+            "pub fn f(x: I32) {\n    match x {\n        1 => 2,\n        _ => 3,\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => 2,\n        _ => \"a\",\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            // Even in discarding position the arm body itself must
+            // type-check: the mismatch inside the addition diagnoses.
+            "pub fn f(x: I32) {\n    match x {\n        1 => x + true,\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch in\n{stdout}");
+        }
+        if code_counts.is_empty() {
+            assert!(
+                !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+                "unit arm case gated:\n{stdout}"
+            );
         }
     }
 }
