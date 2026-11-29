@@ -8129,6 +8129,27 @@ fn resolve_const_literal_type(
                 }) if is_supported_const_literal_primitive(*primitive) => {
                     Some(ConstLiteralType::Primitive(*primitive))
                 }
+                // A single-segment path naming a transparent alias
+                // expands during resolution — `Meters` type-checks
+                // exactly as its target (spec 5.6.5).
+                Some(PathRes {
+                    base: Res::Def(DefKind::Alias, alias_def),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) => match type_paths.const_aliases().get(alias_def) {
+                    Some(ConstConstructorType::Scalar(FunctionDirectType::Primitive(
+                        primitive,
+                    ))) if is_supported_const_literal_primitive(*primitive) => {
+                        Some(ConstLiteralType::Primitive(*primitive))
+                    }
+                    Some(ConstConstructorType::Scalar(FunctionDirectType::Str)) => {
+                        Some(ConstLiteralType::Str)
+                    }
+                    Some(ConstConstructorType::Scalar(FunctionDirectType::Unit)) => {
+                        Some(ConstLiteralType::Unit)
+                    }
+                    _ => None,
+                },
                 None if is_deferred_canonical_str_path(path, type_paths, symbols, inputs) => {
                     Some(ConstLiteralType::Str)
                 }
@@ -46253,6 +46274,17 @@ impl RootDatabase {
             &validated_unit_enum_definitions,
             &local_nominal_definitions,
         );
+        // Transparent alias expansions in the const-constructor shape
+        // attach to every function owner's type-path resolution, so
+        // body checking resolves `Meters` exactly like const context
+        // does (spec 5.6.5).
+        let const_type_aliases = self.index_const_type_aliases(
+            collection,
+            snapshot,
+            &index_top_level_owner_descriptors(collection),
+            &module_members,
+            source_graph_packages,
+        );
         let descriptors = &collection.scopes.function_owners;
         let mut owners = Vec::with_capacity(descriptors.len());
         let mut group_start = 0;
@@ -46383,17 +46415,20 @@ impl RootDatabase {
                     type_path_resolution = Some(
                         match (&module_scope, &self.primitive_prelude, rejected_type_paths) {
                             (Ok(module_scope), Ok(primitive_prelude), Ok(rejected_type_paths)) => {
-                                Ok(Some(resolve_type_owner_module_paths(
-                                    descriptor.owner,
-                                    &function_paths,
-                                    &generic_resolutions,
-                                    primitive_prelude,
-                                    &rejected_type_paths,
-                                    module_scope,
-                                    Some(&module_members),
-                                    descriptor.owner.def_id.package(),
-                                    Some(source_graph_packages),
-                                )))
+                                Ok(Some(
+                                    resolve_type_owner_module_paths(
+                                        descriptor.owner,
+                                        &function_paths,
+                                        &generic_resolutions,
+                                        primitive_prelude,
+                                        &rejected_type_paths,
+                                        module_scope,
+                                        Some(&module_members),
+                                        descriptor.owner.def_id.package(),
+                                        Some(source_graph_packages),
+                                    )
+                                    .with_const_aliases(Arc::clone(&const_type_aliases)),
+                                ))
                             }
                             (Err(error), _, _) => Err(error.clone()),
                             (_, Err(error), _) => Err(
@@ -73981,8 +74016,34 @@ property "shared"() {}
             "owner 21: {:?}",
             resolved.owners()[21].body_type_check()
         );
+        // `type Str = I32` shadows the prelude module-wide (spec 4.4.4 —
+        // `Str` is not a reserved name), so every `Str` annotation means
+        // `I32`: signatures become self-consistent integer identities.
+        for index in [8, 9, 10, 11, 12, 14, 15, 17, 18] {
+            assert!(matches!(
+                resolved.owners()[index]
+                    .body_type_check()
+                    .expect("shadowed signature body check succeeds"),
+                FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+            ));
+        }
+        // `local_str_return` binds the real string literal type while the
+        // shadowed return type means `I32`, so the tail mismatches.
+        let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[7]
+            .body_type_check()
+            .expect("shadowed local string return is diagnosed")
+        else {
+            panic!("owner 7 stays gated");
+        };
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+        assert_eq!(diagnostics[0].message, "expected `I32`, found `Str`");
+
         for (index, owner) in resolved.owners()[5..].iter().enumerate() {
             if index + 5 == 21 {
+                continue;
+            }
+            if matches!(index + 5, 7 | 8 | 9 | 10 | 11 | 12 | 14 | 15 | 17 | 18 | 21) {
                 continue;
             }
             assert!(
@@ -75059,7 +75120,14 @@ property "shared"() {}
         assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
         assert_eq!(diagnostics[0].message, "expected `I32`, found unit");
 
-        for owner in owners[18..19].iter().chain(owners[22..23].iter()) {
+        assert!(matches!(
+            owners[18]
+                .body_type_check()
+                .expect("a transparent alias return type checks the literal tail"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
+
+        for owner in owners[22..23].iter() {
             assert!(matches!(
                 owner
                     .body_type_check()
@@ -104108,7 +104176,33 @@ property "shared"() {}
                 .expect("unsupported bitwise body check is gated");
             if matches!(
                 index,
-                12 | 13 | 15 | 17 | 29 | 33 | 34 | 35 | 46 | 47 | 48 | 65 | 66 | 72 | 73 | 76
+                12 | 13
+                    | 15
+                    | 17
+                    | 18
+                    | 29
+                    | 32
+                    | 33
+                    | 34
+                    | 35
+                    | 43
+                    | 44
+                    | 45
+                    | 46
+                    | 47
+                    | 48
+                    | 53
+                    | 54
+                    | 55
+                    | 56
+                    | 65
+                    | 66
+                    | 67
+                    | 72
+                    | 73
+                    | 74
+                    | 76
+                    | 77
             ) {
                 continue;
             }
@@ -104120,7 +104214,9 @@ property "shared"() {}
         // `(left ^ right)`, `('b' | 'c')` and the path-plus-scalar nested
         // operands evaluate through the operand probes, surfacing the
         // operator-trait diagnostics inside them.
-        for index in [12, 13, 15, 17, 29, 33, 34, 35, 65, 66] {
+        for index in [
+            12, 13, 15, 17, 18, 29, 32, 33, 34, 35, 43, 44, 45, 53, 55, 56, 65, 66,
+        ] {
             let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[index]
                 .body_type_check()
                 .expect("nested-operand bitwise body check is available")
@@ -104147,6 +104243,26 @@ property "shared"() {}
                 panic!("function owner {index} stays gated");
             };
             assert!(diagnostics.is_empty());
+        }
+        // Aliased operands expand transparently: the integer pair is clean,
+        // the shift count is a valid `U32`, and the scalar mismatches are
+        // diagnosed rather than gated.
+        for index in [74, 77] {
+            assert!(matches!(
+                resolved.owners()[index]
+                    .body_type_check()
+                    .expect("aliased bitwise body check is available"),
+                FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+            ));
+        }
+        for (index, expected) in [(54, 2usize), (67, 1usize)] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[index]
+                .body_type_check()
+                .expect("aliased scalar operand body check is available")
+            else {
+                panic!("function owner {index} stays gated");
+            };
+            assert_eq!(diagnostics.len(), expected);
         }
     }
 
@@ -104226,6 +104342,17 @@ property "shared"() {}
                     owner
                         .body_type_check()
                         .expect("Str literal local is checked"),
+                    FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+                ));
+                continue;
+            }
+            if index == 13 {
+                // `let value: Number = 42` annotates through the transparent
+                // alias and returns the copy.
+                assert!(matches!(
+                    owner
+                        .body_type_check()
+                        .expect("alias-annotated local is checked"),
                     FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
                 ));
                 continue;
@@ -104486,7 +104613,7 @@ property "shared"() {}
                 if diagnostics.len() == 1
                     && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch
         ));
-        for index in [3, 4, 6, 8] {
+        for index in [2, 3, 4, 6, 8] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104504,7 +104631,7 @@ property "shared"() {}
                 if diagnostics.len() == 1
                     && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch
         ));
-        for index in [2, 5, 9] {
+        for index in [5, 9] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104651,7 +104778,7 @@ property "shared"() {}
                 .expect("a negated literal-parameter comparison is checked"),
             FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
         ));
-        for index in [19, 20, 21, 23, 24, 29] {
+        for index in [19, 20, 21, 23, 24, 26, 29] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104665,7 +104792,7 @@ property "shared"() {}
                 .expect("a `Str` parameter comparison against a literal is checked"),
             FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
         ));
-        for index in [26, 28, 30] {
+        for index in [28, 30] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104706,7 +104833,7 @@ property "shared"() {}
         let owners = resolved.owners();
         assert_eq!(owners.len(), 9);
 
-        for index in [0, 1, 2, 6, 7, 8] {
+        for index in [0, 1, 2, 4, 6, 7, 8] {
             let check = owners[index]
                 .body_type_check()
                 .expect("not conditions over admitted operand shapes are supported");
@@ -104729,14 +104856,6 @@ property "shared"() {}
                 .expect("a Bool literal operand in a conjunction is checked"),
             FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
         ));
-        for index in [4] {
-            assert!(matches!(
-                owners[index]
-                    .body_type_check()
-                    .expect("unsupported negated condition is gated"),
-                FunctionBodyTypeCheck::Unsupported
-            ));
-        }
     }
 
     #[test]
@@ -104774,7 +104893,7 @@ property "shared"() {}
         let owners = resolved.owners();
         assert_eq!(owners.len(), 13);
 
-        for index in [0, 1, 3, 6] {
+        for index in [0, 1, 3, 5, 6] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104812,7 +104931,7 @@ property "shared"() {}
                 if diagnostics.len() == 1
                     && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch
         ));
-        for index in [5, 7, 12] {
+        for index in [7, 12] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -106087,7 +106206,7 @@ property "shared"() {}
                 "function owner {index} unexpectedly failed the supported comparison slice: {check:?}"
             );
         }
-        for index in [28, 29, 31, 32, 38, 39, 40, 45] {
+        for index in [27, 28, 29, 31, 32, 38, 39, 40, 44, 45] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -106131,7 +106250,7 @@ property "shared"() {}
                 FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
             ));
         }
-        for index in [27, 44, 46] {
+        for index in [46] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -106204,7 +106323,7 @@ property "shared"() {}
                 "function owner {index} unexpectedly failed the mixed condition slice: {check:?}"
             );
         }
-        for index in [13, 14, 15, 16, 17, 22, 23, 26, 28, 29, 30, 32] {
+        for index in [13, 14, 15, 16, 17, 22, 23, 24, 26, 28, 29, 30, 32] {
             let check = owners[index]
                 .body_type_check()
                 .expect("a nested logical or extra-parameter condition is checked");
@@ -106244,15 +106363,6 @@ property "shared"() {}
                     if diagnostics.len() == 1
                         && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch),
                 "function owner {index} should report one comparison mismatch: {check:?}"
-            );
-        }
-        for index in [24] {
-            let check = owners[index]
-                .body_type_check()
-                .expect("unsupported nested condition form is gated");
-            assert!(
-                matches!(check, FunctionBodyTypeCheck::Unsupported),
-                "function owner {index} unexpectedly passed the nested operand boundary: {check:?}"
             );
         }
     }
@@ -154203,7 +154313,6 @@ interface facade { use middle.{payload}; }"#;
             "tuple_call_annotated_var_ok",
             "tuple_call_annotated_nested_scope",
             "tuple_call_unannotated_local",
-            "nested_call_tuple_param_alias_exclusion",
             "nested_call_tuple_param_str_exclusion",
             "nested_call_tuple_param_unit_exclusion",
             "nested_call_tuple_param_nominal_exclusion",
@@ -154213,12 +154322,9 @@ interface facade { use middle.{payload}; }"#;
             "nested_call_tuple_unannotated_computed_local_exclusion",
             "nested_call_tuple_annotated_nested_scope_exclusion",
             "nested_call_tuple_annotated_else_exclusion",
-            "nested_call_tuple_annotated_alias_exclusion",
             "nested_call_tuple_annotated_str_exclusion",
-            "nested_call_tuple_annotated_unit_alias_exclusion",
             "nested_call_annotated_tuple_scalar_alias_exclusion",
             "nested_call_annotated_tuple_scalar_unit_annotation_exclusion",
-            "nested_call_annotated_tuple_scalar_unit_alias_exclusion",
             "nested_call_annotated_tuple_scalar_parameter_exclusion",
             "nested_call_annotated_tuple_scalar_closure_scope_exclusion",
             "nested_call_annotated_tuple_scalar_nested_else_exclusion",
@@ -154255,24 +154361,19 @@ interface facade { use middle.{payload}; }"#;
             "tuple_call_annotated_depth_three_pattern_vs_leaf",
             "tuple_call_annotated_depth_three_leaf_vs_pattern",
             "tuple_call_annotated_depth_three_arity_mismatch",
-            "tuple_call_annotated_depth_three_wildcard_alias",
             "tuple_call_annotated_depth_three_empty_tuple_structural",
-            "tuple_call_annotated_tuple_wildcard_alias_leaf",
             "tuple_call_annotated_tuple_nested_unit_leaf",
             "tuple_call_annotated_tuple_shape_mismatch",
             "tuple_call_annotated_tuple_arity_mismatch",
             "tuple_call_annotated_tuple_pattern_too_deep",
             "tuple_call_annotated_tuple_nested_scope",
             "tuple_call_annotated_tuple_else",
-            "tuple_call_annotated_tuple_alias_leaf",
             "tuple_call_annotated_tuple_str_leaf",
             "tuple_call_annotated_tuple_unit_leaf",
             "tuple_call_annotated_tuple_unit_binding_ok",
             "tuple_call_annotated_tuple_unit_var_ok",
             "tuple_call_annotated_tuple_unit_shadowing",
             "tuple_call_annotated_nested_tuple_unit_binding_ok",
-            "tuple_call_annotated_tuple_unit_alias_leaf",
-            "tuple_call_annotated_tuple_unit_alias_wildcard",
             "tuple_call_annotated_tuple_view_leaf",
             "tuple_call_annotated_tuple_view_wildcard",
             "tuple_call_annotated_tuple_str_wildcard",
@@ -156251,7 +156352,6 @@ interface facade { use middle.{payload}; }"#;
         for name in [
             "scalar_expected_tuple_path_exclusion",
             "scalar_expected_tuple_call_exclusion",
-            "alias_expected_tuple_exclusion",
             "str_expected_tuple_exclusion",
             "nominal_expected_tuple_exclusion",
         ] {

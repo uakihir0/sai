@@ -2091,22 +2091,51 @@ fn check_source_is_single_unattributed_public_function(source: &[u8]) -> bool {
             function.attrs().next().is_none()
         }
         sai_syntax::ast::Item::Type(type_decl) => {
-            type_decl.attrs().next().is_none()
+            let unattributed = type_decl.attrs().next().is_none()
                 && !type_decl
                     .syntax()
                     .descendants()
-                    .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()))
-                // The coverage gate only checks the type owner's
-                // `path_resolution()` — deferred field-type misses and
-                // duplicate field names pass it silently. Only records
-                // whose fields are verifiable keep the source admissible.
-                && check_type_decl_primitive_fields(
-                    &type_decl,
-                    source,
-                    &type_names,
-                    &public_type_names,
-                    &use_item_bound_names(&source_file, source),
-                )
+                    .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()));
+            if !unattributed {
+                return false;
+            }
+            if let Some(alias_def) = type_decl.alias_def() {
+                // Transparent aliases (spec §5.6.5) carry no executable
+                // body like records do: admit them when the right-hand
+                // type stays inside the const constructor shape the
+                // driver converts, mirroring the mixed-items fragment.
+                // Aliases spelling `use`-imported names stay gated here
+                // — the single-function candidate does not thread the
+                // package identity the import bindings need.
+                return type_decl.generic_params().is_none()
+                    && !type_decl.syntax().descendants().any(|node| {
+                        node.kind() == sai_syntax::SyntaxKind::ERROR
+                            || node.children_with_tokens().any(|element| {
+                                element.as_token().is_some_and(|token| token.has_error())
+                            })
+                    })
+                    && alias_def.refinement().is_none()
+                    && alias_def.ty().is_some_and(|ty| {
+                        type_uses_known_names(
+                            &ty,
+                            &type_names,
+                            &HashMap::new(),
+                            &HashMap::new(),
+                            &PackageModuleTypeInventory::default(),
+                        ) && type_has_supported_const_constructor_shape(&ty)
+                    });
+            }
+            // The coverage gate only checks the type owner's
+            // `path_resolution()` — deferred field-type misses and
+            // duplicate field names pass it silently. Only records
+            // whose fields are verifiable keep the source admissible.
+            check_type_decl_primitive_fields(
+                &type_decl,
+                source,
+                &type_names,
+                &public_type_names,
+                &use_item_bound_names(&source_file, source),
+            )
         }
         sai_syntax::ast::Item::Enum(enumeration) => check_enum_decl_variants_supported(
             &enumeration,
