@@ -28682,6 +28682,19 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn projection_copy_bindings_seed() {
+    // `let i = o.inner` copies the projection's record type into the
+    // binding, so projections and pass-through tails read through it.
+    for source in [
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> I32 {\n    let o = Outer(inner: Inner(v: 1))\n    let i = o.inner\n    i.v\n}\n",
+        "pub type Inner { v: I32 }\npub type Mid { inner: Inner }\npub type Outer { mid: Mid }\npub fn f() -> I32 {\n    let o = Outer(mid: Mid(inner: Inner(v: 1)))\n    let m = o.mid\n    let i = m.inner\n    i.v\n}\n",
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> Inner {\n    let o = Outer(inner: Inner(v: 1))\n    let i = o.inner\n    i\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn nested_block_record_bindings_seed() {
     // `let` bindings inside nested blocks, `if` branches, and loop
     // bodies seed their record types like top-level statements, so

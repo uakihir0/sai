@@ -4,6 +4,13 @@
 
 ## Open for review
 
+### IR-1276 (2026-11-30): seed projection-copy bindings
+
+- **Decision:** `let i = o.inner` copies the projection's record type into the binding. Because a projection's nominal identity only exists once the projection scan records it, the seeding runs inside the scan fixpoint: a hir-id → binding index of projection initializers is built during the ordinary `let` walk, and each pass seeds bindings whose initializer the scan has already named. The convergence count includes the binding map so a new seed forces another pass, which makes transitive chains (`let m = o.mid; let i = m.inner`) resolve.
+- **Reason:** Copy seeding from locals and constructors already existed; a projection of a record-typed field is the same value flowing through the same `let` mechanism (spec 6.7.1 gives the projection the field's type), so gating it contradicted the seeding model.
+- **Boundary and judgment:** Receiver-method calls on projection-copied locals (`let i = o.inner; i.get()`) stay gated — the receiver scan runs before the fixpoint that produces these seeds, and folding it into the fixpoint is a separate slice. Enum-typed field copies seed nothing because variant construction through them is unimplemented either way. These are **Review required**.
+- **Verification:** Driver suite 795 passed; CLI suite 629+1 passed; `sai_ty` 148 passed. CLI fixture `projection_copy_bindings_seed` covers the direct copy, the transitive chain, and the record pass-through tail. Probes confirmed `o.inner.v` leaf chains, primitive copies, and `UNKNOWN_FIELD` diagnostics on copied bindings are unchanged.
+
 ### IR-1275 (2026-11-30): seed record bindings in nested blocks
 
 - **Decision:** The `let` seeding pass — constructor initializers, copies, and type annotations feeding `nominal_binding_record_names` — covers nested blocks, `if` branch bodies, and loop bodies, not just the function body's top-level statements. The per-statement seeding logic extracts into a shared closure applied per block; `if`/`loop` blocks seed directly because their `Block` is inline in the expression node rather than nested as a block expression. This also resolves the deferred coverage gap noted in IR-1273's review.
