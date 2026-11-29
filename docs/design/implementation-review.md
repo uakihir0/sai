@@ -4,6 +4,13 @@
 
 ## Open for review
 
+### IR-1273 (2026-11-30): sign receiver-method calls on record-typed locals
+
+- **Decision:** `n.get(..)` — a method call whose receiver is a record-typed parameter or constructor-initialized local — signs through the inherent impl's receiver methods and checks arguments, arity, and output conversion like a direct call. `assoc_fn_signature` now admits a leading `self` receiver (dropped from the parameter list, since the receiver is never an argument), and the per-record signature index splits into selfless associated functions (`N.zero()`) and receiver methods so neither namespace admits the other's shape. The scan reuses the projection scan's nominal binding table, and method-call callees are excluded from the projection scan so `n.get` is not misdiagnosed as an unknown field.
+- **Reason:** Record-typed values are the primary object-like abstraction in the spec (§6.10); without receiver calls, records are passive data and the method bodies already checked inside impls are unreachable from free functions.
+- **Boundary and judgment:** Conservative gates stay: calls through field-projection chains (`o.inner.get()`), chained projections through record-output methods (`n.dup().v`), `-> Str` method outputs in `Str` walks, missing-method diagnostics (unsigned calls gate rather than reporting `UNKNOWN_METHOD`), cross-file impl receivers, and generic methods. The receiver mode (`borrow`/`owned`/mut) is not yet type-checked because ownership checking is unimplemented — any receiver mode signs. These are **Review required**.
+- **Verification:** Driver suite 795 passed; CLI suite 626+2 passed; `sai_ty` 148 passed. CLI fixture `record_local_method_calls_check` covers parameter receivers, constructor-initialized locals, unit-output statement calls, record-typed method arguments, wrong-argument-type `TYPE_MISMATCH`, and wrong-arity `WRONG_ARGUMENT_COUNT`. Probes confirmed missing methods and non-record receivers stay gated.
+
 ### Sample projects (2026-10-27): add richer source examples
 
 - **Decision:** Add two project-shaped examples beyond Hello World: a robust sensor-statistics lab using median/MAD with bounded arithmetic, and a typed bytecode verifier using a bounded control-flow worklist and stack-join checks. Keep deterministic fixtures and document their current compiler-stage limits.
