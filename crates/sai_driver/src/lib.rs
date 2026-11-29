@@ -8174,12 +8174,23 @@ fn check_function_body_type(
     target_cfg: &TargetCfg,
     primitive_type_results: &mut Option<sai_ty::typeck::body::PrimitiveBodyTypeResults>,
 ) -> Result<FunctionBodyTypeCheck, OwnerControlFlowResolutionError> {
+    // `as` casts are invalid in every body (spec 6.10 — SAI has no cast
+    // operator), independent of any feature gate: a body that would gate
+    // for generics, contracts, or an unsupported signature still reports
+    // `NO_AS_CAST` rather than degrading to `FEATURE_NOT_IMPLEMENTED`.
+    let cast_diagnostics = check_body_as_casts(owner.id, body, inputs, snapshot)?;
+    let gated_or_casts = |diagnostics: &Option<Vec<Diagnostic>>| match diagnostics {
+        Some(diagnostics) => FunctionBodyTypeCheck::Supported {
+            diagnostics: diagnostics.clone(),
+        },
+        None => FunctionBodyTypeCheck::Unsupported,
+    };
     if !owner.raw_attrs.is_empty() || !body.contracts.is_empty() || !body.invariant_preds.is_empty()
     {
-        return Ok(FunctionBodyTypeCheck::Unsupported);
+        return Ok(gated_or_casts(&cast_diagnostics));
     }
     let OwnerNode::Item(item) = owner.node else {
-        return Ok(FunctionBodyTypeCheck::Unsupported);
+        return Ok(gated_or_casts(&cast_diagnostics));
     };
     // Visibility does not change how a body type-checks — spec 4.6 has no
     // module-private level, so a package-private function is as visible as a
@@ -8190,7 +8201,7 @@ fn check_function_body_type(
         has_body: true,
     } = item.kind
     else {
-        return Ok(FunctionBodyTypeCheck::Unsupported);
+        return Ok(gated_or_casts(&cast_diagnostics));
     };
     if sig.safety != sai_hir::Safety::Safe
         || sig.is_async
@@ -8202,7 +8213,7 @@ fn check_function_body_type(
         || !generics.where_preds.is_empty()
         || !function_name_is_supported(item.name, symbols, inputs)
     {
-        return Ok(FunctionBodyTypeCheck::Unsupported);
+        return Ok(gated_or_casts(&cast_diagnostics));
     }
     // An exported `export fn` of the root package in a core-module build
     // must have a boundary-scalar signature (spec 12.8 item 1,
@@ -8243,13 +8254,14 @@ fn check_function_body_type(
                 )
         });
         if non_scalar {
-            return Ok(FunctionBodyTypeCheck::Unsupported);
+            return Ok(gated_or_casts(&cast_diagnostics));
         }
     }
     check_function_body_shape_dispatch(
         owner,
         sig,
         body,
+        cast_diagnostics,
         locals,
         type_paths,
         direct_call_signatures,
@@ -8555,6 +8567,7 @@ fn check_function_body_shape_dispatch(
     owner: &HirOwner<'_>,
     sig: sai_hir::body::FnSig<'_>,
     body: &sai_hir::body::Body<'_>,
+    cast_diagnostics: Option<Vec<Diagnostic>>,
     locals: &LocalResolution,
     type_paths: Option<&TypeOwnerPathResolution>,
     direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
@@ -8566,35 +8579,11 @@ fn check_function_body_shape_dispatch(
     target_cfg: &TargetCfg,
     primitive_type_results: &mut Option<sai_ty::typeck::body::PrimitiveBodyTypeResults>,
 ) -> Result<FunctionBodyTypeCheck, OwnerControlFlowResolutionError> {
-    if sig.params.len() == body.params.len() {
-        if let Some((diagnostics, type_results)) = check_function_body_primitive_local_block(
-            owner,
-            sig,
-            body,
-            locals,
-            type_paths,
-            direct_call_signatures,
-            const_path_types,
-            semantic_types,
-            symbols,
-            None,
-            None,
-            None,
-            inputs,
-            snapshot,
-            target_cfg,
-        )? {
-            *primitive_type_results = Some(type_results);
-            return Ok(FunctionBodyTypeCheck::Supported { diagnostics });
-        }
-    }
-    let block = match body.value.kind {
-        ExprKind::Block(block) if block.safety == sai_hir::Safety::Safe => block,
-        _ => return Ok(FunctionBodyTypeCheck::Unsupported),
-    };
-    // Invalid literal array lengths in the return type are spec-invalid
+    // Invalid literal array lengths in the signature are spec-invalid
     // (spec 5.2.2) independent of the body shape — including empty
-    // array literals whose elements are never checked.
+    // array literals whose elements are never checked. They report
+    // alongside any `NO_AS_CAST` cast diagnostics: neither error
+    // masks the other.
     let mut invalid_length = None;
     for parameter in sig.params {
         if let Some(found) = find_invalid_array_length_type_argument(
@@ -8639,11 +8628,43 @@ fn check_function_body_shape_dispatch(
                 "type argument in const parameter position",
             ),
         };
-        let diagnostics = vec![const_literal_diagnostic(
+        let mut diagnostics = vec![const_literal_diagnostic(
             owner.id, inputs, snapshot, span, code, message, label,
         )?];
+        if let Some(casts) = cast_diagnostics {
+            diagnostics.extend(casts);
+        }
         return Ok(FunctionBodyTypeCheck::Supported { diagnostics });
     }
+    if let Some(casts) = cast_diagnostics {
+        return Ok(FunctionBodyTypeCheck::Supported { diagnostics: casts });
+    }
+    if sig.params.len() == body.params.len() {
+        if let Some((diagnostics, type_results)) = check_function_body_primitive_local_block(
+            owner,
+            sig,
+            body,
+            locals,
+            type_paths,
+            direct_call_signatures,
+            const_path_types,
+            semantic_types,
+            symbols,
+            None,
+            None,
+            None,
+            inputs,
+            snapshot,
+            target_cfg,
+        )? {
+            *primitive_type_results = Some(type_results);
+            return Ok(FunctionBodyTypeCheck::Supported { diagnostics });
+        }
+    }
+    let block = match body.value.kind {
+        ExprKind::Block(block) if block.safety == sai_hir::Safety::Safe => block,
+        _ => return Ok(FunctionBodyTypeCheck::Unsupported),
+    };
     // Tuple returns of direct element types check tuple-literal tails
     // element-wise: `pub fn pair() -> (I32, Bool) { (1, true) }` (spec
     // 6.5.1 — the tail checks against the tuple element types).
@@ -11004,6 +11025,11 @@ fn check_inherent_method_body_type<'a>(
     {
         return Ok(FunctionBodyTypeCheck::Unsupported);
     }
+    if let Some(cast_diagnostics) = check_body_as_casts(method_owner.id, body, inputs, snapshot)? {
+        return Ok(FunctionBodyTypeCheck::Supported {
+            diagnostics: cast_diagnostics,
+        });
+    }
 
     let OwnerNode::Item(impl_item) = impl_owner.node else {
         return Ok(FunctionBodyTypeCheck::Unsupported);
@@ -11124,6 +11150,7 @@ fn check_inherent_method_body_type<'a>(
             method_owner,
             sig,
             body,
+            None,
             locals,
             type_paths,
             direct_call_signatures,
@@ -13507,6 +13534,71 @@ fn name_node_id_for_span(root: &SyntaxNode, span: sai_hir::Span) -> Option<Strin
     let mut found = None;
     visit(root, span.range, &mut next_index, &mut found)?;
     found.map(|node| node.to_string())
+}
+
+// `expr as T` spans in a body — sai has no cast operator (spec 6.10),
+// so each one is a hard `NO_AS_CAST` error rather than an unsupported
+// shape the walker would gate the whole body for.
+fn as_cast_spans(body: &sai_hir::body::Body<'_>) -> Vec<sai_diagnostics::Span> {
+    let mut spans = Vec::new();
+    visit_expression_tree(&body.value, &mut |expression| {
+        if let ExprKind::AsCast { .. } = expression.kind {
+            spans.push(sai_diagnostics::Span::new(
+                expression.span.file,
+                expression.span.range,
+            ));
+        }
+    });
+    spans
+}
+
+fn no_as_cast_diagnostic(
+    owner: OwnerId,
+    span: sai_diagnostics::Span,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+) -> Result<Diagnostic, OwnerControlFlowResolutionError> {
+    let primary = sai_diagnostics::Location::from_decoded_source(
+        inputs.source_ref.clone(),
+        span,
+        &inputs.source,
+    )
+    .ok_or(OwnerControlFlowResolutionError::InvalidSourceLocation(
+        owner,
+    ))?;
+    let mut diagnostic = Diagnostic::new(
+        sai_diagnostics::Code::NoAsCast,
+        sai_diagnostics::Severity::Error,
+        "`as` used as a conversion operator".to_owned(),
+        Some(primary),
+    );
+    diagnostic.primary_label = "no cast operator".to_owned();
+    diagnostic.package = inputs.source_ref.package.clone();
+    diagnostic
+        .with_workspace_snapshot(snapshot)
+        .map_err(|_| OwnerControlFlowResolutionError::InvalidSourceLocation(owner))
+}
+
+// `NO_AS_CAST` diagnostics for every cast in a body, or `None` when the
+// body holds no cast — in which case the ordinary shape walk decides.
+// Casts short-circuit the walk: the file is already invalid, and the
+// walker would gate on the cast shape anyway (spec 6.10 — the
+// conversion-suggestion table of N-C-29 is a documented future slice).
+fn check_body_as_casts(
+    owner: OwnerId,
+    body: &sai_hir::body::Body<'_>,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let spans = as_cast_spans(body);
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    spans
+        .into_iter()
+        .map(|span| no_as_cast_diagnostic(owner, span, inputs, snapshot))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 fn unknown_self_field_diagnostic(

@@ -10947,6 +10947,20 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1262 — `as` casts are hard NO_AS_CAST errors in function and method bodies
+
+SAI has no cast operator (spec 6.10, D-SYN-05): `x as T` is always
+invalid. Both body walkers now scan for `AsCast` expressions before
+walking and, when any are present, emit one `NO_AS_CAST` error per
+cast site instead of letting the shape gate degrade the file to
+`FEATURE_NOT_IMPLEMENTED`. Casts short-circuit the walk: the file is
+already invalid, so remaining shapes are not checked in that body. The
+conversion-suggestion table of N-C-29 (`T.from(x)`, `T.try_from(x)`,
+`wrapping_to`, `saturating_to`, `trunc_to`) is a documented future
+slice; this slice reports the rejection without suggestions. Const
+initializers containing casts are not covered (function and method
+bodies only).
+
 ## IR-1259 — bare match arm bodies in statement position
 
 `match x { 1 => (), _ => () }` and bare arm bodies of any shape —

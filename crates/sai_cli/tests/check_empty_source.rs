@@ -10721,11 +10721,8 @@ fn unsupported_primitive_comparison_local_initializer_shapes_remain_gated() {
         "wasm32-core",
         "dev",
     );
-    for source in [
-        "pub fn compare(left: I32, right: I32) -> Bool {\n    let result = left as I64 == right as I64\n    result\n}\n",
-    ] {
-        assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
-    }
+    // `as` casts are hard `NO_AS_CAST` errors (IR-1262), covered by
+    // `as_cast_expressions_report_no_as_cast`.
 
     let source = "type IntegerAlias = I32\npub fn compare(left: IntegerAlias, right: IntegerAlias) -> Bool {\n    let result = left == right\n    result\n}\n";
     assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
@@ -28518,6 +28515,58 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
             assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
         }
     }
+}
+
+#[test]
+fn as_cast_expressions_report_no_as_cast() {
+    // SAI has no cast operator (spec 6.10): `x as T` in tail,
+    // initializer, argument, and method positions is a hard
+    // `NO_AS_CAST` error rather than an unsupported gate.
+    let cases: &[&str] = &[
+        "pub fn f(i: I32) -> I64 {\n    i as I64\n}\n",
+        "pub fn f(i: I32) -> I32 {\n    var x = i as I32\n    x\n}\n",
+        "pub fn f(i: I32) -> I32 {\n    (i as I32) + 1\n}\n",
+        "pub type Rec { n: I32 }\nimpl Rec {\n    pub fn m(self: borrow Self) -> I32 {\n        self.n as I32\n    }\n}\n",
+        // Casts are invalid independent of feature gates: a generic
+        // function reports `NO_AS_CAST` rather than degrading to the
+        // unsupported gate.
+        "pub fn f<T>(i: I32) -> I64 {\n    i as I64\n}\n",
+    ];
+    for source in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"NO_AS_CAST\""),
+            "expected NO_AS_CAST: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "a cast is a hard error, not a gate: {stdout}"
+        );
+    }
+    // A signature-invalid array length reports alongside the cast —
+    // neither error masks the other.
+    let output = run_check(
+        "pub fn f(i: I32) -> Array<I32, -1> {\n    i as I64\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"NO_AS_CAST\""),
+        "expected NO_AS_CAST: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "expected LITERAL_OUT_OF_RANGE: {stdout}"
+    );
+
+    // No cast — the same shapes check clean.
+    let output = run_check("pub fn f(i: I32) -> I32 {\n    i + 1\n}\n", "", &[], &[]);
+    assert_success_result(output, "wasm32-core", "dev");
 }
 
 #[test]
