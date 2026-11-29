@@ -10905,6 +10905,19 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1258 — transparent aliases expand in direct call signatures
+
+`fn helper(x: Number) -> I32` with `type Number = I32` no longer
+gates its callers: the direct-call signature index attaches the
+const-constructor alias expansions to each candidate owner's type-path
+resolution, so alias-typed parameters and outputs sign exactly like
+the expanded type (spec 5.6.5). Literal and variable arguments check
+against the expansion — `helper(true)` is `TYPE_MISMATCH` printing
+`I32`, `helper(99999999999)` is `LITERAL_OUT_OF_RANGE`, arity errors
+stay `WRONG_ARGUMENT_COUNT`, and `-> Number` outputs bind locals as
+`I32`. Composite-target aliases (records, tuples, arrays) stay
+bounded-gated.
+
 ## IR-1257 — transparent aliases expand in scalar positions
 
 `type Meters = I32` no longer gates the file: the single-function

@@ -28124,6 +28124,65 @@ fn enum_unit_variants_construct_as_nominal_values() {
 }
 
 #[test]
+fn transparent_aliases_expand_in_direct_call_signatures() {
+    // A callee whose parameters or output are transparent aliases
+    // signs exactly like the expanded type (spec 5.6.5): literal and
+    // variable arguments check against the target, mismatches print
+    // the expansion, and alias outputs bind locals.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub type Number = I32\nfn helper(x: Number) -> I32 {\n    x\n}\npub fn f() -> I32 {\n    helper(1)\n}\n",
+            &[],
+        ),
+        (
+            "pub type Number = I32\nfn helper(x: Number) -> I32 {\n    x\n}\npub fn f(y: Number) -> I32 {\n    helper(y)\n}\n",
+            &[],
+        ),
+        (
+            "pub type Number = I32\nfn helper() -> Number {\n    1\n}\npub fn f() -> I32 {\n    helper()\n}\n",
+            &[],
+        ),
+        (
+            "pub type Name = Str\nfn helper(x: Name) {\n}\npub fn f() {\n    helper(\"a\")\n}\n",
+            &[],
+        ),
+        (
+            "pub type Number = I32\nfn helper(x: Number) -> I32 {\n    x\n}\npub fn f() -> I32 {\n    helper(true)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub type Number = I32\nfn helper(x: Number) -> I32 {\n    x\n}\npub fn f() -> I32 {\n    helper(99999999999)\n}\n",
+            &[("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+        (
+            "pub type Number = I32\nfn helper(x: Number) -> I32 {\n    x\n}\npub fn f() -> I32 {\n    helper(1, 2)\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "alias call case gated:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch in\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn transparent_aliases_expand_in_signatures_and_bodies() {
     // `type Meters = I32` expands transparently during resolution
     // (spec 5.6.5): annotations, signatures, operations, chained
