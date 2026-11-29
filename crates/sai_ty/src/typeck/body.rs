@@ -1538,6 +1538,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             self.default_unresolved_literals(literal_floor);
             return Ok(());
         };
+        self.validate_projection_bases_in(tail);
         self.check_unit_tail_expression(tail)?;
         self.default_unresolved_literals(literal_floor);
         Ok(())
