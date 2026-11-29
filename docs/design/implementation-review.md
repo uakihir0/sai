@@ -10905,6 +10905,18 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1256 — or-patterns over unit enum constructors
+
+`Color.Red | Color.Green` composes in enum matches everywhere enum
+matches already check (tail, unit, and literal-join initializer
+positions): the scan registers each constructor alternative under its
+own hir id, the kernel unions coverage across alternatives, duplicates
+report `UNREACHABLE_PATTERN` within and across arms, and unknown
+alternatives carry the `UNKNOWN_VARIANT` recovery without counting
+toward exhaustiveness. Payload-carrying or-patterns — where spec
+binding-consistency rules apply — and or-patterns in statement position
+stay bounded-gated with the shared primitive frontiers.
+
 ## IR-1255 — duplicate variant coverage is unreachable
 
 An enum match arm whose constructor names an already-covered variant
