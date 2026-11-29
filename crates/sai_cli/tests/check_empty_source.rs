@@ -28612,6 +28612,29 @@ fn self_type_associated_calls_sign_in_method_bodies() {
 }
 
 #[test]
+fn nested_record_field_projections_check() {
+    // `o.inner.x` chains and `make().v` call-result projections read
+    // through record-typed fields (spec 6.7.1).
+    for source in [
+        "pub type I { x: I32 }\npub type O { inner: I }\npub fn f(o: O) -> I32 {\n    o.inner.x\n}\n",
+        "pub type A { v: I32 }\npub type B { a: A }\npub type C { b: B }\npub fn f(c: C) -> I32 {\n    c.b.a.v\n}\n",
+        "pub type N { v: I32 }\npub fn make() -> N {\n    N(v: 7)\n}\npub fn f() -> I32 {\n    make().v\n}\n",
+        "pub type I { x: I32 }\npub type O { inner: I }\npub fn f() -> I32 {\n    let o = O(inner: I(x: 1))\n    o.inner.x\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    let output = run_check(
+        "pub type I { x: I32 }\npub type O { inner: I }\npub fn f(o: O) -> I32 {\n    o.inner.zzz\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("UNKNOWN_FIELD"), "{stdout}");
+}
+
+#[test]
 fn record_typed_let_annotations_check_initializers() {
     // `let n: N = ..` binds the local as the record type and checks
     // the initializer against it: constructors, record-returning
