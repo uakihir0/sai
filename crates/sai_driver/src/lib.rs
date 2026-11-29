@@ -15192,6 +15192,21 @@ fn check_function_body_primitive_local_block(
                             nominal_binding_record_names.insert(*binding, record_name);
                         }
                         nominal_inferred_inits.insert(*init_id, def);
+                        // `{ if .. }` wrappers: the kernel unwraps
+                        // block initializers recursively and consults
+                        // the inner expression's id, so the inference
+                        // republishes along the block-tail spine.
+                        let mut spine = Some(init_expr);
+                        while let Some(expr) = spine {
+                            if let ExprKind::Block(block) = expr.kind {
+                                if let Some(tail) = block.tail {
+                                    nominal_inferred_inits.insert(tail.hir_id, def);
+                                    spine = Some(tail);
+                                    continue;
+                                }
+                            }
+                            spine = None;
+                        }
                     }
                     // Copies of copies propagate here — a projection
                     // copy seeds its source binding inside this loop,
@@ -19841,6 +19856,14 @@ fn primitive_if_branch_tail_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&tail.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id))
+                // `if c { a.inner } else { b.inner }` — a record-typed
+                // projection branch admits like a constructor branch;
+                // the kernel checks its nominal identity arm-wise.
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&tail.hir_id))
         }
         ExprKind::Call { args, base, .. } => {
             // Record and tuple-variant constructors admit in branch
