@@ -14413,10 +14413,23 @@ fn check_function_body_primitive_local_block(
                         // alternative under its own hir id; plain
                         // constructor arms register under the arm
                         // pattern's hir id.
-                        let mut ctor_sites: Vec<(sai_hir::HirId, _)> = Vec::new();
+                        // Named constructor arguments in a tuple-variant
+                        // pattern are `UNKNOWN_FIELD` (spec 6.21.3) —
+                        // tuple variants have positional fields only.
+                        // Collected per constructor so record variants
+                        // (whose named arguments are correct) stay clean.
+                        let mut ctor_sites: Vec<(sai_hir::HirId, _, Vec<sai_hir::Span>)> =
+                            Vec::new();
                         match arm.pat.kind {
-                            sai_hir::patterns::PatKind::Ctor { path, .. } => {
-                                ctor_sites.push((arm.pat.hir_id, path));
+                            sai_hir::patterns::PatKind::Ctor { path, args, .. } => {
+                                let spans = args
+                                    .map(|args| {
+                                        args.iter()
+                                            .filter_map(|arg| arg.name.map(|name| name.span))
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                ctor_sites.push((arm.pat.hir_id, path, spans));
                             }
                             sai_hir::patterns::PatKind::Or(alternatives) => {
                                 for alternative in alternatives {
@@ -14426,12 +14439,12 @@ fn check_function_body_primitive_local_block(
                                     else {
                                         continue;
                                     };
-                                    ctor_sites.push((alternative.hir_id, path));
+                                    ctor_sites.push((alternative.hir_id, path, Vec::new()));
                                 }
                             }
                             _ => continue,
                         }
-                        for (site_hir_id, path) in ctor_sites {
+                        for (site_hir_id, path, arg_name_spans) in ctor_sites {
                             if path.root != PathRoot::Plain || path.segments.len() != 2 {
                                 continue;
                             }
@@ -14499,6 +14512,21 @@ fn check_function_body_primitive_local_block(
                             };
                             if !is_unit && tuple_payload.is_none() {
                                 continue;
+                            }
+                            if tuple_payload.is_some() {
+                                for span in arg_name_spans {
+                                    if let Ok(diagnostic) = const_literal_diagnostic(
+                                        owner.id,
+                                        inputs,
+                                        snapshot,
+                                        span,
+                                        sai_diagnostics::Code::UnknownField,
+                                        "tuple variant fields are positional".to_string(),
+                                        "unknown field",
+                                    ) {
+                                        driver_diagnostics.push(diagnostic);
+                                    }
+                                }
                             }
                             enum_variant_counts.insert(def, order.len());
                             enum_pattern_sites.insert(

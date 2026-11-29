@@ -10905,6 +10905,33 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1261 — constructor pattern edges in enum matches diagnose per spec
+
+**Status**: landed (review follow-ups on the statement-match slice —
+the kernel machinery is shared with tail matches, so both positions
+benefit).
+
+Three constructor-pattern edge cases in enum matches miscompiled or
+silently accepted invalid programs (spec 6.21.3):
+
+- A bare constructor of a payload-carrying variant inside an
+  or-pattern (`Shape.Circle | Shape.Dot`) was treated as a unit match:
+  the or-pattern walker never validated arity. It now diagnoses
+  `WRONG_ARGUMENT_COUNT`, and because the variant itself exists the
+  coverage recovery still counts it — no cascading
+  `NON_EXHAUSTIVE_MATCH`.
+- A named argument in a tuple-variant pattern
+  (`Shape.Circle(radius: r)`) was silently treated like the positional
+  form. Tuple variant fields are positional, so the pattern scan now
+  diagnoses `UNKNOWN_FIELD` at the argument's name. Record-variant
+  patterns (whose named arguments are correct) are unaffected because
+  the diagnostic only fires for constructors that resolve to tuple
+  variants.
+- A rest marker (`Shape.Pair(x, ..)`) was rejected as an arity error.
+  Per spec 6.21.3 a rest marker fills the missing trailing fields with
+  `_`, so `n <= k` now passes; `n > k` stays an arity error either way.
+
+
 ## IR-1260 — enum constructor patterns in statement-position matches
 
 `match c { Color.Red => {}, Color.Green => {} }` as a statement now

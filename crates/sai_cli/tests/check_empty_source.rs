@@ -28237,6 +28237,36 @@ fn enum_matches_check_in_statement_position() {
             "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n        _ => {},\n        Color.Green => {},\n    }\n    5\n}\n",
             &[("UNREACHABLE_PATTERN", 1)],
         ),
+        (
+            // A bare constructor of a payload-carrying variant in an
+            // or-pattern is an arity error (spec 6.21.3) — not a silent
+            // unit match — and coverage recovery keeps
+            // `NON_EXHAUSTIVE_MATCH` from cascading.
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle | Shape.Dot => {},\n    }\n    5\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        (
+            // Named arguments in a tuple-variant pattern are
+            // `UNKNOWN_FIELD` — tuple fields are positional.
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => {},\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[("UNKNOWN_FIELD", 1)],
+        ),
+        (
+            // A rest marker fills the trailing fields (spec 6.21.3):
+            // `n <= k` — in statement and tail positions alike.
+            "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, ..) => {},\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, ..) => x,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            // Too many positional arguments stay an arity error even
+            // with a rest marker.
+            "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, y, z, ..) => 1,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
     ];
     for (source, code_counts) in cases {
         let output = run_check(source, "", &[], &[]);
