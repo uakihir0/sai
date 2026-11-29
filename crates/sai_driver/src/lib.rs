@@ -45096,6 +45096,7 @@ impl RootDatabase {
         top_level_owner_index: &HashMap<OwnerId, Option<TopLevelOwnerDescriptor>>,
         module_members: &ModuleMemberIndex<'_>,
         source_graph_packages: &HashSet<PackageId>,
+        const_type_aliases: &Arc<HashMap<DefId, ConstConstructorType>>,
     ) -> HashMap<DefId, PrimitiveFunctionCallSignature> {
         let Ok(primitive_prelude) = self.primitive_prelude.clone() else {
             return HashMap::new();
@@ -45198,7 +45199,8 @@ impl RootDatabase {
                 Some(module_members),
                 descriptor.owner.def_id.package(),
                 Some(source_graph_packages),
-            );
+            )
+            .with_const_aliases(Arc::clone(const_type_aliases));
             let Some(parameters) = sig
                 .params
                 .iter()
@@ -46226,12 +46228,20 @@ impl RootDatabase {
             .map(|scopes| &scopes.source_graph_packages)
             .unwrap_or(&local_source_graph_packages);
         let top_level_owner_index = index_top_level_owner_descriptors(collection);
+        let primitive_function_call_signature_aliases = self.index_const_type_aliases(
+            collection,
+            snapshot,
+            &top_level_owner_index,
+            &module_members,
+            source_graph_packages,
+        );
         let primitive_function_call_signatures = self.index_direct_primitive_function_signatures(
             collection,
             snapshot,
             &top_level_owner_index,
             &module_members,
             source_graph_packages,
+            &primitive_function_call_signature_aliases,
         );
         let (const_literal_types, _, _, _) = self.index_const_literal_types(
             collection,
@@ -56184,12 +56194,20 @@ impl RootDatabase {
             })
             .collect::<Vec<_>>();
         let top_level_owner_index = index_top_level_owner_descriptors(collection);
+        let primitive_function_call_signature_aliases = self.index_const_type_aliases(
+            collection,
+            snapshot,
+            &top_level_owner_index,
+            &module_members,
+            source_graph_packages,
+        );
         let primitive_function_call_signatures = self.index_direct_primitive_function_signatures(
             collection,
             snapshot,
             &top_level_owner_index,
             &module_members,
             source_graph_packages,
+            &primitive_function_call_signature_aliases,
         );
         let (const_literal_types, _, _, _) = self.index_const_literal_types(
             collection,
