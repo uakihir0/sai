@@ -9556,7 +9556,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // Paths and literals carry no interior to check — a
             // literal receiver (`"a".len()`) validates by construction.
             ExprKind::Path(_) | ExprKind::Lit(_) => Ok(()),
-            ExprKind::Call { .. } => self.check_direct_call(base, true).map(|_| ()),
+            // Receiver depth is not argument nesting — the receiver
+            // call's own arguments check exactly like a projection
+            // base's do, so this passes `nested: false` like the
+            // base-chain validation.
+            ExprKind::Call { .. } => self.check_direct_call(base, false).map(|_| ()),
             ExprKind::Field { .. } => {
                 let ExprKind::Field { base: inner, .. } = base.kind else {
                     return Err(());
