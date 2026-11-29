@@ -10947,6 +10947,17 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1272 — chained and call-result record projections
+
+`o.inner.x` and `make().v` now check: the record field projection
+scan resolves a `Field` base through the nominal projection map
+itself (running to a fixpoint so chains of any depth resolve
+regardless of visit order) and a non-constructor `Call` base through
+its signature's record output. Unknown fields and type mismatches
+diagnose inside chains (`UNKNOWN_FIELD`/`TYPE_MISMATCH`). Method
+calls on record-typed locals outside `impl` bodies (`n.get()` in a
+free function) stay gated — a separate slice.
+
 ## IR-1271 — record-typed `let` annotations
 
 `let n: N = ..` now checks: the annotation resolves by name through

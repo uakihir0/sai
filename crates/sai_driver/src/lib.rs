@@ -14742,86 +14742,150 @@ fn check_function_body_primitive_local_block(
             }
 
             if !records.is_empty() {
-                visit_block_expressions(body_block, &mut |expression| {
-                    let ExprKind::Field { base, name, .. } = expression.kind else {
-                        return;
-                    };
-                    let record_name = if let ExprKind::Path(path) = base.kind {
-                        let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
-                        else {
+                // Chained projections (`o.inner.x`) resolve the base
+                // through entries this scan itself records, so the pass
+                // repeats until the maps stop growing — each pass adds
+                // at least one entry or terminates the loop.
+                let mut diagnosed_unknown_projection_fields: HashSet<HirId> = HashSet::new();
+                loop {
+                    let entries_before = merged_fields.len()
+                        + merged_nominal_fields.len()
+                        + merged_str_fields.len()
+                        + merged_unknown_fields.len();
+                    visit_block_expressions(body_block, &mut |expression| {
+                        let ExprKind::Field { base, name, .. } = expression.kind else {
                             return;
                         };
-                        let Some(record_name) = nominal_binding_record_names.get(&binding) else {
+                        let record_name = if let ExprKind::Path(path) = base.kind {
+                            let Some(binding) =
+                                resolved_plain_local_path_binding(path, locals, inputs)
+                            else {
+                                return;
+                            };
+                            let Some(record_name) = nominal_binding_record_names.get(&binding)
+                            else {
+                                return;
+                            };
+                            record_name.clone()
+                        } else if let ExprKind::Call { .. } = base.kind {
+                            // `Point(x: 1, y: 2).x` — a direct construction
+                            // projection reads through the constructed
+                            // record's fields (spec 6.7.1). A record-output
+                            // call base (`make().x`) reads through the output
+                            // record's fields the same way.
+                            if let Some(record_name) = constructor_record_names.get(&base.hir_id) {
+                                record_name.clone()
+                            } else {
+                                let Some(output_def) = direct_call_signatures
+                                    .and_then(|signatures| signatures.get(&base.hir_id))
+                                    .and_then(|signature| match signature.output {
+                                        sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => {
+                                            Some(def)
+                                        }
+                                        _ => None,
+                                    })
+                                else {
+                                    return;
+                                };
+                                let Some(record_name) =
+                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                        defs.iter().find_map(|(name, def)| {
+                                            (*def == output_def).then(|| name.clone())
+                                        })
+                                    })
+                                else {
+                                    return;
+                                };
+                                record_name
+                            }
+                        } else if let ExprKind::Field { .. } = base.kind {
+                            // `o.inner.x` — a chained projection reads through
+                            // the inner projection's nominal record type
+                            // (spec 6.7.1). The scan runs to a fixpoint, so
+                            // the inner entry is present regardless of visit
+                            // order.
+                            let Some(inner_def) = merged_nominal_fields.get(&base.hir_id) else {
+                                return;
+                            };
+                            let Some(record_name) =
+                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                    defs.iter().find_map(|(name, def)| {
+                                        (*def == *inner_def).then(|| name.clone())
+                                    })
+                                })
+                            else {
+                                return;
+                            };
+                            record_name
+                        } else {
                             return;
                         };
-                        record_name.clone()
-                    } else if let ExprKind::Call { .. } = base.kind {
-                        // `Point(x: 1, y: 2).x` — a direct construction
-                        // projection reads through the constructed
-                        // record's fields (spec 6.7.1).
-                        let Some(record_name) = constructor_record_names.get(&base.hir_id) else {
+                        let record_name = record_name.as_str();
+                        let Some(fields) = records.get(record_name) else {
                             return;
                         };
-                        record_name.clone()
-                    } else {
-                        return;
-                    };
-                    let record_name = record_name.as_str();
-                    let Some(fields) = records.get(record_name) else {
-                        return;
-                    };
-                    let Ok(field_name) = symbols.resolve(name.sym) else {
-                        return;
-                    };
-                    let normalized = sai_syntax::normalize_identifier(
-                        field_name.strip_prefix("r#").unwrap_or(field_name.as_ref()),
-                    );
-                    if let Some(primitive) = fields.get(normalized.as_str()) {
-                        merged_fields.insert(expression.hir_id, *primitive);
-                    } else if let Some(nominal_def) = record_composite_fields
-                        .get(record_name)
-                        .and_then(|composite| composite.get(normalized.as_str()))
-                        .filter(|ty| {
-                            records.contains_key(ty.as_str())
-                                || enum_variant_order.contains_key(ty.as_str())
-                        })
-                        .and_then(|ty| {
-                            inputs
-                                .record_type_defs
-                                .borrow()
-                                .as_ref()
-                                .and_then(|defs| defs.get(ty.as_str()).copied())
-                        })
-                    {
-                        // `b.color` — an enum/record-typed field reads
-                        // as its nominal identity (spec 6.7.1).
-                        merged_nominal_fields.insert(expression.hir_id, nominal_def);
-                    } else if let Some((type_name_span, candidates, all_fields, str_fields)) =
-                        record_meta.get(record_name)
-                    {
-                        if str_fields.contains(normalized.as_str()) {
-                            merged_str_fields.insert(expression.hir_id, "`Str`");
-                        } else if !all_fields.contains(normalized.as_str()) {
-                            // A field the record does not declare is
-                            // `UNKNOWN_FIELD` (spec 6.7.1) — diagnosed
-                            // like an unknown `self` field, with the
-                            // projection recovering as an error type.
-                            merged_unknown_fields.insert(expression.hir_id);
-                            match unknown_self_field_diagnostic(
-                                owner.id,
-                                record_name,
-                                *type_name_span,
-                                candidates,
-                                name,
-                                inputs,
-                                snapshot,
-                            ) {
-                                Ok(diagnostic) => driver_diagnostics.push(diagnostic),
-                                Err(_) => {}
+                        let Ok(field_name) = symbols.resolve(name.sym) else {
+                            return;
+                        };
+                        let normalized = sai_syntax::normalize_identifier(
+                            field_name.strip_prefix("r#").unwrap_or(field_name.as_ref()),
+                        );
+                        if let Some(primitive) = fields.get(normalized.as_str()) {
+                            merged_fields.insert(expression.hir_id, *primitive);
+                        } else if let Some(nominal_def) = record_composite_fields
+                            .get(record_name)
+                            .and_then(|composite| composite.get(normalized.as_str()))
+                            .filter(|ty| {
+                                records.contains_key(ty.as_str())
+                                    || enum_variant_order.contains_key(ty.as_str())
+                            })
+                            .and_then(|ty| {
+                                inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(ty.as_str()).copied())
+                            })
+                        {
+                            // `b.color` — an enum/record-typed field reads
+                            // as its nominal identity (spec 6.7.1).
+                            merged_nominal_fields.insert(expression.hir_id, nominal_def);
+                        } else if let Some((type_name_span, candidates, all_fields, str_fields)) =
+                            record_meta.get(record_name)
+                        {
+                            if str_fields.contains(normalized.as_str()) {
+                                merged_str_fields.insert(expression.hir_id, "`Str`");
+                            } else if !all_fields.contains(normalized.as_str()) {
+                                // A field the record does not declare is
+                                // `UNKNOWN_FIELD` (spec 6.7.1) — diagnosed
+                                // like an unknown `self` field, with the
+                                // projection recovering as an error type.
+                                merged_unknown_fields.insert(expression.hir_id);
+                                if diagnosed_unknown_projection_fields.insert(expression.hir_id) {
+                                    match unknown_self_field_diagnostic(
+                                        owner.id,
+                                        record_name,
+                                        *type_name_span,
+                                        candidates,
+                                        name,
+                                        inputs,
+                                        snapshot,
+                                    ) {
+                                        Ok(diagnostic) => driver_diagnostics.push(diagnostic),
+                                        Err(_) => {}
+                                    }
+                                }
                             }
                         }
+                    });
+                    let entries_after = merged_fields.len()
+                        + merged_nominal_fields.len()
+                        + merged_str_fields.len()
+                        + merged_unknown_fields.len();
+                    if entries_after == entries_before {
+                        break;
                     }
-                });
+                }
             }
         }
     }
