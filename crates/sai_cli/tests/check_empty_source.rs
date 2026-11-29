@@ -28570,6 +28570,38 @@ fn associated_function_calls_check_through_type_paths() {
 }
 
 #[test]
+fn record_returning_bodies_admit_call_tails() {
+    // `-> N { make() }` — call tails of the same record type check
+    // their arguments like any signature call.
+    for source in [
+        "pub type N { v: I32 }\npub fn make() -> N {\n    N(v: 0)\n}\npub fn f() -> N {\n    make()\n}\n",
+        "pub type N { v: I32 }\npub fn make(x: I32) -> N {\n    N(v: x)\n}\npub fn f() -> N {\n    make(1)\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn new() -> N {\n        N(v: 0)\n    }\n    pub fn other() -> N {\n        N.new()\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Arity mismatches report through the signature.
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn make(x: I32) -> N {\n    N(v: x)\n}\npub fn f() -> N {\n    make()\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("WRONG_ARGUMENT_COUNT"), "{stdout}");
+    // A call tail of a different output type stays gated rather than
+    // mis-accepting.
+    let output = run_check(
+        "pub type N { v: I32 }\npub type M { w: I32 }\npub fn make_m() -> M {\n    M(w: 0)\n}\npub fn f() -> N {\n    make_m()\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(&output, "wrong-record call tails gate");
+}
+
+#[test]
 fn method_bodies_construct_records_of_their_own_type() {
     // Record construction in method bodies resolves the constructor's
     // nominal identity through the same module-scope table free

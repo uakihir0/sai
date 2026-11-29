@@ -10947,6 +10947,20 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1265 — record-returning bodies admit call tails
+
+`-> N { make() }` — a call tail whose resolved signature yields the
+same record type now checks in `check_block_nominal_expected`: the
+kernel looks the tail up in `call_signatures`, requires
+`PrimitiveCallOutput::Record` of the expected `DefId`, and runs the
+arguments through `check_signature_call_args` like any signature call
+(`WRONG_ARGUMENT_COUNT`, `TYPE_MISMATCH` per argument). This covers
+free-function callees (`make()`), associated functions (`N.new()`),
+and method bodies returning their own record type through a call.
+Call tails of a different record type or a primitive/`Str` output
+stay gated rather than mis-accepting — matching the walk's existing
+conservatism for non-pass-through tails.
+
 ## IR-1264 — associated function calls (`Type.method(..)`)
 
 `N.zero()` — a selfless inherent method called type-path-style —

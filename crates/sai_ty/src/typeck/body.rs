@@ -944,6 +944,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 return Ok(());
             }
         }
+        // `-> N { make() }` — a call tail whose resolved signature
+        // yields the same record type checks its arguments like any
+        // signature call; other call tails keep gating.
+        if let ExprKind::Call { args, base, .. } = tail.kind {
+            if base.is_none() {
+                if let Some(signature) = self
+                    .input
+                    .call_signatures
+                    .and_then(|signatures| signatures.get(&tail.hir_id))
+                    .filter(|signature| {
+                        matches!(
+                            signature.output,
+                            PrimitiveCallOutput::Record(def) if def == expected
+                        )
+                    })
+                    .cloned()
+                {
+                    self.check_signature_call_args(tail, args, &signature, false)?;
+                    self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                    self.default_unresolved_literals(literal_floor);
+                    return Ok(());
+                }
+            }
+            return Err(());
+        }
         // A unit variant tail of the same enum — `-> Color { Color.Red
         // }` — types as the enum's nominal identity.
         if let ExprKind::Field { .. } = tail.kind {
