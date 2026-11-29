@@ -677,7 +677,7 @@ pub fn check_primitive_local_block_body(input: PrimitiveBodyInput<'_, '_>) -> Pr
     // literals may already be locked, so a late validation errs on the
     // conservative side rather than skipping the base check entirely.
     if context
-        .validate_projection_bases_in(&context.input.body.value.clone())
+        .validate_projection_bases_in_mode(&context.input.body.value.clone(), true)
         .is_err()
     {
         return PrimitiveBodyCheck::Unsupported;
@@ -9459,6 +9459,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// position — never earlier (unknown bindings) and never after
     /// literals lock.
     fn validate_projection_bases_in(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
+        self.validate_projection_bases_in_mode(expression, false)
+    }
+
+    fn validate_projection_bases_in_mode(
+        &mut self,
+        expression: &Expr<'hir>,
+        deep: bool,
+    ) -> Result<(), ()> {
         let mut projection_ids: Vec<HirId> = Vec::new();
         if let Some(fields) = self.input.self_field_projections {
             projection_ids.extend(fields.keys().copied());
@@ -9473,7 +9481,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Ok(());
         }
         let mut nodes = HashMap::new();
-        collect_primitive_expression_nodes(expression, &mut nodes);
+        if deep {
+            collect_primitive_expression_nodes(expression, &mut nodes);
+        } else {
+            collect_primitive_expression_nodes_shallow(expression, &mut nodes);
+        }
         for hir_id in projection_ids {
             if self.validated_projection_bases.contains(&hir_id) || !nodes.contains_key(&hir_id) {
                 continue;
@@ -11909,6 +11921,61 @@ fn collect_primitive_expression_nodes<'hir>(
             }
             if let Some(base) = base {
                 collect_primitive_expression_nodes(base, nodes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shallow collection for projection-base validation: nested blocks,
+/// `if`/`match` branch bodies, and loop bodies introduce their own
+/// binding scopes, so projections inside them validate when the checker
+/// reaches those positions — collecting them here would validate branch
+/// interiors before their own `let` bindings exist.
+fn collect_primitive_expression_nodes_shallow<'hir>(
+    expression: &'hir Expr<'hir>,
+    nodes: &mut HashMap<HirId, Expr<'hir>>,
+) {
+    nodes.insert(expression.hir_id, *expression);
+    match expression.kind {
+        ExprKind::Block(_) | ExprKind::Loop { .. } => {}
+        ExprKind::If { cond, els, .. } => {
+            collect_primitive_expression_nodes_shallow(cond, nodes);
+            if let Some(els) = els {
+                collect_primitive_expression_nodes_shallow(els, nodes);
+            }
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_primitive_expression_nodes_shallow(scrutinee, nodes);
+            for arm in arms {
+                if let Some(guard) = arm.guard {
+                    collect_primitive_expression_nodes_shallow(guard, nodes);
+                }
+            }
+        }
+        ExprKind::Break {
+            value: Some(value), ..
+        } => collect_primitive_expression_nodes_shallow(value, nodes),
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Unary(_, base)
+        | ExprKind::Borrow(_, base)
+        | ExprKind::Try(base)
+        | ExprKind::Await(base)
+        | ExprKind::Return(Some(base)) => collect_primitive_expression_nodes_shallow(base, nodes),
+        ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
+            collect_primitive_expression_nodes_shallow(left, nodes);
+            collect_primitive_expression_nodes_shallow(right, nodes);
+        }
+        ExprKind::Call { callee, args, base } => {
+            collect_primitive_expression_nodes_shallow(callee, nodes);
+            for argument in args {
+                collect_primitive_expression_nodes_shallow(argument.expr, nodes);
+            }
+            if let Some(base) = base {
+                collect_primitive_expression_nodes_shallow(base, nodes);
             }
         }
         _ => {}
