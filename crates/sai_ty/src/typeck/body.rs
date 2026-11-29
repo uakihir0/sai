@@ -1431,6 +1431,46 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// checks, `if`/`match` expressions check branch-wise (spec 6.25.2 —
     /// no cross-branch unification), and everything else synthesizes
     /// without an expectation so any resulting type is accepted.
+    /// Bare arm body of a statement-position match: unlike
+    /// `check_unit_tail_expression` there is no general-value fallback —
+    /// only shapes whose type is always `()` (or `!`) are sound to check
+    /// per-arm, because the arms never unify across the match here.
+    fn check_strict_unit_match_arm_body(&mut self, body: &'hir Expr<'hir>) -> Result<(), ()> {
+        if matches!(body.kind, ExprKind::Tuple(elements) if elements.is_empty()) {
+            return Ok(());
+        }
+        match body.kind {
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                source,
+            } => self.check_unit_match_tail(scrutinee, arms, source),
+            ExprKind::If { cond, then, els } => {
+                self.check_if_condition(cond)?;
+                self.check_block_unit(then)?;
+                match els {
+                    None => Ok(()),
+                    Some(els) => self.check_unit_if_else_tail(els),
+                }
+            }
+            ExprKind::Loop {
+                body: loop_body,
+                label,
+                source,
+            } => self.check_loop_stmt(body.hir_id, loop_body, label, source),
+            ExprKind::Break { label, value } => self.check_break(body.hir_id, label, value),
+            ExprKind::Continue { label } => self.check_continue(body.hir_id, label),
+            ExprKind::Return(value) => self.check_return(body.hir_id, value),
+            _ => {
+                if self.check_unit_output_call(body)? {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+
     fn check_unit_tail_expression(&mut self, tail: &'hir Expr<'hir>) -> Result<(), ()> {
         if matches!(tail.kind, ExprKind::Tuple(elements) if elements.is_empty()) {
             return Ok(());
@@ -5535,7 +5575,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         for arm in arms {
             let check_body = |this: &mut Self| -> Result<(), ()> {
                 let ExprKind::Block(block) = arm.body.kind else {
-                    return Err(());
+                    // A bare arm body in statement position must be
+                    // strictly unit-typed: then every arm is `()` and the
+                    // cross-arm unification the match would need is
+                    // trivially satisfied. Valued bare bodies (`1 => 2`)
+                    // need real unification and stay gated.
+                    return this.check_strict_unit_match_arm_body(arm.body);
                 };
                 this.check_stmt_block(block)
             };
