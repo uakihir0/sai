@@ -28612,6 +28612,27 @@ fn self_type_associated_calls_sign_in_method_bodies() {
 }
 
 #[test]
+fn record_returning_bodies_admit_nested_block_constructor_tails() {
+    // Constructor syntax in statement-less nested-block tails of
+    // record-returning bodies checks like direct constructor tails.
+    for source in [
+        "pub type N { v: I32 }\npub fn f() -> N {\n    {\n        N(v: 0)\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn f() -> N {\n    {\n        {\n            N(v: 0)\n        }\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn f() -> N {\n    {\n        N()\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("MISSING_FIELD"), "{stdout}");
+}
+
+#[test]
 fn record_returning_bodies_admit_constructor_match_arms() {
     // Constructor syntax in match arm bodies of record-returning
     // bodies checks through the same constructor path direct tails
