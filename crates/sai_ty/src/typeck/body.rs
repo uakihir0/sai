@@ -671,6 +671,14 @@ pub fn check_primitive_local_block_body(input: PrimitiveBodyInput<'_, '_>) -> Pr
     if context.check_block(block).is_err() {
         return PrimitiveBodyCheck::Unsupported;
     }
+    // Projection leaves type through driver-published maps, which makes
+    // their base chain opaque — `make(true).v` would never check the
+    // call's arguments. Validate every registered projection's base
+    // once the body itself passed: call bases check through the
+    // constructor/signature path (pushing their own diagnostics),
+    // chained bases recurse. Unsupported base shapes return early and
+    // push nothing, so this never turns good code into a gate.
+    context.validate_projection_base_chains();
     let type_results = context.primitive_body_type_results();
     PrimitiveBodyCheck::Supported {
         errors: context.errors,
@@ -1020,7 +1028,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .enum_unit_variant_sites
                 .and_then(|sites| sites.get(&tail.hir_id))
                 .copied()
-                .is_some_and(|def| def == expected);
+                .is_some_and(|def| def == expected)
+                // `-> I { make().inner }` — a record-typed projection
+                // of the same nominal type passes through; the eager
+                // base-chain validation already checked the base.
+                || self
+                    .input
+                    .nominal_field_projections
+                    .and_then(|fields| fields.get(&tail.hir_id))
+                    .copied()
+                    .is_some_and(|def| def == expected);
             if matches_expected {
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 return Ok(());
@@ -9414,6 +9431,43 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         }
         Ok(LocalType::Nominal(site.def))
+    }
+
+    /// Validate the base chain of driver-registered projections once,
+    /// eagerly: a call base checks its arguments through the same
+    /// constructor/signature path direct calls use, and a chained
+    /// projection base recurses. Unsupported base shapes return early
+    /// without diagnostics — their own positions gate them.
+    fn validate_projection_base_chains(&mut self) {
+        let mut projection_ids: Vec<HirId> = Vec::new();
+        if let Some(fields) = self.input.self_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
+        if let Some(fields) = self.input.nominal_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
+        if let Some(fields) = self.input.str_self_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
+        for hir_id in projection_ids {
+            let Some(expression) = self.expression_nodes.get(&hir_id).copied() else {
+                continue;
+            };
+            self.check_projection_base_chain(&expression);
+        }
+    }
+
+    fn check_projection_base_chain(&mut self, expression: &Expr<'hir>) {
+        let ExprKind::Field { base, .. } = expression.kind else {
+            return;
+        };
+        match base.kind {
+            ExprKind::Call { .. } => {
+                let _ = self.check_direct_call(base, false);
+            }
+            ExprKind::Field { .. } => self.check_projection_base_chain(base),
+            _ => {}
+        }
     }
 
     fn check_direct_call(
