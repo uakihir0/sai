@@ -10958,6 +10958,15 @@ diagnose inside chains (`UNKNOWN_FIELD`/`TYPE_MISMATCH`). Method
 calls on record-typed locals outside `impl` bodies (`n.get()` in a
 free function) stay gated — a separate slice.
 
+Review round one hardened the slice further: projection base chains
+validate eagerly in the kernel (`make(true).v` and `N(v: true).v`
+no longer pass unchecked — wrong arguments now reject, though the
+rejection surfaces as conservative gating rather than the argument's
+`TYPE_MISMATCH`; the diagnostic-mapping quality is a documented
+follow-up). Record-typed projection tails pass through in nominal
+returns (`-> I { o.inner }` / `make().inner`), and the reverse
+def→name lookups require the declared record name.
+
 ## IR-1271 — record-typed `let` annotations
 
 `let n: N = ..` now checks: the annotation resolves by name through

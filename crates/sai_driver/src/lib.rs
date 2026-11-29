@@ -14790,7 +14790,9 @@ fn check_function_body_primitive_local_block(
                                 let Some(record_name) =
                                     inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
                                         defs.iter().find_map(|(name, def)| {
-                                            (*def == output_def).then(|| name.clone())
+                                            (*def == output_def
+                                                && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
                                         })
                                     })
                                 else {
@@ -14810,7 +14812,8 @@ fn check_function_body_primitive_local_block(
                             let Some(record_name) =
                                 inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
                                     defs.iter().find_map(|(name, def)| {
-                                        (*def == *inner_def).then(|| name.clone())
+                                        (*def == *inner_def && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
                                     })
                                 })
                             else {
@@ -15037,7 +15040,16 @@ fn check_function_body_primitive_local_block(
                     .enum_unit_variant_sites
                     .borrow()
                     .as_ref()
-                    .is_some_and(|sites| sites.contains_key(&tail.hir_id)))
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+                // `-> I { o.inner }` — a record-typed projection tail
+                // passes through in nominal returns; the kernel checks
+                // the projection's nominal identity against the return
+                // type.
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&tail.hir_id)))
     });
     let is_supported_call_tail = tail.is_some_and(|tail| {
         let constructor_site = inputs
