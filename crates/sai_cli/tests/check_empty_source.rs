@@ -28682,6 +28682,29 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn let_else_irrefutable_patterns_diagnose() {
+    let source =
+        "pub fn f(y: I32) -> I32 {\n    let x = y else {\n        return 0\n    }\n    x\n}\n";
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"LET_ELSE_IRREFUTABLE\""),
+        "irrefutable let-else pattern must diagnose LET_ELSE_IRREFUTABLE:\n{stdout}"
+    );
+}
+
+#[test]
+fn let_else_non_diverging_else_diagnoses() {
+    let source = "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        0\n    }\n    x\n}\n";
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"LET_ELSE_NOT_DIVERGING\""),
+        "non-diverging let-else else block must diagnose LET_ELSE_NOT_DIVERGING:\n{stdout}"
+    );
+}
+
+#[test]
 fn let_else_constructor_patterns_bind_payloads() {
     // `let E.A(x) = e else { return 0 }` — the else block diverges
     // and the payload binding types at the variant's payload for the
@@ -28692,14 +28715,20 @@ fn let_else_constructor_patterns_bind_payloads() {
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
-    // Non-diverging else blocks and irrefutable patterns stay gated
-    // until their diagnostics land.
-    for source in [
-        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        1\n    }\n    x\n}\n",
-        "pub fn f(x: I32) -> I32 {\n    let y = x else {\n        return 0\n    }\n    y\n}\n",
-    ] {
-        assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
-    }
+    // Non-diverging else blocks and irrefutable patterns diagnose
+    // `LET_ELSE_NOT_DIVERGING` / `LET_ELSE_IRREFUTABLE` — see the
+    // dedicated fixtures above. Else blocks containing `loop`
+    // expressions stay gated: the shape walk does not model loop
+    // divergence.
+    assert_check_stays_gated(
+        &run_check(
+            "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        loop {\n        }\n    }\n    x\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "loop in let-else else block",
+    );
 }
 
 #[test]
