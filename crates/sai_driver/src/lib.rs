@@ -104150,7 +104150,7 @@ property "shared"() {}
                 .expect("unsupported bitwise body check is gated");
             if matches!(
                 index,
-                12 | 13 | 15 | 17 | 18 | 29 | 33 | 34 | 35 | 46 | 47 | 48 | 65 | 66 | 72 | 73 | 76
+                12 | 13 | 15 | 17 | 18 | 29 | 32 | 33 | 34 | 35 | 43 | 44 | 45 | 46 | 47 | 48 | 53 | 54 | 55 | 56 | 65 | 66 | 67 | 72 | 73 | 74 | 76 | 77
             ) {
                 continue;
             }
@@ -104162,7 +104162,7 @@ property "shared"() {}
         // `(left ^ right)`, `('b' | 'c')` and the path-plus-scalar nested
         // operands evaluate through the operand probes, surfacing the
         // operator-trait diagnostics inside them.
-        for index in [12, 13, 15, 17, 18, 29, 33, 34, 35, 65, 66] {
+        for index in [12, 13, 15, 17, 18, 29, 32, 33, 34, 35, 43, 44, 45, 53, 55, 56, 65, 66] {
             let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[index]
                 .body_type_check()
                 .expect("nested-operand bitwise body check is available")
@@ -104189,6 +104189,26 @@ property "shared"() {}
                 panic!("function owner {index} stays gated");
             };
             assert!(diagnostics.is_empty());
+        }
+            // Aliased operands expand transparently: the integer pair is clean,
+        // the shift count is a valid `U32`, and the scalar mismatches are
+        // diagnosed rather than gated.
+        for index in [74, 77] {
+            assert!(matches!(
+                resolved.owners()[index]
+                    .body_type_check()
+                    .expect("aliased bitwise body check is available"),
+                FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+            ));
+        }
+        for (index, expected) in [(54, 2usize), (67, 1usize)] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[index]
+                .body_type_check()
+                .expect("aliased scalar operand body check is available")
+            else {
+                panic!("function owner {index} stays gated");
+            };
+            assert_eq!(diagnostics.len(), expected);
         }
     }
 
@@ -104704,7 +104724,7 @@ property "shared"() {}
                 .expect("a negated literal-parameter comparison is checked"),
             FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
         ));
-        for index in [19, 20, 21, 23, 24, 29] {
+        for index in [19, 20, 21, 23, 24, 26, 29] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104718,7 +104738,7 @@ property "shared"() {}
                 .expect("a `Str` parameter comparison against a literal is checked"),
             FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
         ));
-        for index in [26, 28, 30] {
+        for index in [28, 30] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
