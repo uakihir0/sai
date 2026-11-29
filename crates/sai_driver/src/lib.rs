@@ -18428,7 +18428,13 @@ fn primitive_let_statement_shape_is_supported(
         ..
     } = stmt.kind
     {
-        if !matches!(pat.kind, PatKind::Ctor { .. }) || !matches!(init.kind, ExprKind::Path(_)) {
+        // Irrefutable binding/wildcard patterns admit so the kernel
+        // can diagnose `LET_ELSE_IRREFUTABLE`; other non-constructor
+        // shapes (literal patterns can be refutable) stay gated.
+        let constructor_pattern = matches!(pat.kind, PatKind::Ctor { .. });
+        if !(constructor_pattern || matches!(pat.kind, PatKind::Binding { .. } | PatKind::Wild))
+            || !matches!(init.kind, ExprKind::Path(_))
+        {
             return false;
         }
         let mut return_values: Vec<&HirExpr<'_>> = Vec::new();
@@ -18451,8 +18457,31 @@ fn primitive_let_statement_shape_is_supported(
                 }
             }
         }
+        // Non-diverging blocks admit so the kernel can diagnose
+        // `LET_ELSE_NOT_DIVERGING` — except blocks containing `loop`
+        // expressions, whose divergence this shape walk does not
+        // model; those stay gated rather than risk a wrong error.
         if !diverges {
-            return false;
+            let mut has_loop = false;
+            for stmt in else_block.stmts {
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    visit_expression_tree(expression, &mut |inner| {
+                        if matches!(inner.kind, ExprKind::Loop { .. }) {
+                            has_loop = true;
+                        }
+                    });
+                }
+            }
+            if let Some(tail) = else_block.tail {
+                visit_expression_tree(tail, &mut |inner| {
+                    if matches!(inner.kind, ExprKind::Loop { .. }) {
+                        has_loop = true;
+                    }
+                });
+            }
+            if has_loop {
+                return false;
+            }
         }
         // Return values carrying call or projection chains gate
         // conservatively: constructor interiors inside them validate
@@ -18525,6 +18554,12 @@ fn primitive_let_statement_shape_is_supported(
                     preceding_bindings.insert(binding);
                 }
             }
+        }
+        // Irrefutable binding patterns diagnose in the kernel but
+        // still bind like a plain `let` — register the binding so
+        // uses after the statement admit.
+        if let PatKind::Binding { binding, .. } = pat.kind {
+            preceding_bindings.insert(binding);
         }
         return true;
     }
@@ -21574,6 +21609,24 @@ fn primitive_body_errors_to_diagnostics(
                     "pattern arity mismatch",
                 )?
             }
+            PrimitiveBodyErrorKind::LetElseIrrefutable => const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::LetElseIrrefutable,
+                "irrefutable pattern in let-else".to_owned(),
+                "irrefutable let-else pattern",
+            )?,
+            PrimitiveBodyErrorKind::LetElseNotDiverging => const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::LetElseNotDiverging,
+                "the else block of let-else does not diverge".to_owned(),
+                "non-diverging let-else",
+            )?,
             PrimitiveBodyErrorKind::CompositeArityMismatch {
                 tuple,
                 expected,

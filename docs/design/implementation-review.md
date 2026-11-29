@@ -4,7 +4,13 @@
 
 ## Open for review
 
-### IR-1281 — `let`-`else` with constructor patterns
+### IR-1282: let-else diagnostics — LET_ELSE_IRREFUTABLE / LET_ELSE_NOT_DIVERGING
+
+- `let x = y else { ... }` and `let _ = ...` diagnose `LET_ELSE_IRREFUTABLE` (spec 6.12.2); binding patterns recover like a plain `let` so uses after the statement still resolve.
+- A non-diverging else block diagnoses `LET_ELSE_NOT_DIVERGING`; payload bindings still install for recovery.
+- Known limitations: else blocks containing `loop` expressions with no other divergence still gate conservatively (the shape walk does not model loop divergence); `break`/`continue` divergence inside a loop gates conservatively because the kernel's loop-frame tracking does not reach into let-else else blocks; literal and other non-constructor non-binding patterns still gate.
+
+## IR-1281 — `let`-`else` with constructor patterns
 
 **Decision.** `let E.A(x) = e else { return 0 }` type-checks (spec 6.12.2): the kernel's new `check_let_else` validates the constructor pattern against the scan-indexed `enum_pattern_sites` (extended from match-arm positions to let-else positions), requires a path initializer of the same enum, checks the else block for divergence with return values validated through the shared `check_return` path, and installs payload bindings permanently so following statements see them. Driver shape admission passes constructor-pattern let-else statements whose else block diverges and registers payload bindings as preceding so later uses admit.
 

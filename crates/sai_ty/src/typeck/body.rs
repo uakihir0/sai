@@ -334,6 +334,12 @@ pub enum PrimitiveBodyErrorKind {
         expected: usize,
         found: usize,
     },
+    /// A `let`-`else` whose pattern cannot fail to match — the `else`
+    /// clause is dead (spec 6.12.2).
+    LetElseIrrefutable,
+    /// A `let`-`else` whose else block does not diverge — its type is
+    /// not `Never` (spec 6.12.2).
+    LetElseNotDiverging,
     /// A tuple pattern against a non-tuple element type (spec 6.21.2
     /// TYPE_MISMATCH): the pattern requires a tuple but the value is a
     /// scalar or inference variable.
@@ -7877,9 +7883,35 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         else_block: &'hir Block<'hir>,
     ) -> Result<(), ()> {
         let PatKind::Ctor { args, .. } = pat.kind else {
-            // Irrefutable or non-constructor patterns with `else`
-            // should diagnose `LET_ELSE_IRREFUTABLE`; the diagnostic
-            // is a later slice, so they gate conservatively.
+            // Binding and wildcard patterns always match, so an
+            // `else` clause on them is dead — the spec diagnoses
+            // instead of rejecting the statement (spec 6.12.2).
+            // Other non-constructor shapes (literals can be refutable)
+            // still gate conservatively.
+            if matches!(pat.kind, PatKind::Binding { .. } | PatKind::Wild) {
+                self.errors.push(PrimitiveBodyError {
+                    node: pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::LetElseIrrefutable,
+                });
+                // Recover like a plain `let`: the binding exists on
+                // every path, so uses after the statement resolve to
+                // the initializer's type instead of cascading.
+                if let PatKind::Binding {
+                    mode: BindingMode::Value,
+                    binding,
+                    sub: None,
+                    ..
+                } = pat.kind
+                {
+                    if let ExprKind::Path(_) = init.kind {
+                        if let Ok(init_type) = self.check_local_path(init) {
+                            self.binding_nodes.insert(binding, pat.hir_id);
+                            self.known_bindings.insert(binding, init_type);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             return Err(());
         };
         let Some(site) = self
@@ -7966,7 +7998,55 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         }
         if !diverges {
-            return Err(());
+            // `break`/`continue` count as divergence when the
+            // statement sits inside a loop — scan the whole block
+            // before concluding. A `loop` expression can diverge in
+            // ways this walk does not model, so a block containing
+            // one with no other divergence still gates conservatively
+            // rather than risking a wrong diagnostic.
+            let mut has_loop = false;
+            let mut diverging_leaf = false;
+            for stmt in else_block.stmts {
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    let mut stack = vec![expression];
+                    while let Some(inner) = stack.pop() {
+                        match inner.kind {
+                            ExprKind::Loop { .. } => has_loop = true,
+                            ExprKind::Return(_)
+                            | ExprKind::Break { .. }
+                            | ExprKind::Continue { .. } => {
+                                diverging_leaf = true;
+                            }
+                            ExprKind::Block(block) => {
+                                stack.extend(block.stmts.iter().filter_map(|stmt| {
+                                    if let StmtKind::Expr(expression) = stmt.kind {
+                                        Some(expression)
+                                    } else {
+                                        None
+                                    }
+                                }));
+                                if let Some(tail) = block.tail {
+                                    stack.push(tail);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if diverging_leaf {
+                diverges = true;
+            } else if has_loop {
+                return Err(());
+            } else {
+                // Anchored at the pattern: the else block's own node
+                // is not reachable through the driver's span search,
+                // and an unreachable node would gate the whole body.
+                self.errors.push(PrimitiveBodyError {
+                    node: pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::LetElseNotDiverging,
+                });
+            }
         }
         // Payload bindings install permanently — the pattern matched
         // on the path where execution continues.
