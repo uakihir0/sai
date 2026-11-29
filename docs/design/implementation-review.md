@@ -10905,6 +10905,21 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1259 — bare match arm bodies in statement position
+
+`match x { 1 => (), _ => () }` and bare arm bodies of any shape —
+unit-output calls (`1 => take(1)`), literals, operator expressions —
+now check in statement position. The kernel's primitive
+statement-match arm walk accepted only block bodies; bare bodies now
+check through the same unit-tail walk the unit-body tail positions
+use. Statement position is unit-expected (spec 6.25.1 — expression
+statements carry an expected type), so spec 6.15.1 rule 1 checks
+every arm body against `()` directly and any resulting value
+discards per 6.25.2 — no cross-arm unification applies, matching the
+unit-tail positions. Errors inside the bodies (argument mismatches,
+operator type errors) still diagnose, and guards,
+`UNREACHABLE_PATTERN` and `NON_EXHAUSTIVE_MATCH` behave as before.
+
 ## IR-1258 — transparent aliases expand in direct call signatures
 
 `fn helper(x: Number) -> I32` with `type Number = I32` no longer
@@ -10917,20 +10932,6 @@ against the expansion — `helper(true)` is `TYPE_MISMATCH` printing
 stay `WRONG_ARGUMENT_COUNT`, and `-> Number` outputs bind locals as
 `I32`. Composite-target aliases (records, tuples, arrays) stay
 bounded-gated.
-
-## IR-1259 — unit-typed bare match arm bodies in statement position
-
-`match x { 1 => (), _ => () }` and bare unit-output call arms
-(`1 => take(1)`) now check in statement position. The kernel's
-primitive statement-match arm walk accepted only block bodies; bare
-bodies now go through a strict unit checker — unit literals, nested
-unit `if`/`match`/`loop`/`break`/`continue`/`return` shapes and
-unit-output calls — so every arm is trivially `()` and the cross-arm
-unification spec 6.22 requires is satisfied by construction. Valued
-bare bodies (`1 => 2`) need real unification and stay gated rather
-than being silently accepted. Guards, `UNREACHABLE_PATTERN`,
-`NON_EXHAUSTIVE_MATCH` and in-arm argument mismatches all diagnose as
-before.
 
 ## IR-1257 — transparent aliases expand in scalar positions
 
