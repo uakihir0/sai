@@ -21822,6 +21822,7 @@ fn direct_primitive_call_sites(
         DefId,
         HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
     >,
+    self_type_def: Option<DefId>,
 ) -> HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature> {
     let mut calls = HashMap::new();
     if module_paths.owner != body.owner {
@@ -21839,6 +21840,7 @@ fn direct_primitive_call_sites(
         members,
         assoc_signatures,
         &mut calls,
+        self_type_def,
     );
     calls
 }
@@ -22212,6 +22214,7 @@ fn index_direct_call_sites_in_block(
         HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
     >,
     calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
+    self_type_def: Option<DefId>,
 ) {
     visit_block_expressions(block, &mut |expression| {
         if let Some(signature) = direct_primitive_call_site(
@@ -22222,6 +22225,7 @@ fn index_direct_call_sites_in_block(
             inputs,
             members,
             assoc_signatures,
+            self_type_def,
         ) {
             calls.insert(expression.hir_id, signature);
         }
@@ -22239,6 +22243,7 @@ fn direct_primitive_call_site(
         DefId,
         HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
     >,
+    self_type_def: Option<DefId>,
 ) -> Option<sai_ty::typeck::body::PrimitiveCallSignature> {
     let ExprKind::Call {
         callee, base: None, ..
@@ -22276,21 +22281,44 @@ fn direct_primitive_call_site(
             let ExprKind::Path(base_path) = base.kind else {
                 return None;
             };
-            if base_path.root != PathRoot::Plain
-                || base_path.segments.len() != 1
-                || base_path.segments[0].args.is_some()
-                || !is_plain_ascii_identifier(base_path.segments[0].name, inputs)
+            // `Self` in expression position parses as a keyword-rooted
+            // path with no segments; anything else must be a plain
+            // single-segment identifier path.
+            let self_type_rooted =
+                base_path.root == PathRoot::SelfType && base_path.segments.is_empty();
+            if !self_type_rooted
+                && (base_path.root != PathRoot::Plain
+                    || base_path.segments.len() != 1
+                    || base_path.segments[0].args.is_some()
+                    || !is_plain_ascii_identifier(base_path.segments[0].name, inputs))
             {
                 return None;
             }
-            let Some(PathRes {
-                base: base_res,
-                resolved_segments: 1,
-                segment_count: 1,
-            }) = module_paths.paths.get(&base_path.hir_id)
-            else {
+            // `Self.zero(..)` — inside an inherent impl body, `Self`
+            // in expression position denotes the implementing type
+            // (spec 6.10), so it signs against the same
+            // associated-function index without module resolution.
+            let self_res = if self_type_rooted {
+                self_type_def.map(|def| Res::Def(DefKind::Struct, def))
+            } else {
+                None
+            };
+            let module_res = if self_res.is_some() {
+                None
+            } else {
+                match module_paths.paths.get(&base_path.hir_id) {
+                    Some(PathRes {
+                        base: base_res,
+                        resolved_segments: 1,
+                        segment_count: 1,
+                    }) => Some(*base_res),
+                    _ => None,
+                }
+            };
+            let Some(base_res_owned) = self_res.or(module_res) else {
                 return None;
             };
+            let base_res = &base_res_owned;
             // `N.new(..)` — an associated function on a record type:
             // the base path resolves to the type and the member name
             // is looked up in the selfless-method index. The signed
@@ -47112,6 +47140,7 @@ impl RootDatabase {
                                                 &inputs,
                                                 &module_members,
                                                 &assoc_impl_signatures,
+                                                None,
                                             )
                                         });
                                     let const_path_sites =
@@ -57309,6 +57338,43 @@ impl RootDatabase {
                                         module_scope,
                                         &generic_parameters,
                                     );
+                                    // `Self` in expression position
+                                    // denotes the implementing type
+                                    // (spec 6.10) — resolve the impl
+                                    // head so `Self.method(..)` calls
+                                    // sign against the associated
+                                    // function index.
+                                    let self_type_def = (|| {
+                                        let OwnerNode::Item(item) = &parent_hir.node else {
+                                            return None;
+                                        };
+                                        let ItemKind::Impl {
+                                            kind: ImplKind::Inherent { self_ty },
+                                            ..
+                                        } = item.kind
+                                        else {
+                                            return None;
+                                        };
+                                        let TyKind::Path(path) = self_ty.kind else {
+                                            return None;
+                                        };
+                                        if path.root != PathRoot::Plain
+                                            || path.segments.len() != 1
+                                            || path.segments[0].args.is_some()
+                                        {
+                                            return None;
+                                        }
+                                        let head =
+                                            self.symbols.resolve(path.segments[0].name.sym).ok()?;
+                                        let normalized = sai_syntax::normalize_identifier(
+                                            head.strip_prefix("r#").unwrap_or(head.as_ref()),
+                                        );
+                                        let sym = self.symbols.intern(&normalized).ok()?;
+                                        match module_scope.scope.get(&sym)?.res {
+                                            Res::Def(DefKind::Struct, def) => Some(def),
+                                            _ => None,
+                                        }
+                                    })();
                                     // Method bodies index direct-call sites
                                     // through the same module-path map
                                     // function bodies use, so field
@@ -57322,6 +57388,7 @@ impl RootDatabase {
                                         &inputs,
                                         &module_members,
                                         &assoc_impl_signatures,
+                                        self_type_def,
                                     );
                                     let const_path_sites = const_literal_path_sites(
                                         body,

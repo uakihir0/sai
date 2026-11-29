@@ -10947,6 +10947,22 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1266 — `Self.method(..)` associated calls in method bodies
+
+`Self` in expression position inside an inherent impl denotes the
+implementing type (spec 6.10): `Self.zero()` now signs exactly like
+`N.zero()`. The method pipeline resolves the impl head from the
+parent item's `ImplKind::Inherent` self type — single-segment plain
+paths to a locally-declared record, mirroring the associated-function
+indexer — and passes it into `direct_primitive_call_sites`. In
+`direct_primitive_call_site`, a keyword-rooted `Self` path
+(`PathRoot::SelfType` with no segments) synthesizes the same
+`Res::Def(DefKind::Struct)` the module-scope resolution yields for
+the type name, so the associated-function lookup, argument checking
+(`WRONG_ARGUMENT_COUNT`, `TYPE_MISMATCH`), and output binding are
+shared with the type-path form. `Self` outside an impl context —
+free-function bodies — denotes nothing and stays gated.
+
 ## IR-1265 — record-returning bodies admit call tails
 
 `-> N { make() }` — a call tail whose resolved signature yields the
