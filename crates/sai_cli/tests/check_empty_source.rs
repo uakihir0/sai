@@ -25230,7 +25230,7 @@ fn enum_matches_check_variant_patterns() {
         ),
         (
             "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r, x) => r,\n        Shape.Dot => 0,\n    }\n}\n",
-            &[("WRONG_ARGUMENT_COUNT", 1)],
+            &[("PATTERN_ARITY_MISMATCH", 1)],
         ),
     ];
     for (source, code_counts) in cases {
@@ -28172,6 +28172,108 @@ fn transparent_aliases_expand_in_direct_call_signatures() {
         assert!(
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "alias call case gated:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch in\n{stdout}");
+        }
+    }
+}
+
+#[test]
+fn enum_matches_check_in_statement_position() {
+    // Enum constructor patterns in statement-position matches resolve
+    // through the driver's pattern-site scan exactly like the tail
+    // walker: unit and tuple variants, or-patterns, payload bindings
+    // and unit-expected discarding of bare arm bodies all check, and
+    // exhaustiveness and reachability diagnose as before.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n        Color.Green => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) {\n    match c {\n        Color.Red => {},\n        Color.Green => {},\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => {},\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red | Color.Green => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => (),\n        Color.Green => (),\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "fn take(x: I32) {}\npub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => take(r),\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "fn take(x: I32) {}\npub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => take(true),\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n    }\n    5\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n        _ => {},\n        Color.Green => {},\n    }\n    5\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            // A bare constructor of a payload-carrying variant in an
+            // or-pattern is an arity error (spec 6.21.3) — not a silent
+            // unit match — and coverage recovery keeps
+            // `NON_EXHAUSTIVE_MATCH` from cascading.
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle | Shape.Dot => {},\n    }\n    5\n}\n",
+            &[("PATTERN_ARITY_MISMATCH", 1)],
+        ),
+        (
+            // Named arguments in a tuple-variant pattern are
+            // `UNKNOWN_FIELD` — tuple fields are positional.
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => {},\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[("UNKNOWN_FIELD", 1)],
+        ),
+        (
+            // A rest marker fills the trailing fields (spec 6.21.3):
+            // `n <= k` — in statement and tail positions alike.
+            "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, ..) => {},\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, ..) => x,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            // Too many positional arguments stay an arity error even
+            // with a rest marker.
+            "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, y, z, ..) => 1,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("PATTERN_ARITY_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "enum statement match case gated:\n{stdout}"
         );
         let expected_exit = if code_counts.is_empty() {
             Some(0)

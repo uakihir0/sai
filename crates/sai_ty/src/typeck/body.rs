@@ -8298,7 +8298,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             .insert(binding, LocalType::Nominal(enum_def)),
                     ));
                 }
-                PatKind::Ctor { args, .. } => {
+                PatKind::Ctor { args, has_rest, .. } => {
                     let Some(site) = self
                         .input
                         .enum_pattern_sites
@@ -8365,10 +8365,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                     let payload = site.payload.clone();
                     let arg_count = args.map(|args| args.len()).unwrap_or(0);
-                    if arg_count != payload.len() {
+                    // A rest marker `..` fills the missing trailing
+                    // fields with `_` (spec 6.21.3): `n <= k` instead of
+                    // `n = k` — `n > k` stays an arity error either way.
+                    let arity_wrong = if has_rest {
+                        arg_count > payload.len()
+                    } else {
+                        arg_count != payload.len()
+                    };
+                    if arity_wrong {
                         self.errors.push(PrimitiveBodyError {
                             node: arm.pat.hir_id,
-                            kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
                                 expected: payload.len(),
                                 found: arg_count,
                             },
@@ -8431,6 +8439,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 kind: PrimitiveBodyErrorKind::UnreachablePattern,
                             });
                         }
+                        if !site.payload.is_empty() {
+                            // A bare `E.V` in an or-pattern still names
+                            // the constructor: without parentheses a
+                            // payload-carrying variant is an arity error
+                            // (spec 6.21.3) — matching it as a unit
+                            // variant would both accept invalid programs
+                            // and miscount coverage.
+                            self.errors.push(PrimitiveBodyError {
+                                node: arm.pat.hir_id,
+                                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                    expected: site.payload.len(),
+                                    found: 0,
+                                },
+                            });
+                        }
+                        // The variant itself exists and the pattern
+                        // intends to cover it — counting coverage avoids
+                        // a cascading `NON_EXHAUSTIVE_MATCH` on top of
+                        // the arity error.
                         if arm.guard.is_none() {
                             covered.insert(site.variant);
                         }
