@@ -28570,6 +28570,48 @@ fn associated_function_calls_check_through_type_paths() {
 }
 
 #[test]
+fn self_type_associated_calls_sign_in_method_bodies() {
+    // `Self.method(..)` — `Self` in expression position denotes the
+    // implementing type inside an inherent impl (spec 6.10), so
+    // associated functions called through it sign exactly like the
+    // type-path form.
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn zero() -> I32 {\n        0\n    }\n    pub fn again() -> I32 {\n        Self.zero()\n    }\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn base(self: borrow Self) -> I32 {\n        self.v\n    }\n    pub fn zero() -> I32 {\n        0\n    }\n    pub fn useit(self: borrow Self) -> I32 {\n        self.base() + Self.zero()\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Arity and argument-type mismatches diagnose through the
+    // signature.
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn pick(x: I32) -> I32 {\n        x\n    }\n    pub fn again() -> I32 {\n        Self.pick()\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("WRONG_ARGUMENT_COUNT"), "{stdout}");
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn pick(x: I32) -> I32 {\n        x\n    }\n    pub fn again() -> I32 {\n        Self.pick(true)\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+    // Outside an impl, `Self` denotes nothing — the call stays gated.
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn zero() -> I32 {\n        0\n    }\n}\npub fn f() -> I32 {\n    Self.zero()\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(&output, "`Self` outside an impl gates");
+}
+
+#[test]
 fn record_returning_bodies_admit_call_tails() {
     // `-> N { make() }` — call tails of the same record type check
     // their arguments like any signature call.
