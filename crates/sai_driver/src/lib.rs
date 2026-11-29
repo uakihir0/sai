@@ -18460,23 +18460,47 @@ fn primitive_let_statement_shape_is_supported(
         // does not reach let-else divergence positions yet, so a
         // mismatched constructor base would pass unchecked. Literal
         // and path returns (`return 0`, `return y`) admit.
-        fn has_call_or_projection(expr: &HirExpr<'_>) -> bool {
-            if matches!(expr.kind, ExprKind::Call { .. } | ExprKind::Field { .. }) {
-                return true;
+        // Locals bound inside the else block are visible to the
+        // return values after them — `let fallback = y` then
+        // `return fallback`. The kernel checks use-before-declaration
+        // ordering itself, so admission registers every block-local
+        // binding up front.
+        let mut else_bindings = preceding_bindings.clone();
+        for stmt in else_block.stmts {
+            if let StmtKind::Let { pat, .. } = stmt.kind {
+                if let PatKind::Binding { binding, .. } = pat.kind {
+                    else_bindings.insert(binding);
+                }
             }
+        }
+        // A unit variant path (`E.B`) is a value, not a projection
+        // chain — nothing inside it needs the constructor-interior
+        // validation the filter protects.
+        let variant_ids: std::collections::HashSet<HirId> = inputs
+            .enum_unit_variant_sites
+            .borrow()
+            .as_ref()
+            .map(|sites| sites.keys().copied().collect())
+            .unwrap_or_default();
+        let is_projection_chain = |expr: &HirExpr<'_>| {
             let mut found = false;
             visit_expression_tree(expr, &mut |inner| {
-                if matches!(inner.kind, ExprKind::Call { .. } | ExprKind::Field { .. }) {
+                if matches!(inner.kind, ExprKind::Call { .. }) {
+                    found = true;
+                }
+                if matches!(inner.kind, ExprKind::Field { .. })
+                    && !variant_ids.contains(&inner.hir_id)
+                {
                     found = true;
                 }
             });
             found
-        }
+        };
         for value in return_values {
-            if has_call_or_projection(value)
+            if is_projection_chain(value)
                 || !primitive_value_expression_shape_is_supported(
                     value,
-                    preceding_bindings,
+                    &else_bindings,
                     locals,
                     inputs,
                     symbols,
