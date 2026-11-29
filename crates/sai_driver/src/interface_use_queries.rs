@@ -7232,6 +7232,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         enum_pattern_sites: std::cell::RefCell::new(None),
         enum_variant_counts: std::cell::RefCell::new(None),
         nominal_field_projections: std::cell::RefCell::new(None),
+        receiver_method_signatures: std::cell::RefCell::new(None),
     }
 }
 

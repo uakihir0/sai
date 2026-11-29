@@ -28635,6 +28635,40 @@ fn nested_record_field_projections_check() {
 }
 
 #[test]
+fn record_local_method_calls_check() {
+    // `n.get(..)` — a receiver-method call on a record-typed parameter
+    // or constructor-initialized local signs through the inherent
+    // impl's receiver methods and checks arguments like a direct call
+    // (spec 6.10).
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f(n: N) -> I32 {\n    n.get()\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f() -> I32 {\n    let n = N(v: 1)\n    n.get()\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn poke(self: borrow Self) {\n    }\n}\npub fn f(n: N) {\n    n.poke()\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn add(self: borrow Self, other: N) -> I32 {\n        self.v\n    }\n}\npub fn f(n: N, m: N) -> I32 {\n    n.add(m)\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn set(self: borrow Self, x: I32) -> I32 {\n        x\n    }\n}\npub fn f(n: N) -> I32 {\n    n.set(true)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn set(self: borrow Self, x: I32) -> I32 {\n        x\n    }\n}\npub fn f(n: N) -> I32 {\n    n.set(1, 2)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("WRONG_ARGUMENT_COUNT"), "{stdout}");
+}
+
+#[test]
 fn record_typed_let_annotations_check_initializers() {
     // `let n: N = ..` binds the local as the record type and checks
     // the initializer against it: constructors, record-returning
