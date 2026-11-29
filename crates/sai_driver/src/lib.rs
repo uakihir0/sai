@@ -15072,6 +15072,15 @@ fn check_function_body_primitive_local_block(
             else {
                 return;
             };
+            // `(n.get)(..)` is a field-value call, not method syntax —
+            // the parentheses vanish in HIR, so the source text after
+            // the callee decides: method syntax is a direct `(`.
+            if !str_call_callee_is_method_syntax(
+                inputs.source.text(),
+                callee.span.range.end().to_usize(),
+            ) {
+                return;
+            }
             let ExprKind::Path(base_path) = base.kind else {
                 return;
             };
