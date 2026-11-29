@@ -17536,6 +17536,11 @@ fn primitive_let_statement_shape_is_supported(
                 str_annotated = true;
                 str_admissions.annotations.insert(ty.hir_id);
             }
+            // Nominal annotations (`let p: Point = ..`) admit
+            // syntactically — the precise def resolution and the
+            // initializer's nominal type check happen in the owner-aware
+            // pre-pass, mirroring the composite arm.
+            Some(FunctionDirectType::Record(_)) => {}
             // Composite annotations (`let t: (I32, I64) = ..`) admit
             // syntactically — the precise shape resolution happens in the
             // owner-aware pre-pass, and shapes the kernel cannot check
