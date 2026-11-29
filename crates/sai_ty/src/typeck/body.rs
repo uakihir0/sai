@@ -664,7 +664,7 @@ pub fn check_primitive_local_block_body(input: PrimitiveBodyInput<'_, '_>) -> Pr
         composite_return_type,
         loop_stack: Vec::new(),
         errors: Vec::new(),
-        projection_bases_validated: false,
+        validated_projection_bases: HashSet::new(),
     };
     let ExprKind::Block(block) = context.input.body.value.kind else {
         return PrimitiveBodyCheck::Unsupported;
@@ -672,14 +672,11 @@ pub fn check_primitive_local_block_body(input: PrimitiveBodyInput<'_, '_>) -> Pr
     if context.check_block(block).is_err() {
         return PrimitiveBodyCheck::Unsupported;
     }
-    // Projection leaves type through driver-published maps, which makes
-    // their base chain opaque — `make(true).v` would never check the
-    // call's arguments. Validate every registered projection's base
-    // once the body itself passed: call bases check through the
-    // constructor/signature path (pushing their own diagnostics),
-    // chained bases recurse. Unsupported base shapes return early and
-    // push nothing, so this never turns good code into a gate.
-    context.validate_projection_base_chains();
+    // Backstop: projections in branch tails and other positions the
+    // statement/tail hooks do not reach validate here — their integer
+    // literals may already be locked, so a late validation errs on the
+    // conservative side rather than skipping the base check entirely.
+    context.validate_projection_bases_in(&context.input.body.value.clone());
     let type_results = context.primitive_body_type_results();
     PrimitiveBodyCheck::Supported {
         errors: context.errors,
@@ -730,7 +727,7 @@ struct FnCtxt<'a, 'hir> {
     composite_return_type: Option<LocalType>,
     loop_stack: Vec<LoopFrame>,
     errors: Vec<PrimitiveBodyError>,
-    projection_bases_validated: bool,
+    validated_projection_bases: HashSet<HirId>,
 }
 
 /// One entry of the `Γ.loops` stack (§6.15): the enclosing loop's label and
@@ -910,6 +907,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let Some(tail) = block.tail else {
             return Err(());
         };
+        self.validate_projection_bases_in(tail);
         let result = self.check_nominal_tail_expr(tail, expected);
         if result.is_ok() {
             self.default_unresolved_literals(literal_floor);
@@ -1136,6 +1134,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         for stmt in block.stmts {
             self.check_stmt(stmt)?;
         }
+        self.validate_projection_bases_in(tail);
         self.check_composite_expr_expected(tail, expected)?;
         self.default_unresolved_literals(literal_floor);
         Ok(())
@@ -1836,6 +1835,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         }
 
+        self.validate_projection_bases_in(tail);
         if self.check_expr_expected(tail, expected).is_err() {
             return Err(());
         }
@@ -1844,6 +1844,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_stmt(&mut self, stmt: &Stmt<'hir>) -> Result<(), ()> {
+        self.validate_projection_bases_in_stmt(stmt);
         if let StmtKind::Expr(expression) = stmt.kind {
             return self.check_expr_stmt(expression);
         }
@@ -9440,11 +9441,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// constructor/signature path direct calls use, and a chained
     /// projection base recurses. Unsupported base shapes return early
     /// without diagnostics — their own positions gate them.
-    fn validate_projection_base_chains(&mut self) {
-        if self.projection_bases_validated {
-            return;
-        }
-        self.projection_bases_validated = true;
+    /// Validate the base chains of driver-registered projections found
+    /// in a subtree, exactly when the checker reaches that subtree:
+    /// statement subtrees validate at statement entry and tail subtrees
+    /// when the block's tail check begins, so every base argument
+    /// checks with the bindings and inference state of its source
+    /// position — never earlier (unknown bindings) and never after
+    /// literals lock.
+    fn validate_projection_bases_in(&mut self, expression: &Expr<'hir>) {
         let mut projection_ids: Vec<HirId> = Vec::new();
         if let Some(fields) = self.input.self_field_projections {
             projection_ids.extend(fields.keys().copied());
@@ -9455,11 +9459,38 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if let Some(fields) = self.input.str_self_field_projections {
             projection_ids.extend(fields.keys().copied());
         }
+        if projection_ids.is_empty() {
+            return;
+        }
+        let mut nodes = HashMap::new();
+        collect_primitive_expression_nodes(expression, &mut nodes);
         for hir_id in projection_ids {
-            let Some(expression) = self.expression_nodes.get(&hir_id).copied() else {
+            if self.validated_projection_bases.contains(&hir_id) || !nodes.contains_key(&hir_id) {
+                continue;
+            }
+            self.validated_projection_bases.insert(hir_id);
+            let Some(projection) = self.expression_nodes.get(&hir_id).copied() else {
                 continue;
             };
-            self.check_projection_base_chain(&expression);
+            self.check_projection_base_chain(&projection);
+        }
+    }
+
+    fn validate_projection_bases_in_stmt(&mut self, stmt: &Stmt<'hir>) {
+        match stmt.kind {
+            StmtKind::Let { init, .. } | StmtKind::Expr(init) => {
+                self.validate_projection_bases_in(init)
+            }
+            StmtKind::Assert { cond, msg, .. } => {
+                self.validate_projection_bases_in(cond);
+                if let Some(msg) = msg {
+                    self.validate_projection_bases_in(msg);
+                }
+            }
+            StmtKind::Assign { lhs, rhs } | StmtKind::AssignOp { lhs, rhs, .. } => {
+                self.validate_projection_bases_in(lhs);
+                self.validate_projection_bases_in(rhs);
+            }
         }
     }
 
@@ -11493,11 +11524,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn default_unresolved_literals(&mut self, literal_floor: usize) {
-        // Projection base chains validate before the first defaulting:
-        // an unannotated integer local passed through a projection's
-        // call base (`let n = 1; make(n).v`) must still infer from the
-        // call's parameter types rather than the integer default.
-        self.validate_projection_base_chains();
         let symbols = self.input.symbols;
         let pointer_width = self.input.pointer_width;
         let mut deferred_errors = Vec::new();
