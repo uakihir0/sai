@@ -912,12 +912,44 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Err(());
         }
         let literal_floor = self.literal_variables.len();
+        let Some(tail) = block.tail else {
+            // A statement-only nominal block mirrors the composite
+            // one: a direct `return` statement diverges, so the block
+            // is `Never` and coerces to the nominal expectation.
+            // `n = if c { return 0 } else { N(v: 2) }` — the diverging
+            // branch carries no record value and needs none. Other
+            // missing-tail shapes stay gated unless the statements
+            // produced errors of their own, which must surface
+            // instead of hiding behind the gate.
+            let mut diverges = false;
+            let error_floor = self.errors.len();
+            for stmt in block.stmts {
+                self.check_stmt(stmt)?;
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    if let ExprKind::Return(_) = expression.kind {
+                        diverges = true;
+                    }
+                }
+            }
+            if !diverges && self.errors.len() == error_floor {
+                return Err(());
+            }
+            self.default_unresolved_literals(literal_floor);
+            return Ok(());
+        };
         for stmt in block.stmts {
             self.check_stmt(stmt)?;
         }
-        let Some(tail) = block.tail else {
-            return Err(());
-        };
+        // A `return` tail diverges for the same reason — `Never`
+        // coerces to the nominal expectation — but its value still
+        // checks against the function's return type through the
+        // shared return path: `n = if c { return true } else { N(..) }`
+        // in an `I32`-returning body must not pass silently.
+        if let ExprKind::Return(value) = tail.kind {
+            self.check_return(tail.hir_id, value)?;
+            self.default_unresolved_literals(literal_floor);
+            return Ok(());
+        }
         self.validate_projection_bases_in(tail)?;
         let result = self.check_nominal_tail_expr(tail, expected);
         if result.is_ok() {
@@ -6220,6 +6252,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 | LocalType::Error(_)
                 | LocalType::ErrorLiteralVariable(_)
                 | LocalType::Composite(_)
+                | LocalType::Nominal(_)
         ) {
             return Err(());
         }
@@ -6268,6 +6301,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             LocalType::Str => {
                 self.check_str_annotated_initializer(rhs)?;
                 self.record_expression_type(lhs.hir_id, LocalType::Str);
+                Ok(())
+            }
+            // `n = n.bump()` — a nominal place checks the right side
+            // against the record type like a nominal branch tail:
+            // constructors, signature calls, projections, copies, and
+            // structural `if`/`match`/block forms all admit through
+            // the shared nominal walk. A mismatched right side gates
+            // conservatively rather than diagnosing, matching the
+            // branch-tail error floor.
+            LocalType::Nominal(def) => {
+                self.check_nominal_tail_expr(rhs, def)?;
+                self.record_expression_type(lhs.hir_id, LocalType::Nominal(def));
                 Ok(())
             }
             LocalType::LiteralVariable(id) => {
