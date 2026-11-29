@@ -9240,6 +9240,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_if_condition(&mut self, condition: &'hir Expr<'hir>) -> Result<(), ()> {
+        self.validate_projection_bases_in(condition)?;
         let local_type = match condition.kind {
             ExprKind::Path(_) => self.check_local_path(condition)?,
             // A known self field in condition position — `if self.flag` —
