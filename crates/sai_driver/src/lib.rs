@@ -25967,11 +25967,13 @@ fn str_expr_family(
                         str_prim_family_name(primitive)
                     }
                     sai_ty::typeck::body::PrimitiveCallOutput::Str => Some("`Str`"),
-                    // Record outputs admit opaquely: the callee's own
-                    // body already guarantees it yields its declared
-                    // record type, so the mirror needs no identity
-                    // comparison — the binding is sound by construction.
-                    sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => Some("`Record`"),
+                    // Record outputs gate in the `-> Str` mirror: the
+                    // family machinery compares families by name, so an
+                    // opaque record family would silently unify
+                    // different record types across `if` branches and
+                    // admit `==` between records. Sound use needs
+                    // DefId-keyed identity — a later slice.
+                    sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => None,
                     // Unit-output calls yield no value to mirror — the
                     // kernel owns their statement-position checking.
                     sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
