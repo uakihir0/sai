@@ -28183,6 +28183,79 @@ fn transparent_aliases_expand_in_direct_call_signatures() {
 }
 
 #[test]
+fn unit_typed_bare_match_arm_bodies_check_in_statement_position() {
+    // Statement-position matches admit arm bodies whose type is
+    // always `()`: the unit literal, empty blocks, and bare
+    // unit-output calls. Every arm is then trivially `()`, so the
+    // cross-arm unification the match would need is satisfied and the
+    // arms check per-arm (spec 6.22, 6.25.2). Valued bare bodies
+    // (`1 => 2`) need real unification and stay gated.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => (),\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) -> I32 {\n    match x {\n        1 => (),\n        _ => (),\n    }\n    x\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => {},\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "fn take(x: I32) {}\npub fn f(x: I32) {\n    match x {\n        1 => take(1),\n        _ => take(2),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => (),\n        n if n > 5 => (),\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        _ => (),\n        1 => (),\n    }\n    let y = 1\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub fn f(x: I32) {\n    match x {\n        1 => (),\n    }\n    let y = 1\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "fn take(x: I32) {}\npub fn f(x: I32) {\n    match x {\n        1 => take(true),\n        _ => (),\n    }\n    let y = 1\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            // Valued bare bodies need cross-arm unification — gated,
+            // never silently accepted.
+            "pub fn f(x: I32) {\n    match x {\n        1 => 2,\n        _ => 3,\n    }\n    let y = 1\n}\n",
+            &[("FEATURE_NOT_IMPLEMENTED", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch in\n{stdout}");
+        }
+        if code_counts.is_empty() {
+            assert!(
+                !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+                "unit arm case gated:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn transparent_aliases_expand_in_signatures_and_bodies() {
     // `type Meters = I32` expands transparently during resolution
     // (spec 5.6.5): annotations, signatures, operations, chained
