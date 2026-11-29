@@ -28612,6 +28612,22 @@ fn self_type_associated_calls_sign_in_method_bodies() {
 }
 
 #[test]
+fn record_returning_bodies_admit_match_tails() {
+    // `-> N { match x { .. } }` — match tails in record-returning
+    // bodies check arm-wise through the shared match walk. Arm bodies
+    // that are calls or pass-through paths check; constructor arm
+    // bodies are a documented follow-up (the constructor-site scan
+    // does not yet index match arm positions).
+    for source in [
+        "pub type N { v: I32 }\npub fn make() -> N {\n    N(v: 0)\n}\npub fn f(x: I32) -> N {\n    match x {\n        0 => make(),\n        _ => make(),\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn make() -> N {\n    N(v: 0)\n}\npub fn f(x: Bool) -> N {\n    match x {\n        true => make(),\n        false => make(),\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn f() -> N {\n    {\n        let n = N(v: 0)\n        n\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn record_returning_bodies_admit_if_tails() {
     // `-> N { if x { .. } else { .. } }` — `if` tails in
     // record-returning bodies check branch-wise against the same

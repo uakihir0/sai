@@ -895,13 +895,46 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let Some(tail) = block.tail else {
             return Err(());
         };
+        let result = self.check_nominal_tail_expr(tail, expected);
+        if result.is_ok() {
+            self.default_unresolved_literals(literal_floor);
+        }
+        result
+    }
+
+    /// One tail expression checked against a nominal record return
+    /// type: constructors of the same record check their field
+    /// initializers, signature calls yielding the same record check
+    /// their arguments, pass-through paths must bind the same record
+    /// type, and `if`/`match`/nested-block tails check branch-,
+    /// arm-, and recursion-wise. Everything else gates.
+    fn check_nominal_tail_expr(
+        &mut self,
+        tail: &'hir Expr<'hir>,
+        expected: sai_hir::DefId,
+    ) -> Result<(), ()> {
         // An `if` tail checks branch-wise: both branches must yield
         // the record type, so each branch block recurses against the
         // same nominal expectation.
         if let ExprKind::If { cond, then, els } = tail.kind {
-            self.check_if_nominal_tail(cond, then, els, expected)?;
-            self.default_unresolved_literals(literal_floor);
-            return Ok(());
+            return self.check_if_nominal_tail(cond, then, els, expected);
+        }
+        // A `match` tail checks arm-wise through the shared match
+        // walk with the nominal expectation — scrutinee, patterns,
+        // and exhaustiveness behave exactly as in composite bodies.
+        if let ExprKind::Match {
+            scrutinee,
+            arms,
+            source,
+        } = tail.kind
+        {
+            return self
+                .check_match_tail(scrutinee, arms, source, LocalType::Nominal(expected))
+                .map(|_| ());
+        }
+        // A nested block tail recurses — `-> N { { N(v: 0) } }`.
+        if let ExprKind::Block(block) = tail.kind {
+            return self.check_block_nominal_expected(block, expected);
         }
         // A constructor tail of the same record type checks its field
         // initializers like any construction site — `-> Point {
@@ -917,7 +950,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             {
                 self.check_record_constructor_call(args, base, &site)?;
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
-                self.default_unresolved_literals(literal_floor);
                 return Ok(());
             }
             // `-> Shape { Shape.Circle(1) }` — a tuple variant tail of
@@ -948,7 +980,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.check_expr_expected(argument.expr, *primitive)?;
                 }
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
-                self.default_unresolved_literals(literal_floor);
                 return Ok(());
             }
         }
@@ -971,7 +1002,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 {
                     self.check_signature_call_args(tail, args, &signature, false)?;
                     self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
-                    self.default_unresolved_literals(literal_floor);
                     return Ok(());
                 }
             }
@@ -988,7 +1018,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .is_some_and(|def| def == expected);
             if matches_expected {
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
-                self.default_unresolved_literals(literal_floor);
                 return Ok(());
             }
             return Err(());
@@ -1011,7 +1040,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match self.known_bindings.get(&binding) {
             Some(LocalType::Nominal(def)) if *def == expected => {
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
-                self.default_unresolved_literals(literal_floor);
                 Ok(())
             }
             _ => Err(()),
@@ -8697,6 +8725,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             LocalType::Concrete(expected) => self.check_expr_expected(body, expected),
             LocalType::Str => self.check_str_branch_tail(body),
             LocalType::Composite(_) => self.check_composite_expr_expected(body, expected),
+            LocalType::Nominal(def) => self.check_nominal_tail_expr(body, def),
             _ => Err(()),
         }
     }

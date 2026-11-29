@@ -10947,6 +10947,22 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1268 — record-returning bodies admit `match` and nested-block tails
+
+`-> N { match x { 0 => make(), _ => make() } }` — match tails in
+record-returning bodies now check arm-wise through the shared
+`check_match_tail` walk with the nominal expectation, and nested
+block tails recurse. The tail-shape logic of
+`check_block_nominal_expected` extracted into
+`check_nominal_tail_expr` so `if`/`match`/block tails, constructors,
+signature calls, and pass-through paths share one dispatch;
+`check_match_arm_body_expected` gained a `LocalType::Nominal` arm
+routing through it. Scrutinee checking, literal-pattern exhaustiveness,
+and unreachable-pattern diagnostics behave exactly as in composite
+bodies. Constructor syntax in match arm bodies stays gated: the
+driver's constructor-site scan does not index match arm positions
+yet — a documented follow-up.
+
 ## IR-1267 — record-returning bodies admit `if` tails
 
 `-> N { if x { N(v: 0) } else { make() } }` — `if` tails in
