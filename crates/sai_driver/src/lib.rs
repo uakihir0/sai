@@ -19672,6 +19672,14 @@ fn primitive_match_stmt_shape_is_supported(
                                     alternative.kind,
                                     inputs,
                                 )
+                                || (matches!(alternative.kind, PatKind::Ctor { args: None, .. })
+                                    && inputs
+                                        .enum_pattern_sites
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|sites| {
+                                            sites.contains_key(&alternative.hir_id)
+                                        }))
                         })
                     {
                         return false;
@@ -19693,6 +19701,35 @@ fn primitive_match_stmt_shape_is_supported(
                     ..
                 } => {
                     catch_all = arm.guard.is_none();
+                }
+                // Enum variant patterns in statement position admit like
+                // the tail walker: the pattern resolves through the
+                // driver's scan and positional payloads must be plain
+                // value bindings, which join the arm body's visible set
+                // like the kernel installs them.
+                PatKind::Ctor { args, .. }
+                    if inputs
+                        .enum_pattern_sites
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|sites| sites.contains_key(&arm.pat.hir_id)) =>
+                {
+                    let mut extended = preceding_bindings.clone();
+                    if let Some(args) = args {
+                        for arg in args {
+                            let PatKind::Binding {
+                                mode: sai_hir::patterns::BindingMode::Value,
+                                binding,
+                                sub: None,
+                                ..
+                            } = arg.pat.kind
+                            else {
+                                return false;
+                            };
+                            extended.insert(binding);
+                        }
+                    }
+                    arm_bindings = Some(extended);
                 }
                 _ => return false,
             }
