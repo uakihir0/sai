@@ -28669,6 +28669,19 @@ fn record_local_method_calls_check() {
 }
 
 #[test]
+fn record_method_output_projections_check() {
+    // `n.dup().v` — a projection through a receiver-method call's
+    // record output reads the output record's fields (spec 6.7.1,
+    // 6.10).
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn dup(self: borrow Self) -> N {\n        N(v: self.v)\n    }\n}\npub fn f(n: N) -> I32 {\n    n.dup().v\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn dup(self: borrow Self) -> N {\n        N(v: self.v)\n    }\n}\npub fn f() -> I32 {\n    let n = N(v: 1)\n    n.dup().v\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn record_typed_let_annotations_check_initializers() {
     // `let n: N = ..` binds the local as the record type and checks
     // the initializer against it: constructors, record-returning

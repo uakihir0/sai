@@ -4,6 +4,13 @@
 
 ## Open for review
 
+### IR-1274 (2026-11-30): projections through receiver-method call outputs
+
+- **Decision:** The receiver-method scan now runs inside the early block scan — before the projection fixpoint — and its augmented signature map lives at function level so the projection scan, the shape mirrors, and the kernel admission all read the same entries. `n.dup().v` — a projection whose base is a receiver-method call with a record output — resolves the output record's fields through the augmented map like direct record-returning calls already did.
+- **Reason:** Method chains are the natural composition shape once receiver calls sign (IR-1273); without the ordering fix the projection scan only saw the unaugmented direct-call map and every method-output projection gated.
+- **Boundary and judgment:** Conservative gates stay: chains through call-result receivers (`n.dup().dup().v` — the receiver scan resolves path receivers only), argument mismatches inside projection bases surface as `FEATURE_NOT_IMPLEMENTED` rather than the proper diagnostic (the documented error-floor interaction from IR-1272), and every IR-1273 boundary. These are **Review required**.
+- **Verification:** Driver suite 795 passed; CLI suite 627+1 passed; `sai_ty` 148 passed. CLI fixture `record_method_output_projections_check` covers parameter-receiver and constructor-local chains. Probes confirmed bare method tails/statements/initializers still sign, wrong-argument direct receiver calls still report `TYPE_MISMATCH`/`WRONG_ARGUMENT_COUNT`, and `make().v` direct-call chains are unaffected.
+
 ### IR-1273 (2026-11-30): sign receiver-method calls on record-typed locals
 
 - **Decision:** `n.get(..)` — a method call whose receiver is a record-typed parameter or constructor-initialized local — signs through the inherent impl's receiver methods and checks arguments, arity, and output conversion like a direct call. `assoc_fn_signature` now admits a leading `self` receiver (dropped from the parameter list, since the receiver is never an argument), and the per-record signature index splits into selfless associated functions (`N.zero()`) and receiver methods so neither namespace admits the other's shape. The scan reuses the projection scan's nominal binding table, and method-call callees are excluded from the projection scan so `n.get` is not misdiagnosed as an unknown field.
