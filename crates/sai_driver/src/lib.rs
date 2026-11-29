@@ -75094,7 +75094,14 @@ property "shared"() {}
         assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
         assert_eq!(diagnostics[0].message, "expected `I32`, found unit");
 
-        for owner in owners[18..19].iter().chain(owners[22..23].iter()) {
+        assert!(matches!(
+            owners[18]
+                .body_type_check()
+                .expect("a transparent alias return type checks the literal tail"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
+
+        for owner in owners[22..23].iter() {
             assert!(matches!(
                 owner
                     .body_type_check()
@@ -104143,7 +104150,7 @@ property "shared"() {}
                 .expect("unsupported bitwise body check is gated");
             if matches!(
                 index,
-                12 | 13 | 15 | 17 | 29 | 33 | 34 | 35 | 46 | 47 | 48 | 65 | 66 | 72 | 73 | 76
+                12 | 13 | 15 | 17 | 18 | 29 | 33 | 34 | 35 | 46 | 47 | 48 | 65 | 66 | 72 | 73 | 76
             ) {
                 continue;
             }
@@ -104155,7 +104162,7 @@ property "shared"() {}
         // `(left ^ right)`, `('b' | 'c')` and the path-plus-scalar nested
         // operands evaluate through the operand probes, surfacing the
         // operator-trait diagnostics inside them.
-        for index in [12, 13, 15, 17, 29, 33, 34, 35, 65, 66] {
+        for index in [12, 13, 15, 17, 18, 29, 33, 34, 35, 65, 66] {
             let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[index]
                 .body_type_check()
                 .expect("nested-operand bitwise body check is available")
@@ -104261,6 +104268,17 @@ property "shared"() {}
                     owner
                         .body_type_check()
                         .expect("Str literal local is checked"),
+                    FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+                ));
+                continue;
+            }
+            if index == 13 {
+                // `let value: Number = 42` annotates through the transparent
+                // alias and returns the copy.
+                assert!(matches!(
+                    owner
+                        .body_type_check()
+                        .expect("alias-annotated local is checked"),
                     FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
                 ));
                 continue;
@@ -104521,7 +104539,7 @@ property "shared"() {}
                 if diagnostics.len() == 1
                     && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch
         ));
-        for index in [3, 4, 6, 8] {
+        for index in [2, 3, 4, 6, 8] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104539,7 +104557,7 @@ property "shared"() {}
                 if diagnostics.len() == 1
                     && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch
         ));
-        for index in [2, 5, 9] {
+        for index in [5, 9] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104741,7 +104759,7 @@ property "shared"() {}
         let owners = resolved.owners();
         assert_eq!(owners.len(), 9);
 
-        for index in [0, 1, 2, 6, 7, 8] {
+        for index in [0, 1, 2, 4, 6, 7, 8] {
             let check = owners[index]
                 .body_type_check()
                 .expect("not conditions over admitted operand shapes are supported");
@@ -104764,14 +104782,6 @@ property "shared"() {}
                 .expect("a Bool literal operand in a conjunction is checked"),
             FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
         ));
-        for index in [4] {
-            assert!(matches!(
-                owners[index]
-                    .body_type_check()
-                    .expect("unsupported negated condition is gated"),
-                FunctionBodyTypeCheck::Unsupported
-            ));
-        }
     }
 
     #[test]
@@ -104809,7 +104819,7 @@ property "shared"() {}
         let owners = resolved.owners();
         assert_eq!(owners.len(), 13);
 
-        for index in [0, 1, 3, 6] {
+        for index in [0, 1, 3, 5, 6] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -104847,7 +104857,7 @@ property "shared"() {}
                 if diagnostics.len() == 1
                     && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch
         ));
-        for index in [5, 7, 12] {
+        for index in [7, 12] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -106122,7 +106132,7 @@ property "shared"() {}
                 "function owner {index} unexpectedly failed the supported comparison slice: {check:?}"
             );
         }
-        for index in [28, 29, 31, 32, 38, 39, 40, 45] {
+        for index in [27, 28, 29, 31, 32, 38, 39, 40, 44, 45] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -106166,7 +106176,7 @@ property "shared"() {}
                 FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
             ));
         }
-        for index in [27, 44, 46] {
+        for index in [46] {
             assert!(matches!(
                 owners[index]
                     .body_type_check()
@@ -106239,7 +106249,7 @@ property "shared"() {}
                 "function owner {index} unexpectedly failed the mixed condition slice: {check:?}"
             );
         }
-        for index in [13, 14, 15, 16, 17, 22, 23, 26, 28, 29, 30, 32] {
+        for index in [13, 14, 15, 16, 17, 22, 23, 24, 26, 28, 29, 30, 32] {
             let check = owners[index]
                 .body_type_check()
                 .expect("a nested logical or extra-parameter condition is checked");
@@ -106279,15 +106289,6 @@ property "shared"() {}
                     if diagnostics.len() == 1
                         && diagnostics[0].code == sai_diagnostics::Code::TypeMismatch),
                 "function owner {index} should report one comparison mismatch: {check:?}"
-            );
-        }
-        for index in [24] {
-            let check = owners[index]
-                .body_type_check()
-                .expect("unsupported nested condition form is gated");
-            assert!(
-                matches!(check, FunctionBodyTypeCheck::Unsupported),
-                "function owner {index} unexpectedly passed the nested operand boundary: {check:?}"
             );
         }
     }
