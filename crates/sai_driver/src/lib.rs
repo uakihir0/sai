@@ -14803,118 +14803,9 @@ fn check_function_body_primitive_local_block(
                 });
             }
 
-            // `n.get(..)` — a receiver-method call on a record-typed local or
-            // parameter (IR-1273). The receiver path resolves to a binding whose
-            // nominal record the projection scan already named; the method signs
-            // through the receiver-method index keyed by that record. Unsigned
-            // or missing methods stay gated. Calls already signed by the direct
-            // or `Str` scans keep their entries.
-            if let Some(receiver_index) = inputs.receiver_method_signatures.borrow().as_ref() {
-                let record_defs = inputs.record_type_defs.borrow();
-                let mut scan_receiver = |expression: &HirExpr<'_>| {
-                    let ExprKind::Call {
-                        callee, base: None, ..
-                    } = expression.kind
-                    else {
-                        return;
-                    };
-                    if receiver_augmented_signatures.contains_key(&expression.hir_id) {
-                        return;
-                    }
-                    let ExprKind::Field {
-                        base,
-                        name,
-                        args: None,
-                    } = callee.kind
-                    else {
-                        return;
-                    };
-                    // `(n.get)(..)` is a field-value call, not method syntax —
-                    // the parentheses vanish in HIR, so the source text after
-                    // the callee decides: method syntax is a direct `(`.
-                    if !str_call_callee_is_method_syntax(
-                        inputs.source.text(),
-                        callee.span.range.end().to_usize(),
-                    ) {
-                        return;
-                    }
-                    let ExprKind::Path(base_path) = base.kind else {
-                        return;
-                    };
-                    let Some(binding) =
-                        resolved_plain_local_path_binding(base_path, locals, inputs)
-                    else {
-                        return;
-                    };
-                    let Some(record_name) = nominal_binding_record_names.get(&binding) else {
-                        return;
-                    };
-                    let Some(type_def) = record_defs
-                        .as_ref()
-                        .and_then(|defs| defs.get(record_name.as_str()))
-                        .copied()
-                    else {
-                        return;
-                    };
-                    let Ok(method_spelling) = symbols.resolve(name.sym) else {
-                        return;
-                    };
-                    let method_name = sai_syntax::normalize_identifier(
-                        method_spelling
-                            .strip_prefix("r#")
-                            .unwrap_or(method_spelling.as_ref()),
-                    );
-                    let Some((parameters, output)) = receiver_index
-                        .get(&type_def)
-                        .and_then(|table| table.get(method_name.as_str()))
-                    else {
-                        return;
-                    };
-                    let Some(parameters) = parameters
-                        .iter()
-                        .map(|parameter| match parameter {
-                            FunctionDirectType::Primitive(primitive) => Some(
-                                sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
-                            ),
-                            FunctionDirectType::Str => {
-                                Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
-                            }
-                            FunctionDirectType::Record(def) => {
-                                Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
-                            }
-                            FunctionDirectType::Unit => None,
-                        })
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        return;
-                    };
-                    let output = match output {
-                        FunctionDirectType::Primitive(primitive) => {
-                            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
-                        }
-                        FunctionDirectType::Str => sai_ty::typeck::body::PrimitiveCallOutput::Str,
-                        FunctionDirectType::Unit => sai_ty::typeck::body::PrimitiveCallOutput::Unit,
-                        FunctionDirectType::Record(def) => {
-                            sai_ty::typeck::body::PrimitiveCallOutput::Record(*def)
-                        }
-                    };
-                    receiver_augmented_signatures.insert(
-                        expression.hir_id,
-                        sai_ty::typeck::body::PrimitiveCallSignature {
-                            callee: callee.hir_id,
-                            parameters,
-                            output,
-                        },
-                    );
-                };
-                visit_block_expressions(body_block, &mut scan_receiver);
-            }
-            let direct_call_signatures = if receiver_augmented_signatures.is_empty() {
-                direct_call_signatures
-            } else {
-                Some(&receiver_augmented_signatures)
-            };
-            if !records.is_empty() {
+            let receiver_index_guard = inputs.receiver_method_signatures.borrow();
+            let receiver_scan_applies = receiver_index_guard.is_some();
+            if !records.is_empty() || receiver_scan_applies {
                 // Chained projections (`o.inner.x`) resolve the base
                 // through entries this scan itself records, so the pass
                 // repeats until the maps stop growing — each pass adds
@@ -14935,7 +14826,8 @@ fn check_function_body_primitive_local_block(
                         + merged_nominal_fields.len()
                         + merged_str_fields.len()
                         + merged_unknown_fields.len()
-                        + nominal_binding_record_names.len();
+                        + nominal_binding_record_names.len()
+                        + receiver_augmented_signatures.len();
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Field { base, name, .. } = expression.kind else {
                             return;
@@ -14963,8 +14855,13 @@ fn check_function_body_primitive_local_block(
                             if let Some(record_name) = constructor_record_names.get(&base.hir_id) {
                                 record_name.clone()
                             } else {
-                                let Some(output_def) = direct_call_signatures
-                                    .and_then(|signatures| signatures.get(&base.hir_id))
+                                // `receiver_augmented_signatures` clones
+                                // the direct map before any receiver
+                                // signing, so it is always the superset —
+                                // and unlike the post-scan shadow it can
+                                // be borrowed inside this fixpoint.
+                                let Some(output_def) = receiver_augmented_signatures
+                                    .get(&base.hir_id)
                                     .and_then(|signature| match signature.output {
                                         sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => {
                                             Some(def)
@@ -15090,6 +14987,160 @@ fn check_function_body_primitive_local_block(
                             nominal_binding_record_names.insert(*binding, record_name);
                         }
                     }
+                    // `n.get(..)` — receiver-method calls sign inside
+                    // this fixpoint (IR-1273/1277): the receiver's record
+                    // type can come from a projection copy seeded in an
+                    // earlier pass, the receiver itself can be a
+                    // projection chain (`o.inner.get()`) or a method
+                    // call's record output (`n.dup().dup()`), so signing
+                    // iterates with everything else. Unsigned or missing
+                    // methods stay gated.
+                    if let Some(receiver_index) = receiver_index_guard.as_ref() {
+                        let record_defs = inputs.record_type_defs.borrow();
+                        let mut scan_receiver = |expression: &HirExpr<'_>| {
+                            let ExprKind::Call {
+                                callee, base: None, ..
+                            } = expression.kind
+                            else {
+                                return;
+                            };
+                            if receiver_augmented_signatures.contains_key(&expression.hir_id) {
+                                return;
+                            }
+                            let ExprKind::Field {
+                                base,
+                                name,
+                                args: None,
+                            } = callee.kind
+                            else {
+                                return;
+                            };
+                            // `(n.get)(..)` is a field-value call, not
+                            // method syntax — the parentheses vanish in
+                            // HIR, so the source text after the callee
+                            // decides: method syntax is a direct `(`.
+                            if !str_call_callee_is_method_syntax(
+                                inputs.source.text(),
+                                callee.span.range.end().to_usize(),
+                            ) {
+                                return;
+                            }
+                            // The receiver's record type: a local binding
+                            // seed for `n.get()`, the scan's nominal
+                            // projection entry for `o.inner.get()`, or a
+                            // construction/record-output call for
+                            // `n.dup().dup()`.
+                            let type_def = if let ExprKind::Path(base_path) = base.kind {
+                                let Some(binding) =
+                                    resolved_plain_local_path_binding(base_path, locals, inputs)
+                                else {
+                                    return;
+                                };
+                                let Some(record_name) = nominal_binding_record_names.get(&binding)
+                                else {
+                                    return;
+                                };
+                                let Some(type_def) = record_defs
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(record_name.as_str()))
+                                    .copied()
+                                else {
+                                    return;
+                                };
+                                type_def
+                            } else if let ExprKind::Field { .. } = base.kind {
+                                let Some(type_def) = merged_nominal_fields.get(&base.hir_id) else {
+                                    return;
+                                };
+                                *type_def
+                            } else if let ExprKind::Call { .. } = base.kind {
+                                if let Some(record_name) =
+                                    constructor_record_names.get(&base.hir_id)
+                                {
+                                    let Some(type_def) = record_defs
+                                        .as_ref()
+                                        .and_then(|defs| defs.get(record_name.as_str()))
+                                        .copied()
+                                    else {
+                                        return;
+                                    };
+                                    type_def
+                                } else {
+                                    let Some(output_def) = receiver_augmented_signatures
+                                        .get(&base.hir_id)
+                                        .and_then(|signature| match signature.output {
+                                            sai_ty::typeck::body::PrimitiveCallOutput::Record(
+                                                def,
+                                            ) => Some(def),
+                                            _ => None,
+                                        })
+                                    else {
+                                        return;
+                                    };
+                                    output_def
+                                }
+                            } else {
+                                return;
+                            };
+                            let Ok(method_spelling) = symbols.resolve(name.sym) else {
+                                return;
+                            };
+                            let method_name = sai_syntax::normalize_identifier(
+                                method_spelling
+                                    .strip_prefix("r#")
+                                    .unwrap_or(method_spelling.as_ref()),
+                            );
+                            let Some((parameters, output)) = receiver_index
+                                .get(&type_def)
+                                .and_then(|table| table.get(method_name.as_str()))
+                            else {
+                                return;
+                            };
+                            let Some(parameters) = parameters
+                                .iter()
+                                .map(|parameter| match parameter {
+                                    FunctionDirectType::Primitive(primitive) => Some(
+                                        sai_ty::typeck::body::PrimitiveCallParameter::Primitive(
+                                            *primitive,
+                                        ),
+                                    ),
+                                    FunctionDirectType::Str => {
+                                        Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
+                                    }
+                                    FunctionDirectType::Record(def) => Some(
+                                        sai_ty::typeck::body::PrimitiveCallParameter::Record(*def),
+                                    ),
+                                    FunctionDirectType::Unit => None,
+                                })
+                                .collect::<Option<Vec<_>>>()
+                            else {
+                                return;
+                            };
+                            let output = match output {
+                                FunctionDirectType::Primitive(primitive) => {
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
+                                }
+                                FunctionDirectType::Str => {
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Str
+                                }
+                                FunctionDirectType::Unit => {
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Unit
+                                }
+                                FunctionDirectType::Record(def) => {
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Record(*def)
+                                }
+                            };
+                            receiver_augmented_signatures.insert(
+                                expression.hir_id,
+                                sai_ty::typeck::body::PrimitiveCallSignature {
+                                    callee: callee.hir_id,
+                                    parameters,
+                                    output,
+                                },
+                            );
+                        };
+                        visit_block_expressions(body_block, &mut scan_receiver);
+                    }
                     // Copies of copies propagate here — a projection
                     // copy seeds its source binding inside this loop,
                     // after the initial one-pass walk already ran.
@@ -15106,7 +15157,8 @@ fn check_function_body_primitive_local_block(
                         + merged_nominal_fields.len()
                         + merged_str_fields.len()
                         + merged_unknown_fields.len()
-                        + nominal_binding_record_names.len();
+                        + nominal_binding_record_names.len()
+                        + receiver_augmented_signatures.len();
                     if entries_after == entries_before {
                         break;
                     }

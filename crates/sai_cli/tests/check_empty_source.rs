@@ -28682,6 +28682,21 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn receiver_method_calls_sign_in_scan_fixpoint() {
+    // Receiver-method signing iterates with the projection scan, so
+    // receivers resolve through projection copies, projection chains,
+    // constructions, and method-output chains.
+    for source in [
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\nimpl Inner {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f(o: Outer) -> I32 {\n    let i = o.inner\n    i.get()\n}\n",
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\nimpl Inner {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f(o: Outer) -> I32 {\n    o.inner.get()\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn dup(self: borrow Self) -> N {\n        N(v: self.v)\n    }\n}\npub fn f(n: N) -> I32 {\n    n.dup().dup().v\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn dup(self: borrow Self) -> N {\n        N(v: self.v)\n    }\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f() -> I32 {\n    N(v: 1).dup().get()\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn projection_copy_bindings_seed() {
     // `let i = o.inner` copies the projection's record type into the
     // binding, so projections and pass-through tails read through it.

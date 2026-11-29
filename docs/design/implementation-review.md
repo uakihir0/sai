@@ -4,6 +4,13 @@
 
 ## Open for review
 
+### IR-1277 (2026-11-30): sign receiver methods in the scan fixpoint
+
+- **Decision:** Receiver-method signing moved inside the projection scan fixpoint, and the receiver's record type resolution widened beyond plain local paths: a projection chain receiver (`o.inner.get()`) reads the scan's nominal projection entry, a call receiver (`n.dup().dup()`, `N(v: 1).dup().get()`) reads the constructor site or the signed call's record output, and projection-copy receivers (`let i = o.inner; i.get()`) work because the copy seeds in an earlier pass of the same loop. The receiver map is a superset clone of the direct-call map, so in-fixpoint lookups consult it directly; the convergence count includes its size.
+- **Reason:** The one-shot receiver scan ran before the fixpoint, so any receiver whose type identity depends on scan products — copies, chains, or method outputs — could never sign, even though the information exists by the time the scan converges.
+- **Boundary and judgment:** Missing methods stay conservatively gated (no diagnostic) — a missing-method diagnostic needs the record type display, a separate slice. Method calls on enum-typed receivers are not attempted. These are **Review required**.
+- **Verification:** Driver suite 795 passed; CLI suite 630+1 passed; `sai_ty` 148 passed. CLI fixture `receiver_method_calls_sign_in_scan_fixpoint` covers copy receivers, projection-chain receivers, deep `dup` chains, and construction chains. Probes confirmed basic receiver calls, `n.dup().v` output projections, constructor seeds, and the missing-method gate are unchanged.
+
 ### IR-1276 (2026-11-30): seed projection-copy bindings
 
 - **Decision:** `let i = o.inner` copies the projection's record type into the binding. Because a projection's nominal identity only exists once the projection scan records it, the seeding runs inside the scan fixpoint: a hir-id → binding index of projection initializers is built during the ordinary `let` walk, and each pass seeds bindings whose initializer the scan has already named. The convergence count includes the binding map so a new seed forces another pass, which makes transitive chains (`let m = o.mid; let i = m.inner`) resolve.
