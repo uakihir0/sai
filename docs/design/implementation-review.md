@@ -10905,6 +10905,20 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1260 — `as` casts are hard NO_AS_CAST errors in function and method bodies
+
+SAI has no cast operator (spec 6.10, D-SYN-05): `x as T` is always
+invalid. Both body walkers now scan for `AsCast` expressions before
+walking and, when any are present, emit one `NO_AS_CAST` error per
+cast site instead of letting the shape gate degrade the file to
+`FEATURE_NOT_IMPLEMENTED`. Casts short-circuit the walk: the file is
+already invalid, so remaining shapes are not checked in that body. The
+conversion-suggestion table of N-C-29 (`T.from(x)`, `T.try_from(x)`,
+`wrapping_to`, `saturating_to`, `trunc_to`) is a documented future
+slice; this slice reports the rejection without suggestions. Const
+initializers containing casts are not covered (function and method
+bodies only).
+
 ## IR-1258 — transparent aliases expand in direct call signatures
 
 `fn helper(x: Number) -> I32` with `type Number = I32` no longer

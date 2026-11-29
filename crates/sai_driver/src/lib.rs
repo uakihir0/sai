@@ -8566,6 +8566,11 @@ fn check_function_body_shape_dispatch(
     target_cfg: &TargetCfg,
     primitive_type_results: &mut Option<sai_ty::typeck::body::PrimitiveBodyTypeResults>,
 ) -> Result<FunctionBodyTypeCheck, OwnerControlFlowResolutionError> {
+    if let Some(cast_diagnostics) = check_body_as_casts(owner.id, body, inputs, snapshot)? {
+        return Ok(FunctionBodyTypeCheck::Supported {
+            diagnostics: cast_diagnostics,
+        });
+    }
     if sig.params.len() == body.params.len() {
         if let Some((diagnostics, type_results)) = check_function_body_primitive_local_block(
             owner,
@@ -11003,6 +11008,11 @@ fn check_inherent_method_body_type<'a>(
         || !body.invariant_preds.is_empty()
     {
         return Ok(FunctionBodyTypeCheck::Unsupported);
+    }
+    if let Some(cast_diagnostics) = check_body_as_casts(method_owner.id, body, inputs, snapshot)? {
+        return Ok(FunctionBodyTypeCheck::Supported {
+            diagnostics: cast_diagnostics,
+        });
     }
 
     let OwnerNode::Item(impl_item) = impl_owner.node else {
@@ -13507,6 +13517,71 @@ fn name_node_id_for_span(root: &SyntaxNode, span: sai_hir::Span) -> Option<Strin
     let mut found = None;
     visit(root, span.range, &mut next_index, &mut found)?;
     found.map(|node| node.to_string())
+}
+
+// `expr as T` spans in a body — sai has no cast operator (spec 6.10),
+// so each one is a hard `NO_AS_CAST` error rather than an unsupported
+// shape the walker would gate the whole body for.
+fn as_cast_spans(body: &sai_hir::body::Body<'_>) -> Vec<sai_diagnostics::Span> {
+    let mut spans = Vec::new();
+    visit_expression_tree(&body.value, &mut |expression| {
+        if let ExprKind::AsCast { .. } = expression.kind {
+            spans.push(sai_diagnostics::Span::new(
+                expression.span.file,
+                expression.span.range,
+            ));
+        }
+    });
+    spans
+}
+
+fn no_as_cast_diagnostic(
+    owner: OwnerId,
+    span: sai_diagnostics::Span,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+) -> Result<Diagnostic, OwnerControlFlowResolutionError> {
+    let primary = sai_diagnostics::Location::from_decoded_source(
+        inputs.source_ref.clone(),
+        span,
+        &inputs.source,
+    )
+    .ok_or(OwnerControlFlowResolutionError::InvalidSourceLocation(
+        owner,
+    ))?;
+    let mut diagnostic = Diagnostic::new(
+        sai_diagnostics::Code::NoAsCast,
+        sai_diagnostics::Severity::Error,
+        "`as` used as a conversion operator".to_owned(),
+        Some(primary),
+    );
+    diagnostic.primary_label = "no cast operator".to_owned();
+    diagnostic.package = inputs.source_ref.package.clone();
+    diagnostic
+        .with_workspace_snapshot(snapshot)
+        .map_err(|_| OwnerControlFlowResolutionError::InvalidSourceLocation(owner))
+}
+
+// `NO_AS_CAST` diagnostics for every cast in a body, or `None` when the
+// body holds no cast — in which case the ordinary shape walk decides.
+// Casts short-circuit the walk: the file is already invalid, and the
+// walker would gate on the cast shape anyway (spec 6.10 — the
+// conversion-suggestion table of N-C-29 is a documented future slice).
+fn check_body_as_casts(
+    owner: OwnerId,
+    body: &sai_hir::body::Body<'_>,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let spans = as_cast_spans(body);
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    spans
+        .into_iter()
+        .map(|span| no_as_cast_diagnostic(owner, span, inputs, snapshot))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 fn unknown_self_field_diagnostic(
