@@ -10905,6 +10905,20 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1257 — transparent aliases expand in scalar positions
+
+`type Meters = I32` no longer gates the file: the single-function
+candidate check admits alias declarations whose right-hand type stays
+inside the const-constructor shape (mirroring the mixed-items
+fragment), the function-owner pipeline indexes const-constructor alias
+expansions and attaches them to every owner's type-path resolution,
+and `resolve_const_literal_type` expands a single-segment alias path
+through them — annotations, parameters, returns, chained aliases and
+`Str` aliases type-check exactly as the target type (spec 5.6.5), with
+`TYPE_MISMATCH`/`LITERAL_OUT_OF_RANGE` diagnosing against the
+expansion. Composite-target aliases and literals passed against
+alias-typed call parameters stay bounded-gated.
+
 ## IR-1256 — or-patterns over unit enum constructors
 
 `Color.Red | Color.Green` composes in enum matches everywhere enum

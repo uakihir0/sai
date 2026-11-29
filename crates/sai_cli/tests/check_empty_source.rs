@@ -28007,6 +28007,73 @@ fn enum_unit_variants_construct_as_nominal_values() {
 }
 
 #[test]
+fn transparent_aliases_expand_in_signatures_and_bodies() {
+    // `type Meters = I32` expands transparently during resolution
+    // (spec 5.6.5): annotations, signatures, operations, chained
+    // aliases and `Str` aliases all type-check as the target type,
+    // and diagnostics print the expansion.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub type Meters = I32\npub fn f() {\n    var m: Meters = 5\n}\n",
+            &[],
+        ),
+        (
+            "pub type Meters = I32\npub fn f(m: Meters) -> Meters {\n    m\n}\n",
+            &[],
+        ),
+        (
+            "pub type Meters = I32\npub fn f(m: Meters) -> Meters {\n    m + 1\n}\n",
+            &[],
+        ),
+        (
+            "pub type Meters = I32\npub type Seconds = Meters\npub fn f() {\n    var s: Seconds = 5\n}\n",
+            &[],
+        ),
+        (
+            "pub type Name = Str\npub fn f(n: Name) -> Name {\n    n\n}\n",
+            &[],
+        ),
+        (
+            "pub type Meters = I32\npub fn f() -> Meters {\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub type Meters = I32\npub fn f() {\n    var m: Meters = 5\n    var x: I32 = m\n    x + 1\n}\n",
+            &[],
+        ),
+        (
+            "pub type Meters = I32\npub fn f() {\n    var m: Meters = \"x\"\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub type Meters = I32\npub fn f() {\n    var m: Meters = 99999999999\n}\n",
+            &[("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "alias case gated:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn enum_tuple_variants_construct_with_checked_payloads() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `Shape.Circle(1)` constructs a tuple variant as the enum's

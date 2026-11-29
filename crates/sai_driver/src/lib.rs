@@ -8129,6 +8129,27 @@ fn resolve_const_literal_type(
                 }) if is_supported_const_literal_primitive(*primitive) => {
                     Some(ConstLiteralType::Primitive(*primitive))
                 }
+                // A single-segment path naming a transparent alias
+                // expands during resolution — `Meters` type-checks
+                // exactly as its target (spec 5.6.5).
+                Some(PathRes {
+                    base: Res::Def(DefKind::Alias, alias_def),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) => match type_paths.const_aliases().get(alias_def) {
+                    Some(ConstConstructorType::Scalar(FunctionDirectType::Primitive(
+                        primitive,
+                    ))) if is_supported_const_literal_primitive(*primitive) => {
+                        Some(ConstLiteralType::Primitive(*primitive))
+                    }
+                    Some(ConstConstructorType::Scalar(FunctionDirectType::Str)) => {
+                        Some(ConstLiteralType::Str)
+                    }
+                    Some(ConstConstructorType::Scalar(FunctionDirectType::Unit)) => {
+                        Some(ConstLiteralType::Unit)
+                    }
+                    _ => None,
+                },
                 None if is_deferred_canonical_str_path(path, type_paths, symbols, inputs) => {
                     Some(ConstLiteralType::Str)
                 }
@@ -46253,6 +46274,17 @@ impl RootDatabase {
             &validated_unit_enum_definitions,
             &local_nominal_definitions,
         );
+        // Transparent alias expansions in the const-constructor shape
+        // attach to every function owner's type-path resolution, so
+        // body checking resolves `Meters` exactly like const context
+        // does (spec 5.6.5).
+        let const_type_aliases = self.index_const_type_aliases(
+            collection,
+            snapshot,
+            &index_top_level_owner_descriptors(collection),
+            &module_members,
+            source_graph_packages,
+        );
         let descriptors = &collection.scopes.function_owners;
         let mut owners = Vec::with_capacity(descriptors.len());
         let mut group_start = 0;
@@ -46383,17 +46415,20 @@ impl RootDatabase {
                     type_path_resolution = Some(
                         match (&module_scope, &self.primitive_prelude, rejected_type_paths) {
                             (Ok(module_scope), Ok(primitive_prelude), Ok(rejected_type_paths)) => {
-                                Ok(Some(resolve_type_owner_module_paths(
-                                    descriptor.owner,
-                                    &function_paths,
-                                    &generic_resolutions,
-                                    primitive_prelude,
-                                    &rejected_type_paths,
-                                    module_scope,
-                                    Some(&module_members),
-                                    descriptor.owner.def_id.package(),
-                                    Some(source_graph_packages),
-                                )))
+                                Ok(Some(
+                                    resolve_type_owner_module_paths(
+                                        descriptor.owner,
+                                        &function_paths,
+                                        &generic_resolutions,
+                                        primitive_prelude,
+                                        &rejected_type_paths,
+                                        module_scope,
+                                        Some(&module_members),
+                                        descriptor.owner.def_id.package(),
+                                        Some(source_graph_packages),
+                                    )
+                                    .with_const_aliases(Arc::clone(&const_type_aliases)),
+                                ))
                             }
                             (Err(error), _, _) => Err(error.clone()),
                             (_, Err(error), _) => Err(
