@@ -19289,6 +19289,15 @@ fn primitive_nested_block_tail_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&tail.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id))
+                // `-> I { { o.inner } }` — a record-typed projection
+                // tail admits in nested blocks like it does at the
+                // body's top level; the kernel checks its nominal
+                // identity against the return type.
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&tail.hir_id))
         }
         ExprKind::Call { args, base, .. } => {
             // Record and tuple-variant constructors admit in nested
