@@ -912,12 +912,40 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Err(());
         }
         let literal_floor = self.literal_variables.len();
+        let Some(tail) = block.tail else {
+            // A statement-only nominal block mirrors the composite
+            // one: a direct `return` statement diverges, so the block
+            // is `Never` and coerces to the nominal expectation.
+            // `n = if c { return 0 } else { N(v: 2) }` — the diverging
+            // branch carries no record value and needs none. Other
+            // missing-tail shapes stay gated unless the statements
+            // produced errors of their own, which must surface
+            // instead of hiding behind the gate.
+            let mut diverges = false;
+            let error_floor = self.errors.len();
+            for stmt in block.stmts {
+                self.check_stmt(stmt)?;
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    if let ExprKind::Return(_) = expression.kind {
+                        diverges = true;
+                    }
+                }
+            }
+            if !diverges && self.errors.len() == error_floor {
+                return Err(());
+            }
+            self.default_unresolved_literals(literal_floor);
+            return Ok(());
+        };
         for stmt in block.stmts {
             self.check_stmt(stmt)?;
         }
-        let Some(tail) = block.tail else {
-            return Err(());
-        };
+        // A `return` tail diverges for the same reason — `Never`
+        // coerces to the nominal expectation.
+        if matches!(tail.kind, ExprKind::Return(_)) {
+            self.default_unresolved_literals(literal_floor);
+            return Ok(());
+        }
         self.validate_projection_bases_in(tail)?;
         let result = self.check_nominal_tail_expr(tail, expected);
         if result.is_ok() {
