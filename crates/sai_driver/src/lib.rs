@@ -19116,28 +19116,44 @@ fn primitive_if_branch_tail_shape_is_supported(
             self_field_projections.is_some_and(|fields| fields.contains_key(&tail.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id))
         }
-        ExprKind::Call {
-            args, base: None, ..
-        } => direct_call_signatures
-            .and_then(|signatures| signatures.get(&tail.hir_id))
-            .is_some_and(|signature| {
-                args.iter()
-                    .take(signature.parameters.len())
-                    .all(|argument| {
-                        is_supported_direct_call_argument_shape(
-                            argument.expr,
-                            preceding_bindings,
-                            locals,
-                            inputs,
-                            symbols,
-                            type_paths,
-                            self_field_projections,
-                            unknown_self_fields,
-                            direct_call_signatures,
-                            primitive_types,
-                        )
-                    })
-            }),
+        ExprKind::Call { args, base, .. } => {
+            // Record and tuple-variant constructors admit in branch
+            // position — nominal returns check them through the same
+            // constructor path direct tails use, `..base` updates
+            // included; other return modes keep gating in the kernel.
+            let constructor_site = inputs
+                .record_constructor_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+                || inputs
+                    .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id));
+            constructor_site
+                || (base.is_none()
+                    && direct_call_signatures
+                        .and_then(|signatures| signatures.get(&tail.hir_id))
+                        .is_some_and(|signature| {
+                            args.iter()
+                                .take(signature.parameters.len())
+                                .all(|argument| {
+                                    is_supported_direct_call_argument_shape(
+                                        argument.expr,
+                                        preceding_bindings,
+                                        locals,
+                                        inputs,
+                                        symbols,
+                                        type_paths,
+                                        self_field_projections,
+                                        unknown_self_fields,
+                                        direct_call_signatures,
+                                        primitive_types,
+                                    )
+                                })
+                        }))
+        }
         ExprKind::Unary(operator, operand)
             if matches!(operator, UnOp::Neg | UnOp::BitNot | UnOp::Not) =>
         {

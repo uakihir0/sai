@@ -10947,6 +10947,21 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1269 — constructor syntax in match arm bodies
+
+`match x { 0 => N(v: 0), _ => N(v: 1) }` in a record-returning body
+now checks: the branch-tail admission mirror
+(`primitive_if_branch_tail_shape_is_supported`) admitted only
+signature-backed calls, so constructor arm bodies never reached the
+kernel even though IR-1268's `check_nominal_tail_expr` handles them.
+Constructor and tuple-variant sites join the admitted call shapes;
+other return modes keep gating in the kernel exactly as before, so
+the widened admission is inert outside nominal walks. Missing fields
+and payload mismatches diagnose inside arms
+(`MISSING_FIELD`/`TYPE_MISMATCH`). Statement-less nested-block tails
+(`-> N { { N(v: 0) } }`) stay gated at the outer admission mirror —
+a smaller follow-up.
+
 ## IR-1268 — record-returning bodies admit `match` and nested-block tails
 
 `-> N { match x { 0 => make(), _ => make() } }` — match tails in
