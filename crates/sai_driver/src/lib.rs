@@ -25967,9 +25967,11 @@ fn str_expr_family(
                         str_prim_family_name(primitive)
                     }
                     sai_ty::typeck::body::PrimitiveCallOutput::Str => Some("`Str`"),
-                    // Record outputs are unrepresentable as value
-                    // families for the same nominal-identity reason.
-                    sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => None,
+                    // Record outputs admit opaquely: the callee's own
+                    // body already guarantees it yields its declared
+                    // record type, so the mirror needs no identity
+                    // comparison — the binding is sound by construction.
+                    sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => Some("`Record`"),
                     // Unit-output calls yield no value to mirror — the
                     // kernel owns their statement-position checking.
                     sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
