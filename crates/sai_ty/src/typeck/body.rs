@@ -9671,22 +9671,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             .cloned()
             .ok_or(())?;
 
-        // A method call's receiver is not among the call's arguments,
-        // so nothing else checks its interior — `N(v: true).get()`
-        // would otherwise accept the constructor's mismatched fields
-        // silently. The receiver expression checks recursively here:
-        // constructor and method-call receivers check their own
-        // interiors through the same entry point, and a projection
-        // receiver's chain validates through its base.
-        if let ExprKind::Field {
-            base: receiver_base,
-            args: None,
-            ..
-        } = callee.kind
-        {
-            self.check_method_receiver_interior(receiver_base)?;
-        }
-
         self.check_signature_call_args(expression, args, &signature, nested)?;
 
         match signature.output {
@@ -9712,6 +9696,26 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         signature: &PrimitiveCallSignature,
         nested: bool,
     ) -> Result<(), ()> {
+        // A method call's receiver is not among the call's arguments,
+        // so nothing else checks its interior — `N(v: true).get()`
+        // would otherwise accept the constructor's mismatched fields
+        // silently. Every signed call path funnels through here —
+        // direct calls, nominal branch tails, and statement-position
+        // unit calls — so the receiver validates once for all of them:
+        // constructor and method-call receivers check their own
+        // interiors through the shared entry point, and a projection
+        // receiver's chain validates through its base.
+        if let ExprKind::Call { callee, .. } = expression.kind {
+            if let ExprKind::Field {
+                base: receiver_base,
+                args: None,
+                ..
+            } = callee.kind
+            {
+                self.check_method_receiver_interior(receiver_base)?;
+            }
+        }
+
         if args.len() != signature.parameters.len() {
             self.errors.push(PrimitiveBodyError {
                 node: expression.hir_id,
