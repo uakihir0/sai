@@ -28689,6 +28689,7 @@ fn projection_copy_bindings_seed() {
         "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> I32 {\n    let o = Outer(inner: Inner(v: 1))\n    let i = o.inner\n    i.v\n}\n",
         "pub type Inner { v: I32 }\npub type Mid { inner: Inner }\npub type Outer { mid: Mid }\npub fn f() -> I32 {\n    let o = Outer(mid: Mid(inner: Inner(v: 1)))\n    let m = o.mid\n    let i = m.inner\n    i.v\n}\n",
         "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> Inner {\n    let o = Outer(inner: Inner(v: 1))\n    let i = o.inner\n    i\n}\n",
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> I32 {\n    let o = Outer(inner: Inner(v: 1))\n    let i = o.inner\n    let j = i\n    j.v\n}\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }

@@ -14206,6 +14206,10 @@ fn check_function_body_primitive_local_block(
             // so the seeding happens inside the scan fixpoint through
             // this initializer-hir-id → binding index.
             let mut projection_copy_inits: HashMap<HirId, sai_hir::BindingId> = HashMap::new();
+            // `let j = i` copy edges — re-propagated inside the scan
+            // fixpoint because a projection copy can seed the source
+            // only after this initial walk has already run.
+            let mut copy_edges: Vec<(sai_hir::BindingId, sai_hir::BindingId)> = Vec::new();
             let mut seed_let_binding = |pat: &sai_hir::patterns::Pat<'_>,
                                         ty: Option<&Ty<'_>>,
                                         init: &HirExpr<'_>| {
@@ -14240,6 +14244,7 @@ fn check_function_body_primitive_local_block(
                         if let Some(source) =
                             resolved_plain_local_path_binding(path, locals, inputs)
                         {
+                            copy_edges.push((source, binding));
                             if let Some(record_name) =
                                 nominal_binding_record_names.get(&source).cloned()
                             {
@@ -15083,6 +15088,18 @@ fn check_function_body_primitive_local_block(
                             })
                         {
                             nominal_binding_record_names.insert(*binding, record_name);
+                        }
+                    }
+                    // Copies of copies propagate here — a projection
+                    // copy seeds its source binding inside this loop,
+                    // after the initial one-pass walk already ran.
+                    for (source, target) in &copy_edges {
+                        if nominal_binding_record_names.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(record_name) = nominal_binding_record_names.get(source).cloned()
+                        {
+                            nominal_binding_record_names.insert(*target, record_name);
                         }
                     }
                     let entries_after = merged_fields.len()
