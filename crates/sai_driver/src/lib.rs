@@ -12735,6 +12735,91 @@ fn str_self_method_signature(
     Some((name, StrSelfMethodCallSignature { parameters, output }))
 }
 
+// The associated-function counterpart of `str_self_method_signature`:
+// a method WITHOUT a `self` receiver — callable type-path-style as
+// `Type.method(..)` — with every parameter explicit. Types extract as
+// `FunctionDirectType` like the free-function indexer, so record
+// outputs (`-> N`) keep their nominal identity.
+fn assoc_fn_signature(
+    member_hir: &HirOwner<'_>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    type_paths: &TypeOwnerPathResolution,
+) -> Option<(String, Vec<FunctionDirectType>, FunctionDirectType)> {
+    let OwnerNode::ImplItem(method) = member_hir.node else {
+        return None;
+    };
+    let ImplItemKind::Fn {
+        sig,
+        generics,
+        has_body: true,
+    } = method.kind
+    else {
+        return None;
+    };
+    if sig.safety != sai_hir::Safety::Safe
+        || sig.is_async
+        || sig.borrows.is_some()
+        || sig.effects.is_some()
+        || !sig.requires.is_empty()
+        || !sig.ensures.is_empty()
+        || !generics.params.is_empty()
+        || !generics.where_preds.is_empty()
+        || !function_name_is_supported(method.name, symbols, inputs)
+    {
+        return None;
+    }
+    // No `self` receiver anywhere — an associated function.
+    if sig
+        .params
+        .iter()
+        .any(|parameter| parameter.is_self || parameter.mutable)
+    {
+        return None;
+    }
+    let parameters = sig
+        .params
+        .iter()
+        .map(|parameter| {
+            match resolve_function_direct_type(*parameter.ty, Some(type_paths), symbols, inputs) {
+                Some(FunctionDirectType::Primitive(primitive))
+                    if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
+                {
+                    Some(FunctionDirectType::Primitive(primitive))
+                }
+                Some(FunctionDirectType::Str) => Some(FunctionDirectType::Str),
+                Some(record @ FunctionDirectType::Record(_)) => Some(record),
+                Some(FunctionDirectType::Unit | FunctionDirectType::Primitive(_)) => None,
+                None => resolve_record_type_def(*parameter.ty, Some(type_paths))
+                    .map(FunctionDirectType::Record),
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let output = match sig.ret {
+        None => FunctionDirectType::Unit,
+        Some(return_ty) => {
+            match resolve_function_direct_type(*return_ty, Some(type_paths), symbols, inputs) {
+                Some(FunctionDirectType::Primitive(primitive))
+                    if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
+                {
+                    FunctionDirectType::Primitive(primitive)
+                }
+                Some(FunctionDirectType::Str) => FunctionDirectType::Str,
+                Some(FunctionDirectType::Unit) => FunctionDirectType::Unit,
+                None => match resolve_record_type_def(*return_ty, Some(type_paths)) {
+                    Some(def) => FunctionDirectType::Record(def),
+                    None => return None,
+                },
+                _ => return None,
+            }
+        }
+    };
+    let spelling = symbols.resolve(method.name.sym).ok()?;
+    let name =
+        sai_syntax::normalize_identifier(spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()));
+    Some((name, parameters, output))
+}
+
 // The `self.<method>(..)` call signatures for one impl: every member
 // lowered once for its Fn signature, keyed by normalized method name.
 fn str_inherent_self_method_signatures<'hir>(
@@ -21735,6 +21820,10 @@ fn direct_primitive_call_sites(
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
+    assoc_signatures: &HashMap<
+        DefId,
+        HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
+    >,
 ) -> HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature> {
     let mut calls = HashMap::new();
     if module_paths.owner != body.owner {
@@ -21750,6 +21839,7 @@ fn direct_primitive_call_sites(
         requesting_package,
         inputs,
         members,
+        assoc_signatures,
         &mut calls,
     );
     calls
@@ -22119,6 +22209,10 @@ fn index_direct_call_sites_in_block(
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
+    assoc_signatures: &HashMap<
+        DefId,
+        HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
+    >,
     calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
 ) {
     visit_block_expressions(block, &mut |expression| {
@@ -22129,6 +22223,7 @@ fn index_direct_call_sites_in_block(
             requesting_package,
             inputs,
             members,
+            assoc_signatures,
         ) {
             calls.insert(expression.hir_id, signature);
         }
@@ -22142,6 +22237,10 @@ fn direct_primitive_call_site(
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
+    assoc_signatures: &HashMap<
+        DefId,
+        HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
+    >,
 ) -> Option<sai_ty::typeck::body::PrimitiveCallSignature> {
     let ExprKind::Call {
         callee, base: None, ..
@@ -22194,6 +22293,65 @@ fn direct_primitive_call_site(
             else {
                 return None;
             };
+            // `N.new(..)` — an associated function on a record type:
+            // the base path resolves to the type and the member name
+            // is looked up in the selfless-method index. The signed
+            // signature short-circuits the ordinary target pipeline
+            // because assoc methods are not `DefKind::Fn` owners.
+            if let Res::Def(DefKind::Struct, type_def) = base_res {
+                let method_name = inputs
+                    .source
+                    .text()
+                    .get(name.span.range.start().to_usize()..name.span.range.end().to_usize())
+                    .map(|written| {
+                        sai_syntax::normalize_identifier(
+                            written.strip_prefix("r#").unwrap_or(written),
+                        )
+                    });
+                if let Some(spelling) = method_name {
+                    if let Some((parameters, output)) = assoc_signatures
+                        .get(type_def)
+                        .and_then(|table| table.get(spelling.as_str()))
+                    {
+                        let output = match output {
+                            FunctionDirectType::Primitive(primitive) => {
+                                sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
+                            }
+                            FunctionDirectType::Str => {
+                                sai_ty::typeck::body::PrimitiveCallOutput::Str
+                            }
+                            FunctionDirectType::Unit => {
+                                sai_ty::typeck::body::PrimitiveCallOutput::Unit
+                            }
+                            FunctionDirectType::Record(def) => {
+                                sai_ty::typeck::body::PrimitiveCallOutput::Record(*def)
+                            }
+                        };
+                        let parameters = parameters
+                            .iter()
+                            .map(|parameter| match parameter {
+                                FunctionDirectType::Primitive(primitive) => {
+                                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Primitive(
+                                        *primitive,
+                                    ))
+                                }
+                                FunctionDirectType::Str => {
+                                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
+                                }
+                                FunctionDirectType::Record(def) => {
+                                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
+                                }
+                                FunctionDirectType::Unit => None,
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        return Some(sai_ty::typeck::body::PrimitiveCallSignature {
+                            callee: callee.hir_id,
+                            parameters,
+                            output,
+                        });
+                    }
+                }
+            }
             let ModuleMemberLookup::Found(binding) =
                 members.lookup(*base_res, name.sym, requesting_package)
             else {
@@ -45242,6 +45400,184 @@ impl RootDatabase {
         self.resolve_function_owner_analyses(collection, module_tree, snapshot)
     }
 
+    /// Index selfless inherent-method signatures (`Type.method(..)` —
+    /// associated functions) per implemented record type. Same-file
+    /// inherent impls on a locally-resolving record only; generic
+    /// impls/methods, `self` receivers, and `()`-carrying signatures
+    /// stay unsigned. The first declaration of a duplicate method name
+    /// wins, mirroring the sibling-call tables.
+    fn index_assoc_impl_method_signatures(
+        &mut self,
+        collection: &Phase1PackageScopesCollection,
+        snapshot: &WorkspaceSnapshot,
+        top_level_owner_index: &HashMap<OwnerId, Option<TopLevelOwnerDescriptor>>,
+        module_members: &ModuleMemberIndex<'_>,
+        source_graph_packages: &HashSet<PackageId>,
+        const_type_aliases: &Arc<HashMap<DefId, ConstConstructorType>>,
+    ) -> HashMap<DefId, HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>> {
+        let Ok(primitive_prelude) = self.primitive_prelude.clone() else {
+            return HashMap::new();
+        };
+        let mut index: HashMap<
+            DefId,
+            HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
+        > = HashMap::new();
+        let mut owner_inputs_by_file = HashMap::<FileId, Option<CurrentOwnerInputs>>::new();
+        for descriptor in &collection.scopes.top_level_owners {
+            if descriptor.kind != TopLevelOwnerKind::Impl
+                || descriptor.owner.def_id.package() != collection.module_tree.package
+            {
+                continue;
+            }
+            if !owner_inputs_by_file.contains_key(&descriptor.file) {
+                owner_inputs_by_file.insert(
+                    descriptor.file,
+                    self.current_owner_inputs(snapshot, descriptor.file, &collection.target_cfg)
+                        .ok(),
+                );
+            }
+            let Some(Some(inputs)) = owner_inputs_by_file.get(&descriptor.file) else {
+                continue;
+            };
+            let Ok(module_scope) =
+                module_scope_for_file(collection, &collection.module_tree, descriptor.file)
+            else {
+                continue;
+            };
+            let Ok(owner_descriptor) = find_top_level_owner_descriptor(
+                top_level_owner_index,
+                descriptor.owner,
+                descriptor.file,
+                descriptor.item_id,
+                TopLevelOwnerKind::Impl,
+            ) else {
+                continue;
+            };
+            let Some(def_paths) = self.def_paths.get(&descriptor.owner.def_id.package()) else {
+                continue;
+            };
+            let Ok(Some(expected_path)) =
+                def_paths.resolve_def_id(descriptor.owner.def_id.to_def_id())
+            else {
+                continue;
+            };
+            if inputs.retained_item_kinds.get(&descriptor.item_id) != Some(&ItemTreeKind::Impl) {
+                continue;
+            }
+            let Some(parent_entry) = inputs.filtered_item_tree.items.iter().find(|entry| {
+                entry.ast_id == descriptor.item_id && entry.kind == ItemTreeKind::Impl
+            }) else {
+                continue;
+            };
+            let member_entries: Vec<&sai_hir::item_tree::ItemTreeEntry> = parent_entry
+                .children
+                .iter()
+                .filter(|entry| {
+                    matches!(entry.kind, ItemTreeKind::AssocType | ItemTreeKind::AssocFn)
+                })
+                .collect();
+            let arena = HirArena::new();
+            let context = HirLoweringContext::new(
+                &inputs.ast_ids,
+                snapshot,
+                &inputs.root,
+                &arena,
+                &self.symbols,
+                def_paths,
+            );
+            let Ok((parent_hir, _)) = lower_top_level_owner(
+                owner_descriptor,
+                &expected_path,
+                &inputs.filtered_item_tree,
+                &inputs.retained_item_kinds,
+                &context,
+            ) else {
+                continue;
+            };
+            let OwnerNode::Item(item) = parent_hir.node else {
+                continue;
+            };
+            let ItemKind::Impl {
+                generics,
+                kind: ImplKind::Inherent { self_ty },
+                items: parent_members,
+                ..
+            } = item.kind
+            else {
+                continue;
+            };
+            if !generics.params.is_empty() || !generics.where_preds.is_empty() {
+                continue;
+            }
+            // Resolve the impl head to a locally-declared record —
+            // single-segment plain paths only (the same-file slice).
+            let TyKind::Path(path) = self_ty.kind else {
+                continue;
+            };
+            if path.root != PathRoot::Plain
+                || path.segments.len() != 1
+                || path.segments[0].args.is_some()
+            {
+                continue;
+            }
+            let Ok(head_spelling) = self.symbols.resolve(path.segments[0].name.sym) else {
+                continue;
+            };
+            let normalized_head = sai_syntax::normalize_identifier(
+                head_spelling
+                    .strip_prefix("r#")
+                    .unwrap_or(head_spelling.as_ref()),
+            );
+            let Ok(head_sym) = self.symbols.intern(&normalized_head) else {
+                continue;
+            };
+            let Some(binding) = module_scope.scope.get(&head_sym) else {
+                continue;
+            };
+            let Res::Def(DefKind::Struct, type_def) = binding.res else {
+                continue;
+            };
+            let table = index.entry(type_def).or_default();
+            for (entry, member_owner) in member_entries.iter().zip(parent_members.iter().copied()) {
+                let Ok(Some(expected_member_path)) =
+                    def_paths.resolve_def_id(member_owner.def_id.to_def_id())
+                else {
+                    continue;
+                };
+                let Ok((member_hir, _)) = lower_impl_item_owner(
+                    member_owner,
+                    &expected_member_path,
+                    &parent_hir,
+                    descriptor.item_id,
+                    entry.ast_id,
+                    &inputs.filtered_item_tree,
+                    &context,
+                ) else {
+                    continue;
+                };
+                let type_path_candidates = owner_test_only_path_candidates(&member_hir);
+                let type_paths = resolve_type_owner_module_paths(
+                    member_owner,
+                    &type_path_candidates,
+                    &HashMap::new(),
+                    &primitive_prelude,
+                    &HashSet::new(),
+                    module_scope,
+                    Some(module_members),
+                    member_owner.def_id.package(),
+                    Some(source_graph_packages),
+                )
+                .with_const_aliases(Arc::clone(const_type_aliases));
+                if let Some((name, parameters, output)) =
+                    assoc_fn_signature(&member_hir, &self.symbols, inputs, &type_paths)
+                {
+                    table.entry(name).or_insert((parameters, output));
+                }
+            }
+        }
+        index
+    }
+
     fn index_direct_primitive_function_signatures(
         &mut self,
         collection: &Phase1PackageScopesCollection,
@@ -46396,6 +46732,14 @@ impl RootDatabase {
             source_graph_packages,
             &primitive_function_call_signature_aliases,
         );
+        let assoc_impl_signatures = self.index_assoc_impl_method_signatures(
+            collection,
+            snapshot,
+            &top_level_owner_index,
+            &module_members,
+            source_graph_packages,
+            &primitive_function_call_signature_aliases,
+        );
         let (const_literal_types, _, _, _) = self.index_const_literal_types(
             collection,
             snapshot,
@@ -46761,6 +47105,7 @@ impl RootDatabase {
                                                 collection.module_tree.package,
                                                 &inputs,
                                                 &module_members,
+                                                &assoc_impl_signatures,
                                             )
                                         });
                                     let const_path_sites =
@@ -56362,6 +56707,14 @@ impl RootDatabase {
             source_graph_packages,
             &primitive_function_call_signature_aliases,
         );
+        let assoc_impl_signatures = self.index_assoc_impl_method_signatures(
+            collection,
+            snapshot,
+            &top_level_owner_index,
+            &module_members,
+            source_graph_packages,
+            &primitive_function_call_signature_aliases,
+        );
         let (const_literal_types, _, _, _) = self.index_const_literal_types(
             collection,
             snapshot,
@@ -56962,6 +57315,7 @@ impl RootDatabase {
                                         collection.module_tree.package,
                                         &inputs,
                                         &module_members,
+                                        &assoc_impl_signatures,
                                     );
                                     let const_path_sites = const_literal_path_sites(
                                         body,
