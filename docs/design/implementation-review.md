@@ -4,7 +4,17 @@
 
 ## Open for review
 
-### IR-1279 — Record reassignment through `var` bindings
+### IR-1280 — Record-typed return values
+
+**Decision.** `return e` in a record-returning body now checks `e` through the shared nominal tail walk (`check_nominal_tail_expr`) instead of gating: constructor values diagnose field mismatches leaf-wise, and call/projection/copy/structural forms admit exactly like block tails. `check_return` consults `input.nominal_return_def` before the primitive channel.
+
+**Reason.** Early returns are the natural way to write record-returning control flow (`if c { return N(v: 0) } else { N(v: 2) }`); the value position reuses the same shapes a block tail does, so the shared walk is the correct validation point. Surfaced by Devin Review on #549 as a gap the divergence slice made visible.
+
+**Boundary.** A bare `return` in a record-returning body still gates conservatively rather than diagnosing a missing value (the primitive channel diagnoses `MissingReturnValue`; the nominal one does not yet). Unit-returning bodies remain gated wholesale — a separate slice. Wrong-record values gate rather than diagnosing (error floor).
+
+**Verification.** Probe matrix: plain `return N(v: 0)`, branch-position returns pass; `return N(v: true)` reports `TYPE_MISMATCH`; tail forms and primitive returns unaffected. New CLI fixture `record_return_values_check_through_the_nominal_walk`. Suites: driver 795, CLI 634, sai_ty 148.
+
+## IR-1279 — Record reassignment through `var` bindings
 
 **Decision.** A simple assignment `n = e` whose place is a nominal-typed `var` binding now checks the right side through the shared nominal tail walk (`check_nominal_tail_expr`): constructor calls, record-output signature calls (`n = n.bump()`), nominal projections, same-type copies, and structural `if`/`match`/block forms all admit, and the walk recursively validates interiors exactly as it does in record-returning branch tails. `assign_place` admits `LocalType::Nominal` places; mutability enforcement is unchanged, so `let` bindings still diagnose `ASSIGN_TO_IMMUTABLE`.
 

@@ -28682,6 +28682,30 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn record_return_values_check_through_the_nominal_walk() {
+    // `return N(v: 0)` in a record-returning body checks the value
+    // through the shared nominal tail walk — constructor field
+    // mismatches diagnose, and the tail form keeps passing.
+    for source in [
+        "pub type N { v: I32 }\npub fn make() -> N {\n    return N(v: 0)\n}\n",
+        "pub type N { v: I32 }\npub fn make(c: Bool) -> N {\n    if c {\n        return N(v: 0)\n    } else {\n        N(v: 2)\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn make() -> N {\n    return N(v: true)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "TYPE_MISMATCH is reported:\n{stdout}"
+    );
+}
+
+#[test]
 fn record_reassignment_through_var_bindings() {
     // `var n = N(v: 1); n = n.bump()` — a nominal place assignment
     // checks the right side through the shared nominal tail walk:
