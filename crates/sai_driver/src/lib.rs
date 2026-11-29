@@ -56973,6 +56973,38 @@ impl RootDatabase {
                                     );
                                     let str_use_shadow =
                                         use_shadows_str(module_scope, &self.symbols);
+                                    // Record type definitions visible in
+                                    // this owner's module scope, keyed by
+                                    // normalized single-segment name —
+                                    // construction sites resolve their
+                                    // nominal identity through it (same
+                                    // population the free-function
+                                    // pipeline performs).
+                                    *inputs.record_type_defs.borrow_mut() = Some(
+                                        module_scope
+                                            .scope
+                                            .iter()
+                                            .filter_map(|(sym, binding)| {
+                                                if let Res::Def(
+                                                    DefKind::Struct | DefKind::Enum,
+                                                    def,
+                                                ) = binding.res
+                                                {
+                                                    self.symbols.resolve(*sym).ok().map(|name| {
+                                                        (
+                                                            sai_syntax::normalize_identifier(
+                                                                name.strip_prefix("r#")
+                                                                    .unwrap_or(name.as_ref()),
+                                                            ),
+                                                            def,
+                                                        )
+                                                    })
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect(),
+                                    );
                                     body_type_check = if descriptor.kind == TopLevelOwnerKind::Impl
                                     {
                                         check_inherent_method_body_type(

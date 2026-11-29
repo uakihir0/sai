@@ -10947,6 +10947,21 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1263 — record construction checks inside method bodies
+
+`impl N { pub fn new() -> N { N(v: 0) } }` gated even though the
+identical construction in a free function checked: the method-body
+pipeline never populated `inputs.record_type_defs` — the module-scope
+record/enum name table constructor sites resolve their nominal
+identity through — so construction shapes fell through every admission
+into the unsupported gate. The method pipeline now populates the
+table from the same module scope the free-function pipeline uses.
+Selfless constructors, `self` methods (`N(v: self.v)`), and
+construction inside `let` initializers all check with full payload
+diagnostics (`TYPE_MISMATCH`, `MISSING_FIELD`). Calling the
+associated function (`N.new()`) is a separate slice: the call-site
+resolution of type-path member functions is not part of this one.
+
 ## IR-1262 — `as` casts are hard NO_AS_CAST errors in function and method bodies
 
 SAI has no cast operator (spec 6.10, D-SYN-05): `x as T` is always
