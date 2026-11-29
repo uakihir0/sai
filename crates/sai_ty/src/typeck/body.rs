@@ -7888,7 +7888,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // instead of rejecting the statement (spec 6.12.2).
             // Other non-constructor shapes (literals can be refutable)
             // still gate conservatively.
-            if matches!(pat.kind, PatKind::Binding { .. } | PatKind::Wild) {
+            // A `binding @ sub` pattern is only as refutable as its
+            // subpattern — `n @ 0` fails for nonzero values — so
+            // those gate rather than diagnose.
+            if matches!(pat.kind, PatKind::Binding { sub: None, .. } | PatKind::Wild) {
                 self.errors.push(PrimitiveBodyError {
                     node: pat.hir_id,
                     kind: PrimitiveBodyErrorKind::LetElseIrrefutable,
@@ -7998,47 +8001,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         }
         if !diverges {
-            // `break`/`continue` count as divergence when the
-            // statement sits inside a loop — scan the whole block
-            // before concluding. A `loop` expression can diverge in
-            // ways this walk does not model, so a block containing
-            // one with no other divergence still gates conservatively
-            // rather than risking a wrong diagnostic.
-            let mut has_loop = false;
-            let mut diverging_leaf = false;
-            for stmt in else_block.stmts {
-                if let StmtKind::Expr(expression) = stmt.kind {
-                    let mut stack = vec![expression];
-                    while let Some(inner) = stack.pop() {
-                        match inner.kind {
-                            ExprKind::Loop { .. } => has_loop = true,
-                            ExprKind::Return(_)
-                            | ExprKind::Break { .. }
-                            | ExprKind::Continue { .. } => {
-                                diverging_leaf = true;
-                            }
-                            ExprKind::Block(block) => {
-                                stack.extend(block.stmts.iter().filter_map(|stmt| {
-                                    if let StmtKind::Expr(expression) = stmt.kind {
-                                        Some(expression)
-                                    } else {
-                                        None
-                                    }
-                                }));
-                                if let Some(tail) = block.tail {
-                                    stack.push(tail);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+            // Walk the whole tree — including let initializers —
+            // before concluding. Control-flow expressions (`if`,
+            // `loop`, `match`) make divergence undecidable for this
+            // scan: an `if` whose branches all `return` diverges, a
+            // `loop` without `break` diverges, and neither is modeled
+            // here. Rather than risk a wrong diagnostic on valid
+            // code, any control flow in the block gates conservatively.
+            // Without control flow, a `return`/`break`/`continue`
+            // leaf nested in plain blocks still diverges.
+            let mut has_control_flow = false;
+            let mut has_diverging_leaf = false;
+            visit_block_exprs(else_block, &mut |expression| match expression.kind {
+                ExprKind::If { .. } | ExprKind::Loop { .. } | ExprKind::Match { .. } => {
+                    has_control_flow = true;
                 }
-            }
-            if diverging_leaf {
-                diverges = true;
-            } else if has_loop {
+                ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => {
+                    has_diverging_leaf = true;
+                }
+                _ => {}
+            });
+            if has_control_flow {
                 return Err(());
-            } else {
+            }
+            if !has_diverging_leaf {
                 // Anchored at the pattern: the else block's own node
                 // is not reachable through the driver's span search,
                 // and an unreachable node would gate the whole body.
@@ -14321,4 +14307,127 @@ fn intervals_cover_domain(domain: &[(i128, i128)], covering: &mut [(i128, i128)]
         }
     }
     true
+}
+
+/// Whole-tree expression walker mirroring the driver's — divergence
+/// and control-flow scans must reach every nested position (let
+/// initializers included) or they conclude wrongly.
+fn visit_expr_tree<'hir>(
+    expression: &sai_hir::expressions::Expr<'hir>,
+    visit: &mut impl FnMut(&sai_hir::expressions::Expr<'hir>),
+) {
+    use sai_hir::expressions::FmtPiece;
+    visit(expression);
+    match expression.kind {
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Unary(_, base)
+        | ExprKind::Borrow(_, base)
+        | ExprKind::Try(base)
+        | ExprKind::Await(base)
+        | ExprKind::AsCast { operand: base, .. } => visit_expr_tree(base, visit),
+        ExprKind::Index(base, index) => {
+            visit_expr_tree(base, visit);
+            visit_expr_tree(index, visit);
+        }
+        ExprKind::Binary(_, left, right) => {
+            visit_expr_tree(left, visit);
+            visit_expr_tree(right, visit);
+        }
+        ExprKind::Range { start, end, .. } => {
+            for operand in [start, end].into_iter().flatten() {
+                visit_expr_tree(operand, visit);
+            }
+        }
+        ExprKind::Call {
+            callee, args, base, ..
+        } => {
+            visit_expr_tree(callee, visit);
+            for argument in args {
+                visit_expr_tree(argument.expr, visit);
+            }
+            if let Some(base) = base {
+                visit_expr_tree(base, visit);
+            }
+        }
+        ExprKind::ContractOld { args, base } => {
+            for argument in args {
+                visit_expr_tree(argument.expr, visit);
+            }
+            if let Some(base) = base {
+                visit_expr_tree(base, visit);
+            }
+        }
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => {
+            for element in elements {
+                visit_expr_tree(element, visit);
+            }
+        }
+        ExprKind::Block(block)
+        | ExprKind::AsyncBlock { block, .. }
+        | ExprKind::Region { block, .. } => visit_block_exprs(block, visit),
+        ExprKind::If { cond, then, els } => {
+            visit_expr_tree(cond, visit);
+            visit_block_exprs(then, visit);
+            if let Some(els) = els {
+                visit_expr_tree(els, visit);
+            }
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            visit_expr_tree(scrutinee, visit);
+            for arm in arms.iter() {
+                if let Some(guard) = arm.guard {
+                    visit_expr_tree(guard, visit);
+                }
+                visit_expr_tree(arm.body, visit);
+            }
+        }
+        ExprKind::Loop { body, .. } => visit_block_exprs(body, visit),
+        ExprKind::Closure(closure) => visit_block_exprs(closure.body, visit),
+        ExprKind::Break { value, .. } | ExprKind::Return(value) => {
+            if let Some(value) = value {
+                visit_expr_tree(value, visit);
+            }
+        }
+        ExprKind::FormatString(pieces) => {
+            for piece in pieces.iter() {
+                if let FmtPiece::Arg { expr, .. } = piece {
+                    visit_expr_tree(expr, visit);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_block_exprs<'hir>(
+    block: &sai_hir::expressions::Block<'hir>,
+    visit: &mut impl FnMut(&sai_hir::expressions::Expr<'hir>),
+) {
+    for statement in block.stmts {
+        match statement.kind {
+            StmtKind::Let { init, els, .. } => {
+                visit_expr_tree(init, visit);
+                if let Some(els) = els {
+                    visit_block_exprs(els, visit);
+                }
+            }
+            StmtKind::Assign { lhs, rhs } | StmtKind::AssignOp { lhs, rhs, .. } => {
+                visit_expr_tree(lhs, visit);
+                visit_expr_tree(rhs, visit);
+            }
+            StmtKind::Assert { cond, msg, .. } => {
+                visit_expr_tree(cond, visit);
+                if let Some(msg) = msg {
+                    visit_expr_tree(msg, visit);
+                }
+            }
+            StmtKind::Expr(expression) => visit_expr_tree(expression, visit),
+        }
+    }
+    if let Some(tail) = block.tail {
+        visit_expr_tree(tail, visit);
+    }
 }

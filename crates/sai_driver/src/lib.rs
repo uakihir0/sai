@@ -18458,28 +18458,22 @@ fn primitive_let_statement_shape_is_supported(
             }
         }
         // Non-diverging blocks admit so the kernel can diagnose
-        // `LET_ELSE_NOT_DIVERGING` — except blocks containing `loop`
-        // expressions, whose divergence this shape walk does not
-        // model; those stay gated rather than risk a wrong error.
+        // `LET_ELSE_NOT_DIVERGING` — except blocks containing
+        // control-flow expressions (`if`/`loop`/`match`), whose
+        // divergence neither walk models; those stay gated rather
+        // than risk a wrong error. The scan walks the whole tree —
+        // a `loop {}` inside a `let` initializer counts too.
         if !diverges {
-            let mut has_loop = false;
-            for stmt in else_block.stmts {
-                if let StmtKind::Expr(expression) = stmt.kind {
-                    visit_expression_tree(expression, &mut |inner| {
-                        if matches!(inner.kind, ExprKind::Loop { .. }) {
-                            has_loop = true;
-                        }
-                    });
+            let mut has_control_flow = false;
+            visit_block_expressions(else_block, &mut |inner| {
+                if matches!(
+                    inner.kind,
+                    ExprKind::If { .. } | ExprKind::Loop { .. } | ExprKind::Match { .. }
+                ) {
+                    has_control_flow = true;
                 }
-            }
-            if let Some(tail) = else_block.tail {
-                visit_expression_tree(tail, &mut |inner| {
-                    if matches!(inner.kind, ExprKind::Loop { .. }) {
-                        has_loop = true;
-                    }
-                });
-            }
-            if has_loop {
+            });
+            if has_control_flow {
                 return false;
             }
         }
