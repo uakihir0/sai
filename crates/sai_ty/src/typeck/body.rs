@@ -941,8 +941,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             self.check_stmt(stmt)?;
         }
         // A `return` tail diverges for the same reason — `Never`
-        // coerces to the nominal expectation.
-        if matches!(tail.kind, ExprKind::Return(_)) {
+        // coerces to the nominal expectation — but its value still
+        // checks against the function's return type through the
+        // shared return path: `n = if c { return true } else { N(..) }`
+        // in an `I32`-returning body must not pass silently.
+        if let ExprKind::Return(value) = tail.kind {
+            self.check_return(tail.hir_id, value)?;
             self.default_unresolved_literals(literal_floor);
             return Ok(());
         }
