@@ -14818,6 +14818,96 @@ fn check_function_body_primitive_local_block(
                 });
             }
 
+            // `let P = e else b` constructor patterns index like match
+            // arm patterns — same two-segment plain path resolution,
+            // same payload attachment — so the kernel's let-else walk
+            // can type payload bindings. The scan covers top-level
+            // statements and the nested positions the seed walk covers
+            // (block/if/loop bodies).
+            {
+                let mut scan_let_else_pattern = |pat: &sai_hir::patterns::Pat<'_>| {
+                    let sai_hir::patterns::PatKind::Ctor { path, .. } = pat.kind else {
+                        return;
+                    };
+                    if path.root != PathRoot::Plain || path.segments.len() != 2 {
+                        return;
+                    }
+                    let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                        return;
+                    };
+                    let normalized_type = sai_syntax::normalize_identifier(
+                        type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                    );
+                    let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym) else {
+                        return;
+                    };
+                    let normalized_variant = sai_syntax::normalize_identifier(
+                        variant_name
+                            .strip_prefix("r#")
+                            .unwrap_or(variant_name.as_ref()),
+                    );
+                    let is_unit = enum_unit_variants
+                        .get(&normalized_type)
+                        .is_some_and(|variants| variants.contains(&normalized_variant));
+                    let tuple_payload = enum_tuple_variants
+                        .get(&normalized_type)
+                        .and_then(|variants| variants.get(&normalized_variant))
+                        .cloned();
+                    let Some(def) = inputs
+                        .record_type_defs
+                        .borrow()
+                        .as_ref()
+                        .and_then(|defs| defs.get(&normalized_type).copied())
+                    else {
+                        return;
+                    };
+                    let Some(order) = enum_variant_order.get(&normalized_type) else {
+                        return;
+                    };
+                    let Some(variant_index) =
+                        order.iter().position(|name| *name == normalized_variant)
+                    else {
+                        return;
+                    };
+                    if !is_unit && tuple_payload.is_none() {
+                        return;
+                    }
+                    enum_variant_counts.insert(def, order.len());
+                    enum_pattern_sites.insert(
+                        pat.hir_id,
+                        sai_ty::typeck::body::EnumPatternSite {
+                            def,
+                            variant: variant_index,
+                            payload: tuple_payload.unwrap_or_default(),
+                        },
+                    );
+                };
+                for stmt in body_block.stmts {
+                    if let StmtKind::Let {
+                        pat, els: Some(_), ..
+                    } = stmt.kind
+                    {
+                        scan_let_else_pattern(pat);
+                    }
+                }
+                visit_block_expressions(body_block, &mut |expression| {
+                    let stmts: &[Stmt<'_>] = match expression.kind {
+                        ExprKind::Block(inner) => inner.stmts,
+                        ExprKind::If { then, .. } => then.stmts,
+                        ExprKind::Loop { body, .. } => body.stmts,
+                        _ => &[],
+                    };
+                    for stmt in stmts {
+                        if let StmtKind::Let {
+                            pat, els: Some(_), ..
+                        } = stmt.kind
+                        {
+                            scan_let_else_pattern(pat);
+                        }
+                    }
+                });
+            }
+
             let receiver_index_guard = inputs.receiver_method_signatures.borrow();
             let receiver_scan_applies = receiver_index_guard.is_some();
             let scan_record_defs = inputs.record_type_defs.borrow();
@@ -18299,6 +18389,43 @@ fn primitive_let_statement_shape_is_supported(
         };
         return primitive_assign_target_shape_is_supported(lhs, preceding_bindings, locals, inputs)
             && rhs_is_supported;
+    }
+    // `let P = e else b` (spec 6.12.2): a constructor pattern over a
+    // path initializer whose else block diverges. The kernel performs
+    // the enum/site/divergence validation; admission only needs to
+    // pass the shapes it can check — anything else gates there as
+    // before.
+    if let StmtKind::Let {
+        pat,
+        init,
+        els: Some(else_block),
+        ..
+    } = stmt.kind
+    {
+        if !matches!(pat.kind, PatKind::Ctor { .. }) || !matches!(init.kind, ExprKind::Path(_)) {
+            return false;
+        }
+        let else_diverges = else_block.stmts.iter().any(|stmt| {
+            matches!(stmt.kind, StmtKind::Expr(expression) if matches!(expression.kind, ExprKind::Return(_)))
+        }) || else_block
+            .tail
+            .is_some_and(|tail| matches!(tail.kind, ExprKind::Return(_)));
+        if !else_diverges {
+            return false;
+        }
+        // Payload bindings are visible after the statement — register
+        // them like a plain `let` does or tail/uses fail admission.
+        if let PatKind::Ctor {
+            args: Some(args), ..
+        } = pat.kind
+        {
+            for arg in args {
+                if let PatKind::Binding { binding, .. } = arg.pat.kind {
+                    preceding_bindings.insert(binding);
+                }
+            }
+        }
+        return true;
     }
     let StmtKind::Let {
         pat,

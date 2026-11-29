@@ -1921,6 +1921,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if let StmtKind::AssignOp { op, lhs, rhs } = stmt.kind {
             return self.check_assign_op_stmt(stmt.hir_id, op, lhs, rhs);
         }
+        if let StmtKind::Let {
+            pat,
+            ty: _,
+            init,
+            els: Some(else_block),
+        } = stmt.kind
+        {
+            return self.check_let_else(pat, init, else_block);
+        }
         let StmtKind::Let {
             pat,
             ty,
@@ -7850,6 +7859,106 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 });
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// `let P = e else b` (spec 6.12.2): the minimal slice admits a
+    /// single constructor pattern over a path scrutinee of the same
+    /// enum — `let E.A(x) = e else { return 0 }`. The else block must
+    /// diverge; payload bindings install permanently so following
+    /// statements see them, and they stay invisible inside the else
+    /// block because installation happens after it checks.
+    fn check_let_else(
+        &mut self,
+        pat: &'hir Pat<'hir>,
+        init: &'hir Expr<'hir>,
+        else_block: &'hir Block<'hir>,
+    ) -> Result<(), ()> {
+        let PatKind::Ctor { args, .. } = pat.kind else {
+            // Irrefutable or non-constructor patterns with `else`
+            // should diagnose `LET_ELSE_IRREFUTABLE`; the diagnostic
+            // is a later slice, so they gate conservatively.
+            return Err(());
+        };
+        let Some(site) = self
+            .input
+            .enum_pattern_sites
+            .and_then(|sites| sites.get(&pat.hir_id))
+            .cloned()
+        else {
+            return Err(());
+        };
+        if site.variant == usize::MAX {
+            return Err(());
+        }
+        if !matches!(init.kind, ExprKind::Path(_)) {
+            return Err(());
+        }
+        let LocalType::Nominal(enum_def) = self.check_local_path(init)? else {
+            return Err(());
+        };
+        if enum_def != site.def {
+            return Err(());
+        }
+        // Arity matches the match-arm rule; mismatches diagnose here
+        // like they do there.
+        let arg_count = args.map(|args| args.len()).unwrap_or(0);
+        if arg_count != site.payload.len() {
+            self.errors.push(PrimitiveBodyError {
+                node: pat.hir_id,
+                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                    expected: site.payload.len(),
+                    found: arg_count,
+                },
+            });
+        }
+        // The else block must diverge (type `Never`): a `return`
+        // statement or tail does it, with the return value checked
+        // through the shared path. Non-diverging blocks should
+        // diagnose `LET_ELSE_NOT_DIVERGING`; that diagnostic is a
+        // later slice, so they gate conservatively.
+        if else_block.safety != Safety::Safe {
+            return Err(());
+        }
+        let mut diverges = false;
+        for stmt in else_block.stmts {
+            self.check_stmt(stmt)?;
+            if let StmtKind::Expr(expression) = stmt.kind {
+                if let ExprKind::Return(_) = expression.kind {
+                    diverges = true;
+                }
+            }
+        }
+        if let Some(tail) = else_block.tail {
+            if let ExprKind::Return(value) = tail.kind {
+                self.check_return(tail.hir_id, value)?;
+                diverges = true;
+            }
+        }
+        if !diverges {
+            return Err(());
+        }
+        // Payload bindings install permanently — the pattern matched
+        // on the path where execution continues.
+        if let Some(args) = args {
+            for (index, arg) in args.iter().enumerate() {
+                let Some(payload_type) = site.payload.get(index).copied() else {
+                    break;
+                };
+                let PatKind::Binding {
+                    mode: BindingMode::Value,
+                    binding,
+                    sub: None,
+                    ..
+                } = arg.pat.kind
+                else {
+                    return Err(());
+                };
+                self.binding_nodes.insert(binding, arg.pat.hir_id);
+                self.known_bindings
+                    .insert(binding, LocalType::Concrete(payload_type));
+            }
         }
         Ok(())
     }
