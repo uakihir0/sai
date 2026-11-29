@@ -895,6 +895,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let Some(tail) = block.tail else {
             return Err(());
         };
+        // An `if` tail checks branch-wise: both branches must yield
+        // the record type, so each branch block recurses against the
+        // same nominal expectation.
+        if let ExprKind::If { cond, then, els } = tail.kind {
+            self.check_if_nominal_tail(cond, then, els, expected)?;
+            self.default_unresolved_literals(literal_floor);
+            return Ok(());
+        }
         // A constructor tail of the same record type checks its field
         // initializers like any construction site — `-> Point {
         // Point(x: 1, y: 2) }` is the construction slice's natural
@@ -999,6 +1007,32 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 self.default_unresolved_literals(literal_floor);
                 Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// An `if` tail checked against a nominal record return type
+    /// branch-wise (spec 6.25.2): both branches must yield the record
+    /// type, so each branch block checks against the same expectation
+    /// and `else if` chains recurse. An `if` without `else` is
+    /// `()`-typed and stays gated.
+    fn check_if_nominal_tail(
+        &mut self,
+        condition: &'hir Expr<'hir>,
+        then: &'hir Block<'hir>,
+        els: Option<&'hir Expr<'hir>>,
+        expected: sai_hir::DefId,
+    ) -> Result<(), ()> {
+        let Some(els) = els else {
+            return Err(());
+        };
+        self.check_if_condition(condition)?;
+        self.check_block_nominal_expected(then, expected)?;
+        match els.kind {
+            ExprKind::Block(block) => self.check_block_nominal_expected(block, expected),
+            ExprKind::If { cond, then, els } => {
+                self.check_if_nominal_tail(cond, then, els, expected)
             }
             _ => Err(()),
         }
