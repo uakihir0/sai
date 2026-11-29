@@ -8124,6 +8124,7 @@ fn check_inherent_method_body_type<'a>(
     str_use_shadow: bool,
     module_scope: &Phase1ModuleScopes,
     foreign_records: &HashMap<DefId, ParsedMethodRecord>,
+    foreign_impl_names: &HashMap<String, HashMap<FileId, HashSet<String>>>,
     primitive_type_results: &mut Option<sai_ty::typeck::body::PrimitiveBodyTypeResults>,
 ) -> Result<FunctionBodyTypeCheck, OwnerControlFlowResolutionError> {
     if !impl_owner.raw_attrs.is_empty()
@@ -8158,6 +8159,50 @@ fn check_inherent_method_body_type<'a>(
     {
         return Ok(FunctionBodyTypeCheck::Unsupported);
     }
+    // The impl head must name a record: `impl` on a `use`-bound const,
+    // function, or module — or on an undeclared name — stays gated
+    // (selfless methods never reach the record-field admission that
+    // checks this for `self` receivers).
+    let foreign_method_collision = std::cell::RefCell::new(None::<(String, BindingOrigin)>);
+    {
+        let TyKind::Path(path) = self_ty.kind else {
+            return Ok(FunctionBodyTypeCheck::Unsupported);
+        };
+        let impl_head = symbols
+            .resolve(path.segments[0].name.sym)
+            .ok()
+            .and_then(|spelling| {
+                let normalized = sai_syntax::normalize_identifier(
+                    spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                );
+                symbols
+                    .intern(normalized.as_ref())
+                    .ok()
+                    .and_then(|symbol| module_scope.scope.get(&symbol))
+                    .map(|binding| (normalized, binding.res, binding.origin))
+            });
+        let impl_head_is_record = impl_head
+            .as_ref()
+            .is_some_and(|(_, res, origin)| match *res {
+                Res::Def(DefKind::Struct, def_id) => match origin {
+                    BindingOrigin::Decl => true,
+                    _ => foreign_records.contains_key(&def_id),
+                },
+                _ => false,
+            });
+        if !impl_head_is_record {
+            return Ok(FunctionBodyTypeCheck::Unsupported);
+        }
+        // An impl head reached through `use` collides with the method
+        // names other files' `impl <record>` blocks already define —
+        // upstream reports a duplicate definition, so this body gates.
+        if let Some((head_name, _, origin)) = impl_head.as_ref()
+            && !matches!(origin, BindingOrigin::Decl)
+            && foreign_impl_names.contains_key(head_name.as_str())
+        {
+            *foreign_method_collision.borrow_mut() = Some((head_name.clone(), *origin));
+        }
+    }
 
     let OwnerNode::ImplItem(method) = method_owner.node else {
         return Ok(FunctionBodyTypeCheck::Unsupported);
@@ -8187,6 +8232,25 @@ fn check_inherent_method_body_type<'a>(
         || !generics.where_preds.is_empty()
     {
         return Ok(FunctionBodyTypeCheck::Unsupported);
+    }
+    if let Some((head_name, _)) = foreign_method_collision.into_inner()
+        && let Ok(method_name) = symbols.resolve(method.name.sym)
+    {
+        let normalized_method = sai_syntax::normalize_identifier(
+            method_name
+                .strip_prefix("r#")
+                .unwrap_or(method_name.as_ref()),
+        );
+        if foreign_impl_names
+            .get(head_name.as_str())
+            .is_some_and(|by_file| {
+                by_file.iter().any(|(file, methods)| {
+                    *file != inputs.source.id() && methods.contains(normalized_method.as_str())
+                })
+            })
+        {
+            return Ok(FunctionBodyTypeCheck::Unsupported);
+        }
     }
 
     // A method without a `self` receiver is an associated function —
@@ -8911,6 +8975,11 @@ fn inherent_method_primitive_field_types(
             foreign_records.get(&foreign_def_id)?
         }
     };
+    let self_foreign_file = if self_index.is_none() {
+        Some(self_record.type_name_span.file)
+    } else {
+        None
+    };
     let normalized_self_name = sai_syntax::normalize_identifier(
         self_record
             .type_name
@@ -8927,15 +8996,46 @@ fn inherent_method_primitive_field_types(
             ) == name
         })
     };
-    let known_record_name = |name: &str| {
-        records.iter().any(|other| {
-            name == sai_syntax::normalize_identifier(
-                other
-                    .type_name
-                    .strip_prefix("r#")
-                    .unwrap_or(&other.type_name),
-            )
-        }) || foreign_record_name(name)
+    // Record names are matched per file: a foreign record's field type
+    // resolves in ITS declaring file's scope, so `type B { t: T }` in the
+    // foreign file means that file's `T`, never a same-named record in
+    // the impl's file. A field type is only admissible unambiguously:
+    // declared in exactly one place.
+    let normalized_record_name_of = |type_name: &str| {
+        sai_syntax::normalize_identifier(type_name.strip_prefix("r#").unwrap_or(type_name))
+    };
+    let local_names: HashSet<String> = records
+        .iter()
+        .map(|record| normalized_record_name_of(&record.type_name))
+        .collect();
+    let mut foreign_names_by_file: HashMap<FileId, HashSet<String>> = HashMap::new();
+    for record in foreign_records.values() {
+        foreign_names_by_file
+            .entry(record.type_name_span.file)
+            .or_default()
+            .insert(normalized_record_name_of(&record.type_name));
+    }
+    let foreign_name_count = |name: &str| {
+        foreign_records
+            .values()
+            .filter(|record| normalized_record_name_of(&record.type_name) == name)
+            .count()
+    };
+    // A local declaration's field type: the file's own record wins;
+    // otherwise a single foreign record spelling the name is what the
+    // `use` import must bind — two foreign same-named records are
+    // ambiguous to name-based matching.
+    let local_field_type_known =
+        |name: &str| local_names.contains(name) || foreign_name_count(name) == 1;
+    // A foreign declaration's field type: only a record declared in the
+    // SAME foreign file resolves, and only when no same-named record
+    // exists elsewhere (the name-keyed `nested` table cannot hold both).
+    let foreign_field_type_known = |file: FileId, name: &str| {
+        foreign_names_by_file
+            .get(&file)
+            .is_some_and(|names| names.contains(name))
+            && !local_names.contains(name)
+            && foreign_name_count(name) == 1
     };
     // Any record in the file named `Str` shadows the prelude string —
     // a `Str`-spelled field then names that record, not core `Str`.
@@ -8978,7 +9078,7 @@ fn inherent_method_primitive_field_types(
             } else {
                 let normalized_ty =
                     sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
-                if known_record_name(normalized_ty.as_ref()) {
+                if local_field_type_known(normalized_ty.as_ref()) {
                     if record_record_fields
                         .insert(field_name.clone(), normalized_ty)
                         .is_some()
@@ -9046,7 +9146,7 @@ fn inherent_method_primitive_field_types(
             } else {
                 let normalized_ty =
                     sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
-                if known_record_name(normalized_ty.as_ref())
+                if foreign_field_type_known(record.type_name_span.file, normalized_ty.as_ref())
                     && record_record_fields
                         .insert(field_name.clone(), normalized_ty)
                         .is_none()
@@ -9105,7 +9205,13 @@ fn inherent_method_primitive_field_types(
         } else {
             let normalized_ty =
                 sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
-            if nested.contains_key(normalized_ty.as_str()) {
+            // A foreign self record's field type resolves in ITS declaring
+            // file's scope — a same-named local record must not capture it.
+            let field_type_known = match self_foreign_file {
+                Some(file) => foreign_field_type_known(file, normalized_ty.as_str()),
+                None => nested.contains_key(normalized_ty.as_str()),
+            };
+            if field_type_known {
                 receiver_fields.insert(field_name.clone(), normalized_ty);
             // `ty` spelled `Str` is the core string only while no record
             // in the file is named `Str` — a user `type Str` shadows the
@@ -9117,6 +9223,9 @@ fn inherent_method_primitive_field_types(
             }
         }
         candidate_names.push(spelling.clone());
+    }
+    if !record_projection_edges_acyclic(&normalized_self_name, &receiver_fields, &nested) {
+        return None;
     }
     Some(InherentMethodPrimitiveFields {
         type_name: self_record
@@ -9760,6 +9869,11 @@ fn str_inherent_method_field_types(
             foreign_records.get(&foreign_def_id)?
         }
     };
+    let self_foreign_file = if self_index.is_none() {
+        Some(self_record.type_name_span.file)
+    } else {
+        None
+    };
     let normalized_self_name = sai_syntax::normalize_identifier(
         self_record
             .type_name
@@ -9776,15 +9890,46 @@ fn str_inherent_method_field_types(
             ) == name
         })
     };
-    let known_record_name = |name: &str| {
-        records.iter().any(|other| {
-            name == sai_syntax::normalize_identifier(
-                other
-                    .type_name
-                    .strip_prefix("r#")
-                    .unwrap_or(&other.type_name),
-            )
-        }) || foreign_record_name(name)
+    // Record names are matched per file: a foreign record's field type
+    // resolves in ITS declaring file's scope, so `type B { t: T }` in the
+    // foreign file means that file's `T`, never a same-named record in
+    // the impl's file. A field type is only admissible unambiguously:
+    // declared in exactly one place.
+    let normalized_record_name_of = |type_name: &str| {
+        sai_syntax::normalize_identifier(type_name.strip_prefix("r#").unwrap_or(type_name))
+    };
+    let local_names: HashSet<String> = records
+        .iter()
+        .map(|record| normalized_record_name_of(&record.type_name))
+        .collect();
+    let mut foreign_names_by_file: HashMap<FileId, HashSet<String>> = HashMap::new();
+    for record in foreign_records.values() {
+        foreign_names_by_file
+            .entry(record.type_name_span.file)
+            .or_default()
+            .insert(normalized_record_name_of(&record.type_name));
+    }
+    let foreign_name_count = |name: &str| {
+        foreign_records
+            .values()
+            .filter(|record| normalized_record_name_of(&record.type_name) == name)
+            .count()
+    };
+    // A local declaration's field type: the file's own record wins;
+    // otherwise a single foreign record spelling the name is what the
+    // `use` import must bind — two foreign same-named records are
+    // ambiguous to name-based matching.
+    let local_field_type_known =
+        |name: &str| local_names.contains(name) || foreign_name_count(name) == 1;
+    // A foreign declaration's field type: only a record declared in the
+    // SAME foreign file resolves, and only when no same-named record
+    // exists elsewhere (the name-keyed `nested` table cannot hold both).
+    let foreign_field_type_known = |file: FileId, name: &str| {
+        foreign_names_by_file
+            .get(&file)
+            .is_some_and(|names| names.contains(name))
+            && !local_names.contains(name)
+            && foreign_name_count(name) == 1
     };
     // Any record in the file named `Str` shadows the prelude string —
     // a `Str`-spelled field then names that record, not core `Str`.
@@ -9837,7 +9982,7 @@ fn str_inherent_method_field_types(
                     let normalized_ty = sai_syntax::normalize_identifier(
                         ty_text.strip_prefix("r#").unwrap_or(ty_text),
                     );
-                    if known_record_name(normalized_ty.as_ref()) {
+                    if local_field_type_known(normalized_ty.as_ref()) {
                         if record_record_fields
                             .insert(field_name.clone(), normalized_ty)
                             .is_some()
@@ -9917,10 +10062,12 @@ fn str_inherent_method_field_types(
                     let normalized_ty = sai_syntax::normalize_identifier(
                         ty_text.strip_prefix("r#").unwrap_or(ty_text),
                     );
-                    if !(known_record_name(normalized_ty.as_ref())
-                        && record_record_fields
-                            .insert(field_name.clone(), normalized_ty)
-                            .is_none())
+                    if !(foreign_field_type_known(
+                        record.type_name_span.file,
+                        normalized_ty.as_ref(),
+                    ) && record_record_fields
+                        .insert(field_name.clone(), normalized_ty)
+                        .is_none())
                     {
                         admissible = false;
                         break;
@@ -9975,7 +10122,11 @@ fn str_inherent_method_field_types(
         }
         let normalized_ty =
             sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
-        if nested.contains_key(normalized_ty.as_str()) {
+        let field_type_known = match self_foreign_file {
+            Some(file) => foreign_field_type_known(file, normalized_ty.as_str()),
+            None => nested.contains_key(normalized_ty.as_str()),
+        };
+        if field_type_known {
             receiver_fields.insert(field_name.clone(), normalized_ty);
         } else if let Some(field_family) = str_method_field_family(ty_text, str_name_taken) {
             if field_types
@@ -9988,6 +10139,9 @@ fn str_inherent_method_field_types(
             return None;
         }
         candidate_names.push(spelling.clone());
+    }
+    if !record_projection_edges_acyclic(&normalized_self_name, &receiver_fields, &nested) {
+        return None;
     }
     Some(InherentMethodStrFields {
         type_name: self_record
@@ -10002,6 +10156,57 @@ fn str_inherent_method_field_types(
         nested,
         str_name_taken,
     })
+}
+
+// A `use` import can close a record cycle the CLI's local acyclic
+// check cannot see — `type A { b: B }` locally where the foreign
+// `B { a: A }` points back is INFINITE_SIZE_TYPE upstream. Follow the
+// record-typed edges reachable from the self record over the combined
+// local+foreign `nested` table; a back-edge keeps the bodies gated.
+fn record_projection_edges_acyclic<T>(
+    self_name: &str,
+    self_record_edges: &HashMap<String, String>,
+    nested: &HashMap<String, NestedRecordFields<T>>,
+) -> bool {
+    fn visit<T>(
+        name: &str,
+        self_name: &str,
+        self_record_edges: &HashMap<String, String>,
+        nested: &HashMap<String, NestedRecordFields<T>>,
+        on_path: &mut HashSet<String>,
+        done: &mut HashSet<String>,
+    ) -> bool {
+        if done.contains(name) {
+            return true;
+        }
+        if !on_path.insert(name.to_owned()) {
+            return false;
+        }
+        let edges: Vec<String> = if name == self_name {
+            self_record_edges.values().cloned().collect()
+        } else {
+            nested
+                .get(name)
+                .map(|record| record.record_fields.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        for target in &edges {
+            if !visit(target, self_name, self_record_edges, nested, on_path, done) {
+                return false;
+            }
+        }
+        on_path.remove(name);
+        done.insert(name.to_owned());
+        true
+    }
+    visit(
+        self_name,
+        self_name,
+        self_record_edges,
+        nested,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+    )
 }
 
 // Whether the token after `offset` in `text` is `(` — the method-call
@@ -46272,6 +46477,12 @@ impl RootDatabase {
         // fields name that record, and name-based analysis cannot
         // relate the two scopes.
         let mut foreign_records: HashMap<DefId, ParsedMethodRecord> = HashMap::new();
+        // Inherent `impl` member names per record name per file — an
+        // `impl` head resolved through `use` may collide with methods
+        // the declaring file's own `impl` defines (upstream reports a
+        // duplicate definition the coverage gate cannot see).
+        let mut foreign_impl_names: HashMap<String, HashMap<FileId, HashSet<String>>> =
+            HashMap::new();
         {
             let mut file_str_shadow: HashMap<FileId, bool> = HashMap::new();
             for type_descriptor in
@@ -46288,6 +46499,7 @@ impl RootDatabase {
                                 | TopLevelOwnerKind::Enum
                                 | TopLevelOwnerKind::Distinct
                                 | TopLevelOwnerKind::Refined
+                                | TopLevelOwnerKind::Impl
                         )
                     })
             {
@@ -46298,7 +46510,7 @@ impl RootDatabase {
                 ) else {
                     continue;
                 };
-                let has_str_record =
+                let file_binds_str =
                     *file_str_shadow
                         .entry(type_descriptor.file)
                         .or_insert_with(|| {
@@ -46315,12 +46527,77 @@ impl RootDatabase {
                                                 ) == "Str"
                                             })
                                             .unwrap_or(false),
+                                        // A `use` binding the name `Str` shadows the
+                                        // prelude the same way — `s: Str` fields
+                                        // then name the imported def, not core
+                                        // `Str` (the declaring file's scope, not
+                                        // the impl file's, decides).
+                                        ast::Item::Use(use_decl) => use_decl
+                                            .items()
+                                            .map(|use_items| {
+                                                use_items.items().any(|use_item| {
+                                                    use_item
+                                                        .alias()
+                                                        .map(|alias| alias.syntax().text_range())
+                                                        .or_else(|| {
+                                                            use_item.name().map(|name| {
+                                                                name.syntax().text_range()
+                                                            })
+                                                        })
+                                                        .and_then(|range| {
+                                                            type_inputs.source.text().get(
+                                                                range.start().to_usize()
+                                                                    ..range.end().to_usize(),
+                                                            )
+                                                        })
+                                                        .is_some_and(|text| {
+                                                            sai_syntax::normalize_identifier(
+                                                                text.strip_prefix("r#")
+                                                                    .unwrap_or(text),
+                                                            ) == "Str"
+                                                        })
+                                                })
+                                            })
+                                            .unwrap_or(false),
                                         _ => false,
                                     })
                                 })
                                 .unwrap_or(true)
                         });
-                if has_str_record {
+                if file_binds_str {
+                    continue;
+                }
+                if type_descriptor.kind == TopLevelOwnerKind::Impl {
+                    let Some(impl_node) = type_inputs
+                        .ast_ids
+                        .pointer(type_descriptor.item_id)
+                        .and_then(|pointer| {
+                            pointer.resolve(type_descriptor.file, &type_inputs.root)
+                        })
+                    else {
+                        continue;
+                    };
+                    let Some(impl_decl) = ast::ImplDecl::cast(impl_node) else {
+                        continue;
+                    };
+                    if let (Some(head), Some(items)) = (
+                        parse_inherent_method_impl(&impl_decl, &type_inputs),
+                        impl_decl.items(),
+                    ) {
+                        let methods = foreign_impl_names
+                            .entry(head)
+                            .or_default()
+                            .entry(type_descriptor.file)
+                            .or_default();
+                        for method in items.functions() {
+                            if let Some(name) = method.name().and_then(|name| name.token()) {
+                                let text = name.text();
+                                methods.insert(sai_syntax::normalize_identifier(
+                                    text.strip_prefix("r#").unwrap_or(text),
+                                ));
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(decl_node) = type_inputs
@@ -46753,6 +47030,7 @@ impl RootDatabase {
                                             str_use_shadow,
                                             module_scope,
                                             &foreign_records,
+                                            &foreign_impl_names,
                                             &mut primitive_body_type_results,
                                         )
                                     } else {
