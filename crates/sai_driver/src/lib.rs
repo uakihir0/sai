@@ -74043,10 +74043,7 @@ property "shared"() {}
             if index + 5 == 21 {
                 continue;
             }
-            if matches!(
-                index + 5,
-                7 | 8 | 9 | 10 | 11 | 12 | 14 | 15 | 17 | 18 | 21
-            ) {
+            if matches!(index + 5, 7 | 8 | 9 | 10 | 11 | 12 | 14 | 15 | 17 | 18 | 21) {
                 continue;
             }
             assert!(
@@ -104179,7 +104176,33 @@ property "shared"() {}
                 .expect("unsupported bitwise body check is gated");
             if matches!(
                 index,
-                12 | 13 | 15 | 17 | 18 | 29 | 32 | 33 | 34 | 35 | 43 | 44 | 45 | 46 | 47 | 48 | 53 | 54 | 55 | 56 | 65 | 66 | 67 | 72 | 73 | 74 | 76 | 77
+                12 | 13
+                    | 15
+                    | 17
+                    | 18
+                    | 29
+                    | 32
+                    | 33
+                    | 34
+                    | 35
+                    | 43
+                    | 44
+                    | 45
+                    | 46
+                    | 47
+                    | 48
+                    | 53
+                    | 54
+                    | 55
+                    | 56
+                    | 65
+                    | 66
+                    | 67
+                    | 72
+                    | 73
+                    | 74
+                    | 76
+                    | 77
             ) {
                 continue;
             }
@@ -104191,7 +104214,9 @@ property "shared"() {}
         // `(left ^ right)`, `('b' | 'c')` and the path-plus-scalar nested
         // operands evaluate through the operand probes, surfacing the
         // operator-trait diagnostics inside them.
-        for index in [12, 13, 15, 17, 18, 29, 32, 33, 34, 35, 43, 44, 45, 53, 55, 56, 65, 66] {
+        for index in [
+            12, 13, 15, 17, 18, 29, 32, 33, 34, 35, 43, 44, 45, 53, 55, 56, 65, 66,
+        ] {
             let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[index]
                 .body_type_check()
                 .expect("nested-operand bitwise body check is available")
@@ -104219,7 +104244,7 @@ property "shared"() {}
             };
             assert!(diagnostics.is_empty());
         }
-            // Aliased operands expand transparently: the integer pair is clean,
+        // Aliased operands expand transparently: the integer pair is clean,
         // the shift count is a valid `U32`, and the scalar mismatches are
         // diagnosed rather than gated.
         for index in [74, 77] {
@@ -154297,12 +154322,9 @@ interface facade { use middle.{payload}; }"#;
             "nested_call_tuple_unannotated_computed_local_exclusion",
             "nested_call_tuple_annotated_nested_scope_exclusion",
             "nested_call_tuple_annotated_else_exclusion",
-            "nested_call_tuple_annotated_alias_exclusion",
             "nested_call_tuple_annotated_str_exclusion",
-            "nested_call_tuple_annotated_unit_alias_exclusion",
             "nested_call_annotated_tuple_scalar_alias_exclusion",
             "nested_call_annotated_tuple_scalar_unit_annotation_exclusion",
-            "nested_call_annotated_tuple_scalar_unit_alias_exclusion",
             "nested_call_annotated_tuple_scalar_parameter_exclusion",
             "nested_call_annotated_tuple_scalar_closure_scope_exclusion",
             "nested_call_annotated_tuple_scalar_nested_else_exclusion",
@@ -154339,24 +154361,19 @@ interface facade { use middle.{payload}; }"#;
             "tuple_call_annotated_depth_three_pattern_vs_leaf",
             "tuple_call_annotated_depth_three_leaf_vs_pattern",
             "tuple_call_annotated_depth_three_arity_mismatch",
-            "tuple_call_annotated_depth_three_wildcard_alias",
             "tuple_call_annotated_depth_three_empty_tuple_structural",
-            "tuple_call_annotated_tuple_wildcard_alias_leaf",
             "tuple_call_annotated_tuple_nested_unit_leaf",
             "tuple_call_annotated_tuple_shape_mismatch",
             "tuple_call_annotated_tuple_arity_mismatch",
             "tuple_call_annotated_tuple_pattern_too_deep",
             "tuple_call_annotated_tuple_nested_scope",
             "tuple_call_annotated_tuple_else",
-            "tuple_call_annotated_tuple_alias_leaf",
             "tuple_call_annotated_tuple_str_leaf",
             "tuple_call_annotated_tuple_unit_leaf",
             "tuple_call_annotated_tuple_unit_binding_ok",
             "tuple_call_annotated_tuple_unit_var_ok",
             "tuple_call_annotated_tuple_unit_shadowing",
             "tuple_call_annotated_nested_tuple_unit_binding_ok",
-            "tuple_call_annotated_tuple_unit_alias_leaf",
-            "tuple_call_annotated_tuple_unit_alias_wildcard",
             "tuple_call_annotated_tuple_view_leaf",
             "tuple_call_annotated_tuple_view_wildcard",
             "tuple_call_annotated_tuple_str_wildcard",
@@ -156335,7 +156352,6 @@ interface facade { use middle.{payload}; }"#;
         for name in [
             "scalar_expected_tuple_path_exclusion",
             "scalar_expected_tuple_call_exclusion",
-            "alias_expected_tuple_exclusion",
             "str_expected_tuple_exclusion",
             "nominal_expected_tuple_exclusion",
         ] {

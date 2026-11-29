@@ -10606,11 +10606,7 @@ fn unsupported_primitive_add_local_initializer_shapes_remain_gated() {
     }
 
     let source = "type IntegerAlias = I32\npub fn add(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let sum = left + right\n    sum\n}\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 
     let source = "pub fn add(left: I32, right: I32) -> I32 {\n    let sum = (left + right) + left\n    sum\n}\n";
     assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
@@ -10732,11 +10728,7 @@ fn unsupported_primitive_comparison_local_initializer_shapes_remain_gated() {
     }
 
     let source = "type IntegerAlias = I32\npub fn compare(left: IntegerAlias, right: IntegerAlias) -> Bool {\n    let result = left == right\n    result\n}\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 
     let source = "use acme:empty/values as values\npub const LOCAL: I32 = 0\npub fn compare(right: I32) -> Bool {\n    let result = values.VALUE == right\n    result\n}\n";
     assert_success_result(
@@ -10998,11 +10990,7 @@ fn unsupported_primitive_comparison_local_path_literal_shapes_remain_gated() {
     }
 
     let source = "type IntegerAlias = I32\npub fn compare(value: IntegerAlias) -> Bool {\n    let result = value < 1\n    result\n}\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 
     for source in [
         "pub fn compare(value: I32) -> Bool {\n    let result = value < (1 + 2)\n    result\n}\n",
@@ -11326,11 +11314,7 @@ fn unsupported_primitive_local_not_shapes_remain_gated() {
     }
 
     let source = "type Flag = Bool\npub fn logical(flag: Flag) -> Bool {\n    let result = not flag\n    result\n}\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 
     let source = concat!(
         "use acme:empty/values as values\n",
@@ -12382,11 +12366,7 @@ fn unsupported_mixed_bool_logical_comparison_conditions_remain_gated() {
     }
 
     let source = "type BoolAlias = Bool\npub fn choose(enabled: BoolAlias, value: I32) -> I32 { if enabled and value >= 18 { 1 } else { 2 } }\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 }
 
 #[test]
@@ -12579,11 +12559,7 @@ fn unsupported_primitive_parameter_comparison_shapes_remain_gated() {
     }
 
     let source = "type IntegerAlias = I32\npub fn choose(left: IntegerAlias, right: IntegerAlias) -> I32 { if left < right { 1 } else { 2 } }\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 }
 
 #[test]
@@ -12643,11 +12619,7 @@ fn unsupported_single_parameter_comparison_literal_shapes_remain_gated() {
     }
 
     let source = "type I8Alias = I8\npub fn choose(value: I8Alias) -> I32 { if value < 10 { 1 } else { 2 } }\n";
-    assert_success_result(
-        run_check(source, "", &[], &[]),
-        "wasm32-core",
-        "dev",
-    );
+    assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
 
     let source = "pub fn choose(value: I8) -> I32 { if value < 1 + 2 { 1 } else { 2 } }\n";
     assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
@@ -19300,7 +19272,9 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
         assert_eq!(output.status.code(), Some(1), "{stdout}");
         assert_eq!(
-            stdout.matches("\"code\":\"OPERATOR_NOT_SUPPORTED\"").count(),
+            stdout
+                .matches("\"code\":\"OPERATOR_NOT_SUPPORTED\"")
+                .count(),
             operator_errors,
             "{source}:\n{stdout}"
         );
