@@ -28682,6 +28682,32 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn record_reassignment_through_var_bindings() {
+    // `var n = N(v: 1); n = n.bump()` — a nominal place assignment
+    // checks the right side through the shared nominal tail walk:
+    // method outputs, constructors, copies, and structural forms
+    // admit; assigning an immutable binding diagnoses.
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn bump(self: borrow Self) -> N {\n        N(v: self.v + 1)\n    }\n}\npub fn f() -> I32 {\n    var n = N(v: 1)\n    n = n.bump()\n    n.v\n}\n",
+        "pub type N { v: I32 }\npub fn f(c: Bool) -> I32 {\n    var n = N(v: 1)\n    n = if c {\n        N(v: 2)\n    } else {\n        N(v: 3)\n    }\n    n.v\n}\n",
+        "pub type N { v: I32 }\npub fn f(m: N) -> I32 {\n    var n = N(v: 1)\n    n = m\n    n.v\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn f() -> I32 {\n    let n = N(v: 1)\n    n = N(v: 2)\n    n.v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"ASSIGN_TO_IMMUTABLE\""),
+        "ASSIGN_TO_IMMUTABLE is reported:\n{stdout}"
+    );
+}
+
+#[test]
 fn structural_initializers_infer_record_types() {
     // Unannotated `if`/`match` initializers infer their record type
     // when every branch yields the same record; the kernel verifies

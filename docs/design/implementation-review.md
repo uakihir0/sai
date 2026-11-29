@@ -4,7 +4,17 @@
 
 ## Open for review
 
-### IR-1278 (2026-11-30): infer record types of structural initializers
+### IR-1279 — Record reassignment through `var` bindings
+
+**Decision.** A simple assignment `n = e` whose place is a nominal-typed `var` binding now checks the right side through the shared nominal tail walk (`check_nominal_tail_expr`): constructor calls, record-output signature calls (`n = n.bump()`), nominal projections, same-type copies, and structural `if`/`match`/block forms all admit, and the walk recursively validates interiors exactly as it does in record-returning branch tails. `assign_place` admits `LocalType::Nominal` places; mutability enforcement is unchanged, so `let` bindings still diagnose `ASSIGN_TO_IMMUTABLE`.
+
+**Reason.** Reassignment is the central use of `var` for record types (spec 6.11 assignment semantics); without it, state-update patterns like `n = n.bump()` — the natural shape of immutable-record update code — gate entire bodies. The nominal tail walk already implements every shape a record-valued right side can take, so the slice is a small composition of existing checked paths rather than new validation logic.
+
+**Boundary.** A right side of the wrong record type gates conservatively (FEATURE_NOT_IMPLEMENTED) rather than diagnosing a type mismatch — the same error-floor limitation as nominal branch tails (IR-1272/1274), since mid-validation errors surface as gates. Compound `op=` assignment, destructuring assignment, and assignment through projections of record type (`a.inner = x`) remain gated. The scan-time literal-inference limitation recorded in IR-1278 is unaffected.
+
+**Verification.** Probe matrix: `n = n.bump()`, `n = N(v: 2)`, `n = m` (copy), `n = if c { N(v: 2) } else { N(v: 3) }` pass; wrong-record assignment gates; `let` reassignment reports `ASSIGN_TO_IMMUTABLE`; primitive reassignment unaffected. New CLI fixture `record_reassignment_through_var_bindings`. Suites: driver 795, CLI 633, sai_ty 148.
+
+## IR-1278 (2026-11-30): infer record types of structural initializers
 
 - **Decision:** Unannotated `let n = if c { N(..) } else { N(..) }` (and `match`/`block` equivalents) infers the binding's record type. The scan fixpoint resolves a structural initializer's nominal type — block tails recurse, `if` branches must agree, every `match` arm must yield the same record, and leaves read constructor sites, nominal projections, record-output calls, or seeded bindings — then publishes it in a new kernel input `nominal_inferred_inits` keyed by the initializer hir id. The kernel's unannotated `if`/`match` initializer arms consult it before the literal join and verify branch-wise through the same nominal shapes an annotated `let` uses, so mismatched fields inside still diagnose `TypeMismatch`.
 - **Reason:** `let n: N = if ..` already checked, so the only gap was inference; spec 6.9 infers the type of a `let` from its initializer, and a branching initializer whose leaves all name one record has no ambiguity.

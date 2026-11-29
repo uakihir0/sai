@@ -6220,6 +6220,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 | LocalType::Error(_)
                 | LocalType::ErrorLiteralVariable(_)
                 | LocalType::Composite(_)
+                | LocalType::Nominal(_)
         ) {
             return Err(());
         }
@@ -6268,6 +6269,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             LocalType::Str => {
                 self.check_str_annotated_initializer(rhs)?;
                 self.record_expression_type(lhs.hir_id, LocalType::Str);
+                Ok(())
+            }
+            // `n = n.bump()` — a nominal place checks the right side
+            // against the record type like a nominal branch tail:
+            // constructors, signature calls, projections, copies, and
+            // structural `if`/`match`/block forms all admit through
+            // the shared nominal walk. A mismatched right side gates
+            // conservatively rather than diagnosing, matching the
+            // branch-tail error floor.
+            LocalType::Nominal(def) => {
+                self.check_nominal_tail_expr(rhs, def)?;
+                self.record_expression_type(lhs.hir_id, LocalType::Nominal(def));
                 Ok(())
             }
             LocalType::LiteralVariable(id) => {
