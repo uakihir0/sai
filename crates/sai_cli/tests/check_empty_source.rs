@@ -28529,6 +28529,9 @@ fn associated_function_calls_check_through_type_paths() {
         "pub type N { v: I32 }\nimpl N {\n    pub fn pick(x: I32) -> I32 {\n        x\n    }\n}\npub fn f() -> I32 {\n    N.pick(1)\n}\n",
         "pub type N { v: I32 }\nimpl N {\n    pub fn name() -> Str {\n        \"n\"\n    }\n}\npub fn f() -> Str {\n    N.name()\n}\n",
         "pub type N { v: I32 }\nimpl N {\n    pub fn new() -> N {\n        N(v: 0)\n    }\n}\npub fn f() -> I32 {\n    let n = N.new()\n    n.v\n}\n",
+        // `var` parameters sign by their type — mutability only
+        // changes the binding inside the body.
+        "pub type N { v: I32 }\nimpl N {\n    pub fn bump(var x: I32) -> I32 {\n        x += 1\n        x\n    }\n}\npub fn f() -> I32 {\n    N.bump(1)\n}\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }

@@ -12769,12 +12769,10 @@ fn assoc_fn_signature(
     {
         return None;
     }
-    // No `self` receiver anywhere — an associated function.
-    if sig
-        .params
-        .iter()
-        .any(|parameter| parameter.is_self || parameter.mutable)
-    {
+    // No `self` receiver anywhere — an associated function. `var`
+    // parameters sign by their type: mutability only changes the
+    // binding inside the body, never the call contract.
+    if sig.params.iter().any(|parameter| parameter.is_self) {
         return None;
     }
     let parameters = sig
@@ -25952,11 +25950,13 @@ fn str_expr_family(
                         // A `Str` parameter takes `Str`-family arguments
                         // with no primitive expectation to forward.
                         sai_ty::typeck::body::PrimitiveCallParameter::Str => Some(("`Str`", None)),
-                        // Record parameters admit opaquely — the kernel
-                        // checks nominal identity itself.
-                        sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => {
-                            Some(("`Record`", None))
-                        }
+                        // Record parameters are unrepresentable in the
+                        // family mirror: the mirror cannot compare
+                        // nominal identity (the kernel does that in
+                        // primitive walks), so a record-carrying
+                        // signature gates the call in `-> Str` bodies
+                        // rather than admitting a wrong record type.
+                        sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => None,
                     })
                     .collect::<Option<Vec<_>>>()
                 else {
@@ -25967,7 +25967,9 @@ fn str_expr_family(
                         str_prim_family_name(primitive)
                     }
                     sai_ty::typeck::body::PrimitiveCallOutput::Str => Some("`Str`"),
-                    sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => Some("`Record`"),
+                    // Record outputs are unrepresentable as value
+                    // families for the same nominal-identity reason.
+                    sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => None,
                     // Unit-output calls yield no value to mirror — the
                     // kernel owns their statement-position checking.
                     sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
