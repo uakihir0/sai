@@ -10905,6 +10905,21 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1260 — enum constructor patterns in statement-position matches
+
+`match c { Color.Red => {}, Color.Green => {} }` as a statement now
+checks: the statement-position match walker mirrors the tail walker's
+enum admission — constructor patterns resolve through the driver's
+pattern-site scan, positional payload patterns must be plain value
+bindings (which join the arm body's visible set like the kernel
+installs them), and or-pattern unit-constructor alternatives admit
+the same way. The kernel already routed enum-typed scrutinees in
+statement matches to `check_enum_match_arms` in unit mode; only the
+admission was missing. Bare arm bodies in any shape check against
+`()` with IR-1259's discarding, payload bindings type inside the
+arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
+`UNREACHABLE_PATTERN` diagnose as in tail position.
+
 ## IR-1259 — bare match arm bodies in statement position
 
 `match x { 1 => (), _ => () }` and bare arm bodies of any shape —

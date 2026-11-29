@@ -28190,6 +28190,78 @@ fn transparent_aliases_expand_in_direct_call_signatures() {
 }
 
 #[test]
+fn enum_matches_check_in_statement_position() {
+    // Enum constructor patterns in statement-position matches resolve
+    // through the driver's pattern-site scan exactly like the tail
+    // walker: unit and tuple variants, or-patterns, payload bindings
+    // and unit-expected discarding of bare arm bodies all check, and
+    // exhaustiveness and reachability diagnose as before.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n        Color.Green => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) {\n    match c {\n        Color.Red => {},\n        Color.Green => {},\n    }\n    let y = 1\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => {},\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red | Color.Green => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => (),\n        Color.Green => (),\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "fn take(x: I32) {}\npub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => take(r),\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[],
+        ),
+        (
+            "fn take(x: I32) {}\npub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r) => take(true),\n        Shape.Dot => {},\n    }\n    5\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n    }\n    5\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => {},\n        _ => {},\n        Color.Green => {},\n    }\n    5\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "enum statement match case gated:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch in\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn unit_typed_bare_match_arm_bodies_check_in_statement_position() {
     // Statement-position matches check bare arm bodies against `()`:
     // statement position is unit-expected (spec 6.25.1), so every arm

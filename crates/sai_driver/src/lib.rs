@@ -19673,13 +19673,9 @@ fn primitive_match_stmt_shape_is_supported(
                                     inputs,
                                 )
                                 || (matches!(alternative.kind, PatKind::Ctor { args: None, .. })
-                                    && inputs
-                                        .enum_pattern_sites
-                                        .borrow()
-                                        .as_ref()
-                                        .is_some_and(|sites| {
-                                            sites.contains_key(&alternative.hir_id)
-                                        }))
+                                    && inputs.enum_pattern_sites.borrow().as_ref().is_some_and(
+                                        |sites| sites.contains_key(&alternative.hir_id),
+                                    ))
                         })
                     {
                         return false;
