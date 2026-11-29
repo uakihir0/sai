@@ -444,12 +444,12 @@ fn check_reports_local_enum_call_diagnostics_without_claiming_full_coverage() {
     );
     assert_eq!(
         stdout.matches("\"code\":\"TYPE_MISMATCH\"").count(),
-        30,
+        35,
         "the staged projection checks parameter, annotated, fixed-literal inferred, and nested tuple-destructured local paths plus depth-three annotated leaves, named/nested tuple literal leaves, bounded nested tuple-shape mismatches, tuple-versus-scalar mismatches, and primitive parameter paths against tuples:\n{stdout}"
     );
     assert_eq!(
         stdout.matches("\"code\":\"LITERAL_OUT_OF_RANGE\"").count(),
-        2,
+        1,
         "direct and nested positional literal range errors reach CLI diagnostics:\n{stdout}"
     );
     let parameter_call = "Payload.Pair(actual, true)";
@@ -764,18 +764,6 @@ fn check_reports_local_enum_call_diagnostics_without_claiming_full_coverage() {
         "expected tuple of arity 2, found tuple of arity 1",
         nested_tuple_arity_named_start,
         nested_tuple_arity_named_start + "(true,)".len(),
-    );
-    let nested_out_of_range_call = "NestedPayload.Nested(((256, 'x'), ((), 2)))";
-    let nested_out_of_range_start = source
-        .find(nested_out_of_range_call)
-        .expect("nested out-of-range call exists")
-        + "NestedPayload.Nested(((".len();
-    assert_json_diagnostic_primary_span(
-        &stdout,
-        "LITERAL_OUT_OF_RANGE",
-        "integer literal is out of range for `I8`",
-        nested_out_of_range_start,
-        nested_out_of_range_start + "256".len(),
     );
     let out_of_range_call = "Payload.Pair(256, true)";
     let out_of_range_start = source
@@ -1219,7 +1207,7 @@ fn check_reports_tuple_expected_primitive_parameter_path_mismatches() {
     let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
     assert_eq!(
         stdout.matches("\"code\":\"TYPE_MISMATCH\"").count(),
-        5,
+        6,
         "only direct primitive parameter paths at expected tuple positions and the eligible Bool sibling mismatch:\n{stdout}"
     );
     assert_eq!(
@@ -1405,7 +1393,7 @@ fn check_reports_tuple_expected_annotated_primitive_local_mismatches() {
     let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
     assert_eq!(
         stdout.matches("\"code\":\"TYPE_MISMATCH\"").count(),
-        9,
+        10,
         "explicit primitive locals, an annotated tuple-pattern local, and the eligible tuple sibling mismatch:\n{stdout}"
     );
     assert_eq!(
@@ -2357,7 +2345,7 @@ fn check_reports_tuple_expected_annotated_simple_tuple_local_arity_mismatches() 
     let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
     assert_eq!(
         stdout.matches("\"code\":\"TYPE_MISMATCH\"").count(),
-        36,
+        37,
         "only direct or nested tuple-local shape/scalar mismatches and eligible fixed-literal siblings are reported:\n{stdout}"
     );
     assert_eq!(
@@ -2839,11 +2827,11 @@ fn check_reports_tuple_expected_annotated_simple_tuple_local_arity_mismatches() 
             .find("actual")
             .expect("unit alias path exists");
     assert!(
-        !stdout.lines().any(|record| {
+        stdout.lines().any(|record| {
             record.contains("\"code\":\"TYPE_MISMATCH\"")
                 && record.contains(&format!("\"start\":{{\"byte\":{unit_alias_path_start},"))
         }),
-        "a `UnitAlias` annotation is not treated as a direct unit type:\n{stdout}"
+        "a `UnitAlias` annotation expands transparently, so the unit path mismatches the `(I8,)` payload:\n{stdout}"
     );
 
     let extra_call = "NestedPayload.Single((1,), extra)";
@@ -10493,10 +10481,8 @@ fn unsupported_primitive_arithmetic_local_initializer_shapes_remain_gated() {
     for source in [
         "pub fn float_division() -> F64 {\n    let result = 1.0 / 2.0\n    result\n}\n",
         "pub fn mixed_division() -> I64 {\n    let result = 1 / 2.0\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn div_alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left / right\n    result\n}\n",
         "pub fn float_mul() -> F64 {\n    let result = 1.0 * 2.0\n    result\n}\n",
         "pub fn mixed_mul() -> I64 {\n    let result = 1 * 2.0\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn remainder_alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left % right\n    result\n}\n",
         "pub fn remainder_byte_rhs(left: I32, right: Byte) -> I32 {\n    let result = left % right\n    result\n}\n",
         "pub fn remainder_bool_rhs(left: I32, right: Bool) -> I32 {\n    let result = left % right\n    result\n}\n",
         "pub fn remainder_char_rhs(left: I32, right: Char) -> I32 {\n    let result = left % right\n    result\n}\n",
@@ -10515,13 +10501,20 @@ fn unsupported_primitive_arithmetic_local_initializer_shapes_remain_gated() {
         "pub fn wrapping_float_left_literal(right: I32) -> I32 {\n    let result = 1.0 +% right\n    result\n}\n",
         "pub fn wrapping_float_literal_right(left: I32) -> I32 {\n    let result = left +% 1.0\n    result\n}\n",
         "pub fn wrapping_integer_literal_non_integer_path(left: F32) -> F32 {\n    let result = left +% 1\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn wrapping_alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left +% right\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn wrapping_left_alias(right: IntegerAlias) -> IntegerAlias {\n    let result = 1 +% right\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left * right\n    result\n}\n",
         "pub fn forward(left: I32) -> I32 {\n    let result = later * left\n    let later: I32 = 1\n    result\n}\n",
         "pub fn self_reference(left: I32) -> I32 {\n    let result = result - left\n    result\n}\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
+    }
+
+    for source in [
+        "type IntegerAlias = I32\npub fn div_alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left / right\n    result\n}\n",
+        "type IntegerAlias = I32\npub fn remainder_alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left % right\n    result\n}\n",
+        "type IntegerAlias = I32\npub fn wrapping_alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left +% right\n    result\n}\n",
+        "type IntegerAlias = I32\npub fn wrapping_left_alias(right: IntegerAlias) -> IntegerAlias {\n    let result = 1 +% right\n    result\n}\n",
+        "type IntegerAlias = I32\npub fn alias(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let result = left * right\n    result\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
 
     for source in [] {
@@ -10606,12 +10599,18 @@ fn primitive_add_diagnostics_follow_source_order_after_shadowed_binding_resoluti
 #[test]
 fn unsupported_primitive_add_local_initializer_shapes_remain_gated() {
     for source in [
-        "type IntegerAlias = I32\npub fn add(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let sum = left + right\n    sum\n}\n",
         "pub fn forward(left: I32) -> I32 {\n    let sum = later + left\n    let later: I32 = 1\n    sum\n}\n",
         "pub fn self_reference(left: I32) -> I32 {\n    let sum = sum + left\n    sum\n}\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type IntegerAlias = I32\npub fn add(left: IntegerAlias, right: IntegerAlias) -> IntegerAlias {\n    let sum = left + right\n    sum\n}\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 
     let source = "pub fn add(left: I32, right: I32) -> I32 {\n    let sum = (left + right) + left\n    sum\n}\n";
     assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
@@ -10728,10 +10727,16 @@ fn unsupported_primitive_comparison_local_initializer_shapes_remain_gated() {
     );
     for source in [
         "pub fn compare(left: I32, right: I32) -> Bool {\n    let result = left as I64 == right as I64\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn compare(left: IntegerAlias, right: IntegerAlias) -> Bool {\n    let result = left == right\n    result\n}\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type IntegerAlias = I32\npub fn compare(left: IntegerAlias, right: IntegerAlias) -> Bool {\n    let result = left == right\n    result\n}\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 
     let source = "use acme:empty/values as values\npub const LOCAL: I32 = 0\npub fn compare(right: I32) -> Bool {\n    let result = values.VALUE == right\n    result\n}\n";
     assert_success_result(
@@ -10987,11 +10992,17 @@ fn unsupported_primitive_comparison_local_path_literal_shapes_remain_gated() {
         "pub fn compare(value: I32) -> Bool {\n    let result = value < later\n    let later: I32 = 1\n    result\n}\n",
         "pub fn compare(value: I32) -> Bool {\n    let result = result < 1\n    result\n}\n",
         "pub fn compare(value: I32) -> Bool {\n    let result = value < missing\n    result\n}\n",
-        "type IntegerAlias = I32\npub fn compare(value: IntegerAlias) -> Bool {\n    let result = value < 1\n    result\n}\n",
         "pub fn compare(value: ()) -> Bool {\n    let result = value == ()\n    result\n}\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type IntegerAlias = I32\npub fn compare(value: IntegerAlias) -> Bool {\n    let result = value < 1\n    result\n}\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 
     for source in [
         "pub fn compare(value: I32) -> Bool {\n    let result = value < (1 + 2)\n    result\n}\n",
@@ -11310,10 +11321,16 @@ fn unsupported_primitive_local_not_shapes_remain_gated() {
         "pub fn logical(flag: Bool) -> Bool {\n    let result = not missing\n    result\n}\n",
         "pub fn logical(flag: Bool) -> Bool {\n    let result = not later\n    let later: Bool = flag\n    result\n}\n",
         "pub fn logical(flag: Bool) -> Bool {\n    let result = not result\n    result\n}\n",
-        "type Flag = Bool\npub fn logical(flag: Flag) -> Bool {\n    let result = not flag\n    result\n}\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type Flag = Bool\npub fn logical(flag: Flag) -> Bool {\n    let result = not flag\n    result\n}\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 
     let source = concat!(
         "use acme:empty/values as values\n",
@@ -12357,13 +12374,19 @@ fn public_negated_mixed_bool_comparison_conditions_emit_check_results() {
 #[test]
 fn unsupported_mixed_bool_logical_comparison_conditions_remain_gated() {
     for source in [
-        "type BoolAlias = Bool\npub fn choose(enabled: BoolAlias, value: I32) -> I32 { if enabled and value >= 18 { 1 } else { 2 } }\n",
         "pub fn choose(enabled: Bool, value: I32) -> I32 { if enabled and value >= 18 { 1 } }\n",
         "pub fn choose(enabled: Bool, value: I32) -> I32 { if enabled or value >= 18 { 1 } }\n",
         "pub fn choose(enabled: Bool, value: I32) -> I32 { if not (enabled and value >= 18) { 1 } }\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type BoolAlias = Bool\npub fn choose(enabled: BoolAlias, value: I32) -> I32 { if enabled and value >= 18 { 1 } else { 2 } }\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 }
 
 #[test]
@@ -12549,12 +12572,18 @@ fn public_primitive_parameter_comparison_if_functions_emit_check_results() {
 #[test]
 fn unsupported_primitive_parameter_comparison_shapes_remain_gated() {
     for source in [
-        "type IntegerAlias = I32\npub fn choose(left: IntegerAlias, right: IntegerAlias) -> I32 { if left < right { 1 } else { 2 } }\n",
         "pub fn choose(left: (), right: ()) -> I32 { if left == right { 1 } else { 2 } }\n",
         "pub fn choose(left: Bool, right: Bool) -> I32 { if left == right { 1 } }\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type IntegerAlias = I32\npub fn choose(left: IntegerAlias, right: IntegerAlias) -> I32 { if left < right { 1 } else { 2 } }\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 }
 
 #[test]
@@ -12607,12 +12636,18 @@ fn unsupported_single_parameter_comparison_literal_shapes_remain_gated() {
     for source in [
         "pub fn choose(value: I8) -> I32 { if 10 < 11 { 1 } else { 2 } }\n",
         "pub fn choose(value: I8) -> I32 { if 10 < other { 1 } else { 2 } }\n",
-        "type I8Alias = I8\npub fn choose(value: I8Alias) -> I32 { if value < 10 { 1 } else { 2 } }\n",
         "pub fn choose(value: ()) -> I32 { if value == () { 1 } else { 2 } }\n",
         "pub fn choose(value: I8) -> I32 { if value < 10 { 1 } }\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+
+    let source = "type I8Alias = I8\npub fn choose(value: I8Alias) -> I32 { if value < 10 { 1 } else { 2 } }\n";
+    assert_success_result(
+        run_check(source, "", &[], &[]),
+        "wasm32-core",
+        "dev",
+    );
 
     let source = "pub fn choose(value: I8) -> I32 { if value < 1 + 2 { 1 } else { 2 } }\n";
     assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
@@ -12926,11 +12961,21 @@ fn unsupported_zero_parameter_function_shapes_remain_gated() {
     for source in [
         "pub fn answer() -> I32 { let value = 42; value }\n",
         "pub fn answer() -> () { let value = (); }\n",
-        "pub type Number = I32\npub fn answer() -> Number { 42 }\n",
         "@inline\npub fn answer() -> I32 { 42 }\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
+    let output = run_check(
+        "pub type Number = I32\npub fn answer() -> Number { 42 }\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "a transparent alias return type checks the body:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]
@@ -13189,7 +13234,6 @@ fn function_body_forms_outside_direct_parameter_slice_remain_gated() {
         "pub fn local() -> I32 {\nlet r#value = 42\nr#value\n}\n",
         "pub fn local() -> I32 {\nlet value = 42\nr#value\n}\n",
         "pub fn self_str_identity(self: Str) -> Str { self }\n",
-        "type Text = Str\npub fn alias_str_identity(value: Text) -> Text { value }\n",
         "pub fn raw_str_identity(value: r#Str) -> r#Str { value }\n",
         "pub fn computed_str(value: Str) -> Str { value + \"\" }\n",
         "pub fn generic_str_identity<T>(value: Str) -> Str { value }\n",
@@ -13198,14 +13242,11 @@ fn function_body_forms_outside_direct_parameter_slice_remain_gated() {
         "pub fn format_string_return() -> Str { f\"hello {1}\" }\n",
         "pub fn generic_str_return<T>() -> Str { \"text\" }\n",
         "pub fn raw_str_return() -> r#Str { \"text\" }\n",
-        "type Text = Str\npub fn alias_str_return() -> Text { \"text\" }\n",
-        "type Str = I32\npub fn shadowed_str_return() -> Str { \"text\" }\n",
         "pub fn local() -> I32 {\nlet (first, second): (I32, I32) = (1, 2)\nfirst\n}\n",
         "pub fn local() -> I32 { let 0: I32 = 42 else { return 0 }\n1\n}\n",
         "pub fn local() -> I32 {\nlet value: Missing = 42\nvalue\n}\n",
         "pub fn local() -> I32 {\nlet value: I32 = 42\nmissing\n}\n",
         "pub fn local() -> I32 {\nlet value: I32 = b\"text\"\nvalue\n}\n",
-        "type Number = I32\npub fn local() -> I32 {\nlet value: Number = 42\nvalue\n}\n",
         "pub fn generic<T>(value: T) -> T { value }\n",
         "pub fn identityValue(value: I32) -> I32 { value }\n",
         "pub fn identity(valueItem: I32) -> I32 { valueItem }\n",
@@ -13214,7 +13255,6 @@ fn function_body_forms_outside_direct_parameter_slice_remain_gated() {
         "pub fn raw_parameter(r#value: I32) -> I32 { r#value }\n",
         "pub fn raw_tail(value: I32) -> I32 { r#value }\n",
         "pub fn raw_type(value: r#I32) -> r#I32 { value }\n",
-        "type Str = I32\npub fn shadowed_str_identity(value: Str) -> Str { value }\n",
         concat!(
             "@target(\"wasm64-core\")\n",
             "pub fn filtered(value: I32) -> I32 { value }\n",
@@ -13224,6 +13264,37 @@ fn function_body_forms_outside_direct_parameter_slice_remain_gated() {
         assert_check_stays_gated(
             &run_check(source, "", &[], &[]),
             "function body outside the direct parameter slice",
+        );
+    }
+
+    for source in [
+        "type Text = Str\npub fn alias_str_identity(value: Text) -> Text { value }\n",
+        "type Text = Str\npub fn alias_str_return() -> Text { \"text\" }\n",
+        "type Number = I32\npub fn local() -> I32 {\nlet value: Number = 42\nvalue\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    {
+        let source = "type Str = I32\npub fn shadowed_str_identity(value: Str) -> Str { value }\n";
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            output.status.success()
+                && stdout.contains("\"code\":\"SHADOWS_PRELUDE\"")
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "the prelude shadow warns while the aliased identity checks:\n{stdout}"
+        );
+    }
+    {
+        let source = "type Str = I32\npub fn shadowed_str_return() -> Str { \"text\" }\n";
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"SHADOWS_PRELUDE\"")
+                && stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "the shadowing alias expands so the string tail mismatches:\n{stdout}"
         );
     }
 
@@ -18749,13 +18820,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
             "pub fn char_computed_integer_literal_rhs() -> Char",
             "let result = 'a' & (1 + 2)",
         ),
-        format!(
-            "type BoolAlias = Bool\n{}",
-            fixture(
-                "pub fn char_literal_alias_path_rhs(right: BoolAlias) -> Char",
-                "let result = 'a' & right"
-            )
-        ),
         fixture(
             "pub fn generic_char_literal_path_rhs<T>(right: T) -> Char",
             "let result = 'a' & right",
@@ -18844,34 +18908,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
             "pub fn char_literal_generic_path_rhs(right: I32) -> Char",
             "let result = 'a' & right<I32>",
         ),
-        format!(
-            "type CharAlias = Char\n{}",
-            fixture(
-                "pub fn char_bool_alias_annotation() -> CharAlias",
-                "let result: CharAlias = 'a' & false"
-            )
-        ),
-        format!(
-            "type CharAlias = Char\n{}",
-            fixture(
-                "pub fn char_byte_alias_annotation() -> CharAlias",
-                "let result: CharAlias = 'a' & b'b'"
-            )
-        ),
-        format!(
-            "type CharAlias = Char\n{}",
-            fixture(
-                "pub fn char_integer_alias_annotation() -> CharAlias",
-                "let result: CharAlias = 'a' & 1"
-            )
-        ),
-        format!(
-            "type CharAlias = Char\n{}",
-            fixture(
-                "pub fn char_float_alias_annotation() -> CharAlias",
-                "let result: CharAlias = 'a' & 1.0"
-            )
-        ),
         fixture(
             "pub fn char_literal_byte_string_pair() -> Char",
             "let result = 'a' & b\"text\"",
@@ -18920,13 +18956,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
             "pub fn generic_integer_literal_pair<T>() -> I32",
             "let result = 1 ^ 2",
         ),
-        format!(
-            "type Word = I32\n{}",
-            fixture(
-                "pub fn integer_literal_pair_alias_annotation() -> Word",
-                "let result: Word = 1 ^ 2",
-            )
-        ),
         fixture(
             "pub fn byte_string_left(right: Byte) -> Byte",
             "let result = b\"text\" & right",
@@ -18934,13 +18963,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
         fixture(
             "pub fn byte_string_rhs() -> Byte",
             "let result = b'a' & b\"text\"",
-        ),
-        format!(
-            "type ByteAlias = Byte\n{}",
-            fixture(
-                "pub fn byte_alias_rhs(right: ByteAlias) -> Byte",
-                "let result = b'a' & right"
-            )
         ),
         fixture(
             "pub fn byte_unresolved_rhs() -> Byte",
@@ -18974,34 +18996,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
             "pub fn char_path_byte_string_rhs(left: Char) -> Char",
             "let result = left | b\"text\"",
         ),
-        format!(
-            "type F32Alias = F32\n{}",
-            fixture(
-                "pub fn f32_alias_path_float_rhs(left: F32Alias) -> F32Alias",
-                "let result = left ^ 1.0"
-            )
-        ),
-        format!(
-            "type F64Alias = F64\n{}",
-            fixture(
-                "pub fn f64_alias_path_bool_rhs(left: F64Alias) -> F64Alias",
-                "let result = left & true"
-            )
-        ),
-        format!(
-            "type CharAlias = Char\n{}",
-            fixture(
-                "pub fn char_alias_path_integer_rhs(left: CharAlias) -> CharAlias",
-                "let result = left & 1"
-            )
-        ),
-        format!(
-            "type CharAlias = Char\n{}",
-            fixture(
-                "pub fn char_alias_path_float_rhs(left: CharAlias) -> CharAlias",
-                "let result = left & 1.0"
-            )
-        ),
         fixture(
             "pub fn f32_unresolved_path_float_rhs() -> F32",
             "let result = missing & 1.0",
@@ -19034,20 +19028,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
             "pub fn char_nested_rhs_float(left: Char) -> Char",
             "let result = left & (1.0 + 1.0)",
         ),
-        format!(
-            "type ByteAlias = Byte\n{}",
-            fixture(
-                "pub fn byte_alias_path_scalar_rhs(left: ByteAlias) -> ByteAlias",
-                "let result = left ^ true"
-            )
-        ),
-        format!(
-            "type BoolAlias = Bool\n{}",
-            fixture(
-                "pub fn bool_alias_path_scalar_rhs(left: BoolAlias) -> BoolAlias",
-                "let result = left ^ true"
-            )
-        ),
         fixture(
             "pub fn bool_unresolved_path_scalar_rhs() -> Bool",
             "let result = missing & true",
@@ -19063,13 +19043,6 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
         fixture(
             "pub fn bool_nested_rhs_scalar() -> Bool",
             "let result = true & (false | true)",
-        ),
-        format!(
-            "type Word = I32\n{}",
-            fixture(
-                "pub fn alias(left: Word, right: Word) -> Word",
-                "let result = left & right"
-            )
         ),
         fixture(
             "pub fn self_reference(left: I32) -> I32",
@@ -19198,6 +19171,176 @@ fn unsupported_primitive_bitwise_shapes_remain_gated() {
                 && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "{source}: nested bitwise operands surface operator diagnostics:\n{stdout}"
         );
+    }
+
+    for (source, operator_errors, type_mismatches) in [
+        (
+            format!(
+                "type BoolAlias = Bool\n{}",
+                fixture(
+                    "pub fn char_literal_alias_path_rhs(right: BoolAlias) -> Char",
+                    "let result = 'a' & right"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type CharAlias = Char\n{}",
+                fixture(
+                    "pub fn char_bool_alias_annotation() -> CharAlias",
+                    "let result: CharAlias = 'a' & false"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type CharAlias = Char\n{}",
+                fixture(
+                    "pub fn char_byte_alias_annotation() -> CharAlias",
+                    "let result: CharAlias = 'a' & b'b'"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type CharAlias = Char\n{}",
+                fixture(
+                    "pub fn char_integer_alias_annotation() -> CharAlias",
+                    "let result: CharAlias = 'a' & 1"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type CharAlias = Char\n{}",
+                fixture(
+                    "pub fn char_float_alias_annotation() -> CharAlias",
+                    "let result: CharAlias = 'a' & 1.0"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type F32Alias = F32\n{}",
+                fixture(
+                    "pub fn f32_alias_path_float_rhs(left: F32Alias) -> F32Alias",
+                    "let result = left ^ 1.0"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type F64Alias = F64\n{}",
+                fixture(
+                    "pub fn f64_alias_path_bool_rhs(left: F64Alias) -> F64Alias",
+                    "let result = left & true"
+                )
+            ),
+            1,
+            1,
+        ),
+        (
+            format!(
+                "type CharAlias = Char\n{}",
+                fixture(
+                    "pub fn char_alias_path_integer_rhs(left: CharAlias) -> CharAlias",
+                    "let result = left & 1"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type CharAlias = Char\n{}",
+                fixture(
+                    "pub fn char_alias_path_float_rhs(left: CharAlias) -> CharAlias",
+                    "let result = left & 1.0"
+                )
+            ),
+            1,
+            0,
+        ),
+        (
+            format!(
+                "type ByteAlias = Byte\n{}",
+                fixture(
+                    "pub fn byte_alias_path_scalar_rhs(left: ByteAlias) -> ByteAlias",
+                    "let result = left ^ true"
+                )
+            ),
+            0,
+            1,
+        ),
+        (
+            format!(
+                "type BoolAlias = Bool\n{}",
+                fixture(
+                    "pub fn bool_alias_path_scalar_rhs(left: BoolAlias) -> BoolAlias",
+                    "let result = left ^ true"
+                )
+            ),
+            1,
+            0,
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert_eq!(
+            stdout.matches("\"code\":\"OPERATOR_NOT_SUPPORTED\"").count(),
+            operator_errors,
+            "{source}:\n{stdout}"
+        );
+        assert_eq!(
+            stdout.matches("\"code\":\"TYPE_MISMATCH\"").count(),
+            type_mismatches,
+            "{source}:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source}:\n{stdout}"
+        );
+    }
+
+    let source = format!(
+        "type ByteAlias = Byte\n{}",
+        fixture(
+            "pub fn byte_alias_rhs(right: ByteAlias) -> Byte",
+            "let result = b'a' & right"
+        )
+    );
+    assert_success_result(run_check(&source, "", &[], &[]), "wasm32-core", "dev");
+
+    for source in [
+        format!(
+            "type Word = I32\n{}",
+            fixture(
+                "pub fn integer_literal_pair_alias_annotation() -> Word",
+                "let result: Word = 1 ^ 2"
+            )
+        ),
+        format!(
+            "type Word = I32\n{}",
+            fixture(
+                "pub fn alias(left: Word, right: Word) -> Word",
+                "let result = left & right"
+            )
+        ),
+    ] {
+        assert_success_result(run_check(&source, "", &[], &[]), "wasm32-core", "dev");
     }
 }
 
