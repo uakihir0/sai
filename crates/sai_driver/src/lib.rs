@@ -14193,10 +14193,16 @@ fn check_function_body_primitive_local_block(
                         // through it.
                         if let Some(ty) = ty {
                             if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
+                                // The reverse lookup must name the
+                                // declaration — re-export aliases share
+                                // the DefId, and `records` keys only the
+                                // declared name.
                                 if let Some(record_name) =
                                     inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
                                         defs.iter().find_map(|(name, record_def)| {
-                                            (*record_def == def).then(|| name.clone())
+                                            (*record_def == def
+                                                && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
                                         })
                                     })
                                 {
