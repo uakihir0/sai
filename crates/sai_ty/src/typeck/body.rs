@@ -926,6 +926,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         tail: &'hir Expr<'hir>,
         expected: sai_hir::DefId,
     ) -> Result<(), ()> {
+        self.validate_projection_bases_in(tail);
         // An `if` tail checks branch-wise: both branches must yield
         // the record type, so each branch block recurses against the
         // same nominal expectation.
@@ -1150,6 +1151,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         expression: &'hir Expr<'hir>,
         expected: LocalType,
     ) -> Result<(), ()> {
+        self.validate_projection_bases_in(expression);
         if matches!(expression.kind, ExprKind::Tuple(_) | ExprKind::Array(_)) {
             return self.check_composite_literal_value(expression, expected);
         }
@@ -6058,6 +6060,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_expr_expected(&mut self, expression: &Expr<'hir>, expected: PrimTy) -> Result<(), ()> {
+        self.validate_projection_bases_in(expression);
         let local_type = self.check_expr_value(expression, expected)?;
         match local_type {
             // Composite tails against primitive expectations are a later
@@ -6896,6 +6899,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // block/`if` whose own tail qualifies. Other shapes report the
     // `Str` mismatch the primary checker would, or stay gated.
     fn check_str_branch_tail(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
+        self.validate_projection_bases_in(expression);
         match expression.kind {
             ExprKind::Lit(Lit::Str(_)) => {
                 self.record_expression_type(expression.hir_id, LocalType::Str);
