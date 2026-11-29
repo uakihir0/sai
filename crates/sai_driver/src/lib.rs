@@ -14184,8 +14184,26 @@ fn check_function_body_primitive_local_block(
             // q` after `var q = p`); nested blocks gate for their own
             // slice.
             for stmt in body_block.stmts {
-                if let StmtKind::Let { pat, init, .. } = stmt.kind {
+                if let StmtKind::Let { pat, ty, init, .. } = stmt.kind {
                     if let PatKind::Binding { binding, .. } = pat.kind {
+                        // `let n: N = ..` — the annotation fixes the
+                        // binding's record type regardless of the
+                        // initializer's shape (if/match/block
+                        // initializers included), so projections read
+                        // through it.
+                        if let Some(ty) = ty {
+                            if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
+                                if let Some(record_name) =
+                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                        defs.iter().find_map(|(name, record_def)| {
+                                            (*record_def == def).then(|| name.clone())
+                                        })
+                                    })
+                                {
+                                    nominal_binding_record_names.insert(binding, record_name);
+                                }
+                            }
+                        }
                         if let ExprKind::Path(path) = init.kind {
                             if let Some(source) =
                                 resolved_plain_local_path_binding(path, locals, inputs)
