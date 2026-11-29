@@ -55,6 +55,12 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// initializer checks against the record type and the binding is
     /// nominal.
     pub nominal_annotations: Option<&'a HashMap<HirId, sai_hir::DefId>>,
+    /// Unannotated `if`/`match` initializers whose branches all yield
+    /// one record type, inferred driver-side from constructor,
+    /// projection, and call-output scan products. The initializer
+    /// checks branch-wise against the inferred type exactly like an
+    /// annotated `let` does.
+    pub nominal_inferred_inits: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     /// Nominal record return type admitted by the owner-aware driver —
     /// slice one accepts only pass-through tails: a path whose binding
     /// is the same record type. Other tail shapes gate.
@@ -8041,7 +8047,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     None if self.str_shaped_initializer(init) => {
                         self.check_str_annotated_initializer(init)?
                     }
-                    None => self.check_literal_join_if(cond, then, els)?,
+                    None => {
+                        if let Some(def) = self
+                            .input
+                            .nominal_inferred_inits
+                            .and_then(|inits| inits.get(&init.hir_id))
+                            .copied()
+                        {
+                            // `let n = if c { N(..) } else { N(..) }` —
+                            // the driver inferred the record type from
+                            // the scan; each branch verifies against it
+                            // like an annotated `let` does.
+                            self.check_if_nominal_tail(cond, then, els, def)?;
+                            LocalType::Nominal(def)
+                        } else {
+                            self.check_literal_join_if(cond, then, els)?
+                        }
+                    }
                 },
                 ExprKind::Match {
                     scrutinee,
@@ -8062,7 +8084,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     None if self.str_shaped_initializer(init) => {
                         self.check_str_annotated_initializer(init)?
                     }
-                    None => self.check_literal_join_match(scrutinee, arms, source)?,
+                    None => {
+                        if let Some(def) = self
+                            .input
+                            .nominal_inferred_inits
+                            .and_then(|inits| inits.get(&init.hir_id))
+                            .copied()
+                        {
+                            self.check_match_tail(
+                                scrutinee,
+                                arms,
+                                source,
+                                LocalType::Nominal(def),
+                            )?;
+                            LocalType::Nominal(def)
+                        } else {
+                            self.check_literal_join_match(scrutinee, arms, source)?
+                        }
+                    }
                 },
                 // A `loop` initializer binds `τ = β`: with an annotation
                 // `β` is the annotation and each `break v` checks against

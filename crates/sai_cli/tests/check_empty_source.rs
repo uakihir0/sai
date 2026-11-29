@@ -28682,6 +28682,21 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn structural_initializers_infer_record_types() {
+    // Unannotated `if`/`match` initializers infer their record type
+    // when every branch yields the same record; the kernel verifies
+    // branch-wise, so field mismatches inside still diagnose.
+    for source in [
+        "pub type N { v: I32 }\npub fn f(c: Bool) -> I32 {\n    let n = if c {\n        N(v: 1)\n    } else {\n        N(v: 2)\n    }\n    n.v\n}\n",
+        "pub type N { v: I32 }\npub fn f(c: Bool) -> I32 {\n    let n = match c {\n        true => N(v: 1),\n        false => N(v: 2),\n    }\n    n.v\n}\n",
+        "pub type N { v: I32 }\npub fn f(c: Bool, m: N) -> I32 {\n    let n = if c {\n        N(v: 1)\n    } else {\n        m\n    }\n    n.v\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn dup(self: borrow Self) -> N {\n        N(v: self.v)\n    }\n}\npub fn f(c: Bool, m: N) -> I32 {\n    let n = if c {\n        m.dup()\n    } else {\n        N(v: 2)\n    }\n    n.v\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn receiver_method_calls_sign_in_scan_fixpoint() {
     // Receiver-method signing iterates with the projection scan, so
     // receivers resolve through projection copies, projection chains,

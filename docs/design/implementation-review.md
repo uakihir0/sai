@@ -4,6 +4,13 @@
 
 ## Open for review
 
+### IR-1278 (2026-11-30): infer record types of structural initializers
+
+- **Decision:** Unannotated `let n = if c { N(..) } else { N(..) }` (and `match`/`block` equivalents) infers the binding's record type. The scan fixpoint resolves a structural initializer's nominal type — block tails recurse, `if` branches must agree, every `match` arm must yield the same record, and leaves read constructor sites, nominal projections, record-output calls, or seeded bindings — then publishes it in a new kernel input `nominal_inferred_inits` keyed by the initializer hir id. The kernel's unannotated `if`/`match` initializer arms consult it before the literal join and verify branch-wise through the same nominal shapes an annotated `let` uses, so mismatched fields inside still diagnose `TypeMismatch`.
+- **Reason:** `let n: N = if ..` already checked, so the only gap was inference; spec 6.9 infers the type of a `let` from its initializer, and a branching initializer whose leaves all name one record has no ambiguity.
+- **Boundary and judgment:** Branches yielding different records infer nothing and gate (no diagnostic — cross-record unification diagnostics need type display). Arms containing `return`/`break` never name a leaf, so they make the whole initializer infer nothing even though the spec types them as `!`; accepting them is a later slice. These are **Review required**.
+- **Verification:** Driver suite 795 passed; CLI suite 631+1 passed; `sai_ty` 148 passed. CLI fixture `structural_initializers_infer_record_types` covers `if`/`match` constructor branches, mixed constructor/local branches, and method-output branches. Probes confirmed literal joins, `Str` inference, nested `if` initializers, the disagreeing-branch gate, and proper `TypeMismatch` diagnosis of bad fields inside inferred initializers.
+
 ### IR-1277 (2026-11-30): sign receiver methods in the scan fixpoint
 
 - **Decision:** Receiver-method signing moved inside the projection scan fixpoint, and the receiver's record type resolution widened beyond plain local paths: a projection chain receiver (`o.inner.get()`) reads the scan's nominal projection entry, a call receiver (`n.dup().dup()`, `N(v: 1).dup().get()`) reads the constructor site or the signed call's record output, and projection-copy receivers (`let i = o.inner; i.get()`) work because the copy seeds in an earlier pass of the same loop. The receiver map is a superset clone of the direct-call map, so in-fixpoint lookups consult it directly; the convergence count includes its size.
