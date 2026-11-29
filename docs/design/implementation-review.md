@@ -4,6 +4,13 @@
 
 ## Open for review
 
+### IR-1275 (2026-11-30): seed record bindings in nested blocks
+
+- **Decision:** The `let` seeding pass — constructor initializers, copies, and type annotations feeding `nominal_binding_record_names` — covers nested blocks, `if` branch bodies, and loop bodies, not just the function body's top-level statements. The per-statement seeding logic extracts into a shared closure applied per block; `if`/`loop` blocks seed directly because their `Block` is inline in the expression node rather than nested as a block expression. This also resolves the deferred coverage gap noted in IR-1273's review.
+- **Reason:** Block scoping is routine in the spec's statement model (§6.25); a constructor-initialized local inside `{ .. }` or a branch is the same binding kind as a top-level one, and projections or receiver-method calls through it should not gate on its syntactic position.
+- **Boundary and judgment:** Binding order across blocks cannot shadow — every `let` binds a fresh `BindingId` — so collection order is sound for copy chains: outer bindings precede inner ones, and inner bindings never escape outward. Match arm bodies that are block expressions seed through the block arm; non-block arm bodies hold no `let` statements by construction. These are **Review required**.
+- **Verification:** Driver suite 795 passed; CLI suite 628+1 passed; `sai_ty` 148 passed. CLI fixture `nested_block_record_bindings_seed` covers nested-block receiver calls, branch receiver calls, nested projections, and copy chains into nested blocks. Probes confirmed loop-body seeding and unchanged top-level behavior.
+
 ### IR-1274 (2026-11-30): projections through receiver-method call outputs
 
 - **Decision:** The receiver-method scan now runs inside the early block scan — before the projection fixpoint — and its augmented signature map lives at function level so the projection scan, the shape mirrors, and the kernel admission all read the same entries. `n.dup().v` — a projection whose base is a receiver-method call with a record output — resolves the output record's fields through the augmented map like direct record-returning calls already did.
