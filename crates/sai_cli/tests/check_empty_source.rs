@@ -28612,6 +28612,39 @@ fn self_type_associated_calls_sign_in_method_bodies() {
 }
 
 #[test]
+fn record_returning_bodies_admit_if_tails() {
+    // `-> N { if x { .. } else { .. } }` — `if` tails in
+    // record-returning bodies check branch-wise against the same
+    // nominal expectation.
+    for source in [
+        "pub type N { v: I32 }\npub fn f(x: Bool) -> N {\n    if x {\n        N(v: 0)\n    } else {\n        N(v: 1)\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn make() -> N {\n    N(v: 0)\n}\npub fn f(x: Bool) -> N {\n    if x {\n        make()\n    } else {\n        make()\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn f(x: Bool, y: Bool) -> N {\n    if x {\n        N(v: 0)\n    } else if y {\n        N(v: 1)\n    } else {\n        N(v: 2)\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Branch payload mismatches diagnose through the construction
+    // check.
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn f(x: Bool) -> N {\n    if x {\n        N(v: 0)\n    } else {\n        N(v: true)\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+    // An `if` without `else` is `()`-typed and stays gated.
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn f(x: Bool) -> N {\n    if x {\n        N(v: 0)\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(&output, "`if` without `else` gates");
+}
+
+#[test]
 fn record_returning_bodies_admit_call_tails() {
     // `-> N { make() }` — call tails of the same record type check
     // their arguments like any signature call.

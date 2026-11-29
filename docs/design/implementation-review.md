@@ -10947,6 +10947,19 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1267 — record-returning bodies admit `if` tails
+
+`-> N { if x { N(v: 0) } else { make() } }` — `if` tails in
+record-returning bodies now check branch-wise against the same
+nominal expectation. `check_block_nominal_expected` dispatches `if`
+tails to a new `check_if_nominal_tail` mirroring the composite walk:
+the condition checks, each branch block recurses against the same
+record `DefId` (constructors, call tails, and pass-through paths all
+keep their existing per-branch behavior), and `else if` chains
+recurse. Branch payload mismatches diagnose `TYPE_MISMATCH` through
+the ordinary construction check; an `if` without `else` is `()`-typed
+and stays gated.
+
 ## IR-1266 — `Self.method(..)` associated calls in method bodies
 
 `Self` in expression position inside an inherent impl denotes the
