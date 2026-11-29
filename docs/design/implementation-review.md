@@ -10947,6 +10947,14 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1270 — constructor syntax in nested-block tails
+
+`-> N { { N(v: 0) } }` now checks: the nested-block tail admission
+mirror (`primitive_nested_block_tail_shape_is_supported`) gained the
+same constructor-site admission IR-1269 added to the branch mirror —
+`..base` updates included. Constructor diagnostics
+(`MISSING_FIELD`/`TYPE_MISMATCH`) surface inside nested tails.
+
 ## IR-1269 — constructor syntax in match arm bodies
 
 `match x { 0 => N(v: 0), _ => N(v: 1) }` in a record-returning body
