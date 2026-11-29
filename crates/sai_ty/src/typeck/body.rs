@@ -50,6 +50,11 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// owner-aware driver — slice one seeds them opaque: the value
     /// cannot be constructed or projected yet, so every use gates.
     pub nominal_initial_bindings: Option<&'a HashMap<BindingId, sai_hir::DefId>>,
+    /// Record-typed `let` annotations (`let n: N = ..`) admitted by the
+    /// owner-aware driver, keyed by the annotation type node — the
+    /// initializer checks against the record type and the binding is
+    /// nominal.
+    pub nominal_annotations: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     /// Nominal record return type admitted by the owner-aware driver —
     /// slice one accepts only pass-through tails: a path whose binding
     /// is the same record type. Other tail shapes gate.
@@ -1876,6 +1881,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // local to the composite type directly — the scalar inference
         // bookkeeping below is primitive-oriented and does not apply.
         if let Some(ty) = ty {
+            if let Some(def) = self
+                .input
+                .nominal_annotations
+                .and_then(|annotations| annotations.get(&ty.hir_id))
+            {
+                // `let n: N = init` — the initializer checks against the
+                // record type through the same nominal shapes record
+                // returns use; shapes outside them gate.
+                self.check_nominal_tail_expr(init, *def)?;
+                self.record_expression_type(init.hir_id, LocalType::Nominal(*def));
+                let local_type = LocalType::Nominal(*def);
+                self.binding_type_candidates.insert(binding, local_type);
+                self.binding_candidate_order.push(binding);
+                self.annotated_bindings.insert(binding);
+                self.trusted_bindings.insert(binding);
+                self.binding_initializer_roots.insert(binding, init.hir_id);
+                self.known_bindings.insert(binding, local_type);
+                return Ok(());
+            }
             if let Some(shape) = self
                 .input
                 .composite_annotations
