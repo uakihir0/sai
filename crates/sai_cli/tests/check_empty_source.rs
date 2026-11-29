@@ -28518,6 +28518,58 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
 }
 
 #[test]
+fn associated_function_calls_check_through_type_paths() {
+    // `Type.method(..)` — a selfless inherent method called
+    // type-path-style — signs like a direct call: primitive outputs in
+    // tail/operator positions, `Str` outputs, record outputs binding
+    // locals whose fields project.
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn zero() -> I32 {\n        0\n    }\n}\npub fn f() -> I32 {\n    N.zero()\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn zero() -> I32 {\n        0\n    }\n}\npub fn f() -> I32 {\n    N.zero() + 1\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn pick(x: I32) -> I32 {\n        x\n    }\n}\npub fn f() -> I32 {\n    N.pick(1)\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn name() -> Str {\n        \"n\"\n    }\n}\npub fn f() -> Str {\n    N.name()\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn new() -> N {\n        N(v: 0)\n    }\n}\npub fn f() -> I32 {\n    let n = N.new()\n    n.v\n}\n",
+        // `var` parameters sign by their type — mutability only
+        // changes the binding inside the body.
+        "pub type N { v: I32 }\nimpl N {\n    pub fn bump(var x: I32) -> I32 {\n        x += 1\n        x\n    }\n}\npub fn f() -> I32 {\n    N.bump(1)\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Arity and argument-type mismatches diagnose exactly like direct
+    // calls.
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn zero() -> I32 {\n        0\n    }\n}\npub fn f() -> I32 {\n    N.zero(1)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("WRONG_ARGUMENT_COUNT"), "{stdout}");
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn pick(x: I32) -> I32 {\n        x\n    }\n}\npub fn f() -> I32 {\n    N.pick(true)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+    // A `self`-receiver method is not an associated function — the
+    // type-path call stays gated rather than signing.
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f() -> I32 {\n    N.get()\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(
+        &output,
+        "self-receiver methods are not associated functions",
+    );
+}
+
+#[test]
 fn method_bodies_construct_records_of_their_own_type() {
     // Record construction in method bodies resolves the constructor's
     // nominal identity through the same module-scope table free

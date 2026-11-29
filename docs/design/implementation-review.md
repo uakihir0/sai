@@ -10947,6 +10947,27 @@ admission was missing. Bare arm bodies in any shape check against
 arms (`Shape.Circle(r) => take(r)`), and `NON_EXHAUSTIVE_MATCH` /
 `UNREACHABLE_PATTERN` diagnose as in tail position.
 
+## IR-1264 — associated function calls (`Type.method(..)`)
+
+`N.zero()` — a selfless inherent method called type-path-style —
+now signs like a direct call. A package-wide index
+(`index_assoc_impl_method_signatures`) lowers every inherent impl's
+members, keeps methods without a `self` receiver whose parameters and
+output extract as `FunctionDirectType` (primitive/`Str`/record —
+mirroring the free-function indexer), and keys them by the impl head's
+record `DefId`. `direct_primitive_call_site`'s `Field`-callee arm
+resolves the base path to `Res::Def(DefKind::Struct)` and looks the
+member up in the index, producing a `PrimitiveCallSignature` keyed by
+the call's `HirId` — the kernel checks arity, argument types, and
+output binding exactly like direct calls (`WRONG_ARGUMENT_COUNT`,
+`TYPE_MISMATCH`, record outputs bind `n.v` projections). Impl heads
+that stay generic, foreign, or non-record, methods with `self`
+receivers (they need a receiver — not callable type-path-style),
+`()`-typed parameters, and multi-segment type paths stay unsigned and
+gate. Record-output calls in `-> Record` tail position are a
+follow-up slice: the constructor-tail walk does not yet admit call
+tails.
+
 ## IR-1263 — record construction checks inside method bodies
 
 `impl N { pub fn new() -> N { N(v: 0) } }` gated even though the
