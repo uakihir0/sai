@@ -74016,8 +74016,37 @@ property "shared"() {}
             "owner 21: {:?}",
             resolved.owners()[21].body_type_check()
         );
+        // `type Str = I32` shadows the prelude module-wide (spec 4.4.4 —
+        // `Str` is not a reserved name), so every `Str` annotation means
+        // `I32`: signatures become self-consistent integer identities.
+        for index in [8, 9, 10, 11, 12, 14, 15, 17, 18] {
+            assert!(matches!(
+                resolved.owners()[index]
+                    .body_type_check()
+                    .expect("shadowed signature body check succeeds"),
+                FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+            ));
+        }
+        // `local_str_return` binds the real string literal type while the
+        // shadowed return type means `I32`, so the tail mismatches.
+        let FunctionBodyTypeCheck::Supported { diagnostics } = resolved.owners()[7]
+            .body_type_check()
+            .expect("shadowed local string return is diagnosed")
+        else {
+            panic!("owner 7 stays gated");
+        };
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+        assert_eq!(diagnostics[0].message, "expected `I32`, found `Str`");
+
         for (index, owner) in resolved.owners()[5..].iter().enumerate() {
             if index + 5 == 21 {
+                continue;
+            }
+            if matches!(
+                index + 5,
+                7 | 8 | 9 | 10 | 11 | 12 | 14 | 15 | 17 | 18 | 21
+            ) {
                 continue;
             }
             assert!(
@@ -154259,7 +154288,6 @@ interface facade { use middle.{payload}; }"#;
             "tuple_call_annotated_var_ok",
             "tuple_call_annotated_nested_scope",
             "tuple_call_unannotated_local",
-            "nested_call_tuple_param_alias_exclusion",
             "nested_call_tuple_param_str_exclusion",
             "nested_call_tuple_param_unit_exclusion",
             "nested_call_tuple_param_nominal_exclusion",
