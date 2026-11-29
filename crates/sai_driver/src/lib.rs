@@ -14826,9 +14826,16 @@ fn check_function_body_primitive_local_block(
             // (block/if/loop bodies).
             {
                 let mut scan_let_else_pattern = |pat: &sai_hir::patterns::Pat<'_>| {
-                    let sai_hir::patterns::PatKind::Ctor { path, .. } = pat.kind else {
+                    let sai_hir::patterns::PatKind::Ctor { path, args, .. } = pat.kind else {
                         return;
                     };
+                    let arg_name_spans: Vec<sai_hir::Span> = args
+                        .map(|args| {
+                            args.iter()
+                                .filter_map(|arg| arg.name.map(|name| name.span))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     if path.root != PathRoot::Plain || path.segments.len() != 2 {
                         return;
                     }
@@ -14871,6 +14878,25 @@ fn check_function_body_primitive_local_block(
                     };
                     if !is_unit && tuple_payload.is_none() {
                         return;
+                    }
+                    // Named constructor arguments in a tuple-variant
+                    // pattern are `UNKNOWN_FIELD` (spec 6.21.3) — tuple
+                    // variants have positional fields only, exactly as
+                    // in match-arm patterns.
+                    if tuple_payload.is_some() {
+                        for span in arg_name_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::UnknownField,
+                                "tuple variant fields are positional".to_string(),
+                                "unknown field",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
                     }
                     enum_variant_counts.insert(def, order.len());
                     enum_pattern_sites.insert(
@@ -18405,13 +18431,64 @@ fn primitive_let_statement_shape_is_supported(
         if !matches!(pat.kind, PatKind::Ctor { .. }) || !matches!(init.kind, ExprKind::Path(_)) {
             return false;
         }
-        let else_diverges = else_block.stmts.iter().any(|stmt| {
-            matches!(stmt.kind, StmtKind::Expr(expression) if matches!(expression.kind, ExprKind::Return(_)))
-        }) || else_block
-            .tail
-            .is_some_and(|tail| matches!(tail.kind, ExprKind::Return(_)));
-        if !else_diverges {
+        let mut return_values: Vec<&HirExpr<'_>> = Vec::new();
+        let mut diverges = false;
+        for stmt in else_block.stmts {
+            if let StmtKind::Expr(expression) = stmt.kind {
+                if let ExprKind::Return(value) = expression.kind {
+                    diverges = true;
+                    if let Some(value) = value {
+                        return_values.push(value);
+                    }
+                }
+            }
+        }
+        if let Some(tail) = else_block.tail {
+            if let ExprKind::Return(value) = tail.kind {
+                diverges = true;
+                if let Some(value) = value {
+                    return_values.push(value);
+                }
+            }
+        }
+        if !diverges {
             return false;
+        }
+        // Return values carrying call or projection chains gate
+        // conservatively: constructor interiors inside them validate
+        // through the deep whole-body backstop whose literal ordering
+        // does not reach let-else divergence positions yet, so a
+        // mismatched constructor base would pass unchecked. Literal
+        // and path returns (`return 0`, `return y`) admit.
+        fn has_call_or_projection(expr: &HirExpr<'_>) -> bool {
+            if matches!(expr.kind, ExprKind::Call { .. } | ExprKind::Field { .. }) {
+                return true;
+            }
+            let mut found = false;
+            visit_expression_tree(expr, &mut |inner| {
+                if matches!(inner.kind, ExprKind::Call { .. } | ExprKind::Field { .. }) {
+                    found = true;
+                }
+            });
+            found
+        }
+        for value in return_values {
+            if has_call_or_projection(value)
+                || !primitive_value_expression_shape_is_supported(
+                    value,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                    self_field_projections,
+                    unknown_self_fields,
+                    direct_call_signatures,
+                    primitive_types,
+                )
+            {
+                return false;
+            }
         }
         // Payload bindings are visible after the statement — register
         // them like a plain `let` does or tail/uses fail admission.
