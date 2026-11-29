@@ -28682,6 +28682,27 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn let_else_constructor_patterns_bind_payloads() {
+    // `let E.A(x) = e else { return 0 }` — the else block diverges
+    // and the payload binding types at the variant's payload for the
+    // statements after it (spec 6.12.2).
+    for source in [
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        return 0\n    }\n    x\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.B = e else {\n        return 0\n    }\n    1\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Non-diverging else blocks and irrefutable patterns stay gated
+    // until their diagnostics land.
+    for source in [
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        1\n    }\n    x\n}\n",
+        "pub fn f(x: I32) -> I32 {\n    let y = x else {\n        return 0\n    }\n    y\n}\n",
+    ] {
+        assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
+    }
+}
+
+#[test]
 fn record_return_values_check_through_the_nominal_walk() {
     // `return N(v: 0)` in a record-returning body checks the value
     // through the shared nominal tail walk — constructor field

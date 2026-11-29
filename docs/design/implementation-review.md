@@ -4,7 +4,17 @@
 
 ## Open for review
 
-### IR-1280 — Record-typed return values
+### IR-1281 — `let`-`else` with constructor patterns
+
+**Decision.** `let E.A(x) = e else { return 0 }` type-checks (spec 6.12.2): the kernel's new `check_let_else` validates the constructor pattern against the scan-indexed `enum_pattern_sites` (extended from match-arm positions to let-else positions), requires a path initializer of the same enum, checks the else block for divergence with return values validated through the shared `check_return` path, and installs payload bindings permanently so following statements see them. Driver shape admission passes constructor-pattern let-else statements whose else block diverges and registers payload bindings as preceding so later uses admit.
+
+**Reason.** Let-else is the canonical refutable-pattern binding form and the ergonomic core of `Option`/`Result` style code; enum payload destructuring already worked in match arms, so the missing piece was wiring the same pattern machinery into statement position. The scan extension reuses the exact match-arm registration logic, keeping variant resolution consistent across the two positions.
+
+**Boundary.** Scrutinees beyond plain paths (calls, projections) gate; `LET_ELSE_IRREFUTABLE` and `LET_ELSE_NOT_DIVERGING` diagnostics are not yet implemented — both shapes gate conservatively instead of diagnosing. Or-patterns, literal patterns, and nested patterns in let-else position gate. Nested-block/branch scan positions mirror the seed walk's coverage (top-level, block/if/loop bodies). Payload types are the primitive payloads the enum scan indexes; record-typed payloads follow the enum slice's own boundary.
+
+**Verification.** Probe matrix: payload binding usable and correctly typed after the statement; unit-variant patterns admit; non-diverging else blocks and irrefutable patterns gate; match destructuring unaffected. New CLI fixture `let_else_constructor_patterns_bind_payloads`. Suites: driver 795, CLI 635, sai_ty 148.
+
+## IR-1280 — Record-typed return values
 
 **Decision.** `return e` in a record-returning body now checks `e` through the shared nominal tail walk (`check_nominal_tail_expr`) instead of gating: constructor values diagnose field mismatches leaf-wise, and call/projection/copy/structural forms admit exactly like block tails. `check_return` consults `input.nominal_return_def` before the primitive channel.
 
