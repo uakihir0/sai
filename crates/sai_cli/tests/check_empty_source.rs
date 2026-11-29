@@ -28682,6 +28682,23 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn nested_block_record_bindings_seed() {
+    // `let` bindings inside nested blocks, `if` branches, and loop
+    // bodies seed their record types like top-level statements, so
+    // projections and receiver-method calls read through them.
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f() -> I32 {\n    {\n        let n = N(v: 1)\n        n.get()\n    }\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn get(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f(c: Bool) -> I32 {\n    if c {\n        let n = N(v: 1)\n        n.get()\n    } else {\n        0\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn f() -> I32 {\n    {\n        let n = N(v: 1)\n        n.v\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn f(m: N) -> I32 {\n    let q = m\n    {\n        let n = q\n        n.v\n    }\n}\n",
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> Inner {\n    let o = Outer(inner: Inner(v: 1))\n    {\n        o.inner\n    }\n}\n",
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn make(x: I32) -> Outer {\n    Outer(inner: Inner(v: x))\n}\npub fn f() {\n    let n = 1\n    {\n        make(n).inner\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn record_typed_let_annotations_check_initializers() {
     // `let n: N = ..` binds the local as the record type and checks
     // the initializer against it: constructors, record-returning

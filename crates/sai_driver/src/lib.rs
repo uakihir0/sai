@@ -14194,94 +14194,131 @@ fn check_function_body_primitive_local_block(
             // Statement-order scanning resolves copy chains (`var r =
             // q` after `var q = p`); nested blocks gate for their own
             // slice.
-            for stmt in body_block.stmts {
-                if let StmtKind::Let { pat, ty, init, .. } = stmt.kind {
-                    if let PatKind::Binding { binding, .. } = pat.kind {
-                        // `let n: N = ..` — the annotation fixes the
-                        // binding's record type regardless of the
-                        // initializer's shape (if/match/block
-                        // initializers included), so projections read
-                        // through it.
-                        if let Some(ty) = ty {
-                            if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
-                                // The reverse lookup must name the
-                                // declaration — re-export aliases share
-                                // the DefId, and `records` keys only the
-                                // declared name.
-                                if let Some(record_name) =
-                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                        defs.iter().find_map(|(name, record_def)| {
-                                            (*record_def == def
-                                                && records.contains_key(name.as_str()))
+            // The seeding pass covers nested blocks too: every `let`
+            // binds a fresh `BindingId`, so collection order across
+            // blocks cannot shadow — outer bindings simply precede
+            // inner ones for copy chains, and inner bindings never
+            // escape outward. `if`/`match` branch bodies and loop
+            // bodies seed the same way.
+            let mut seed_let_binding = |pat: &sai_hir::patterns::Pat<'_>,
+                                        ty: Option<&Ty<'_>>,
+                                        init: &HirExpr<'_>| {
+                if let PatKind::Binding { binding, .. } = pat.kind {
+                    // `let n: N = ..` — the annotation fixes the
+                    // binding's record type regardless of the
+                    // initializer's shape (if/match/block
+                    // initializers included), so projections read
+                    // through it.
+                    if let Some(ty) = ty {
+                        if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
+                            // The reverse lookup must name the
+                            // declaration — re-export aliases share
+                            // the DefId, and `records` keys only the
+                            // declared name.
+                            if let Some(record_name) =
+                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                    defs.iter().find_map(|(name, record_def)| {
+                                        (*record_def == def && records.contains_key(name.as_str()))
                                             .then(|| name.clone())
-                                        })
                                     })
-                                {
-                                    nominal_binding_record_names.insert(binding, record_name);
-                                }
+                                })
+                            {
+                                nominal_binding_record_names.insert(binding, record_name);
                             }
                         }
-                        if let ExprKind::Path(path) = init.kind {
-                            if let Some(source) =
-                                resolved_plain_local_path_binding(path, locals, inputs)
+                    }
+                    if let ExprKind::Path(path) = init.kind {
+                        if let Some(source) =
+                            resolved_plain_local_path_binding(path, locals, inputs)
+                        {
+                            if let Some(record_name) =
+                                nominal_binding_record_names.get(&source).cloned()
                             {
-                                if let Some(record_name) =
-                                    nominal_binding_record_names.get(&source).cloned()
-                                {
-                                    nominal_binding_record_names.insert(binding, record_name);
-                                }
+                                nominal_binding_record_names.insert(binding, record_name);
                             }
                         }
-                        // A constructor initializer seeds the binding with
-                        // the record name too, so `var p = Point(x: 1, y:
-                        // 2)` projects `p.x` like a copy does.
-                        // A call to a record-returning function seeds
-                        // the binding too — `var p = make()` projects
-                        // `p.x` like a constructed record does.
-                        if let ExprKind::Call { .. } = init.kind {
-                            if let Some(sai_ty::typeck::body::PrimitiveCallSignature {
-                                output:
-                                    sai_ty::typeck::body::PrimitiveCallOutput::Record(output_def),
-                                ..
-                            }) = direct_call_signatures
-                                .and_then(|signatures| signatures.get(&init.hir_id))
-                            {
-                                if let Some(record_name) =
-                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                        defs.iter().find_map(|(name, def)| {
-                                            (def == output_def).then(|| name.clone())
-                                        })
+                    }
+                    // A constructor initializer seeds the binding with
+                    // the record name too, so `var p = Point(x: 1, y:
+                    // 2)` projects `p.x` like a copy does.
+                    // A call to a record-returning function seeds
+                    // the binding too — `var p = make()` projects
+                    // `p.x` like a constructed record does.
+                    if let ExprKind::Call { .. } = init.kind {
+                        if let Some(sai_ty::typeck::body::PrimitiveCallSignature {
+                            output: sai_ty::typeck::body::PrimitiveCallOutput::Record(output_def),
+                            ..
+                        }) = direct_call_signatures
+                            .and_then(|signatures| signatures.get(&init.hir_id))
+                        {
+                            if let Some(record_name) =
+                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                    defs.iter().find_map(|(name, def)| {
+                                        (def == output_def).then(|| name.clone())
                                     })
-                                {
-                                    nominal_binding_record_names.insert(binding, record_name);
-                                }
+                                })
+                            {
+                                nominal_binding_record_names.insert(binding, record_name);
                             }
                         }
-                        if let ExprKind::Call { callee, .. } = init.kind {
-                            if let ExprKind::Path(callee_path) = callee.kind {
-                                if callee_path.root == PathRoot::Plain
-                                    && callee_path.segments.len() == 1
-                                    && callee_path.segments[0].args.is_none()
+                    }
+                    if let ExprKind::Call { callee, .. } = init.kind {
+                        if let ExprKind::Path(callee_path) = callee.kind {
+                            if callee_path.root == PathRoot::Plain
+                                && callee_path.segments.len() == 1
+                                && callee_path.segments[0].args.is_none()
+                            {
+                                if let Ok(callee_name) =
+                                    symbols.resolve(callee_path.segments[0].name.sym)
                                 {
-                                    if let Ok(callee_name) =
-                                        symbols.resolve(callee_path.segments[0].name.sym)
-                                    {
-                                        let normalized = sai_syntax::normalize_identifier(
-                                            callee_name
-                                                .strip_prefix("r#")
-                                                .unwrap_or(callee_name.as_ref()),
-                                        );
-                                        if records.contains_key(&normalized) {
-                                            nominal_binding_record_names
-                                                .insert(binding, normalized);
-                                        }
+                                    let normalized = sai_syntax::normalize_identifier(
+                                        callee_name
+                                            .strip_prefix("r#")
+                                            .unwrap_or(callee_name.as_ref()),
+                                    );
+                                    if records.contains_key(&normalized) {
+                                        nominal_binding_record_names.insert(binding, normalized);
                                     }
                                 }
                             }
                         }
                     }
                 }
+            };
+            for stmt in body_block.stmts {
+                if let StmtKind::Let { pat, ty, init, .. } = stmt.kind {
+                    seed_let_binding(pat, ty, init);
+                }
             }
+            visit_block_expressions(body_block, &mut |expression| {
+                match expression.kind {
+                    ExprKind::Block(inner) => {
+                        for stmt in inner.stmts {
+                            if let StmtKind::Let { pat, ty, init, .. } = stmt.kind {
+                                seed_let_binding(pat, ty, init);
+                            }
+                        }
+                    }
+                    // `if` branches and loop bodies hold their `Block`
+                    // inline rather than as a block expression, so the
+                    // `Block` arm never reaches them.
+                    ExprKind::If { then, .. } => {
+                        for stmt in then.stmts {
+                            if let StmtKind::Let { pat, ty, init, .. } = stmt.kind {
+                                seed_let_binding(pat, ty, init);
+                            }
+                        }
+                    }
+                    ExprKind::Loop { body, .. } => {
+                        for stmt in body.stmts {
+                            if let StmtKind::Let { pat, ty, init, .. } = stmt.kind {
+                                seed_let_binding(pat, ty, init);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
             // Record construction sites: a call whose callee is a plain
             // single-segment path naming a scanned record. Structural
             // errors — duplicate, unknown, missing, or unnamed fields
@@ -19252,6 +19289,15 @@ fn primitive_nested_block_tail_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&tail.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id))
+                // `-> I { { o.inner } }` — a record-typed projection
+                // tail admits in nested blocks like it does at the
+                // body's top level; the kernel checks its nominal
+                // identity against the return type.
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&tail.hir_id))
         }
         ExprKind::Call { args, base, .. } => {
             // Record and tuple-variant constructors admit in nested
