@@ -28518,6 +28518,41 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
 }
 
 #[test]
+fn method_bodies_construct_records_of_their_own_type() {
+    // Record construction in method bodies resolves the constructor's
+    // nominal identity through the same module-scope table free
+    // functions use: selfless constructors, `self` methods, and
+    // construction inside `let` initializers all check.
+    for source in [
+        "pub type N { v: I32 }\nimpl N {\n    pub fn new() -> N {\n        N(v: 0)\n    }\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn dup(self: borrow Self) -> N {\n        N(v: self.v)\n    }\n}\n",
+        "pub type N { v: I32 }\nimpl N {\n    pub fn zero() -> I32 {\n        let n = N(v: 0)\n        n.v\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Payload type mismatches and missing fields diagnose inside
+    // method bodies exactly as in free functions.
+    let output = run_check(
+        "pub type N { v: I32 }\nimpl N {\n    pub fn new() -> N {\n        N(v: \"x\")\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+    let output = run_check(
+        "pub type N { v: I32, w: I32 }\nimpl N {\n    pub fn new() -> N {\n        N(v: 0)\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("MISSING_FIELD"), "{stdout}");
+}
+
+#[test]
 fn as_cast_expressions_report_no_as_cast() {
     // SAI has no cast operator (spec 6.10): `x as T` in tail,
     // initializer, argument, and method positions is a hard
