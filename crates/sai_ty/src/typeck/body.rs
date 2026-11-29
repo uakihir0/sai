@@ -8376,7 +8376,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if arity_wrong {
                         self.errors.push(PrimitiveBodyError {
                             node: arm.pat.hir_id,
-                            kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
                                 expected: payload.len(),
                                 found: arg_count,
                             },
@@ -8448,7 +8448,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             // and miscount coverage.
                             self.errors.push(PrimitiveBodyError {
                                 node: arm.pat.hir_id,
-                                kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
                                     expected: site.payload.len(),
                                     found: 0,
                                 },

@@ -28243,7 +28243,7 @@ fn enum_matches_check_in_statement_position() {
             // unit match — and coverage recovery keeps
             // `NON_EXHAUSTIVE_MATCH` from cascading.
             "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle | Shape.Dot => {},\n    }\n    5\n}\n",
-            &[("WRONG_ARGUMENT_COUNT", 1)],
+            &[("PATTERN_ARITY_MISMATCH", 1)],
         ),
         (
             // Named arguments in a tuple-variant pattern are
@@ -28265,7 +28265,7 @@ fn enum_matches_check_in_statement_position() {
             // Too many positional arguments stay an arity error even
             // with a rest marker.
             "pub enum Shape { Pair(I32, I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(x, y, z, ..) => 1,\n        Shape.Dot => 0,\n    }\n}\n",
-            &[("WRONG_ARGUMENT_COUNT", 1)],
+            &[("PATTERN_ARITY_MISMATCH", 1)],
         ),
     ];
     for (source, code_counts) in cases {
