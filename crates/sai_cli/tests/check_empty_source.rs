@@ -28425,6 +28425,10 @@ fn as_cast_expressions_report_no_as_cast() {
         "pub fn f(i: I32) -> I32 {\n    var x = i as I32\n    x\n}\n",
         "pub fn f(i: I32) -> I32 {\n    (i as I32) + 1\n}\n",
         "pub type Rec { n: I32 }\nimpl Rec {\n    pub fn m(self: borrow Self) -> I32 {\n        self.n as I32\n    }\n}\n",
+        // Casts are invalid independent of feature gates: a generic
+        // function reports `NO_AS_CAST` rather than degrading to the
+        // unsupported gate.
+        "pub fn f<T>(i: I32) -> I64 {\n    i as I64\n}\n",
     ];
     for source in cases {
         let output = run_check(source, "", &[], &[]);
@@ -28439,6 +28443,25 @@ fn as_cast_expressions_report_no_as_cast() {
             "a cast is a hard error, not a gate: {stdout}"
         );
     }
+    // A signature-invalid array length reports alongside the cast —
+    // neither error masks the other.
+    let output = run_check(
+        "pub fn f(i: I32) -> Array<I32, -1> {\n    i as I64\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"NO_AS_CAST\""),
+        "expected NO_AS_CAST: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "expected LITERAL_OUT_OF_RANGE: {stdout}"
+    );
+
     // No cast — the same shapes check clean.
     let output = run_check("pub fn f(i: I32) -> I32 {\n    i + 1\n}\n", "", &[], &[]);
     assert_success_result(output, "wasm32-core", "dev");
