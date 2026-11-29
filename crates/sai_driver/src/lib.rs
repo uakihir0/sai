@@ -14388,85 +14388,107 @@ fn check_function_body_primitive_local_block(
                         return;
                     };
                     for arm in arms {
-                        let sai_hir::patterns::PatKind::Ctor { path, .. } = arm.pat.kind else {
-                            continue;
-                        };
-                        if path.root != PathRoot::Plain || path.segments.len() != 2 {
-                            continue;
+                        // Or-patterns register each constructor
+                        // alternative under its own hir id; plain
+                        // constructor arms register under the arm
+                        // pattern's hir id.
+                        let mut ctor_sites: Vec<(sai_hir::HirId, _)> = Vec::new();
+                        match arm.pat.kind {
+                            sai_hir::patterns::PatKind::Ctor { path, .. } => {
+                                ctor_sites.push((arm.pat.hir_id, path));
+                            }
+                            sai_hir::patterns::PatKind::Or(alternatives) => {
+                                for alternative in alternatives {
+                                    let sai_hir::patterns::PatKind::Ctor {
+                                        path, args: None, ..
+                                    } = alternative.kind
+                                    else {
+                                        continue;
+                                    };
+                                    ctor_sites.push((alternative.hir_id, path));
+                                }
+                            }
+                            _ => continue,
                         }
-                        let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
-                            continue;
-                        };
-                        let normalized_type = sai_syntax::normalize_identifier(
-                            type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
-                        );
-                        let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym) else {
-                            continue;
-                        };
-                        let normalized_variant = sai_syntax::normalize_identifier(
-                            variant_name
-                                .strip_prefix("r#")
-                                .unwrap_or(variant_name.as_ref()),
-                        );
-                        let is_unit = enum_unit_variants
-                            .get(&normalized_type)
-                            .is_some_and(|variants| variants.contains(&normalized_variant));
-                        let tuple_payload = enum_tuple_variants
-                            .get(&normalized_type)
-                            .and_then(|variants| variants.get(&normalized_variant))
-                            .cloned();
-                        let Some(def) = inputs
-                            .record_type_defs
-                            .borrow()
-                            .as_ref()
-                            .and_then(|defs| defs.get(&normalized_type).copied())
-                        else {
-                            continue;
-                        };
-                        let Some(order) = enum_variant_order.get(&normalized_type) else {
-                            continue;
-                        };
-                        let Some(variant_index) =
-                            order.iter().position(|name| *name == normalized_variant)
-                        else {
-                            // `Color.Blue` in a pattern names no declared
-                            // variant — `UNKNOWN_VARIANT` with the pattern
-                            // recovering as a match-nothing constructor so
-                            // exhaustiveness and the arm body still check.
+                        for (site_hir_id, path) in ctor_sites {
+                            if path.root != PathRoot::Plain || path.segments.len() != 2 {
+                                continue;
+                            }
+                            let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                                continue;
+                            };
+                            let normalized_type = sai_syntax::normalize_identifier(
+                                type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                            );
+                            let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym)
+                            else {
+                                continue;
+                            };
+                            let normalized_variant = sai_syntax::normalize_identifier(
+                                variant_name
+                                    .strip_prefix("r#")
+                                    .unwrap_or(variant_name.as_ref()),
+                            );
+                            let is_unit = enum_unit_variants
+                                .get(&normalized_type)
+                                .is_some_and(|variants| variants.contains(&normalized_variant));
+                            let tuple_payload = enum_tuple_variants
+                                .get(&normalized_type)
+                                .and_then(|variants| variants.get(&normalized_variant))
+                                .cloned();
+                            let Some(def) = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(&normalized_type).copied())
+                            else {
+                                continue;
+                            };
+                            let Some(order) = enum_variant_order.get(&normalized_type) else {
+                                continue;
+                            };
+                            let Some(variant_index) =
+                                order.iter().position(|name| *name == normalized_variant)
+                            else {
+                                // `Color.Blue` in a pattern names no declared
+                                // variant — `UNKNOWN_VARIANT` with the pattern
+                                // recovering as a match-nothing constructor so
+                                // exhaustiveness and the arm body still check.
+                                enum_variant_counts.insert(def, order.len());
+                                enum_pattern_sites.insert(
+                                    site_hir_id,
+                                    sai_ty::typeck::body::EnumPatternSite {
+                                        def,
+                                        variant: usize::MAX,
+                                        payload: Vec::new(),
+                                    },
+                                );
+                                match unknown_enum_variant_diagnostic(
+                                    owner.id,
+                                    &normalized_type,
+                                    order,
+                                    path.segments[1].name,
+                                    inputs,
+                                    snapshot,
+                                ) {
+                                    Ok(diagnostic) => driver_diagnostics.push(diagnostic),
+                                    Err(_) => {}
+                                }
+                                continue;
+                            };
+                            if !is_unit && tuple_payload.is_none() {
+                                continue;
+                            }
                             enum_variant_counts.insert(def, order.len());
                             enum_pattern_sites.insert(
-                                arm.pat.hir_id,
+                                site_hir_id,
                                 sai_ty::typeck::body::EnumPatternSite {
                                     def,
-                                    variant: usize::MAX,
-                                    payload: Vec::new(),
+                                    variant: variant_index,
+                                    payload: tuple_payload.unwrap_or_default(),
                                 },
                             );
-                            match unknown_enum_variant_diagnostic(
-                                owner.id,
-                                &normalized_type,
-                                order,
-                                path.segments[1].name,
-                                inputs,
-                                snapshot,
-                            ) {
-                                Ok(diagnostic) => driver_diagnostics.push(diagnostic),
-                                Err(_) => {}
-                            }
-                            continue;
-                        };
-                        if !is_unit && tuple_payload.is_none() {
-                            continue;
                         }
-                        enum_variant_counts.insert(def, order.len());
-                        enum_pattern_sites.insert(
-                            arm.pat.hir_id,
-                            sai_ty::typeck::body::EnumPatternSite {
-                                def,
-                                variant: variant_index,
-                                payload: tuple_payload.unwrap_or_default(),
-                            },
-                        );
                     }
                 });
             }
@@ -19118,6 +19140,9 @@ fn primitive_match_tail_shape_is_supported(
             // wildcards and nested compound patterns inside `l1 | l2`
             // stay gated, matching the checker's arm-pattern admission.
             PatKind::Or(alternatives) => {
+                // Literal/const alternatives — and unit enum constructors
+                // whose sites the scan registered — compose freely; each
+                // alternative is admitted on its own.
                 if alternatives.is_empty()
                     || !alternatives.iter().all(|alternative| {
                         matches!(alternative.kind, PatKind::Lit(_))
@@ -19126,6 +19151,12 @@ fn primitive_match_tail_shape_is_supported(
                                 alternative.kind,
                                 inputs,
                             )
+                            || (matches!(alternative.kind, PatKind::Ctor { args: None, .. })
+                                && inputs
+                                    .enum_pattern_sites
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|sites| sites.contains_key(&alternative.hir_id)))
                     })
                 {
                     return false;
@@ -19185,6 +19216,9 @@ fn primitive_match_tail_shape_is_supported(
                 }
                 arm_bindings = Some(extended);
             }
+            // Or-patterns over unit constructors: `Color.Red | Color.Green`
+            // — every alternative must be an argument-less constructor
+            // whose site the scan registered.
             _ => return false,
         }
         // The guard's condition sees the arm's binding when the pattern

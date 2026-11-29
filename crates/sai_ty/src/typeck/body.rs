@@ -8390,6 +8390,46 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         }
                     }
                 }
+                PatKind::Or(alternatives) => {
+                    // `Color.Red | Color.Green` — every alternative must
+                    // be a unit constructor of the same enum. Coverage
+                    // unions across alternatives, and an alternative
+                    // naming an already-covered variant is unreachable
+                    // (spec 6.22.3/6.22.4).
+                    if alternatives.is_empty() {
+                        return Err(());
+                    }
+                    for alternative in alternatives {
+                        let PatKind::Ctor { args: None, .. } = alternative.kind else {
+                            return Err(());
+                        };
+                        let Some(site) = self
+                            .input
+                            .enum_pattern_sites
+                            .and_then(|sites| sites.get(&alternative.hir_id))
+                        else {
+                            return Err(());
+                        };
+                        if site.def != enum_def {
+                            return Err(());
+                        }
+                        if site.variant == usize::MAX {
+                            continue;
+                        }
+                        if covered.contains(&site.variant) {
+                            // Diagnosing at the arm pattern's node keeps
+                            // the taint walk keyed on `arm.pat.hir_id`
+                            // correct.
+                            self.errors.push(PrimitiveBodyError {
+                                node: arm.pat.hir_id,
+                                kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                            });
+                        }
+                        if arm.guard.is_none() {
+                            covered.insert(site.variant);
+                        }
+                    }
+                }
                 _ => return Err(()),
             }
             let body_result = arm

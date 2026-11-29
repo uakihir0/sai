@@ -25062,6 +25062,34 @@ fn enum_matches_check_variant_patterns() {
             "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        _ => 2,\n        Color.Red => 1,\n    }\n}\n",
             &[("UNREACHABLE_PATTERN", 1)],
         ),
+        // Or-patterns over unit constructors union their coverage:
+        // `Color.Red | Color.Green` is exhaustive for a two-variant
+        // enum, duplicates are unreachable within and across arms, and
+        // unknown alternatives diagnose without counting.
+        (
+            "pub enum Color { Red, Green, Blue }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red | Color.Green => 1,\n        Color.Blue => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red | Color.Green => 1,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green, Blue }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red | Color.Red => 1,\n        Color.Green => 2,\n        Color.Blue => 3,\n    }\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green, Blue }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red => 0,\n        Color.Red | Color.Green => 1,\n        Color.Blue => 2,\n    }\n}\n",
+            &[("UNREACHABLE_PATTERN", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green, Blue }\npub fn f(c: Color) -> I32 {\n    match c {\n        Color.Red | Color.Purple => 1,\n        Color.Green => 2,\n        Color.Blue => 3,\n    }\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f(c: Color) -> I32 {\n    var x = match c {\n        Color.Red | Color.Green => 1,\n    }\n    x\n}\n",
+            &[],
+        ),
         // A constructor for an already-covered variant can never
         // match — guarded or not.
         (
