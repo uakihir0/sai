@@ -14200,10 +14200,23 @@ fn check_function_body_primitive_local_block(
             // inner ones for copy chains, and inner bindings never
             // escape outward. `if`/`match` branch bodies and loop
             // bodies seed the same way.
+            // `let i = o.inner` — a projection initializer copies the
+            // field's record type into the binding. The projection's
+            // nominal identity only exists after the scan below runs,
+            // so the seeding happens inside the scan fixpoint through
+            // this initializer-hir-id → binding index.
+            let mut projection_copy_inits: HashMap<HirId, sai_hir::BindingId> = HashMap::new();
+            // `let j = i` copy edges — re-propagated inside the scan
+            // fixpoint because a projection copy can seed the source
+            // only after this initial walk has already run.
+            let mut copy_edges: Vec<(sai_hir::BindingId, sai_hir::BindingId)> = Vec::new();
             let mut seed_let_binding = |pat: &sai_hir::patterns::Pat<'_>,
                                         ty: Option<&Ty<'_>>,
                                         init: &HirExpr<'_>| {
                 if let PatKind::Binding { binding, .. } = pat.kind {
+                    if matches!(init.kind, ExprKind::Field { .. }) {
+                        projection_copy_inits.insert(init.hir_id, binding);
+                    }
                     // `let n: N = ..` — the annotation fixes the
                     // binding's record type regardless of the
                     // initializer's shape (if/match/block
@@ -14231,6 +14244,7 @@ fn check_function_body_primitive_local_block(
                         if let Some(source) =
                             resolved_plain_local_path_binding(path, locals, inputs)
                         {
+                            copy_edges.push((source, binding));
                             if let Some(record_name) =
                                 nominal_binding_record_names.get(&source).cloned()
                             {
@@ -14920,7 +14934,8 @@ fn check_function_body_primitive_local_block(
                     let entries_before = merged_fields.len()
                         + merged_nominal_fields.len()
                         + merged_str_fields.len()
-                        + merged_unknown_fields.len();
+                        + merged_unknown_fields.len()
+                        + nominal_binding_record_names.len();
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Field { base, name, .. } = expression.kind else {
                             return;
@@ -15053,10 +15068,45 @@ fn check_function_body_primitive_local_block(
                             }
                         }
                     });
+                    // `let i = o.inner` — once the scan names the
+                    // projection's record type, the binding copies it,
+                    // so `i.v` and deeper chains (`let j = i.leaf`)
+                    // resolve in later passes of this fixpoint.
+                    for (init_id, binding) in &projection_copy_inits {
+                        if nominal_binding_record_names.contains_key(binding) {
+                            continue;
+                        }
+                        let Some(projection_def) = merged_nominal_fields.get(init_id) else {
+                            continue;
+                        };
+                        if let Some(record_name) =
+                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                defs.iter().find_map(|(name, def)| {
+                                    (*def == *projection_def && records.contains_key(name.as_str()))
+                                        .then(|| name.clone())
+                                })
+                            })
+                        {
+                            nominal_binding_record_names.insert(*binding, record_name);
+                        }
+                    }
+                    // Copies of copies propagate here — a projection
+                    // copy seeds its source binding inside this loop,
+                    // after the initial one-pass walk already ran.
+                    for (source, target) in &copy_edges {
+                        if nominal_binding_record_names.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(record_name) = nominal_binding_record_names.get(source).cloned()
+                        {
+                            nominal_binding_record_names.insert(*target, record_name);
+                        }
+                    }
                     let entries_after = merged_fields.len()
                         + merged_nominal_fields.len()
                         + merged_str_fields.len()
-                        + merged_unknown_fields.len();
+                        + merged_unknown_fields.len()
+                        + nominal_binding_record_names.len();
                     if entries_after == entries_before {
                         break;
                     }
