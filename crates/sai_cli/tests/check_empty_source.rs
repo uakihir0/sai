@@ -25230,7 +25230,7 @@ fn enum_matches_check_variant_patterns() {
         ),
         (
             "pub enum Shape { Circle(I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(r, x) => r,\n        Shape.Dot => 0,\n    }\n}\n",
-            &[("WRONG_ARGUMENT_COUNT", 1)],
+            &[("PATTERN_ARITY_MISMATCH", 1)],
         ),
     ];
     for (source, code_counts) in cases {
