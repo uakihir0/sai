@@ -46,6 +46,11 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// annotation type node — `let t: (I32, I64) = ..` checks the
     /// initializer against the shape and binds the local to it.
     pub composite_annotations: Option<&'a HashMap<HirId, CompositeBindingShape>>,
+    /// Nominal type annotations on `let` statements, keyed by the
+    /// annotation type node — `let p: Point = ..` checks the initializer
+    /// is the same nominal type and binds the local to it. Mismatched
+    /// initializers gate: their diagnostic needs nominal type display.
+    pub nominal_annotations: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     /// Nominal record-typed parameter bindings admitted by the
     /// owner-aware driver — slice one seeds them opaque: the value
     /// cannot be constructed or projected yet, so every use gates.
@@ -873,6 +878,83 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match self.input.return_type {
             Some(return_type) => self.check_block_expected(block, return_type),
             None => self.check_block_unit(block),
+        }
+    }
+
+    /// A value expression checked against a nominal expectation: a
+    /// construction of the type itself (record constructor or enum
+    /// variant), or a path copying a binding already typed as it.
+    /// Anything else gates — mismatch diagnostics need nominal type
+    /// display, a later slice.
+    fn check_nominal_value_expression(
+        &mut self,
+        expression: &Expr<'hir>,
+        expected: sai_hir::DefId,
+    ) -> Result<(), ()> {
+        if let ExprKind::Call { args, base, .. } = expression.kind {
+            if let Some(site) = self
+                .input
+                .record_constructor_sites
+                .and_then(|sites| sites.get(&expression.hir_id))
+                .filter(|site| site.def == expected)
+                .cloned()
+            {
+                self.check_record_constructor_call(args, base, &site)?;
+                return Ok(());
+            }
+            if let Some((_def, payload)) = self
+                .input
+                .enum_tuple_variant_sites
+                .and_then(|sites| sites.get(&expression.hir_id))
+                .filter(|(def, _)| *def == expected)
+                .cloned()
+            {
+                if base.is_some() {
+                    return Err(());
+                }
+                if args.len() != payload.len() {
+                    self.errors.push(PrimitiveBodyError {
+                        node: expression.hir_id,
+                        kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                            expected: payload.len(),
+                            found: args.len(),
+                        },
+                    });
+                }
+                for (argument, primitive) in args.iter().zip(payload.iter()) {
+                    if argument.name.is_some() {
+                        return Err(());
+                    }
+                    self.check_expr_expected(argument.expr, *primitive)?;
+                }
+                return Ok(());
+            }
+            return Err(());
+        }
+        if let ExprKind::Field { .. } = expression.kind {
+            let matches_expected = self
+                .input
+                .enum_unit_variant_sites
+                .and_then(|sites| sites.get(&expression.hir_id))
+                .copied()
+                .is_some_and(|def| def == expected);
+            if matches_expected {
+                return Ok(());
+            }
+            return Err(());
+        }
+        let ExprKind::Path(path) = expression.kind else {
+            return Err(());
+        };
+        if path.root != PathRoot::Plain || path.segments.len() != 1 {
+            return Err(());
+        }
+        let Some(binding) = self.input.local_paths.get(&path.hir_id).copied() else {
+            return Err(());
+        };
+        match self.known_bindings.get(&binding) {
+            Some(LocalType::Nominal(def)) if *def == expected => Ok(()),
+            _ => Err(()),
         }
     }
 
@@ -1778,6 +1860,28 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             self.mutable_bindings.insert(binding);
         }
 
+        // A nominal annotation (`let p: Point = ..`) checks the
+        // initializer is the same nominal type — a construction of the
+        // type itself, a variant of the same enum, or a copy of a
+        // binding already typed as it — and binds the local to the
+        // nominal type. Mismatched initializers gate: their diagnostic
+        // needs nominal type display.
+        if let Some(ty) = ty {
+            if let Some(def) = self
+                .input
+                .nominal_annotations
+                .and_then(|annotations| annotations.get(&ty.hir_id))
+                .copied()
+            {
+                self.check_nominal_value_expression(init, def)?;
+                self.record_expression_type(init.hir_id, LocalType::Nominal(def));
+                self.annotated_bindings.insert(binding);
+                self.trusted_bindings.insert(binding);
+                self.binding_initializer_roots.insert(binding, init.hir_id);
+                self.known_bindings.insert(binding, LocalType::Nominal(def));
+                return Ok(());
+            }
+        }
         // A composite annotation (`let t: (I32, I64) = ..`) checks the
         // initializer against the interned shape leaf-wise and binds the
         // local to the composite type directly — the scalar inference

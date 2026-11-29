@@ -15266,6 +15266,7 @@ fn check_function_body_primitive_local_block(
             .collect::<HashMap<_, _>>()
     });
     let mut composite_annotations = HashMap::new();
+    let mut nominal_annotations = HashMap::new();
     collect_composite_let_annotations(
         &body.value,
         type_paths,
@@ -15273,6 +15274,7 @@ fn check_function_body_primitive_local_block(
         inputs,
         target_cfg,
         &mut composite_annotations,
+        &mut nominal_annotations,
     );
     let check = sai_ty::typeck::body::check_primitive_local_block_body(
         sai_ty::typeck::body::PrimitiveBodyInput {
@@ -15282,6 +15284,7 @@ fn check_function_body_primitive_local_block(
             composite_initial_bindings: Some(&composite_initial_bindings),
             composite_return_shape: composite_return_shape.as_ref(),
             composite_annotations: Some(&composite_annotations),
+            nominal_annotations: Some(&nominal_annotations),
             nominal_initial_bindings: Some(&nominal_initial_bindings),
             nominal_return_def,
             record_constructor_sites: Some(&constructor_sites),
@@ -16894,6 +16897,7 @@ fn collect_composite_let_annotations(
     inputs: &CurrentOwnerInputs,
     target_cfg: &TargetCfg,
     annotations: &mut HashMap<HirId, sai_ty::typeck::body::CompositeBindingShape>,
+    nominal_annotations: &mut HashMap<HirId, sai_hir::DefId>,
 ) {
     match expression.kind {
         ExprKind::Block(block) => collect_composite_let_annotations_in_block(
@@ -16903,6 +16907,7 @@ fn collect_composite_let_annotations(
             inputs,
             target_cfg,
             annotations,
+            nominal_annotations,
         ),
         ExprKind::If { cond, then, els } => {
             collect_composite_let_annotations(
@@ -16912,6 +16917,7 @@ fn collect_composite_let_annotations(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             );
             collect_composite_let_annotations_in_block(
                 then,
@@ -16920,6 +16926,7 @@ fn collect_composite_let_annotations(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             );
             if let Some(els) = els {
                 collect_composite_let_annotations(
@@ -16929,6 +16936,7 @@ fn collect_composite_let_annotations(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
         }
@@ -16942,6 +16950,7 @@ fn collect_composite_let_annotations(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             );
             for arm in arms {
                 if let Some(guard) = arm.guard {
@@ -16952,6 +16961,7 @@ fn collect_composite_let_annotations(
                         inputs,
                         target_cfg,
                         annotations,
+                        nominal_annotations,
                     );
                 }
                 collect_composite_let_annotations(
@@ -16961,6 +16971,7 @@ fn collect_composite_let_annotations(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
         }
@@ -16971,6 +16982,7 @@ fn collect_composite_let_annotations(
             inputs,
             target_cfg,
             annotations,
+            nominal_annotations,
         ),
         ExprKind::Break {
             value: Some(value), ..
@@ -16981,6 +16993,7 @@ fn collect_composite_let_annotations(
             inputs,
             target_cfg,
             annotations,
+            nominal_annotations,
         ),
         ExprKind::Field { base, .. }
         | ExprKind::TupleField { base, .. }
@@ -16995,6 +17008,7 @@ fn collect_composite_let_annotations(
             inputs,
             target_cfg,
             annotations,
+            nominal_annotations,
         ),
         ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
             collect_composite_let_annotations(
@@ -17004,6 +17018,7 @@ fn collect_composite_let_annotations(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             );
             collect_composite_let_annotations(
                 right,
@@ -17012,6 +17027,7 @@ fn collect_composite_let_annotations(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             );
         }
         ExprKind::Call { callee, args, base } => {
@@ -17022,6 +17038,7 @@ fn collect_composite_let_annotations(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             );
             for argument in args {
                 collect_composite_let_annotations(
@@ -17031,6 +17048,7 @@ fn collect_composite_let_annotations(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
             if let Some(base) = base {
@@ -17041,6 +17059,7 @@ fn collect_composite_let_annotations(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
         }
@@ -17053,6 +17072,7 @@ fn collect_composite_let_annotations(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
         }
@@ -17067,6 +17087,7 @@ fn collect_composite_let_annotations_in_block(
     inputs: &CurrentOwnerInputs,
     target_cfg: &TargetCfg,
     annotations: &mut HashMap<HirId, sai_ty::typeck::body::CompositeBindingShape>,
+    nominal_annotations: &mut HashMap<HirId, sai_hir::DefId>,
 ) {
     for stmt in block.stmts {
         match stmt.kind {
@@ -17079,6 +17100,11 @@ fn collect_composite_let_annotations_in_block(
                         *ty, type_paths, symbols, inputs, target_cfg,
                     ) {
                         annotations.insert(ty.hir_id, shape);
+                    } else if let Some(def) = resolve_record_type_def(*ty, type_paths) {
+                        // A nominal annotation (`let p: Point = ..` or an
+                        // enum type) — the kernel checks the initializer
+                        // is the same nominal type.
+                        nominal_annotations.insert(ty.hir_id, def);
                     }
                 }
                 collect_composite_let_annotations(
@@ -17088,6 +17114,7 @@ fn collect_composite_let_annotations_in_block(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
             StmtKind::Expr(expression) => collect_composite_let_annotations(
@@ -17097,6 +17124,7 @@ fn collect_composite_let_annotations_in_block(
                 inputs,
                 target_cfg,
                 annotations,
+                nominal_annotations,
             ),
             StmtKind::Assert { cond, msg, .. } => {
                 collect_composite_let_annotations(
@@ -17106,6 +17134,7 @@ fn collect_composite_let_annotations_in_block(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
                 if let Some(msg) = msg {
                     collect_composite_let_annotations(
@@ -17115,6 +17144,7 @@ fn collect_composite_let_annotations_in_block(
                         inputs,
                         target_cfg,
                         annotations,
+                        nominal_annotations,
                     );
                 }
             }
@@ -17126,6 +17156,7 @@ fn collect_composite_let_annotations_in_block(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
                 collect_composite_let_annotations(
                     rhs,
@@ -17134,6 +17165,7 @@ fn collect_composite_let_annotations_in_block(
                     inputs,
                     target_cfg,
                     annotations,
+                    nominal_annotations,
                 );
             }
         }
@@ -17146,6 +17178,7 @@ fn collect_composite_let_annotations_in_block(
             inputs,
             target_cfg,
             annotations,
+            nominal_annotations,
         );
     }
 }
@@ -77755,6 +77788,7 @@ property "shared"() {}
                 composite_initial_bindings: None,
                 composite_return_shape: None,
                 composite_annotations: None,
+                nominal_annotations: None,
                 nominal_initial_bindings: None,
                 nominal_return_def: None,
                 record_constructor_sites: None,
