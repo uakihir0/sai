@@ -1573,6 +1573,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     Some(els) => self.check_unit_if_else_tail(els),
                 }
             }
+            // A nested block tail in unit mode checks as a unit block
+            // of its own — statements and the discarding tail validate
+            // in source order, so projection-base validation inside the
+            // block constrains inference literals before the outer
+            // block's literal defaulting runs.
+            ExprKind::Block(block) => self.check_block_unit(block),
             ExprKind::Loop {
                 body,
                 label,

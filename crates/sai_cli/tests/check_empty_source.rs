@@ -28692,6 +28692,7 @@ fn nested_block_record_bindings_seed() {
         "pub type N { v: I32 }\npub fn f() -> I32 {\n    {\n        let n = N(v: 1)\n        n.v\n    }\n}\n",
         "pub type N { v: I32 }\npub fn f(m: N) -> I32 {\n    let q = m\n    {\n        let n = q\n        n.v\n    }\n}\n",
         "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn f() -> Inner {\n    let o = Outer(inner: Inner(v: 1))\n    {\n        o.inner\n    }\n}\n",
+        "pub type Inner { v: I32 }\npub type Outer { inner: Inner }\npub fn make(x: I32) -> Outer {\n    Outer(inner: Inner(v: x))\n}\npub fn f() {\n    let n = 1\n    {\n        make(n).inner\n    }\n}\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
