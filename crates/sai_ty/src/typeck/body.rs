@@ -5573,6 +5573,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 None => Err(()),
             };
         }
+        // `return N(v: 0)` in a record-returning body checks the
+        // value through the shared nominal tail walk — constructors,
+        // calls, projections, copies, and structural forms admit
+        // exactly like a block tail does.
+        if let Some(nominal_def) = self.input.nominal_return_def {
+            return match value {
+                Some(value) => self.check_nominal_tail_expr(value, nominal_def),
+                None => Err(()),
+            };
+        }
         let Some(return_type) = self.input.return_type else {
             return Err(());
         };
