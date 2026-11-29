@@ -10919,6 +10919,21 @@ slice; this slice reports the rejection without suggestions. Const
 initializers containing casts are not covered (function and method
 bodies only).
 
+## IR-1259 — bare match arm bodies in statement position
+
+`match x { 1 => (), _ => () }` and bare arm bodies of any shape —
+unit-output calls (`1 => take(1)`), literals, operator expressions —
+now check in statement position. The kernel's primitive
+statement-match arm walk accepted only block bodies; bare bodies now
+check through the same unit-tail walk the unit-body tail positions
+use. Statement position is unit-expected (spec 6.25.1 — expression
+statements carry an expected type), so spec 6.15.1 rule 1 checks
+every arm body against `()` directly and any resulting value
+discards per 6.25.2 — no cross-arm unification applies, matching the
+unit-tail positions. Errors inside the bodies (argument mismatches,
+operator type errors) still diagnose, and guards,
+`UNREACHABLE_PATTERN` and `NON_EXHAUSTIVE_MATCH` behave as before.
+
 ## IR-1258 — transparent aliases expand in direct call signatures
 
 `fn helper(x: Number) -> I32` with `type Number = I32` no longer

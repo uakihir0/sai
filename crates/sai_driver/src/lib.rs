@@ -105904,7 +105904,7 @@ property "shared"() {}
         assert_eq!(owners.len(), 42);
 
         for index in [
-            0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 16, 17, 20, 23, 26, 29, 31, 32, 33, 34, 39, 40,
+            0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 16, 17, 19, 20, 23, 26, 29, 31, 32, 33, 34, 35, 39, 40,
         ] {
             let check = owners[index]
                 .body_type_check()
@@ -105958,9 +105958,11 @@ property "shared"() {}
                         .iter()
                         .all(|diagnostic| diagnostic.code == sai_diagnostics::Code::TypeMismatch)
         ));
-        // `stmt_match` stays gated: statement-position `match` discards its
-        // arm values, so unifying them with the return type would be wrong.
-        for index in [15, 18, 19, 21, 35, 41] {
+        // Tail-position matches outside the slice stay gated; the
+        // statement-position matches (owners 19 and 35) are unit-expected
+        // positions (spec 6.25.1), so their bare arm bodies check against
+        // `()` and discard per 6.25.2 — they moved to the supported set.
+        for index in [15, 18, 21, 41] {
             let check = owners[index]
                 .body_type_check()
                 .expect("match shapes outside the slice are gated");

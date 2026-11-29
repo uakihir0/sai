@@ -5535,7 +5535,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         for arm in arms {
             let check_body = |this: &mut Self| -> Result<(), ()> {
                 let ExprKind::Block(block) = arm.body.kind else {
-                    return Err(());
+                    // A bare arm body in statement position checks against
+                    // `()`: statement position is unit-expected (spec
+                    // 6.25.1), so every arm body checks against it
+                    // directly (spec 6.15.1 rule 1) and any resulting
+                    // value discards per 6.25.2 — no cross-arm
+                    // unification is needed here.
+                    return this.check_unit_tail_expression(arm.body);
                 };
                 this.check_stmt_block(block)
             };
