@@ -13941,6 +13941,10 @@ fn check_function_body_primitive_local_block(
     let mut initial_bindings = HashMap::new();
     let mut composite_initial_bindings = HashMap::new();
     let mut nominal_initial_bindings = HashMap::new();
+    // Unannotated `if`/`match` initializers whose branches all yield
+    // one record — inferred in the scan fixpoint and verified
+    // branch-wise by the kernel.
+    let mut nominal_inferred_inits: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     let mut nominal_binding_record_names: HashMap<sai_hir::BindingId, String> = HashMap::new();
     let mut str_admissions = StrShapeAdmissions::default();
     if sig.params.len() != body.params.len() {
@@ -14206,6 +14210,11 @@ fn check_function_body_primitive_local_block(
             // so the seeding happens inside the scan fixpoint through
             // this initializer-hir-id → binding index.
             let mut projection_copy_inits: HashMap<HirId, sai_hir::BindingId> = HashMap::new();
+            // `let n = if c { N(..) } else { N(..) }` — structural
+            // initializers infer their record type from their leaves
+            // once the scan names them, so they seed inside the
+            // fixpoint like projection copies do.
+            let mut structural_copy_inits: Vec<(HirId, sai_hir::BindingId)> = Vec::new();
             // `let j = i` copy edges — re-propagated inside the scan
             // fixpoint because a projection copy can seed the source
             // only after this initial walk has already run.
@@ -14216,6 +14225,12 @@ fn check_function_body_primitive_local_block(
                 if let PatKind::Binding { binding, .. } = pat.kind {
                     if matches!(init.kind, ExprKind::Field { .. }) {
                         projection_copy_inits.insert(init.hir_id, binding);
+                    }
+                    if matches!(
+                        init.kind,
+                        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_)
+                    ) {
+                        structural_copy_inits.push((init.hir_id, binding));
                     }
                     // `let n: N = ..` — the annotation fixes the
                     // binding's record type regardless of the
@@ -14805,6 +14820,7 @@ fn check_function_body_primitive_local_block(
 
             let receiver_index_guard = inputs.receiver_method_signatures.borrow();
             let receiver_scan_applies = receiver_index_guard.is_some();
+            let scan_record_defs = inputs.record_type_defs.borrow();
             if !records.is_empty() || receiver_scan_applies {
                 // Chained projections (`o.inner.x`) resolve the base
                 // through entries this scan itself records, so the pass
@@ -15140,6 +15156,57 @@ fn check_function_body_primitive_local_block(
                             );
                         };
                         visit_block_expressions(body_block, &mut scan_receiver);
+                    }
+                    // `let n = if c { N(v: 1) } else { N(v: 2) }` —
+                    // the initializer's record type infers from its
+                    // leaves once constructors, projections, and call
+                    // outputs are named; block tails and branch/arm
+                    // agreement recurse structurally.
+                    for (init_id, binding) in &structural_copy_inits {
+                        if nominal_binding_record_names.contains_key(binding) {
+                            continue;
+                        }
+                        let Some(init_expr) = expr_by_hir_id(body_block, *init_id) else {
+                            continue;
+                        };
+                        let Some(def) = structural_init_nominal_def(
+                            init_expr,
+                            &constructor_sites,
+                            &merged_nominal_fields,
+                            &receiver_augmented_signatures,
+                            &nominal_binding_record_names,
+                            scan_record_defs.as_ref(),
+                            locals,
+                            inputs,
+                        ) else {
+                            continue;
+                        };
+                        if let Some(record_name) =
+                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                defs.iter().find_map(|(name, record_def)| {
+                                    (*record_def == def && records.contains_key(name.as_str()))
+                                        .then(|| name.clone())
+                                })
+                            })
+                        {
+                            nominal_binding_record_names.insert(*binding, record_name);
+                        }
+                        nominal_inferred_inits.insert(*init_id, def);
+                        // `{ if .. }` wrappers: the kernel unwraps
+                        // block initializers recursively and consults
+                        // the inner expression's id, so the inference
+                        // republishes along the block-tail spine.
+                        let mut spine = Some(init_expr);
+                        while let Some(expr) = spine {
+                            if let ExprKind::Block(block) = expr.kind {
+                                if let Some(tail) = block.tail {
+                                    nominal_inferred_inits.insert(tail.hir_id, def);
+                                    spine = Some(tail);
+                                    continue;
+                                }
+                            }
+                            spine = None;
+                        }
                     }
                     // Copies of copies propagate here — a projection
                     // copy seeds its source binding inside this loop,
@@ -15834,6 +15901,7 @@ fn check_function_body_primitive_local_block(
             composite_return_shape: composite_return_shape.as_ref(),
             composite_annotations: Some(&composite_annotations),
             nominal_annotations: Some(&nominal_annotations),
+            nominal_inferred_inits: Some(&nominal_inferred_inits),
             nominal_initial_bindings: Some(&nominal_initial_bindings),
             nominal_return_def,
             record_constructor_sites: Some(&constructor_sites),
@@ -15913,6 +15981,221 @@ fn is_function_primitive_local_comparison_operator(operator: BinOp) -> bool {
 // reaches the binding, so the sentinel only exists driver-side.
 fn const_path_sentinel_binding() -> sai_hir::BindingId {
     sai_intern::Idx::from_raw(u32::MAX)
+}
+
+/// One expression's nominal record type read from the scan products:
+/// constructors, nominal projections, and record-output calls carry
+/// their identity directly; a local path reads its seeded binding.
+fn leaf_nominal_def(
+    expression: &HirExpr<'_>,
+    constructor_sites: &HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>,
+    nominal_fields: &HashMap<HirId, sai_hir::DefId>,
+    signatures: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
+    binding_record_names: &HashMap<sai_hir::BindingId, String>,
+    record_defs: Option<&HashMap<String, sai_hir::DefId>>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_hir::DefId> {
+    match expression.kind {
+        ExprKind::Call { .. } => {
+            if let Some(site) = constructor_sites.get(&expression.hir_id) {
+                return Some(site.def);
+            }
+            signatures
+                .get(&expression.hir_id)
+                .and_then(|signature| match signature.output {
+                    sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => Some(def),
+                    _ => None,
+                })
+        }
+        ExprKind::Field { .. } => nominal_fields.get(&expression.hir_id).copied(),
+        ExprKind::Path(path) => {
+            let binding = resolved_plain_local_path_binding(path, locals, inputs)?;
+            let record_name = binding_record_names.get(&binding)?;
+            record_defs?.get(record_name.as_str()).copied()
+        }
+        _ => None,
+    }
+}
+
+/// A structural initializer's inferred record type: block tails
+/// recurse, `if` branches must agree, and every `match` arm must yield
+/// the same record. Anything a leaf cannot name infers nothing.
+fn structural_init_nominal_def(
+    expression: &HirExpr<'_>,
+    constructor_sites: &HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>,
+    nominal_fields: &HashMap<HirId, sai_hir::DefId>,
+    signatures: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
+    binding_record_names: &HashMap<sai_hir::BindingId, String>,
+    record_defs: Option<&HashMap<String, sai_hir::DefId>>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_hir::DefId> {
+    match expression.kind {
+        ExprKind::Block(block) => block.tail.and_then(|tail| {
+            structural_init_nominal_def(
+                tail,
+                constructor_sites,
+                nominal_fields,
+                signatures,
+                binding_record_names,
+                record_defs,
+                locals,
+                inputs,
+            )
+        }),
+        ExprKind::If { then, els, .. } => {
+            let then_tail = then.tail?;
+            let then_def = structural_init_nominal_def(
+                then_tail,
+                constructor_sites,
+                nominal_fields,
+                signatures,
+                binding_record_names,
+                record_defs,
+                locals,
+                inputs,
+            )?;
+            let els = els?;
+            let els_def = structural_init_nominal_def(
+                els,
+                constructor_sites,
+                nominal_fields,
+                signatures,
+                binding_record_names,
+                record_defs,
+                locals,
+                inputs,
+            )?;
+            (then_def == els_def).then_some(then_def)
+        }
+        ExprKind::Match { arms, .. } => {
+            let mut inferred = None;
+            for arm in arms {
+                let arm_def = structural_init_nominal_def(
+                    arm.body,
+                    constructor_sites,
+                    nominal_fields,
+                    signatures,
+                    binding_record_names,
+                    record_defs,
+                    locals,
+                    inputs,
+                )?;
+                match inferred {
+                    None => inferred = Some(arm_def),
+                    Some(found) if found == arm_def => {}
+                    _ => return None,
+                }
+            }
+            inferred
+        }
+        _ => leaf_nominal_def(
+            expression,
+            constructor_sites,
+            nominal_fields,
+            signatures,
+            binding_record_names,
+            record_defs,
+            locals,
+            inputs,
+        ),
+    }
+}
+
+/// One expression node inside a block tree by its hir id — the
+/// structural seeding pass looks initializers up because nested-block
+/// visit lifetimes cannot escape into the initializer index. The
+/// walker mirrors `visit_expression_tree` with a concrete lifetime so
+/// the found node escapes.
+fn find_expr_in_tree<'a>(expression: &'a HirExpr<'a>, target: HirId) -> Option<&'a HirExpr<'a>> {
+    if expression.hir_id == target {
+        return Some(expression);
+    }
+    match expression.kind {
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Unary(_, base)
+        | ExprKind::Borrow(_, base)
+        | ExprKind::Try(base)
+        | ExprKind::Await(base)
+        | ExprKind::AsCast { operand: base, .. } => find_expr_in_tree(base, target),
+        ExprKind::Index(base, index) => {
+            find_expr_in_tree(base, target).or_else(|| find_expr_in_tree(index, target))
+        }
+        ExprKind::Binary(_, left, right) => {
+            find_expr_in_tree(left, target).or_else(|| find_expr_in_tree(right, target))
+        }
+        ExprKind::Range { start, end, .. } => [start, end]
+            .into_iter()
+            .flatten()
+            .find_map(|operand| find_expr_in_tree(operand, target)),
+        ExprKind::Call {
+            callee, args, base, ..
+        } => find_expr_in_tree(callee, target)
+            .or_else(|| {
+                args.iter()
+                    .find_map(|arg| find_expr_in_tree(arg.expr, target))
+            })
+            .or_else(|| base.and_then(|base| find_expr_in_tree(base, target))),
+        ExprKind::ContractOld { args, base } => args
+            .iter()
+            .find_map(|arg| find_expr_in_tree(arg.expr, target))
+            .or_else(|| base.and_then(|base| find_expr_in_tree(base, target))),
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements
+            .iter()
+            .find_map(|element| find_expr_in_tree(element, target)),
+        ExprKind::Block(block)
+        | ExprKind::AsyncBlock { block, .. }
+        | ExprKind::Region { block, .. } => expr_by_hir_id(block, target),
+        ExprKind::If { cond, then, els } => find_expr_in_tree(cond, target)
+            .or_else(|| expr_by_hir_id(then, target))
+            .or_else(|| els.and_then(|els| find_expr_in_tree(els, target))),
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => find_expr_in_tree(scrutinee, target).or_else(|| {
+            arms.iter().find_map(|arm| {
+                arm.guard
+                    .and_then(|guard| find_expr_in_tree(guard, target))
+                    .or_else(|| find_expr_in_tree(arm.body, target))
+            })
+        }),
+        ExprKind::Loop { body, .. } => expr_by_hir_id(body, target),
+        ExprKind::Closure(closure) => expr_by_hir_id(closure.body, target),
+        ExprKind::Break { value, .. } | ExprKind::Return(value) => {
+            value.and_then(|value| find_expr_in_tree(value, target))
+        }
+        ExprKind::FormatString(pieces) => pieces.iter().find_map(|piece| {
+            if let FmtPiece::Arg { expr, .. } = piece {
+                find_expr_in_tree(expr, target)
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
+
+fn expr_by_hir_id<'a>(
+    block: &'a sai_hir::expressions::Block<'a>,
+    target: HirId,
+) -> Option<&'a HirExpr<'a>> {
+    for statement in block.stmts {
+        let found = match statement.kind {
+            StmtKind::Let { init, els, .. } => find_expr_in_tree(init, target)
+                .or_else(|| els.and_then(|els| expr_by_hir_id(els, target))),
+            StmtKind::Assign { lhs, rhs } | StmtKind::AssignOp { lhs, rhs, .. } => {
+                find_expr_in_tree(lhs, target).or_else(|| find_expr_in_tree(rhs, target))
+            }
+            StmtKind::Assert { cond, msg, .. } => find_expr_in_tree(cond, target)
+                .or_else(|| msg.and_then(|msg| find_expr_in_tree(msg, target))),
+            StmtKind::Expr(expression) => find_expr_in_tree(expression, target),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    block.tail.and_then(|tail| find_expr_in_tree(tail, target))
 }
 
 fn resolved_plain_local_path_binding(
@@ -19573,6 +19856,14 @@ fn primitive_if_branch_tail_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&tail.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&tail.hir_id))
+                // `if c { a.inner } else { b.inner }` — a record-typed
+                // projection branch admits like a constructor branch;
+                // the kernel checks its nominal identity arm-wise.
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&tail.hir_id))
         }
         ExprKind::Call { args, base, .. } => {
             // Record and tuple-variant constructors admit in branch
@@ -78814,6 +79105,7 @@ property "shared"() {}
                 nominal_initial_bindings: None,
                 nominal_return_def: None,
                 record_constructor_sites: None,
+                nominal_inferred_inits: None,
                 enum_unit_variant_sites: None,
                 enum_tuple_variant_sites: None,
                 enum_pattern_sites: None,
