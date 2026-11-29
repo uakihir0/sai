@@ -28612,6 +28612,38 @@ fn self_type_associated_calls_sign_in_method_bodies() {
 }
 
 #[test]
+fn record_returning_bodies_admit_constructor_match_arms() {
+    // Constructor syntax in match arm bodies of record-returning
+    // bodies checks through the same constructor path direct tails
+    // use.
+    for source in [
+        "pub type N { v: I32 }\npub fn f(x: I32) -> N {\n    match x {\n        0 => N(v: 0),\n        _ => N(v: 1),\n    }\n}\n",
+        "pub type N { v: I32 }\npub fn f(x: Bool) -> N {\n    match x {\n        true => N(v: 0),\n        false => N(v: 1),\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Missing fields and payload mismatches diagnose inside arms.
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn f(x: I32) -> N {\n    match x {\n        _ => N(),\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("MISSING_FIELD"), "{stdout}");
+    let output = run_check(
+        "pub type N { v: I32 }\npub fn f(x: I32) -> N {\n    match x {\n        _ => N(v: true),\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+}
+
+#[test]
 fn record_returning_bodies_admit_match_tails() {
     // `-> N { match x { .. } }` — match tails in record-returning
     // bodies check arm-wise through the shared match walk. Arm bodies
