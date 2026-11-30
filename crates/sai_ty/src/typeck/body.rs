@@ -8918,7 +8918,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // Boolean literal payload positions can exhaust their type:
         // `[seen false, seen true]` per variant index, marked only for
         // unguarded arms whose remaining payload positions all cover.
-        let mut bool_lit_marks: std::collections::HashMap<usize, [bool; 2]> =
+        let mut bool_lit_marks: std::collections::HashMap<(usize, usize), [bool; 2]> =
             std::collections::HashMap::new();
         for arm in arms {
             let mut installed: Vec<(BindingId, Option<LocalType>)> = Vec::new();
@@ -8986,7 +8986,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // without cascading.
                         if let Some(args) = args {
                             for arg in args {
-                                if matches!(arg.pat.kind, PatKind::Wild) {
+                                if matches!(arg.pat.kind, PatKind::Wild | PatKind::Lit(_)) {
                                     continue;
                                 }
                                 let PatKind::Binding {
@@ -9122,7 +9122,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             if others_cover
                                 && payload.get(lit_index).is_some_and(|ty| *ty == PrimTy::Bool)
                             {
-                                let marks = bool_lit_marks.entry(site.variant).or_default();
+                                let marks =
+                                    bool_lit_marks.entry((site.variant, lit_index)).or_default();
                                 match literal {
                                     Lit::Bool(true) => marks[1] = true,
                                     Lit::Bool(false) => marks[0] = true,
@@ -9207,7 +9208,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             body_result?;
         }
         if !catch_all {
-            for (variant, marks) in &bool_lit_marks {
+            // Coverage is per-position: both boolean literals must
+            // appear in the SAME payload position across the unguarded
+            // arms — `true` in one position and `false` in another leave
+            // the cross-product unmatched.
+            for ((variant, _position), marks) in &bool_lit_marks {
                 if marks[0] && marks[1] {
                     covered.insert(*variant);
                 }
@@ -9587,7 +9592,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         scrutinee_type: PrimTy,
     ) -> Result<(), ()> {
         let Some(kind) = primitive_literal_kind(literal) else {
-            return Err(());
+            // `Str` and byte-string literals never match a primitive
+            // scrutinee — they mismatch unconditionally rather than
+            // gating the whole body.
+            self.errors.push(PrimitiveBodyError {
+                node,
+                kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                    expected: ScalarType::Primitive(scrutinee_type),
+                    found: scalar_literal_kind(literal),
+                },
+            });
+            return Ok(());
         };
         match check_primitive_literal(
             scrutinee_type,
