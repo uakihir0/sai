@@ -1808,14 +1808,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // two-sided `if`s, `match`es, bare `loop`s and
                         // direct `break`/`continue` can.
                         ExprKind::If { els: Some(_), .. } | ExprKind::Match { .. } => {
-                            maybe_diverges = true
+                            if expr_diverges(expression) {
+                                diverges = true;
+                            } else {
+                                maybe_diverges = true;
+                            }
                         }
                         ExprKind::Loop {
                             source: LoopSource::Loop,
                             ..
+                        } => {
+                            if expr_diverges(expression) {
+                                diverges = true;
+                            } else {
+                                maybe_diverges = true;
+                            }
                         }
-                        | ExprKind::Break { .. }
-                        | ExprKind::Continue { .. } => maybe_diverges = true,
+                        ExprKind::Break { .. } | ExprKind::Continue { .. } => maybe_diverges = true,
                         _ => {}
                     }
                 }
@@ -5844,8 +5853,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             .insert(binding, LocalType::Concrete(scrutinee_type)),
                     ));
                 }
+                // Guards still type-check even though the arm can never
+                // match — spec 6.22 checks every arm.
+                let guard_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()));
                 let body_result = check_body(self);
                 self.restore_arm_binding(&mut arm_binding);
+                guard_result?;
                 body_result?;
                 continue;
             }
@@ -9453,8 +9469,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     &mut scratch_bool_cover,
                     &mut arm_binding,
                 );
+                let guard_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()));
                 let body_result = self.check_match_arm_body_expected(arm.body, expected);
                 self.restore_arm_binding(&mut arm_binding);
+                guard_result?;
                 body_result?;
                 continue;
             }
@@ -14797,6 +14818,61 @@ fn collect_pattern_intervals(pattern: &Pat<'_>, covering: &mut Vec<(i128, i128)>
         }
         _ => {}
     }
+}
+
+/// Whether the expression provably never completes normally — a sound
+/// under-approximation used by the block-tail analysis: anything unsure
+/// answers `false` and keeps the conservative gate.
+fn expr_diverges(expr: &Expr<'_>) -> bool {
+    match expr.kind {
+        ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
+        ExprKind::Block(block) => block_diverges(block),
+        ExprKind::If {
+            then,
+            els: Some(els),
+            ..
+        } => block_diverges(then) && expr_diverges(els),
+        // A match diverges when it is certainly exhaustive — an unguarded
+        // wildcard or binding arm — and every arm body diverges. Guarded
+        // or partial matches fall through and answer `false`.
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().any(|arm| {
+                    arm.guard.is_none()
+                        && matches!(
+                            arm.pat.kind,
+                            PatKind::Wild | PatKind::Binding { sub: None, .. }
+                        )
+                })
+                && arms.iter().all(|arm| expr_diverges(arm.body))
+        }
+        // A bare `loop` diverges when nothing inside it breaks out. Any
+        // `break` anywhere in the body — even one targeting an inner loop
+        // — conservatively denies divergence, which only ever keeps the
+        // gate; it never accepts a non-diverging body.
+        ExprKind::Loop {
+            body,
+            source: LoopSource::Loop,
+            ..
+        } => {
+            let mut has_break = false;
+            visit_block_exprs(body, &mut |expr| {
+                if matches!(expr.kind, ExprKind::Break { .. }) {
+                    has_break = true;
+                }
+            });
+            !has_break
+        }
+        _ => false,
+    }
+}
+
+fn block_diverges(block: &Block<'_>) -> bool {
+    block
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt.kind, StmtKind::Expr(expression) if expr_diverges(expression)))
+        || block.tail.map(expr_diverges).unwrap_or(false)
 }
 
 fn integer_literal_value(literal: Lit<'_>) -> Option<i128> {
