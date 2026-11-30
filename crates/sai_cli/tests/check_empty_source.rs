@@ -282,6 +282,49 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn constructor_match_scrutinees_check() {
+    // Constructor expressions as match scrutinees — `match E.A(5) { .. }`
+    // — type through the same kernel machinery constructors use in every
+    // other position: payload type errors diagnose, exhaustiveness
+    // checks, and the admission covers tail, initializer, statement,
+    // if-let, and while-let positions alike.
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A(5) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A(5) {\n        E.A(x) => x + 1,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    let y = match E.A(5) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n    y\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A(5) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n    1\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    if let E.A(x) = E.A(5) {\n        x\n    } else {\n        0\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    while let E.A(x) = E.A(5) {\n        break\n    }\n    0\n}\n\n",
+        "type R { v: I32 }\npub fn f() -> I32 {\n    match R(v: 5) {\n        _ => 1,\n    }\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A(true) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A(5) {\n        E.A(x) => x,\n    }\n}\n\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            // Explicit type arguments are stage 2: a constructor
+            // spelled with them must not type as if they were absent.
+            "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A<I32>(5) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+            "FEATURE_NOT_IMPLEMENTED",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the constructor scrutinee must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn inherent_methods_check_with_enum_types_present() {
     // Enum declarations and enum impls are ordinary file items: inherent
     // method bodies and receiver calls on record types must keep checking
