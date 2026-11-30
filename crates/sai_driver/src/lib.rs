@@ -46861,7 +46861,7 @@ impl RootDatabase {
             let Some(binding) = module_scope.scope.get(&head_sym) else {
                 continue;
             };
-            let Res::Def(DefKind::Struct, type_def) = binding.res else {
+            let Res::Def(DefKind::Struct | DefKind::Enum, type_def) = binding.res else {
                 continue;
             };
             let table = index.entry(type_def).or_default();

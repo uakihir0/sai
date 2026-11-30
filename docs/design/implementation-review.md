@@ -4,6 +4,12 @@
 
 ## Open for review
 
+### IR-1293: receiver method calls on enum-typed values sign and check
+
+- `e.value()` — a receiver method call on an enum-typed binding — signs through the scan's fixpoint and checks through the kernel exactly like record receivers do: the inherent-impl signature index gated its impl-target resolution on `DefKind::Struct` alone, so enum impls never entered the receiver/associated tables even though every downstream consumer (receiver-type resolution through `nominal_binding_record_names`/`record_type_defs`, the scan's receiver signer, the kernel's nominal-receiver call typing) is struct/enum-agnostic. Admitting `DefKind::Enum` there is the whole slice.
+- Tail, operator, annotated-let, condition, unit-statement, and match-scrutinee positions all check; enum-typed outputs feed downstream matches (`let g = e.flip(); match g { .. }`); enum-typed parameters admit (`e.same(f)`); arity mismatches diagnose `WRONG_ARGUMENT_COUNT`, argument and return type mismatches diagnose `TYPE_MISMATCH`.
+- Boundary: associated-function calls (`E.make()`) stay gated — the path-call machinery is the separate IR-1294 slice. Type mismatches the scan cannot represent (a record passed to an enum parameter, one enum type passed to another, an enum output used as a primitive) gate conservatively rather than diagnosing `TYPE_MISMATCH` — the scan's nominal-comparison reasoning is syntactic. Receiver calls chained off enum outputs (`e.flip().value()`) gate with the constructor/constructor-output receiver-shape boundary.
+
 ### IR-1292: enum inherent methods admit `self` receivers — `match self` checks
 
 - `impl E { pub fn value(self: borrow Self) -> I32 { match self { E.A(x) => x, E.B => 0 } } }` — enum receiver methods no longer gate the whole check. The receiver seeds the nominal binding map exactly like an enum-typed parameter, so `match self` types through the same machinery `match e` uses for `pub fn f(e: E)`: payload bindings, wildcard payloads, if-let/let-else scrutinees, nested matches, explicit parameters, and `self` passed to enum-typed functions all check; arm type errors report `TYPE_MISMATCH` and missing arms report `NON_EXHAUSTIVE_MATCH`.
