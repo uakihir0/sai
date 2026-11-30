@@ -4,6 +4,17 @@
 
 ## Open for review
 
+### Follow-up: literal-typed match scrutinees need kernel group constraints
+
+- Probe-verified boundary after IR-1291: `match x` where `x` is an unannotated literal binding gates ONLY while `x` is unconstrained — `let x = 5` followed by any constraining use (`take(x)` with an `I32` parameter, an annotated `let y: I32 = x + 1`) admits the match through the scan's existing constraint propagation, including literal-pattern range checks. The true residue is two shapes: the unconstrained pending-literal scrutinee (`let x = 5` used nowhere else, or constrained only through the match itself as in `match x { _ => x }` in an `-> I32` tail — circular through the arm types) and the direct literal scrutinee `match 5 { .. }`.
+- The correct fix is kernel-side, not scan-side: the scan must admit the match with the scrutinee as a fresh literal variable, and the kernel must treat integer literal patterns as group constraints on that variable — unifying arm-body uses (`_ => x` in an `-> I32` tail resolves it to `I32`) and range-checking patterns against the resolved type, defaulting to `I64` only when genuinely unconstrained. Scan-side defaulting at the match would mis-diagnose exactly the circular valid programs the kernel would type correctly, so the scan keeps its conservative gate until the kernel grows group constraints.
+
+### IR-1295: inherent method scans tolerate enum types in the same file
+
+- `type R { v: I32 } enum E { A(I32), B } impl R { pub fn value(self: borrow Self) -> I32 { self.v } }` — a struct's inherent methods and receiver calls no longer gate when an enum type or enum impl shares the file. Three compounding scan gates did this: the item scan rejected the enum declaration as an unrecognized item, the method-record parse propagated its `None` for the enum (enums carry no struct definition) and killed the whole file's record analysis, and the sibling-impl scan rejected any impl targeting a non-record type. The scans now treat enums as ordinary declarations that simply parse as no record — every lookup already treats a missing record conservatively — and accept impls targeting known enum names alongside record and foreign-record targets.
+- Diagnostics are unchanged where the methods already checked: wrong field types report `TYPE_MISMATCH`, unknown fields report `UNKNOWN_FIELD`, and impls targeting genuinely unknown types still gate conservatively (no record, no enum, no foreign record — the scan cannot reason about the type).
+- Boundary: enum-targeted sibling impls join the scan by name only — their method signatures already enter through the inherent-impl index (IR-1292/1293), so this is purely admission. Impls on type aliases, generic impls, and trait impls keep their existing gates.
+
 ### IR-1294: associated function calls on enum types — `E.make(..)` — sign and check
 
 - Two gates composed the slice: the scan's assoc signing resolved the base type for `DefKind::Struct` alone, and the scan's enum-variant recovery treated the callee-position field path `E.make` as a failed variant construction — emitting spurious `UNKNOWN_VARIANT` even when the call signed correctly. The signing now admits `DefKind::Enum`, and a pre-pass collects callee field paths whose call signed as an inherent associated function so the variant recovery skips them.
