@@ -282,6 +282,17 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn or_pattern_binding_alternatives_check() {
+    for source in [
+        "enum E {\n    A(I32),\n    B(I32),\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(x) | E.B(x) => x,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B(I32),\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(x) | E.B(x) => x + 1,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B(I32, I32),\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(x) | E.B(_, x) => x,\n    }\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn diverging_statement_branches_satisfy_return_positions() {
     for source in [
         "pub fn f(x: I32) -> I32 {\n    match x {\n        0 => return 2,\n        _ => return 1,\n    }\n    let z = 5\n}\n\n",

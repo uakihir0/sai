@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1304: binding-carrying constructor alternatives in or-patterns — `E.A(x) | E.B(x)`
+
+- Or-pattern alternatives may now bind payloads: `match e { E.A(x) | E.B(x) => x }` checks in tail and initializer positions, with arithmetic on the binding and mixed wildcard/binding positions (`E.A(x) | E.B(_, x)`) all admitted. The kernel checks consistency across the alternatives — same names with same payload types — installing the bindings once; the scan seeds arm bindings from the first constructor alternative so arm bodies referencing them admit, and both match mirrors accept binding positions in alternatives. Inconsistent alternatives (`E.A(x) | E.B(y)`) keep the conservative gate; the lowering already diagnoses the syntactic `OR_PATTERN_BINDING_MISMATCH` cases.
+- Boundary: alternatives mixing literal/unit-constructor alternatives with binding-carrying constructors seed no bindings and gate when the body references them.
+
 ### IR-1303: divergence analysis through statement `if`/`match`
 
 - A value-returning body whose tail position is unreachable because an earlier statement never completes now checks instead of gating: `match x { 0 => return 2, _ => return 1 } let z = 5` and the two-sided-`if` equivalent pass, per spec divergence rules. The kernel grows a sound under-approximating divergence analysis — an expression diverges when it is a `return`/`break`/`continue`, a block with a diverging component, a two-sided `if` whose branches both diverge, or a match that is certainly exhaustive (an unguarded wildcard or binding arm) with every arm body diverging. Anything unsure still answers "maybe" and keeps the conservative gate. Loops stay out of the analysis — a bare `loop` diverges only when it never breaks, and break-nesting makes that a deeper follow-up.
