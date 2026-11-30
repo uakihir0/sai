@@ -14781,6 +14781,13 @@ fn check_function_body_primitive_local_block(
                     if path.root != PathRoot::Plain || path.segments.len() != 1 {
                         return;
                     }
+                    // Type arguments on the type segment (`E<I32>.B`) are
+                    // stage 2 — the recovery must not register the site,
+                    // or the construction type-checks as if the arguments
+                    // were absent.
+                    if path.segments[0].args.is_some() {
+                        return;
+                    }
                     let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
                         return;
                     };
