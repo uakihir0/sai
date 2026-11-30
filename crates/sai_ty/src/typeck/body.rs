@@ -1674,7 +1674,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         if matches!(scrutinee.kind, ExprKind::Path(_))
@@ -1689,7 +1695,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let mut bool_cover = (false, false);
         let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
         for arm in arms {
-            if catch_all {
+            // A synthesized `_` arm — the `if let`/`while let` desugar's
+            // fallback — is never diagnosed: an irrefutable user pattern
+            // would otherwise report on code the user did not write
+            // (spec 6.14.2 warns on the condition pattern instead, a
+            // separate slice).
+            if catch_all && !arm.synthesized {
                 self.errors.push(PrimitiveBodyError {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
@@ -1843,10 +1854,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let is_supported_binary_tail = matches!(tail.kind, ExprKind::Binary(..));
         let is_supported_literal_tail = matches!(tail.kind, ExprKind::Lit(literal) if primitive_literal_kind(literal).is_some());
         let is_supported_if_tail = matches!(tail.kind, ExprKind::If { els: Some(_), .. });
+        // `if let`/`while let` desugar to spec-equivalent matches (spec
+        // 6.14.2): tail admission is source-agnostic.
         let is_supported_match_tail = matches!(
             tail.kind,
             ExprKind::Match {
-                source: MatchSource::Normal,
+                source: MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet,
                 ..
             }
         );
@@ -5732,7 +5745,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         if matches!(scrutinee.kind, ExprKind::Path(_))
@@ -5759,7 +5778,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 };
                 this.check_stmt_block(block)
             };
-            if catch_all {
+            // A synthesized `_` arm — the `if let`/`while let` desugar's
+            // fallback — is never diagnosed: an irrefutable user pattern
+            // would otherwise report on code the user did not write
+            // (spec 6.14.2 warns on the condition pattern instead, a
+            // separate slice).
+            if catch_all && !arm.synthesized {
                 self.errors.push(PrimitiveBodyError {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
@@ -8846,7 +8870,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for arm in arms {
             let mut installed: Vec<(BindingId, Option<LocalType>)> = Vec::new();
-            if catch_all {
+            // A synthesized `_` arm — the `if let`/`while let` desugar's
+            // fallback — is never diagnosed: an irrefutable user pattern
+            // would otherwise report on code the user did not write
+            // (spec 6.14.2 warns on the condition pattern instead, a
+            // separate slice).
+            if catch_all && !arm.synthesized {
                 self.errors.push(PrimitiveBodyError {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
@@ -9134,7 +9163,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         source: MatchSource,
         expected: LocalType,
     ) -> Result<LocalType, ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         if matches!(scrutinee.kind, ExprKind::Path(_))
@@ -9149,10 +9184,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let mut bool_cover = (false, false);
         let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
         for arm in arms {
-            if catch_all {
+            if catch_all && !arm.synthesized {
                 // An arm after an unguarded catch-all can never match
                 // (§6.22.4): diagnose but still check its body — the arm's
-                // own pattern binding stays visible to that body.
+                // own pattern binding stays visible to that body. A
+                // synthesized `if let`/`while let` fallback arm is never
+                // diagnosed — it is not user code.
                 self.errors.push(PrimitiveBodyError {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
@@ -9493,7 +9530,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<LocalType, ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         // An enum scrutinee joins the arm bodies through the same
@@ -9512,7 +9555,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
         let mut joined = None;
         for arm in arms {
-            if catch_all {
+            // A synthesized `_` arm — the `if let`/`while let` desugar's
+            // fallback — is never diagnosed: an irrefutable user pattern
+            // would otherwise report on code the user did not write
+            // (spec 6.14.2 warns on the condition pattern instead, a
+            // separate slice).
+            if catch_all && !arm.synthesized {
                 self.errors.push(PrimitiveBodyError {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,

@@ -15543,10 +15543,12 @@ fn check_function_body_primitive_local_block(
     // `else` — `{}` by spec 6.14.1 — is admissible there too.
     let is_supported_if_tail = matches!(tail_kind, Some(ExprKind::If { els: Some(_), .. }))
         || return_type.is_none() && matches!(tail_kind, Some(ExprKind::If { .. }));
+    // `if let`/`while let` desugar to spec-equivalent matches (spec
+    // 6.14.2): tail admission is source-agnostic.
     let is_supported_match_tail = matches!(
         tail_kind,
         Some(ExprKind::Match {
-            source: MatchSource::Normal,
+            source: MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet,
             ..
         })
     );
@@ -20332,7 +20334,12 @@ fn primitive_match_tail_shape_is_supported(
     direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
 ) -> bool {
-    if !matches!(source, MatchSource::Normal) {
+    // `if let`/`while let` desugar to spec-equivalent matches (spec
+    // 6.14.2): scrutinee and arm admission is source-agnostic.
+    if !matches!(
+        source,
+        MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+    ) {
         return false;
     }
     if !primitive_match_scrutinee_shape_is_supported(
@@ -20851,7 +20858,12 @@ fn primitive_match_stmt_shape_is_supported(
     direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
 ) -> bool {
-    if !matches!(source, MatchSource::Normal) {
+    // `if let`/`while let` desugar to spec-equivalent matches (spec
+    // 6.14.2): scrutinee and arm admission is source-agnostic.
+    if !matches!(
+        source,
+        MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+    ) {
         return false;
     }
     if !primitive_match_scrutinee_shape_is_supported(
