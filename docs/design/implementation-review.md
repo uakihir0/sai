@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1287: match scrutinees admit signed direct calls
+
+- `match make() { .. }` — a direct call scrutinee — types through the scan's call signing in every match position: tail, statement, literal-join initializer, and the `if let`/`while let` desugarings. Nominal outputs drive enum pattern checking (`match make() { E.A(x) => x, E.B => 0 }` checks, missing arms report `NON_EXHAUSTIVE_MATCH`), primitive outputs drive literal/range/bool patterns (`match make() { 0 => 1, _ => 2 }` checks, `300` against a `U8` output reports `LITERAL_OUT_OF_RANGE`), and the call's own arguments validate in place (`make(true)` against `x: I32` reports `TYPE_MISMATCH`). The kernel sites type the scrutinee exactly once — the call walk both checks arguments and yields the output type, so no double diagnostics.
+- Admission mirrors the call-operand shape: the scan's fixpoint must sign the call and every argument passes the shared argument-shape check, so calls with unannotated-literal arguments that the scan cannot type stay conservatively gated with the scan-time inference boundary (the documented deep case).
+
 ### IR-1286: enum match initializers join payload types; wildcard payloads admit
 
 - Unannotated `let` with an enum `match`/`if let` initializer checks through the literal join: `let y = match e { E.A(x) => x, E.B => 0 }` types the join `I32` — a concrete-typed path arm body (an enum payload binding or an annotated local) contributes its type, a pending literal group resolves against it range-checking every accumulated literal, and literals arriving after the concrete site validate against it through a fresh immediately-resolved variable, so `E.B => 300` against an `I8` payload reports `LITERAL_OUT_OF_RANGE`. The same path generalizes primitive `if`/`match` joins: `let x = if flag { 1 } else { a }` with `a: I32` now infers instead of gating.
