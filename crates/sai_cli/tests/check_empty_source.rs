@@ -304,6 +304,14 @@ fn inherent_methods_check_with_enum_types_present() {
             "type R { v: I32 }\nenum E {\n    A(I32),\n    B,\n}\nimpl R {\n    pub fn value(self: borrow Self) -> I32 {\n        self.w\n    }\n}\npub fn f(r: R) -> I32 {\n    r.value()\n}\n\n",
             "UNKNOWN_FIELD",
         ),
+        (
+            // An enum named `Str` shadows the prelude string: the
+            // `Str`-spelled field names the enum, so the string machinery
+            // must not treat `is_empty()` as a string method — the scan
+            // gates rather than admitting a wrong typing.
+            "enum Str {\n    A,\n}\ntype R { s: Str }\nimpl R {\n    pub fn value(self: borrow Self) -> Bool {\n        self.s.is_empty()\n    }\n}\npub fn f() -> I32 {\n    0\n}\n\n",
+            "FEATURE_NOT_IMPLEMENTED",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");

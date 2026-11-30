@@ -12088,7 +12088,11 @@ fn inherent_method_primitive_field_types(
                 .strip_prefix("r#")
                 .unwrap_or(&record.type_name),
         ) == "Str"
-    }) || str_use_shadow;
+    }) || str_use_shadow
+        // An enum named `Str` shadows the prelude string exactly like a
+        // record does: a `Str`-spelled field then names the enum, which
+        // the string machinery must not treat as core `Str`.
+        || enum_names.iter().any(|name| name == "Str");
     let mut nested = HashMap::new();
     for record in records.iter() {
         let normalized_record_name = sai_syntax::normalize_identifier(
@@ -13074,7 +13078,11 @@ fn str_inherent_method_field_types(
                 .strip_prefix("r#")
                 .unwrap_or(&record.type_name),
         ) == "Str"
-    }) || str_use_shadow;
+    }) || str_use_shadow
+        // An enum named `Str` shadows the prelude string exactly like a
+        // record does: a `Str`-spelled field then names the enum, which
+        // the string machinery must not treat as core `Str`.
+        || enum_names.iter().any(|name| name == "Str");
     let mut nested = HashMap::new();
     for record in records.iter() {
         let normalized_record_name = sai_syntax::normalize_identifier(
