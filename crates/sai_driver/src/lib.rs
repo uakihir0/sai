@@ -27582,6 +27582,38 @@ fn str_scrutinee_arm_entry(
     })
 }
 
+// A literal match scrutinee carries its own value: `match 5 { .. }` types
+// the literal at the scrutinee primitive the family machinery resolved
+// (`I64` for an unforced integer), so an out-of-range literal reports
+// `LITERAL_OUT_OF_RANGE` like any constraint site instead of passing
+// silently. Non-literal scrutinees carry no inline value to validate.
+#[allow(clippy::too_many_arguments)]
+fn str_match_lit_scrutinee_diagnostics(
+    owner: &HirOwner<'_>,
+    scrutinee: &HirExpr<'_>,
+    scrutinee_prim: Option<sai_resolve::prelude::PrimTy>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(primitive) = scrutinee_prim else {
+        return Ok(Some(Vec::new()));
+    };
+    if !matches!(scrutinee.kind, ExprKind::Lit(_)) {
+        return Ok(Some(Vec::new()));
+    }
+    check_const_literal_against_type(
+        owner.id,
+        ConstLiteralType::Primitive(primitive),
+        scrutinee,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+    )
+}
+
 // A `match` joins its arm-body families: a `Str` scrutinee admits `Str`
 // literal and all-`Str` or-patterns like `check_function_str_match`; a
 // scalar-family path scrutinee admits literal / or / literal-range
@@ -27666,6 +27698,22 @@ fn str_match_family(
     };
     // A literal-variable scrutinee's group: pattern literals join it as
     // deferred sites and a binding arm shares the seed.
+    // A literal scrutinee carries its own value — validate it against
+    // the resolved primitive so an out-of-range literal reports
+    // `LITERAL_OUT_OF_RANGE` instead of passing silently.
+    if let Some(mut lit_diagnostics) = str_match_lit_scrutinee_diagnostics(
+        owner,
+        scrutinee,
+        scrutinee_prim,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+    )? {
+        diagnostics.append(&mut lit_diagnostics);
+    } else {
+        return Ok(None);
+    }
     let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
         .and_then(|entry| entry.literal)
         .map(|seed| str_seed_root(&seed));
@@ -31448,9 +31496,40 @@ fn str_stmt_expr_unit(
             ) {
                 return Ok(None);
             }
-            let Some(scrutinee_family) = str_self_field_projected_family(scrutinee, inputs)
+            let mut scrutinee_diagnostics = Vec::new();
+            // The scrutinee walks like the value-position matcher's:
+            // locals and literals first, then the general expression
+            // walk so a signed call scrutinee — `match make() { .. }`
+            // in statement position — validates its arguments through
+            // the same path and yields the output family.
+            let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
+                Some("`Str`")
+            } else if let Some(family) = str_self_field_projected_family(scrutinee, inputs)
                 .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
-            else {
+            {
+                Some(family)
+            } else {
+                let Some((family, mut expr_diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    scrutinee,
+                    locals,
+                    str_bindings,
+                    None,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                scrutinee_diagnostics.append(&mut expr_diagnostics);
+                Some(family)
+            };
+            let Some(scrutinee_family) = scrutinee_family else {
                 return Ok(None);
             };
             let scrutinee_prim = if scrutinee_family == "`Str`" {
@@ -31473,7 +31552,24 @@ fn str_stmt_expr_unit(
             let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
                 .and_then(|entry| entry.literal)
                 .map(|seed| str_seed_root(&seed));
-            let mut diagnostics = Vec::new();
+            let mut diagnostics = scrutinee_diagnostics;
+            // A literal scrutinee carries its own value — validate it
+            // against the resolved primitive so an out-of-range
+            // literal reports `LITERAL_OUT_OF_RANGE` instead of
+            // passing silently.
+            if let Some(mut lit_diagnostics) = str_match_lit_scrutinee_diagnostics(
+                owner,
+                scrutinee,
+                scrutinee_prim,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+            )? {
+                diagnostics.append(&mut lit_diagnostics);
+            } else {
+                return Ok(None);
+            }
             let mut catch_all = false;
             let mut bool_cover = (false, false);
             for arm in arms {
@@ -34733,6 +34829,22 @@ fn check_function_str_match(
     };
     // A literal-variable scrutinee's group: pattern literals join it as
     // deferred sites and a binding arm shares the seed.
+    // A literal scrutinee carries its own value — validate it against
+    // the resolved primitive so an out-of-range literal reports
+    // `LITERAL_OUT_OF_RANGE` instead of passing silently.
+    if let Some(mut lit_diagnostics) = str_match_lit_scrutinee_diagnostics(
+        owner,
+        scrutinee,
+        scrutinee_prim,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+    )? {
+        diagnostics.append(&mut lit_diagnostics);
+    } else {
+        return Ok(None);
+    }
     let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
         .and_then(|entry| entry.literal)
         .map(|seed| str_seed_root(&seed));

@@ -28681,6 +28681,42 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn str_bodies_admit_call_match_scrutinees_in_statement_position() {
+    // `match make() { .. }` as a statement in a `-> Str` body: the
+    // scrutinee validates through the general expression walk — a
+    // signed call yields its output family and its arguments check in
+    // place. Str literal scrutinees admit alike.
+    for source in [
+        "pub fn make() -> Bool {\n    true\n}\npub fn f() -> Str {\n    match make() {\n        true => {},\n        false => {},\n    }\n    \"x\"\n}\n",
+        "pub fn make() -> I32 {\n    5\n}\npub fn f() -> Str {\n    match make() {\n        0 => {},\n        _ => {},\n    }\n    \"x\"\n}\n",
+        "pub fn f() -> Str {\n    match \"a\" {\n        \"a\" => {},\n        _ => {},\n    }\n    \"x\"\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "pub fn make(x: I32) -> Bool {\n    true\n}\npub fn f() -> Str {\n    match make(true) {\n        true => {},\n        false => {},\n    }\n    \"x\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn f() -> Str {\n    match 9223372036854775808 {\n        0 => {},\n        _ => {},\n    }\n    \"x\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pub fn f() -> Str {\n    let y = match 9223372036854775808 {\n        0 => 1,\n        _ => 2,\n    }\n    \"x\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the scrutinee must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn enum_impl_selfless_methods_check() {
     // Inherent impls on enum types: selfless methods check through the
     // shared free-function dispatch — enum-returning constructors,
