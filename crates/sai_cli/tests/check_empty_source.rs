@@ -282,6 +282,28 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn unit_variant_match_scrutinees_check() {
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.B {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    let y = match E.B {\n        E.A(x) => x,\n        E.B => 0,\n    }\n    y\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    if let E.A(x) = E.B {\n        x\n    } else {\n        0\n    }\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [(
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.B {\n        E.B => 0,\n    }\n}\n\n",
+        "NON_EXHAUSTIVE_MATCH",
+    )] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the unit-variant scrutinee must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn payload_literal_patterns_check() {
     for source in [
         "enum E {\n    A(Bool),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(true) => 1,\n        E.A(false) => 2,\n        E.B => 0,\n    }\n}\n\n",

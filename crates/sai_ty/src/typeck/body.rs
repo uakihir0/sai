@@ -1683,9 +1683,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         ) {
             return Err(());
         }
-        if matches!(scrutinee.kind, ExprKind::Path(_))
-            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
-        {
+        if let Some(enum_def) = self.enum_scrutinee_def(scrutinee) {
             return self
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
                 .map(|_| ());
@@ -5786,9 +5784,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         ) {
             return Err(());
         }
-        if matches!(scrutinee.kind, ExprKind::Path(_))
-            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
-        {
+        if let Some(enum_def) = self.enum_scrutinee_def(scrutinee) {
             return self
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
                 .map(|_| ());
@@ -8901,6 +8897,28 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// Shared arm loop for enum matches: `unit` selects statement-style
     /// arm bodies (unit tails and statement positions) over expected-type
     /// bodies (primitive return tails).
+    /// The enum a match scrutinee values: either a path naming an
+    /// enum-typed local, or a unit-variant construction like `E.B` — a
+    /// field-shaped expression the scan keyed as a unit construction
+    /// site.
+    fn enum_scrutinee_def(&mut self, scrutinee: &'hir Expr<'hir>) -> Option<sai_hir::DefId> {
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Nominal(def)) = self.check_local_path(scrutinee)
+        {
+            return Some(def);
+        }
+        if matches!(scrutinee.kind, ExprKind::Field { .. })
+            && let Some(def) = self
+                .input
+                .enum_unit_variant_sites
+                .and_then(|sites| sites.get(&scrutinee.hir_id))
+        {
+            self.record_expression_type(scrutinee.hir_id, LocalType::Nominal(*def));
+            return Some(*def);
+        }
+        None
+    }
+
     fn check_enum_match_arms(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
@@ -9298,9 +9316,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         ) {
             return Err(());
         }
-        if matches!(scrutinee.kind, ExprKind::Path(_))
-            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
-        {
+        if let Some(enum_def) = self.enum_scrutinee_def(scrutinee) {
             return self.check_enum_match_tail(scrutinee, arms, enum_def, expected);
         }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
@@ -9691,9 +9707,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // An enum scrutinee joins the arm bodies through the same
         // literal-site machinery — the join never depends on the
         // scrutinee's type, only the pattern checking does.
-        if matches!(scrutinee.kind, ExprKind::Path(_))
-            && let Ok(LocalType::Nominal(enum_def)) = self.check_local_path(scrutinee)
-        {
+        if let Some(enum_def) = self.enum_scrutinee_def(scrutinee) {
             return self
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::LiteralJoin)
                 .map(|joined| joined.unwrap_or(LocalType::Error(None)));
