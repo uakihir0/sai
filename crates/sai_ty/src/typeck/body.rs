@@ -14856,22 +14856,11 @@ fn expr_diverges(expr: &Expr<'_>) -> bool {
             ..
         } => {
             let mut has_break = false;
-            for stmt in body.stmts {
-                if let StmtKind::Expr(expression) = stmt.kind {
-                    visit_expr_tree(expression, &mut |expr| {
-                        if matches!(expr.kind, ExprKind::Break { .. }) {
-                            has_break = true;
-                        }
-                    });
+            visit_block_exprs(body, &mut |expr| {
+                if matches!(expr.kind, ExprKind::Break { .. }) {
+                    has_break = true;
                 }
-            }
-            if let Some(tail) = body.tail {
-                visit_expr_tree(tail, &mut |expr| {
-                    if matches!(expr.kind, ExprKind::Break { .. }) {
-                        has_break = true;
-                    }
-                });
-            }
+            });
             !has_break
         }
         _ => false,
