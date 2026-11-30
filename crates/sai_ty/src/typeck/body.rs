@@ -8934,6 +8934,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // without cascading.
                         if let Some(args) = args {
                             for arg in args {
+                                if matches!(arg.pat.kind, PatKind::Wild) {
+                                    continue;
+                                }
                                 let PatKind::Binding {
                                     mode: BindingMode::Value,
                                     binding,
@@ -9002,6 +9005,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             let Some(payload_type) = payload.get(index).copied() else {
                                 break;
                             };
+                            // A wildcard payload (`E.A(_)`) matches any
+                            // payload value without binding it — nothing
+                            // installs, nothing checks (spec 6.21.3).
+                            if matches!(arg.pat.kind, PatKind::Wild) {
+                                continue;
+                            }
                             let PatKind::Binding {
                                 mode: BindingMode::Value,
                                 binding,
@@ -9628,7 +9637,44 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             ExprKind::Block(block) => self.join_literal_branch_site(block, joined),
             ExprKind::If { cond, then, els } => self.join_literal_if_chain(cond, then, els, joined),
+            // A concrete-typed path — an enum payload binding or an
+            // annotated local — contributes its type to the join:
+            // `match e { E.A(x) => x, E.B => 0 }` types the join `I32`
+            // and range-checks the literal arms against it.
+            ExprKind::Path(_) => {
+                let LocalType::Concrete(prim) = self.check_local_path(expression)? else {
+                    return Err(());
+                };
+                self.join_concrete_site(prim, joined)
+            }
             _ => self.join_literal_site(expression, joined),
+        }
+    }
+
+    /// A concrete-typed contribution to a literal join: the first such
+    /// site fixes the join; a pending literal group resolves against it
+    /// (range-checking every accumulated literal); a matching concrete
+    /// join accepts more of the same type. Differing concrete types and
+    /// non-primitive locals gate — the mismatch diagnostic needs the
+    //  join's type display and is a later slice.
+    fn join_concrete_site(
+        &mut self,
+        prim: sai_resolve::prelude::PrimTy,
+        joined: &mut Option<LocalType>,
+    ) -> Result<(), ()> {
+        match joined {
+            None => {
+                *joined = Some(LocalType::Concrete(prim));
+                Ok(())
+            }
+            Some(LocalType::LiteralVariable(id)) => {
+                let id = *id;
+                self.resolve_literal_variable(id, prim)?;
+                *joined = Some(LocalType::Concrete(prim));
+                Ok(())
+            }
+            Some(LocalType::Concrete(existing)) if *existing == prim => Ok(()),
+            _ => Err(()),
         }
     }
 
@@ -9709,6 +9755,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             None => {
                 match self.local_type_for_unannotated_literal(literal, kind, expression.hir_id) {
                     local @ LocalType::LiteralVariable(_) => *joined = Some(local),
+                    // Bool/byte/char literals carry their type — they
+                    // seed the join concrete like a typed path site, so
+                    // `E.B => false` joins in either arm order.
+                    local @ LocalType::Concrete(_) => *joined = Some(local),
                     _ => return Err(()),
                 }
             }
@@ -9721,6 +9771,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 _ => return Err(()),
             },
+            // The join is already fixed concrete (a payload path or an
+            // annotated local contributed its type): the literal must
+            // fit that type — validate it through a fresh variable
+            // resolved immediately, so out-of-range literals report
+            // `LITERAL_OUT_OF_RANGE` like any constraint site.
+            Some(LocalType::Concrete(prim)) => {
+                let prim = *prim;
+                match self.local_type_for_unannotated_literal(literal, kind, expression.hir_id) {
+                    LocalType::LiteralVariable(id) => {
+                        self.resolve_literal_variable(id, prim)?;
+                    }
+                    LocalType::Concrete(found) if found == prim => {}
+                    _ => return Err(()),
+                }
+            }
             _ => return Err(()),
         }
         Ok(())

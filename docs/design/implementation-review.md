@@ -4,6 +4,12 @@
 
 ## Open for review
 
+### IR-1286: enum match initializers join payload types; wildcard payloads admit
+
+- Unannotated `let` with an enum `match`/`if let` initializer checks through the literal join: `let y = match e { E.A(x) => x, E.B => 0 }` types the join `I32` — a concrete-typed path arm body (an enum payload binding or an annotated local) contributes its type, a pending literal group resolves against it range-checking every accumulated literal, and literals arriving after the concrete site validate against it through a fresh immediately-resolved variable, so `E.B => 300` against an `I8` payload reports `LITERAL_OUT_OF_RANGE`. The same path generalizes primitive `if`/`match` joins: `let x = if flag { 1 } else { a }` with `a: I32` now infers instead of gating.
+- Wildcard payloads (`E.A(_)`) admit in constructor patterns — a wildcard matches any payload value without binding it, so nothing installs and nothing checks (spec 6.21.3). This lifts the last pattern-shape gate on enum matches in initializer positions.
+- Boundary: differing concrete arm types (`I32` path vs `I64` path) gate rather than diagnosing the join mismatch — the diagnostic needs the join's type display. Bool/byte/char literal joins and non-path non-literal arm bodies (calls, operators) stay gated with the scan-time inference boundary.
+
 ### IR-1285: `if let`/`while let` check through their match desugarings
 
 - `if let`/`while let` lower to `MatchSource::IfLet`/`WhileLet` matches (spec 6.14.2: "`if let` is equivalent to the match below"). The primitive walk's match admission gated on `MatchSource::Normal` at every level — driver tail/operand mirrors, driver scan admission, and kernel checkers (`check_match_tail`, `check_match_stmt`, `check_unit_match_tail`, `check_literal_join_match`, plus `check_block_expected`'s tail dispatch) — so the desugared forms gated wholesale even though arm and scrutinee checking is source-agnostic. All these gates now admit the three sources alike; `for`/`try` desugarings stay gated.

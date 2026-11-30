@@ -12169,7 +12169,6 @@ fn unsupported_match_tail_shapes_remain_gated() {
         "pub fn choose(value: I32) -> I32 { var c = 0.5\n    let r = value << c\n    r\n }\n",
         "pub fn choose() -> I32 { var x = 0.5\n    var c = 1\n    let r = x << c\n    r\n }\n",
         "pub fn choose(flag: Bool) -> I32 { let x = if flag { 1 } else { 1.0 }\n x }\n",
-        "pub fn choose(flag: Bool, a: I32) -> I32 { let x = if flag { 1 } else { a }\n x }\n",
     ] {
         assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
@@ -28679,6 +28678,47 @@ fn record_method_output_projections_check() {
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
+}
+
+#[test]
+fn enum_match_initializers_join_payload_types() {
+    // Unannotated `let` with an enum `match`/`if let` initializer:
+    // literal arms join the literal group and concrete-typed payload
+    // paths contribute their type — `match e { E.A(x) => x, E.B => 0 }`
+    // types the join `I32` and range-checks the literal arms.
+    for source in [
+        // Literal arms with binding or wildcard payloads.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = match e {\n        E.A(x) => 1,\n        E.B => 0,\n    }\n    y\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = match e {\n        E.A(_) => 1,\n        E.B => 0,\n    }\n    y\n}\n",
+        // Payload paths in either arm order.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n    y\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = match e {\n        E.B => 0,\n        E.A(x) => x,\n    }\n    y\n}\n",
+        // `if let` initializers join the same way.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = if let E.A(x) = e {\n        x\n    } else {\n        0\n    }\n    y\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = if let E.A(_) = e {\n        1\n    } else {\n        0\n    }\n    y\n}\n",
+        // Wildcard payloads in tail position.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) => 1,\n        E.B => 0,\n    }\n}\n",
+        // Wildcard payloads in statement position.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) => {},\n        E.B => {},\n    }\n    0\n}\n",
+        // Bool payloads join bool literals in either arm order.
+        "pub enum EB {\n    A(Bool),\n    B,\n}\npub fn f(e: EB) -> Bool {\n    let y = match e {\n        EB.B => false,\n        EB.A(x) => x,\n    }\n    y\n}\n",
+        "pub enum EB {\n    A(Bool),\n    B,\n}\npub fn f(e: EB) -> Bool {\n    let y = match e {\n        EB.A(x) => x,\n        EB.B => false,\n    }\n    y\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // A literal arm out of range for the payload type reports
+    // `LITERAL_OUT_OF_RANGE` like any constraint site.
+    let output = run_check(
+        "pub enum E {\n    A(I8),\n    B,\n}\npub fn f(e: E) -> I8 {\n    let y = match e {\n        E.A(x) => x,\n        E.B => 300,\n    }\n    y\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range join literal must diagnose LITERAL_OUT_OF_RANGE:\n{stdout}"
+    );
 }
 
 #[test]

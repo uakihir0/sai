@@ -20459,6 +20459,11 @@ fn primitive_match_tail_shape_is_supported(
                 let mut extended = preceding_bindings.clone();
                 if let Some(args) = args {
                     for arg in args {
+                        // Wildcard payloads bind nothing — the kernel
+                        // checks them in place.
+                        if matches!(arg.pat.kind, PatKind::Wild) {
+                            continue;
+                        }
                         let PatKind::Binding {
                             mode: sai_hir::patterns::BindingMode::Value,
                             binding,
@@ -20954,6 +20959,11 @@ fn primitive_match_stmt_shape_is_supported(
                     let mut extended = preceding_bindings.clone();
                     if let Some(args) = args {
                         for arg in args {
+                            // Wildcard payloads bind nothing — the
+                            // kernel checks them in place.
+                            if matches!(arg.pat.kind, PatKind::Wild) {
+                                continue;
+                            }
                             let PatKind::Binding {
                                 mode: sai_hir::patterns::BindingMode::Value,
                                 binding,
@@ -107447,7 +107457,7 @@ property "shared"() {}
         // Owner 14 (`x = if flag { 1 } else { 2 }` on a literal variable)
         // is supported: the if-join's literal variable merges into `x`'s
         // group through the assignment merge arm.
-        for index in [13, 15, 16] {
+        for index in [13, 15] {
             let check = owners[index]
                 .body_type_check()
                 .expect("unannotated and non-exhaustive forms are gated");
@@ -107456,6 +107466,16 @@ property "shared"() {}
                 "function owner {index} should remain gated: {check:?}"
             );
         }
+        // Owner 16 (`let x = if flag { 1 } else { a }`) infers through
+        // the concrete-typed branch: the literal group resolves against
+        // `a`'s `I32`, so the join binds `I32` like an annotated let.
+        let check = owners[16]
+            .body_type_check()
+            .expect("a concrete-typed branch joins the literal group");
+        assert!(
+            matches!(check, FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()),
+            "function owner 16 unexpectedly failed the concrete-branch join: {check:?}"
+        );
         // A `match` join with three literal arm sites merges the third
         // site into the group — the two-site limit lifts for further
         // same-kind literal sites.
