@@ -28693,6 +28693,7 @@ fn enum_associated_function_calls_sign_and_check() {
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make() -> E {\n        E.B\n    }\n}\npub fn f() -> I32 {\n    let e = E.make()\n    match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make(n: I32) -> E {\n        E.A(n)\n    }\n}\npub fn f() -> I32 {\n    let e = E.make(5)\n    match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make() -> E {\n        E.B\n    }\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    E.make().value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn count() -> I32 {\n        3\n    }\n    pub fn use_it() -> I32 {\n        Self.count()\n    }\n}\npub fn f() -> I32 {\n    E.use_it()\n}\n\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }

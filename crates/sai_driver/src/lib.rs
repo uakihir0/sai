@@ -58717,7 +58717,9 @@ impl RootDatabase {
                                         );
                                         let sym = self.symbols.intern(&normalized).ok()?;
                                         match module_scope.scope.get(&sym)?.res {
-                                            Res::Def(DefKind::Struct, def) => Some(def),
+                                            Res::Def(DefKind::Struct | DefKind::Enum, def) => {
+                                                Some(def)
+                                            }
                                             _ => None,
                                         }
                                     })();
