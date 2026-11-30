@@ -28682,6 +28682,36 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn let_else_nested_block_returns_check_values() {
+    // `else { { return 0 } }` — a plain nested block is transparent
+    // for divergence, and the return value checks through the same
+    // path as a direct one (spec 6.12.2).
+    assert_success_result(
+        run_check(
+            "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        {\n            return 0\n        }\n    }\n    x\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "wasm32-core",
+        "dev",
+    );
+    // A nested block holding anything but returns and recursively
+    // clean blocks gates conservatively: its statements never check,
+    // so neither a wrong initializer nor a non-diverging tail may
+    // pass or misdiagnose.
+    assert_check_stays_gated(
+        &run_check(
+            "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        {\n            0\n        }\n    }\n    x\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "nested block with non-return tail",
+    );
+}
+
+#[test]
 fn let_else_irrefutable_patterns_diagnose() {
     let source =
         "pub fn f(y: I32) -> I32 {\n    let x = y else {\n        return 0\n    }\n    x\n}\n";

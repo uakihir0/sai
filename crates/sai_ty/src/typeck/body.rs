@@ -7972,6 +7972,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Err(());
         }
         let mut diverges = false;
+        let mut direct_returns: std::collections::HashSet<HirId> = std::collections::HashSet::new();
         for stmt in else_block.stmts {
             // Projection bases inside return values validate before
             // the statements check: a constructor base with mismatched
@@ -7982,6 +7983,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             if let StmtKind::Expr(expression) = stmt.kind {
                 if let ExprKind::Return(Some(value)) = expression.kind {
                     self.validate_projection_bases_in(value)?;
+                }
+                if let ExprKind::Return(_) = expression.kind {
+                    direct_returns.insert(expression.hir_id);
                 }
             }
             self.check_stmt(stmt)?;
@@ -7998,7 +8002,28 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 self.check_return(tail.hir_id, value)?;
                 diverges = true;
+                direct_returns.insert(tail.hir_id);
             }
+        }
+        // Returns nested in plain blocks diverge exactly like direct
+        // ones, so their values must check the same way — `else {
+        // { return true } }` in an `I32` function is a type error,
+        // not a pass. The walk covers every nested position; direct
+        // returns already checked above are skipped so their
+        // diagnostics do not duplicate.
+        let mut nested_returns: Vec<(HirId, Option<&sai_hir::expressions::Expr<'_>>)> = Vec::new();
+        visit_block_exprs(else_block, &mut |expression| {
+            if let ExprKind::Return(value) = expression.kind {
+                if !direct_returns.contains(&expression.hir_id) {
+                    nested_returns.push((expression.hir_id, value));
+                }
+            }
+        });
+        for (hir_id, value) in nested_returns {
+            if let Some(value) = value {
+                self.validate_projection_bases_in(value)?;
+            }
+            self.check_return(hir_id, value)?;
         }
         if !diverges {
             // Walk the whole tree — including let initializers —
@@ -8013,10 +8038,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             let mut has_control_flow = false;
             let mut has_diverging_leaf = false;
             visit_block_exprs(else_block, &mut |expression| match expression.kind {
-                ExprKind::If { .. }
-                | ExprKind::Loop { .. }
-                | ExprKind::Match { .. }
-                | ExprKind::Block(_) => {
+                ExprKind::If { .. } | ExprKind::Loop { .. } | ExprKind::Match { .. } => {
                     has_control_flow = true;
                 }
                 ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => {
@@ -8026,14 +8048,83 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             });
             // A nested `let`-`else` diverts conditionally — its inner
             // `return` only runs when the inner pattern fails — so it
-            // must not count as this block's divergence. Any nesting
-            // position inside control flow already gated above, so a
-            // top-level scan suffices.
-            let has_nested_let_else = else_block
-                .stmts
-                .iter()
-                .any(|stmt| matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }));
-            if has_control_flow || has_nested_let_else {
+            // must not count as this block's divergence, at any
+            // transparent depth. Nested block statements are not
+            // checked through `check_stmt` at all, so a nested block
+            // may only contain returns and recursively clean blocks —
+            // anything else (a `let` whose initializer never checks,
+            // a bare expression statement) gates rather than passing
+            // unchecked.
+            fn nested_block_clean(block: &sai_hir::expressions::Block<'_>) -> bool {
+                for stmt in block.stmts {
+                    match stmt.kind {
+                        StmtKind::Let { els: Some(_), .. } => return false,
+                        StmtKind::Expr(expression) => match expression.kind {
+                            ExprKind::Return(_) => {}
+                            ExprKind::Block(inner) => {
+                                if !nested_block_clean(inner) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+                match block.tail {
+                    None => true,
+                    Some(tail) => match tail.kind {
+                        ExprKind::Return(_) => true,
+                        ExprKind::Block(inner) => nested_block_clean(inner),
+                        _ => false,
+                    },
+                }
+            }
+            let mut has_nested_let_else = false;
+            let mut has_unclean_nested_block = false;
+            fn scan_transparent(
+                expression: &sai_hir::expressions::Expr<'_>,
+                has_nested_let_else: &mut bool,
+                has_unclean_nested_block: &mut bool,
+            ) {
+                let ExprKind::Block(block) = expression.kind else {
+                    return;
+                };
+                for stmt in block.stmts {
+                    if matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }) {
+                        *has_nested_let_else = true;
+                    }
+                    if let StmtKind::Expr(inner) = stmt.kind {
+                        scan_transparent(inner, has_nested_let_else, has_unclean_nested_block);
+                    }
+                }
+                if let Some(tail) = block.tail {
+                    scan_transparent(tail, has_nested_let_else, has_unclean_nested_block);
+                }
+                if !nested_block_clean(block) {
+                    *has_unclean_nested_block = true;
+                }
+            }
+            for stmt in else_block.stmts {
+                if matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }) {
+                    has_nested_let_else = true;
+                }
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    scan_transparent(
+                        expression,
+                        &mut has_nested_let_else,
+                        &mut has_unclean_nested_block,
+                    );
+                }
+            }
+            if let Some(tail) = else_block.tail {
+                scan_transparent(
+                    tail,
+                    &mut has_nested_let_else,
+                    &mut has_unclean_nested_block,
+                );
+            }
+            if has_control_flow || has_nested_let_else || has_unclean_nested_block {
                 return Err(());
             }
             if !has_diverging_leaf {
