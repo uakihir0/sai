@@ -28682,6 +28682,30 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn let_else_admits_call_scrutinees() {
+    // `let E.A(x) = make() else` — a signed call to an
+    // enum-returning function checks as the scrutinee like a path
+    // does (spec 6.12.2: the scrutinee is an expression).
+    for source in [
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn make() -> E {\n    E.B\n}\npub fn f() -> I32 {\n    let E.A(x) = make() else {\n        return 0\n    }\n    x\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn pick(c: Bool) -> E {\n    E.B\n}\npub fn f() -> I32 {\n    let E.A(x) = pick(true) else {\n        return 0\n    }\n    x\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // Primitive-returning calls and mismatched enums gate
+    // conservatively.
+    assert_check_stays_gated(
+        &run_check(
+            "pub enum E {\n    A(I32),\n    B,\n}\npub fn num() -> I32 {\n    0\n}\npub fn f() -> I32 {\n    let E.A(x) = num() else {\n        return 0\n    }\n    x\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "primitive-returning call scrutinee",
+    );
+}
+
+#[test]
 fn let_else_nested_block_returns_check_values() {
     // `else { { return 0 } }` — a plain nested block is transparent
     // for divergence, and the return value checks through the same

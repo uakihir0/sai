@@ -7928,11 +7928,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if site.variant == usize::MAX {
             return Err(());
         }
-        if !matches!(init.kind, ExprKind::Path(_)) {
-            return Err(());
-        }
-        let LocalType::Nominal(enum_def) = self.check_local_path(init)? else {
-            return Err(());
+        // The scrutinee is a path to an enum local or a signed call
+        // whose output types as the enum — `let E.A(x) = make()
+        // else` checks the call exactly like any other position
+        // through the shared direct-call walk.
+        let enum_def = match init.kind {
+            ExprKind::Path(_) => {
+                let LocalType::Nominal(def) = self.check_local_path(init)? else {
+                    return Err(());
+                };
+                def
+            }
+            ExprKind::Call { .. } => {
+                let LocalType::Nominal(def) = self.check_direct_call(init, false)? else {
+                    return Err(());
+                };
+                def
+            }
+            _ => return Err(()),
         };
         if enum_def != site.def {
             return Err(());

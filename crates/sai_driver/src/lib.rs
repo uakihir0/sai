@@ -18432,8 +18432,10 @@ fn primitive_let_statement_shape_is_supported(
         // can diagnose `LET_ELSE_IRREFUTABLE`; other non-constructor
         // shapes (literal patterns can be refutable) stay gated.
         let constructor_pattern = matches!(pat.kind, PatKind::Ctor { .. });
+        // Signed calls admit as scrutinees alongside paths — the
+        // kernel checks them through the shared direct-call walk.
         if !(constructor_pattern || matches!(pat.kind, PatKind::Binding { .. } | PatKind::Wild))
-            || !matches!(init.kind, ExprKind::Path(_))
+            || !matches!(init.kind, ExprKind::Path(_) | ExprKind::Call { .. })
         {
             return false;
         }
