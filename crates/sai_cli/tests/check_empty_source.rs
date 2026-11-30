@@ -287,6 +287,7 @@ fn enum_constructor_receiver_calls_check() {
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    let e = E.A(5)\n    e.value()\n}\n\n",
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    E.A(5).value()\n}\n\n",
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        match self {\n            E.A(x) => E.B,\n            E.B => E.A(0),\n        }\n    }\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    let e = E.A(5)\n    e.flip().value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    let e = E.B\n    e.value()\n}\n\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }

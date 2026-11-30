@@ -7,7 +7,7 @@
 ### IR-1300: enum constructor values seed receiver methods — `let e = E.A(5)` and `E.A(5).value()`
 
 - `let e = E.A(5)` — direct tuple-variant constructor initializers now infer the binding's enum type through the scan's structural-init inference, so `e.value()` receiver calls, chains (`e.flip().value()`), and match scrutinees all check. Direct constructor receivers — `E.A(5).value()` — sign as well. Two structural gaps made this a slice: constructor *call* initializers were never collected for structural inference (only if/match/block initializers were), and the leaf resolution read the kernel-input variant-site tables, which the scan only writes after its fixpoint — the inference now reads the scan-local site tables threaded through as parameters. Payload type errors diagnose `TYPE_MISMATCH` and missing arms `NON_EXHAUSTIVE_MATCH` unchanged.
-- Boundary: unit-variant constructor bindings (`let e = E.B`) keep the gate — unit constructions key a separate site table that the inference does not read yet.
+Unit-variant constructor bindings (`let e = E.B`) infer the same way: the projection-copy inference pass admits inits keyed as unit-variant construction sites in the scan-local table, and its reverse name lookup no longer requires record membership — enum defs resolve through the shared type table.
 
 ### IR-1299: enum-output receiver methods — `fn flip(self) -> E` — and their chains
 
