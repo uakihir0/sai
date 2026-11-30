@@ -20368,6 +20368,11 @@ fn primitive_if_branch_tail_shape_is_supported(
                     .borrow()
                     .as_ref()
                     .is_some_and(|fields| fields.contains_key(&tail.hir_id))
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
         }
         ExprKind::Call { args, base, .. } => {
             // Record and tuple-variant constructors admit in branch

@@ -282,6 +282,29 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn enum_output_receiver_methods_check() {
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        match self {\n            E.A(x) => E.B,\n            E.B => E.A(0),\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    0\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        match self {\n            E.A(x) => E.B,\n            E.B => E.A(0),\n        }\n    }\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    e.flip().value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        match self {\n            E.A(x) => E.B,\n            E.B => E.A(0),\n        }\n    }\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    let g: E = e.flip()\n    g.value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        match self {\n            E.A(x) => E.B,\n            E.B => E.A(0),\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    match e.flip() {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [(
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        match self {\n            E.A(x) => E.B,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    0\n}\n\n",
+        "NON_EXHAUSTIVE_MATCH",
+    )] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the enum-output method must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn unit_variant_match_scrutinees_check() {
     for source in [
         "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.B {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
