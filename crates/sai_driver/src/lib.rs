@@ -22018,6 +22018,10 @@ fn primitive_body_error_span(expression: &HirExpr<'_>, node: HirId) -> Option<sa
             primitive_body_error_span(left, node).or_else(|| primitive_body_error_span(right, node))
         }
         ExprKind::TupleField { base, .. } => primitive_body_error_span(base, node),
+        // Method-call chains (`N(v: ..).get()`) reach constructor
+        // interiors through the receiver base; the type arguments
+        // carry no expressions worth anchoring.
+        ExprKind::Field { base, .. } => primitive_body_error_span(base, node),
         ExprKind::Index(base, index) => {
             primitive_body_error_span(base, node).or_else(|| primitive_body_error_span(index, node))
         }
