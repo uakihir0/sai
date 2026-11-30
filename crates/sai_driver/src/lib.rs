@@ -14312,9 +14312,26 @@ fn check_function_body_primitive_local_block(
                             // would gate enum-typed locals wholesale.
                             if let Some(record_name) =
                                 inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                    defs.iter().find_map(|(name, record_def)| {
-                                        (*record_def == def).then(|| name.clone())
-                                    })
+                                    // Prefer the declared name — the
+                                    // field-projection walk keys
+                                    // `records` by it — and fall back
+                                    // to any scope name otherwise:
+                                    // receiver-method resolution
+                                    // round-trips either through the
+                                    // same map to the identical DefId,
+                                    // and enum types never key
+                                    // `records` at all.
+                                    defs.iter()
+                                        .find_map(|(name, record_def)| {
+                                            (*record_def == def
+                                                && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
+                                        })
+                                        .or_else(|| {
+                                            defs.iter().find_map(|(name, record_def)| {
+                                                (*record_def == def).then(|| name.clone())
+                                            })
+                                        })
                                 })
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
