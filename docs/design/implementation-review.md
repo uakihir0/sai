@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1289: `-> Str` bodies admit call scrutinees in statement-position matches
+
+- `match make() { true => {}, false => {} }` as a statement in a `-> Str` body checks: the statement-position mirror's scrutinee resolution gains the value-position matcher's fallback — locals and literals first, then the general expression walk — so a signed call validates its arguments in place (`make(true)` against `x: I32` reports `TYPE_MISMATCH`) and yields the output family driving the pattern checking. `Str` literal scrutinees admit alike, matching the value-position walker.
+- Boundary: loop-level match mirrors (`str_loop_level_expr`, the loop-break classification walkers) keep the binding/field-only scrutinee chain — their arm bodies feed break values through frame machinery the general walk does not model. Value-position matches already admitted call scrutinees before this slice.
+
 ### IR-1288: enum inherent impls admit selfless methods
 
 - `impl E { pub fn make() -> E { E.B } }` — an inherent impl on an enum type no longer gates the whole check: the impl head resolution admits `DefKind::Enum` alongside `DefKind::Struct` (two sites), and selfless methods check through the shared free-function dispatch exactly like struct impls do since IR-1136 — parameterized associated functions, enum-returning constructors, and mixed enum+struct impl files all admit, and body type errors diagnose in place.

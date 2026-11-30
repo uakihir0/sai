@@ -31448,9 +31448,40 @@ fn str_stmt_expr_unit(
             ) {
                 return Ok(None);
             }
-            let Some(scrutinee_family) = str_self_field_projected_family(scrutinee, inputs)
+            let mut scrutinee_diagnostics = Vec::new();
+            // The scrutinee walks like the value-position matcher's:
+            // locals and literals first, then the general expression
+            // walk so a signed call scrutinee — `match make() { .. }`
+            // in statement position — validates its arguments through
+            // the same path and yields the output family.
+            let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
+                Some("`Str`")
+            } else if let Some(family) = str_self_field_projected_family(scrutinee, inputs)
                 .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
-            else {
+            {
+                Some(family)
+            } else {
+                let Some((family, mut expr_diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    scrutinee,
+                    locals,
+                    str_bindings,
+                    None,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                scrutinee_diagnostics.append(&mut expr_diagnostics);
+                Some(family)
+            };
+            let Some(scrutinee_family) = scrutinee_family else {
                 return Ok(None);
             };
             let scrutinee_prim = if scrutinee_family == "`Str`" {
@@ -31473,7 +31504,7 @@ fn str_stmt_expr_unit(
             let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
                 .and_then(|entry| entry.literal)
                 .map(|seed| str_seed_root(&seed));
-            let mut diagnostics = Vec::new();
+            let mut diagnostics = scrutinee_diagnostics;
             let mut catch_all = false;
             let mut bool_cover = (false, false);
             for arm in arms {
