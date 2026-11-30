@@ -271,6 +271,24 @@ pub fn resolve_owner_locals(
                     if path.hir_id.owner != body.owner {
                         return Err(LocalResolutionError::MismatchedOwner);
                     }
+                    // A `self` value path carries no segments — the
+                    // receiver registers in the ribs under the `self`
+                    // symbol like any parameter, so it resolves to its
+                    // binding exactly like a plain one-segment path.
+                    if path.root == PathRoot::SelfValue && path.segments.is_empty() {
+                        if let Ok(self_sym) = symbols.intern("self")
+                            && let Some(binding) = lookup_local_binding(&ribs, self_sym)
+                        {
+                            result.paths.insert(
+                                path.hir_id,
+                                PathRes {
+                                    base: Res::Local(binding),
+                                    resolved_segments: 0,
+                                    segment_count: 0,
+                                },
+                            );
+                        }
+                    }
                     if path.root == PathRoot::Plain && !path.segments.is_empty() {
                         let name = path.segments[0].name;
                         let segment_count = u32::try_from(path.segments.len())
