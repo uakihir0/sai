@@ -28698,6 +28698,12 @@ fn if_let_and_while_let_desugar_to_matches() {
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    if let E.A(x) = e {\n        x\n    } else if let E.B = e {\n        1\n    } else {\n        0\n    }\n}\n",
         // `while let` loops while the pattern matches.
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    while let E.A(x) = e {\n        return x\n    }\n    0\n}\n",
+        // Irrefutable patterns — the synthesized fallback arm is never
+        // diagnosed unreachable (spec 6.14.2's irrefutable-condition
+        // warning is a separate slice).
+        "pub fn f(x: I32) -> I32 {\n    if let _ = x {\n        1\n    } else {\n        0\n    }\n}\n",
+        "pub fn f(x: I32) -> I32 {\n    if let y = x {\n        y\n    } else {\n        0\n    }\n}\n",
+        "pub fn f(x: I32) -> I32 {\n    while let _ = x {\n        return 1\n    }\n    0\n}\n",
         // Nested in a branch tail.
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E, c: Bool) -> I32 {\n    if c {\n        if let E.A(x) = e {\n            x\n        } else {\n            0\n        }\n    } else {\n        1\n    }\n}\n",
     ] {
