@@ -9710,6 +9710,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 };
                 self.join_concrete_site(prim, joined)
             }
+            // A signed direct call contributes its output type like a
+            // concrete path: `match v { 0 => one(), _ => 2 }` types the
+            // join `I32` and range-checks the literal arms against it.
+            ExprKind::Call { base: None, .. } => {
+                let LocalType::Concrete(prim) = self.check_direct_call(expression, false)? else {
+                    return Err(());
+                };
+                self.join_concrete_site(prim, joined)
+            }
             _ => self.join_literal_site(expression, joined),
         }
     }
