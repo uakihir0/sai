@@ -8993,6 +8993,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if alternatives.is_empty() {
                         return Err(());
                     }
+                    let mut arm_variants: std::collections::HashSet<usize> =
+                        std::collections::HashSet::new();
                     for alternative in alternatives {
                         let PatKind::Ctor { args, has_rest, .. } = alternative.kind else {
                             return Err(());
@@ -9018,7 +9020,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         } else {
                             arg_count != payload_len
                         };
-                        if arity_wrong {
+                        // `E.V()` on a unit variant is an arity error per
+                        // spec; unknown variants skip arity reasoning
+                        // entirely — there is no declared payload to
+                        // compare against.
+                        let unit_with_parens =
+                            !unknown && payload_len == 0 && args.is_some() && !has_rest;
+                        if !unknown && (arity_wrong || unit_with_parens) {
                             self.errors.push(PrimitiveBodyError {
                                 node: alternative.hir_id,
                                 kind: PrimitiveBodyErrorKind::PatternArityMismatch {
@@ -9037,7 +9045,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             LocalType::Nominal(enum_def),
                         );
                         if !unknown {
-                            if covered.contains(&site.variant) {
+                            // Duplicates inside the or-arm itself are
+                            // unreachable regardless of the arm's guard —
+                            // the guard gates coverage, not redundancy.
+                            if covered.contains(&site.variant) || !arm_variants.insert(site.variant)
+                            {
                                 self.errors.push(PrimitiveBodyError {
                                     node: alternative.hir_id,
                                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
@@ -9135,7 +9147,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     } else {
                         arg_count != payload.len()
                     };
-                    if arity_wrong {
+                    // `E.V()` on a unit variant is an arity error per spec.
+                    let unit_with_parens = payload.is_empty() && args.is_some() && !has_rest;
+                    if arity_wrong || unit_with_parens {
                         self.errors.push(PrimitiveBodyError {
                             node: arm.pat.hir_id,
                             kind: PrimitiveBodyErrorKind::PatternArityMismatch {
