@@ -8983,6 +8983,95 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             .insert(binding, LocalType::Nominal(enum_def)),
                     ));
                 }
+                PatKind::Or(alternatives) => {
+                    // `E.A(_) | E.B(_)` — payload-carrying constructor
+                    // alternatives admit when every payload position is a
+                    // wildcard: nothing binds, so the alternatives only
+                    // merge their coverage. Binding-carrying alternatives
+                    // stay gated — consistency across alternatives is the
+                    // deeper follow-up.
+                    if alternatives.is_empty() {
+                        return Err(());
+                    }
+                    let mut arm_variants: std::collections::HashSet<usize> =
+                        std::collections::HashSet::new();
+                    for alternative in alternatives {
+                        let PatKind::Ctor { args, has_rest, .. } = alternative.kind else {
+                            return Err(());
+                        };
+                        let Some(site) = self
+                            .input
+                            .enum_pattern_sites
+                            .and_then(|sites| sites.get(&alternative.hir_id))
+                        else {
+                            return Err(());
+                        };
+                        if site.def != enum_def {
+                            return Err(());
+                        }
+                        // Unknown variants recover as match-nothing: the
+                        // scan already diagnosed `UNKNOWN_VARIANT`, and the
+                        // alternative never counts toward coverage.
+                        let unknown = site.variant == usize::MAX;
+                        let payload_len = site.payload.len();
+                        let arg_count = args.map(|args| args.len()).unwrap_or(0);
+                        let arity_wrong = if has_rest {
+                            arg_count > payload_len
+                        } else {
+                            arg_count != payload_len
+                        };
+                        // `E.V()` on a unit variant is an arity error per
+                        // spec; unknown variants skip arity reasoning
+                        // entirely — there is no declared payload to
+                        // compare against.
+                        let unit_with_parens =
+                            !unknown && payload_len == 0 && args.is_some() && !has_rest;
+                        if !unknown && (arity_wrong || unit_with_parens) {
+                            self.errors.push(PrimitiveBodyError {
+                                node: alternative.hir_id,
+                                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                    expected: payload_len,
+                                    found: arg_count,
+                                },
+                            });
+                        }
+                        if let Some(args) = args {
+                            if !args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)) {
+                                return Err(());
+                            }
+                        }
+                        self.record_expression_type(
+                            alternative.hir_id,
+                            LocalType::Nominal(enum_def),
+                        );
+                        if !unknown {
+                            // Duplicates inside the or-arm itself are
+                            // unreachable regardless of the arm's guard —
+                            // the guard gates coverage, not redundancy.
+                            if covered.contains(&site.variant) || !arm_variants.insert(site.variant)
+                            {
+                                self.errors.push(PrimitiveBodyError {
+                                    node: alternative.hir_id,
+                                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                                });
+                            }
+                            if arm.guard.is_none() {
+                                covered.insert(site.variant);
+                            }
+                        }
+                    }
+                    self.record_expression_type(arm.pat.hir_id, LocalType::Nominal(enum_def));
+                    let body_result = arm
+                        .guard
+                        .map(|guard| self.check_if_condition(guard))
+                        .unwrap_or(Ok(()))
+                        .and_then(|_| {
+                            self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined)
+                        });
+                    self.restore_installed_bindings(&mut installed);
+                    body_result?;
+                    continue;
+                }
                 PatKind::Ctor { args, has_rest, .. } => {
                     let Some(site) = self
                         .input
@@ -9058,7 +9147,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     } else {
                         arg_count != payload.len()
                     };
-                    if arity_wrong {
+                    // `E.V()` on a unit variant is an arity error per spec.
+                    let unit_with_parens = payload.is_empty() && args.is_some() && !has_rest;
+                    if arity_wrong || unit_with_parens {
                         self.errors.push(PrimitiveBodyError {
                             node: arm.pat.hir_id,
                             kind: PrimitiveBodyErrorKind::PatternArityMismatch {

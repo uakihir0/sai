@@ -282,6 +282,34 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn or_pattern_constructor_alternatives_check() {
+    for source in [
+        "enum E {\n    A(I32),\n    B(I32),\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) | E.B(_) => 1,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n    C,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) | E.B => 1,\n        E.C => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B(I32),\n}\npub fn f(e: E) -> I32 {\n    let x = match e {\n        E.A(_) | E.B(_) => 1,\n    }\n    x + 1\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "enum E {\n    A(I32),\n    B(I32),\n    C,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) | E.B(_) => 1,\n    }\n}\n\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B(I32, I32),\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) | E.B(_) => 1,\n    }\n}\n\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the or-pattern must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn enum_constructor_receiver_calls_check() {
     for source in [
         "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    let e = E.A(5)\n    e.value()\n}\n\n",
