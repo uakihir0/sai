@@ -937,7 +937,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                 }
             }
-            if !diverges && self.errors.len() == error_floor {
+            if !diverges && !self.has_hard_errors_since(error_floor) {
                 return Err(());
             }
             self.default_unresolved_literals(literal_floor);
@@ -1175,7 +1175,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                 }
             }
-            if !diverges && self.errors.len() == error_floor {
+            if !diverges && !self.has_hard_errors_since(error_floor) {
                 return Err(());
             }
             self.default_unresolved_literals(literal_floor);
@@ -1824,7 +1824,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // Errors the statements produced are real regardless of
                 // the divergence question — they must surface instead of
                 // hiding behind the uncertainty gate.
-                if maybe_diverges && self.errors.len() == error_floor {
+                if maybe_diverges && !self.has_hard_errors_since(error_floor) {
                     return Err(());
                 }
                 if !maybe_diverges {
@@ -9440,19 +9440,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
-                if let PatKind::Binding {
-                    mode: BindingMode::Value,
-                    binding,
-                    sub: None,
-                    ..
-                } = arm.pat.kind
-                {
-                    arm_binding = Some((
-                        binding,
-                        self.known_bindings
-                            .insert(binding, LocalType::Concrete(scrutinee_type)),
-                    ));
-                }
+                // The pattern still type-checks even though it can never
+                // match — spec 6.22.4 checks every arm. Scratch coverage
+                // state keeps the validation from touching the real
+                // exhaustiveness tracking.
+                let mut scratch_catch_all = false;
+                let mut scratch_bool_cover = (false, false);
+                self.check_match_arm_pattern(
+                    arm,
+                    scrutinee_type,
+                    &mut scratch_catch_all,
+                    &mut scratch_bool_cover,
+                    &mut arm_binding,
+                );
                 let body_result = self.check_match_arm_body_expected(arm.body, expected);
                 self.restore_arm_binding(&mut arm_binding);
                 body_result?;
@@ -9492,6 +9492,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // An arm body's expected type: concrete locals check through the
     // shared expected path; `Str` arms check through the Str branch-tail
     // walk so `let s: Str = match c { .. }` joins the slice.
+    /// Whether any error at or past `floor` is a hard error — warnings
+    /// like `UNREACHABLE_PATTERN` never make a body fail on their own.
+    fn has_hard_errors_since(&self, floor: usize) -> bool {
+        self.errors[floor..]
+            .iter()
+            .any(|error| !matches!(error.kind, PrimitiveBodyErrorKind::UnreachablePattern))
+    }
+
     fn check_match_arm_body_expected(
         &mut self,
         body: &'hir Expr<'hir>,

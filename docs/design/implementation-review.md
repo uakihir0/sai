@@ -4,6 +4,10 @@
 
 ## Open for review
 
+### IR-1302: `UNREACHABLE_PATTERN` is a warning per spec
+
+- The spec declares the unreachable-arm diagnostic a warning (§6.22: "the warning `UNREACHABLE_PATTERN`"), but every emission site mapped it to error severity and failed the check. Kernel-path diagnostics now map the code to warning severity at construction, and the lint registry classifies it as a hard warning so the level is configurable. An arm that can never match — whether a duplicate constructor arm, an arm after a catch-all, or a redundant or-alternative — warns without failing `sai check`. Fixtures reclassify: warning-only cases exit 0, and the harness derivation treats `UNREACHABLE_PATTERN` as non-failing throughout.
+
 ### IR-1301: wildcard constructor alternatives in or-patterns — `E.A(_) | E.B(_)`
 
 - Or-patterns whose alternatives are payload-carrying constructors admit when every payload position is a wildcard: `match e { E.A(_) | E.B(_) => 1 }` checks in tail, initializer, and if-let positions, mixing freely with unit constructors (`E.A(_) | E.B`). Coverage merges across alternatives — a missing variant diagnoses `NON_EXHAUSTIVE_MATCH` and an arity-wrong alternative `PATTERN_ARITY_MISMATCH`. The kernel gains the or-pattern arm in its enum match checker (alternatives resolve their constructor sites per-alternative and contribute their variants to coverage), the scan keys constructor pattern sites for payload-carrying or-alternatives — it previously keyed only unit alternatives — and both match mirrors admit wildcard-only payload alternatives.

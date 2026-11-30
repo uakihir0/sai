@@ -38907,12 +38907,14 @@ fn const_literal_diagnostic(
     .ok_or(OwnerControlFlowResolutionError::InvalidSourceLocation(
         owner,
     ))?;
-    let mut diagnostic = Diagnostic::new(
-        code,
-        sai_diagnostics::Severity::Error,
-        message,
-        Some(location),
-    );
+    // `UNREACHABLE_PATTERN` is a warning per spec (§6.22); every other
+    // diagnostic through this path is an error.
+    let severity = if code == sai_diagnostics::Code::UnreachablePattern {
+        sai_diagnostics::Severity::Warning
+    } else {
+        sai_diagnostics::Severity::Error
+    };
+    let mut diagnostic = Diagnostic::new(code, severity, message, Some(location));
     diagnostic.primary_label = primary_label.to_owned();
     diagnostic.package = inputs.source_ref.package.clone();
     diagnostic
@@ -39871,12 +39873,14 @@ fn world_package_path_diagnostic(
     .ok_or(OwnerControlFlowResolutionError::InvalidSourceLocation(
         owner,
     ))?;
-    let mut diagnostic = Diagnostic::new(
-        code,
-        sai_diagnostics::Severity::Error,
-        message,
-        Some(location),
-    );
+    // `UNREACHABLE_PATTERN` is a warning per spec (§6.22); every other
+    // diagnostic through this path is an error.
+    let severity = if code == sai_diagnostics::Code::UnreachablePattern {
+        sai_diagnostics::Severity::Warning
+    } else {
+        sai_diagnostics::Severity::Error
+    };
+    let mut diagnostic = Diagnostic::new(code, severity, message, Some(location));
     diagnostic.primary_label = primary_label.to_owned();
     diagnostic.package = inputs.source_ref.package.clone();
     diagnostic
