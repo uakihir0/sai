@@ -1817,9 +1817,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         ExprKind::Loop {
                             source: LoopSource::Loop,
                             ..
+                        } => {
+                            if expr_diverges(expression) {
+                                diverges = true;
+                            } else {
+                                maybe_diverges = true;
+                            }
                         }
-                        | ExprKind::Break { .. }
-                        | ExprKind::Continue { .. } => maybe_diverges = true,
+                        ExprKind::Break { .. } | ExprKind::Continue { .. } => maybe_diverges = true,
                         _ => {}
                     }
                 }
@@ -5848,8 +5853,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             .insert(binding, LocalType::Concrete(scrutinee_type)),
                     ));
                 }
+                // Guards still type-check even though the arm can never
+                // match — spec 6.22 checks every arm.
+                let guard_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()));
                 let body_result = check_body(self);
                 self.restore_arm_binding(&mut arm_binding);
+                guard_result?;
                 body_result?;
                 continue;
             }
@@ -9457,8 +9469,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     &mut scratch_bool_cover,
                     &mut arm_binding,
                 );
+                let guard_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()));
                 let body_result = self.check_match_arm_body_expected(arm.body, expected);
                 self.restore_arm_binding(&mut arm_binding);
+                guard_result?;
                 body_result?;
                 continue;
             }
@@ -14828,6 +14845,34 @@ fn expr_diverges(expr: &Expr<'_>) -> bool {
                         )
                 })
                 && arms.iter().all(|arm| expr_diverges(arm.body))
+        }
+        // A bare `loop` diverges when nothing inside it breaks out. Any
+        // `break` anywhere in the body — even one targeting an inner loop
+        // — conservatively denies divergence, which only ever keeps the
+        // gate; it never accepts a non-diverging body.
+        ExprKind::Loop {
+            body,
+            source: LoopSource::Loop,
+            ..
+        } => {
+            let mut has_break = false;
+            for stmt in body.stmts {
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    visit_expr_tree(expression, &mut |expr| {
+                        if matches!(expr.kind, ExprKind::Break { .. }) {
+                            has_break = true;
+                        }
+                    });
+                }
+            }
+            if let Some(tail) = body.tail {
+                visit_expr_tree(tail, &mut |expr| {
+                    if matches!(expr.kind, ExprKind::Break { .. }) {
+                        has_break = true;
+                    }
+                });
+            }
+            !has_break
         }
         _ => false,
     }
