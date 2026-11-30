@@ -16390,6 +16390,22 @@ fn primitive_match_scrutinee_shape_is_supported(
                 || self_field_projections
                     .is_some_and(|fields| fields.contains_key(&scrutinee.hir_id))
         }
+        // A signed direct call scrutinee — `match make() { .. }` —
+        // admits like a call operand: the scan's fixpoint typed the
+        // call's output (primitive or nominal), and each argument must
+        // pass the shared argument-shape check.
+        ExprKind::Call { base: None, .. } => primitive_direct_call_operand_shape_is_supported(
+            scrutinee,
+            preceding_bindings,
+            locals,
+            inputs,
+            symbols,
+            type_paths,
+            self_field_projections,
+            unknown_self_fields,
+            direct_call_signatures,
+            primitive_types,
+        ),
         _ => false,
     }
 }

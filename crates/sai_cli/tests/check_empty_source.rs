@@ -28681,6 +28681,42 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn primitive_match_admits_call_scrutinees() {
+    // `match make() { .. }` with a primitive-returning call: the scan's
+    // call signing types the scrutinee, literals range-check against
+    // the output type, and mismatched arguments diagnose in place.
+    for source in [
+        "pub fn make() -> I32 {\n    5\n}\npub fn f() -> I32 {\n    match make() {\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn make() -> I32 {\n    5\n}\npub fn f() -> I32 {\n    let y = match make() {\n        0 => 1,\n        _ => 2,\n    }\n    y\n}\n",
+        "pub fn make() -> I32 {\n    5\n}\npub fn f() -> I32 {\n    match make() {\n        0 => {},\n        _ => {},\n    }\n    0\n}\n",
+        "pub fn make() -> Bool {\n    true\n}\npub fn f() -> Bool {\n    match make() {\n        true => false,\n        false => true,\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "pub fn make() -> U8 {\n    5\n}\npub fn f() -> I32 {\n    match make() {\n        300 => 1,\n        _ => 2,\n    }\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pub fn make(x: I32) -> I32 {\n    x\n}\npub fn f() -> I32 {\n    match make(true) {\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn make() -> I32 {\n    5\n}\npub fn f() -> I32 {\n    match make() {\n        0 => 1,\n    }\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "call-scrutinee match must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn enum_match_initializers_join_payload_types() {
     // Unannotated `let` with an enum `match`/`if let` initializer:
     // literal arms join the literal group and concrete-typed payload
@@ -28700,6 +28736,12 @@ fn enum_match_initializers_join_payload_types() {
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) => 1,\n        E.B => 0,\n    }\n}\n",
         // Wildcard payloads in statement position.
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) => {},\n        E.B => {},\n    }\n    0\n}\n",
+        // Direct-call scrutinees — `match make() { .. }` — type through
+        // the call walk in every position.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn make() -> E {\n    E.B\n}\npub fn f() -> I32 {\n    let y = match make() {\n        E.A(x) => x,\n        E.B => 0,\n    }\n    y\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn make() -> E {\n    E.B\n}\npub fn f() -> I32 {\n    match make() {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn make() -> E {\n    E.B\n}\npub fn f() -> I32 {\n    let y = if let E.A(x) = make() {\n        x\n    } else {\n        0\n    }\n    y\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn make(x: I32) -> E {\n    E.B\n}\npub fn f() -> I32 {\n    match make(3) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n",
         // Bool payloads join bool literals in either arm order.
         "pub enum EB {\n    A(Bool),\n    B,\n}\npub fn f(e: EB) -> Bool {\n    let y = match e {\n        EB.B => false,\n        EB.A(x) => x,\n    }\n    y\n}\n",
         "pub enum EB {\n    A(Bool),\n    B,\n}\npub fn f(e: EB) -> Bool {\n    let y = match e {\n        EB.A(x) => x,\n        EB.B => false,\n    }\n    y\n}\n",

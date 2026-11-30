@@ -1690,7 +1690,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
                 .map(|_| ());
         }
-        let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
+        let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            // A signed direct call scrutinee types through the call
+            // walk: nominal outputs take the enum arm checking,
+            // primitive outputs drive the pattern checking below.
+            match self.check_direct_call(scrutinee, false) {
+                Ok(LocalType::Nominal(enum_def)) => {
+                    return self
+                        .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
+                        .map(|_| ());
+                }
+                Ok(LocalType::Concrete(primitive)) => primitive,
+                _ => return Err(()),
+            }
+        } else {
+            self.check_primitive_match_scrutinee(scrutinee)?
+        };
         let mut catch_all = false;
         let mut bool_cover = (false, false);
         let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
@@ -5761,7 +5776,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
                 .map(|_| ());
         }
-        let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
+        let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            // A signed direct call scrutinee types through the call
+            // walk: nominal outputs take the enum arm checking,
+            // primitive outputs drive the pattern checking below.
+            match self.check_direct_call(scrutinee, false) {
+                Ok(LocalType::Nominal(enum_def)) => {
+                    return self
+                        .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
+                        .map(|_| ());
+                }
+                Ok(LocalType::Concrete(primitive)) => primitive,
+                _ => return Err(()),
+            }
+        } else {
+            self.check_primitive_match_scrutinee(scrutinee)?
+        };
         let mut catch_all = false;
         let mut bool_cover = (false, false);
         let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
@@ -9186,7 +9216,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_enum_match_tail(scrutinee, arms, enum_def, expected);
         }
-        let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
+        let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            // A signed direct call scrutinee types through the call
+            // walk: nominal outputs take the enum arm checking,
+            // primitive outputs drive the pattern checking below.
+            match self.check_direct_call(scrutinee, false) {
+                Ok(LocalType::Nominal(enum_def)) => {
+                    return self.check_enum_match_tail(scrutinee, arms, enum_def, expected);
+                }
+                Ok(LocalType::Concrete(primitive)) => primitive,
+                _ => return Err(()),
+            }
+        } else {
+            self.check_primitive_match_scrutinee(scrutinee)?
+        };
         let mut catch_all = false;
         // Bool literal coverage: `match flag { true => …, false => … }` is
         // exhaustive without a catch-all (§6.22).
@@ -9558,7 +9601,27 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::LiteralJoin)
                 .map(|joined| joined.unwrap_or(LocalType::Error(None)));
         }
-        let scrutinee_type = self.check_primitive_match_scrutinee(scrutinee)?;
+        let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            // A signed direct call scrutinee types through the call
+            // walk: nominal outputs take the enum arm checking,
+            // primitive outputs drive the pattern checking below.
+            match self.check_direct_call(scrutinee, false) {
+                Ok(LocalType::Nominal(enum_def)) => {
+                    return self
+                        .check_enum_match_arms(
+                            scrutinee,
+                            arms,
+                            enum_def,
+                            EnumMatchMode::LiteralJoin,
+                        )
+                        .map(|joined| joined.unwrap_or(LocalType::Error(None)));
+                }
+                Ok(LocalType::Concrete(primitive)) => primitive,
+                _ => return Err(()),
+            }
+        } else {
+            self.check_primitive_match_scrutinee(scrutinee)?
+        };
         let mut catch_all = false;
         let mut bool_cover = (false, false);
         let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
