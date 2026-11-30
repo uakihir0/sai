@@ -27582,6 +27582,38 @@ fn str_scrutinee_arm_entry(
     })
 }
 
+// A literal match scrutinee carries its own value: `match 5 { .. }` types
+// the literal at the scrutinee primitive the family machinery resolved
+// (`I64` for an unforced integer), so an out-of-range literal reports
+// `LITERAL_OUT_OF_RANGE` like any constraint site instead of passing
+// silently. Non-literal scrutinees carry no inline value to validate.
+#[allow(clippy::too_many_arguments)]
+fn str_match_lit_scrutinee_diagnostics(
+    owner: &HirOwner<'_>,
+    scrutinee: &HirExpr<'_>,
+    scrutinee_prim: Option<sai_resolve::prelude::PrimTy>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(primitive) = scrutinee_prim else {
+        return Ok(Some(Vec::new()));
+    };
+    if !matches!(scrutinee.kind, ExprKind::Lit(_)) {
+        return Ok(Some(Vec::new()));
+    }
+    check_const_literal_against_type(
+        owner.id,
+        ConstLiteralType::Primitive(primitive),
+        scrutinee,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+    )
+}
+
 // A `match` joins its arm-body families: a `Str` scrutinee admits `Str`
 // literal and all-`Str` or-patterns like `check_function_str_match`; a
 // scalar-family path scrutinee admits literal / or / literal-range
@@ -27666,6 +27698,22 @@ fn str_match_family(
     };
     // A literal-variable scrutinee's group: pattern literals join it as
     // deferred sites and a binding arm shares the seed.
+    // A literal scrutinee carries its own value — validate it against
+    // the resolved primitive so an out-of-range literal reports
+    // `LITERAL_OUT_OF_RANGE` instead of passing silently.
+    if let Some(mut lit_diagnostics) = str_match_lit_scrutinee_diagnostics(
+        owner,
+        scrutinee,
+        scrutinee_prim,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+    )? {
+        diagnostics.append(&mut lit_diagnostics);
+    } else {
+        return Ok(None);
+    }
     let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
         .and_then(|entry| entry.literal)
         .map(|seed| str_seed_root(&seed));
@@ -31505,6 +31553,23 @@ fn str_stmt_expr_unit(
                 .and_then(|entry| entry.literal)
                 .map(|seed| str_seed_root(&seed));
             let mut diagnostics = scrutinee_diagnostics;
+            // A literal scrutinee carries its own value — validate it
+            // against the resolved primitive so an out-of-range
+            // literal reports `LITERAL_OUT_OF_RANGE` instead of
+            // passing silently.
+            if let Some(mut lit_diagnostics) = str_match_lit_scrutinee_diagnostics(
+                owner,
+                scrutinee,
+                scrutinee_prim,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+            )? {
+                diagnostics.append(&mut lit_diagnostics);
+            } else {
+                return Ok(None);
+            }
             let mut catch_all = false;
             let mut bool_cover = (false, false);
             for arm in arms {
@@ -34764,6 +34829,22 @@ fn check_function_str_match(
     };
     // A literal-variable scrutinee's group: pattern literals join it as
     // deferred sites and a binding arm shares the seed.
+    // A literal scrutinee carries its own value — validate it against
+    // the resolved primitive so an out-of-range literal reports
+    // `LITERAL_OUT_OF_RANGE` instead of passing silently.
+    if let Some(mut lit_diagnostics) = str_match_lit_scrutinee_diagnostics(
+        owner,
+        scrutinee,
+        scrutinee_prim,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+    )? {
+        diagnostics.append(&mut lit_diagnostics);
+    } else {
+        return Ok(None);
+    }
     let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
         .and_then(|entry| entry.literal)
         .map(|seed| str_seed_root(&seed));

@@ -28693,17 +28693,27 @@ fn str_bodies_admit_call_match_scrutinees_in_statement_position() {
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
-    let output = run_check(
-        "pub fn make(x: I32) -> Bool {\n    true\n}\npub fn f() -> Str {\n    match make(true) {\n        true => {},\n        false => {},\n    }\n    \"x\"\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-    assert!(
-        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
-        "a mismatched call argument inside the scrutinee must diagnose:\n{stdout}"
-    );
+    for (source, code) in [
+        (
+            "pub fn make(x: I32) -> Bool {\n    true\n}\npub fn f() -> Str {\n    match make(true) {\n        true => {},\n        false => {},\n    }\n    \"x\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn f() -> Str {\n    match 9223372036854775808 {\n        0 => {},\n        _ => {},\n    }\n    \"x\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pub fn f() -> Str {\n    let y = match 9223372036854775808 {\n        0 => 1,\n        _ => 2,\n    }\n    \"x\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the scrutinee must diagnose {code}:\n{stdout}"
+        );
+    }
 }
 
 #[test]
