@@ -5755,26 +5755,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return Err(());
         }
-        let local_type = self.check_local_path(scrutinee)?;
-        if let Some(scrutinee_type) = self.concrete_local_type(local_type) {
-            return Ok(scrutinee_type);
-        }
-        // A still-unresolved literal-variable scrutinee (`match x`
-        // where `x` binds `loop { break 5 }`'s pending `β`): nothing
-        // in the literal patterns pins the variable's type, so the
-        // match is a defaulting point — resolve it with the same
-        // default the scope end would apply rather than rejecting a
-        // scrutinee the previous rigid inference typed `I64`.
-        let id = match local_type {
-            LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => id,
-            _ => return Err(()),
-        };
-        let Some(kind) = self.literal_variables.get(id).map(|variable| variable.kind) else {
+        let LocalType::Concrete(scrutinee_type) = self.check_local_path(scrutinee)? else {
             return Err(());
         };
-        let default = literal_variable_default_type(kind);
-        self.resolve_literal_variable(id, default)?;
-        Ok(default)
+        Ok(scrutinee_type)
     }
 
     /// Statement-position `match`: the same scrutinee, pattern, guard and
