@@ -12353,10 +12353,6 @@ fn match_exhaustiveness_and_unreachable_arms_reach_cli_diagnostics() {
             "NON_EXHAUSTIVE_MATCH",
         ),
         (
-            "pub fn choose(value: I32) -> I32 { match value { _ => 0, 1 => 1 } }\n",
-            "UNREACHABLE_PATTERN",
-        ),
-        (
             "pub fn choose(flag: Bool) -> I32 { match flag { _ if flag => 1 } }\n",
             "NON_EXHAUSTIVE_MATCH",
         ),
@@ -12373,6 +12369,21 @@ fn match_exhaustiveness_and_unreachable_arms_reach_cli_diagnostics() {
             "{code} must reach CLI diagnostics:\n{stdout}"
         );
     }
+    // `UNREACHABLE_PATTERN` is a warning per spec — it reaches the
+    // diagnostics without failing the check.
+    let output = run_check(
+        "pub fn choose(value: I32) -> I32 { match value { _ => 0, 1 => 1 } }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(0), "warnings pass:\n{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"UNREACHABLE_PATTERN\"")
+            && stdout.contains("\"severity\":\"warning\""),
+        "the unreachable arm warns:\n{stdout}"
+    );
 }
 
 #[test]
@@ -25288,10 +25299,15 @@ fn enum_and_record_fields_compose_in_records() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "nominal record fields should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -25338,10 +25354,15 @@ fn enum_matches_check_in_unit_and_initializer_positions() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "positional enum matches should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -25454,10 +25475,15 @@ fn enum_matches_check_variant_patterns() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "enum matches should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -25518,10 +25544,15 @@ fn unit_output_function_calls_typecheck_in_unit_positions() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "unit-output calls should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -26997,10 +27028,15 @@ fn private_inherent_method_bodies_are_checked() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "private method bodies should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27106,10 +27142,15 @@ fn assignments_to_literal_inferred_variables_are_checked() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "assignments to literal-inferred variables should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27211,10 +27252,15 @@ fn non_bool_literal_conditions_are_diagnosed() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "non-Bool literal conditions should be diagnosed, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27298,10 +27344,15 @@ fn cross_family_compound_assignments_are_diagnosed() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "cross-family compound assignments should be diagnosed, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27378,10 +27429,15 @@ fn non_integer_shift_counts_are_diagnosed() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "non-integer shift counts should be diagnosed, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27445,10 +27501,15 @@ fn incomparable_literal_inferred_pairs_are_diagnosed() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "incomparable literal-inferred pairs should be diagnosed, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27506,10 +27567,15 @@ fn non_bool_literal_logical_operands_are_diagnosed() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "non-Bool literal logical operands should be diagnosed, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27542,10 +27608,15 @@ fn statement_only_unit_bodies_are_checked() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "statement-only unit bodies should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27586,10 +27657,15 @@ fn primitive_bodies_missing_value_tails_are_diagnosed() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "primitive bodies missing value tails should be diagnosed, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27629,10 +27705,15 @@ fn else_if_chains_and_nested_ifs_in_initializers_join_literals() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "else-if chains and nested ifs in initializers should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27725,10 +27806,15 @@ fn tuple_and_array_literal_construction_in_let_bindings() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "tuple/array construction in let bindings should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27793,10 +27879,15 @@ fn tuple_projections_and_array_indexing_read_composite_locals() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "projections and indexing should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27843,10 +27934,15 @@ fn operator_expressions_serve_as_match_scrutinees() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "operator scrutinees should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27891,10 +27987,15 @@ fn unit_bodies_discard_composite_literal_tails() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "unit composite tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -27933,10 +28034,15 @@ fn literal_left_operator_scrutinees_resolve_through_concrete_operands() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "literal-left scrutinees should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28041,10 +28147,15 @@ fn tuple_destructuring_binds_elements_in_let_statements() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "tuple destructuring should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28135,10 +28246,15 @@ fn composite_tuple_and_array_parameters_project_and_index() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite parameters should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28199,10 +28315,15 @@ fn composite_return_literal_tails_check_elementwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite return tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28249,10 +28370,15 @@ fn enum_parameters_and_returns_pass_through() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "enum pass-through should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28328,10 +28454,15 @@ fn enum_unit_variants_construct_as_nominal_values() {
             expects_gate,
             "enum construction gating mismatch:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28387,10 +28518,15 @@ fn transparent_aliases_expand_in_direct_call_signatures() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "alias call case gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28489,10 +28625,15 @@ fn enum_matches_check_in_statement_position() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "enum statement match case gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28568,10 +28709,15 @@ fn unit_typed_bare_match_arm_bodies_check_in_statement_position() {
     for (source, code_counts) in cases {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28641,10 +28787,15 @@ fn transparent_aliases_expand_in_signatures_and_bodies() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "alias case gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -28718,10 +28869,15 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "tuple variant construction should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -29755,10 +29911,15 @@ fn record_str_field_reads_bind_strings() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record Str field reads should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -29808,10 +29969,15 @@ fn record_typed_call_signatures_check_arguments() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record call signatures should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -29865,10 +30031,15 @@ fn nested_record_construction_checks_recursively() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "nested construction should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -29917,10 +30088,15 @@ fn record_functional_update_checks_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "functional update should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -29957,10 +30133,15 @@ fn direct_construction_projections_read_fields() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "direct construction projections should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30006,10 +30187,15 @@ fn record_construction_checks_str_fields() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record construction with Str fields should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30056,10 +30242,15 @@ fn record_field_mutation_checks_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record field mutation should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30149,10 +30340,15 @@ fn record_construction_checks_field_initializers() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record construction should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30190,10 +30386,15 @@ fn record_returns_accept_pass_through_tails() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record pass-through returns should check, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30231,10 +30432,15 @@ fn record_parameter_unknown_fields_diagnose_unknown_field() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "unknown record fields should diagnose, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30276,10 +30482,15 @@ fn record_copies_project_fields_through_the_copy() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record copies should project fields, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30325,10 +30536,15 @@ fn record_field_reads_project_primitive_fields() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record field reads should project, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30366,10 +30582,15 @@ fn record_parameters_seed_opaque_bindings() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "record parameters should admit, not gate:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30404,10 +30625,15 @@ fn composite_if_initializers_check_branchwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite if initializers should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30477,10 +30703,15 @@ fn composite_annotated_bindings_check_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite annotated bindings should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30527,10 +30758,15 @@ fn composite_diverging_return_tails_check_against_shape() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "diverging return tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30593,10 +30829,15 @@ fn composite_projection_places_assign_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite projection places should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30627,10 +30868,15 @@ fn composite_statementless_path_tails_check_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "statement-less path tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30682,10 +30928,15 @@ fn composite_assignments_check_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite assignments should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30722,10 +30973,15 @@ fn composite_return_statements_check_against_shape() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite return statements should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30772,10 +31028,15 @@ fn composite_return_match_tails_check_armwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite match tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30821,10 +31082,15 @@ fn composite_return_if_tails_check_branchwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite if tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30875,10 +31141,15 @@ fn composite_return_path_tails_unify_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite path tails should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
@@ -30935,10 +31206,15 @@ fn composite_return_path_elements_unify_leafwise() {
             !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
             "composite path elements should be checked, not gated:\n{stdout}"
         );
-        let expected_exit = if code_counts.is_empty() {
-            Some(0)
-        } else {
+        // `UNREACHABLE_PATTERN` is a warning per spec: cases expecting
+        // only warnings exit 0, anything with an error exits 1.
+        let expected_exit = if code_counts
+            .iter()
+            .any(|(code, _)| *code != "UNREACHABLE_PATTERN")
+        {
             Some(1)
+        } else {
+            Some(0)
         };
         assert_eq!(output.status.code(), expected_exit, "{stdout}");
         for (code, count) in code_counts.iter() {
