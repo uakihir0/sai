@@ -28696,17 +28696,18 @@ fn let_else_nested_block_returns_check_values() {
         "wasm32-core",
         "dev",
     );
-    // A non-diverging nested block still diagnoses.
-    let output = run_check(
-        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        {\n            0\n        }\n    }\n    x\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-    assert!(
-        stdout.contains("\"code\":\"LET_ELSE_NOT_DIVERGING\""),
-        "non-diverging nested block must diagnose:\n{stdout}"
+    // A nested block holding anything but returns and recursively
+    // clean blocks gates conservatively: its statements never check,
+    // so neither a wrong initializer nor a non-diverging tail may
+    // pass or misdiagnose.
+    assert_check_stays_gated(
+        &run_check(
+            "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let E.A(x) = e else {\n        {\n            0\n        }\n    }\n    x\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "nested block with non-return tail",
     );
 }
 

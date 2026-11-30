@@ -8,6 +8,7 @@
 
 - Plain nested blocks are transparent for divergence: `else { { return 0 } }` diverges and the return value validates through `check_return` like a direct one — `else { { return true } }` in an `I32` function no longer passes unchecked.
 - The validation walk covers every nested return position and skips direct returns so diagnostics do not duplicate.
+- Nested blocks may only contain returns and recursively clean nested blocks: their statements never reach `check_stmt`, so anything else (a `let` whose initializer never checks, a non-return expression statement or tail) gates conservatively rather than passing unchecked — review-verified wrong acceptances. Nested `let`-`else` at any transparent depth gates the same way since its divergence is conditional. Checking nested block statements properly is a deeper slice.
 - Known limitation: wrong-type returns in let-else (direct or nested) gate conservatively rather than diagnosing `TYPE_MISMATCH` — the mismatch affects direct returns equally and predates this slice; lifting it needs the primitive return walk's literal inference in divergence positions.
 
 ## IR-1282: let-else diagnostics — LET_ELSE_IRREFUTABLE / LET_ELSE_NOT_DIVERGING

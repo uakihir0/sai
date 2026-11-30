@@ -8048,14 +8048,83 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             });
             // A nested `let`-`else` diverts conditionally — its inner
             // `return` only runs when the inner pattern fails — so it
-            // must not count as this block's divergence. Any nesting
-            // position inside control flow already gated above, so a
-            // top-level scan suffices.
-            let has_nested_let_else = else_block
-                .stmts
-                .iter()
-                .any(|stmt| matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }));
-            if has_control_flow || has_nested_let_else {
+            // must not count as this block's divergence, at any
+            // transparent depth. Nested block statements are not
+            // checked through `check_stmt` at all, so a nested block
+            // may only contain returns and recursively clean blocks —
+            // anything else (a `let` whose initializer never checks,
+            // a bare expression statement) gates rather than passing
+            // unchecked.
+            fn nested_block_clean(block: &sai_hir::expressions::Block<'_>) -> bool {
+                for stmt in block.stmts {
+                    match stmt.kind {
+                        StmtKind::Let { els: Some(_), .. } => return false,
+                        StmtKind::Expr(expression) => match expression.kind {
+                            ExprKind::Return(_) => {}
+                            ExprKind::Block(inner) => {
+                                if !nested_block_clean(inner) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+                match block.tail {
+                    None => true,
+                    Some(tail) => match tail.kind {
+                        ExprKind::Return(_) => true,
+                        ExprKind::Block(inner) => nested_block_clean(inner),
+                        _ => false,
+                    },
+                }
+            }
+            let mut has_nested_let_else = false;
+            let mut has_unclean_nested_block = false;
+            fn scan_transparent(
+                expression: &sai_hir::expressions::Expr<'_>,
+                has_nested_let_else: &mut bool,
+                has_unclean_nested_block: &mut bool,
+            ) {
+                let ExprKind::Block(block) = expression.kind else {
+                    return;
+                };
+                for stmt in block.stmts {
+                    if matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }) {
+                        *has_nested_let_else = true;
+                    }
+                    if let StmtKind::Expr(inner) = stmt.kind {
+                        scan_transparent(inner, has_nested_let_else, has_unclean_nested_block);
+                    }
+                }
+                if let Some(tail) = block.tail {
+                    scan_transparent(tail, has_nested_let_else, has_unclean_nested_block);
+                }
+                if !nested_block_clean(block) {
+                    *has_unclean_nested_block = true;
+                }
+            }
+            for stmt in else_block.stmts {
+                if matches!(stmt.kind, StmtKind::Let { els: Some(_), .. }) {
+                    has_nested_let_else = true;
+                }
+                if let StmtKind::Expr(expression) = stmt.kind {
+                    scan_transparent(
+                        expression,
+                        &mut has_nested_let_else,
+                        &mut has_unclean_nested_block,
+                    );
+                }
+            }
+            if let Some(tail) = else_block.tail {
+                scan_transparent(
+                    tail,
+                    &mut has_nested_let_else,
+                    &mut has_unclean_nested_block,
+                );
+            }
+            if has_control_flow || has_nested_let_else || has_unclean_nested_block {
                 return Err(());
             }
             if !has_diverging_leaf {
