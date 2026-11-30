@@ -14745,13 +14745,32 @@ fn check_function_body_primitive_local_block(
                     // Tuple variant constructions are calls whose callee
                     // is the `Enum.Variant` field path — `Shape.Circle(1)`.
                     let (base, name, site_hir_id) = match expression.kind {
-                        ExprKind::Field { base, name, .. } => (base, name, expression.hir_id),
+                        ExprKind::Field {
+                            base, name, args, ..
+                        } => {
+                            // Explicit type arguments are stage 2: a
+                            // constructor spelled with them is no
+                            // constructor this stage can type, so the
+                            // recovery must not collect it — the shape
+                            // gates instead of typing as if the
+                            // arguments were absent.
+                            if args.is_some() {
+                                return;
+                            }
+                            (base, name, expression.hir_id)
+                        }
                         ExprKind::Call {
                             callee, base: None, ..
                         } => {
-                            let ExprKind::Field { base, name, .. } = callee.kind else {
+                            let ExprKind::Field {
+                                base, name, args, ..
+                            } = callee.kind
+                            else {
                                 return;
                             };
+                            if args.is_some() {
+                                return;
+                            }
                             (base, name, expression.hir_id)
                         }
                         _ => return,

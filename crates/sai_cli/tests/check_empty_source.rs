@@ -308,6 +308,12 @@ fn constructor_match_scrutinees_check() {
             "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A(5) {\n        E.A(x) => x,\n    }\n}\n\n",
             "NON_EXHAUSTIVE_MATCH",
         ),
+        (
+            // Explicit type arguments are stage 2: a constructor
+            // spelled with them must not type as if they were absent.
+            "enum E {\n    A(I32),\n    B,\n}\npub fn f() -> I32 {\n    match E.A<I32>(5) {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+            "FEATURE_NOT_IMPLEMENTED",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
