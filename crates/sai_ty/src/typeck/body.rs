@@ -1674,7 +1674,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         if matches!(scrutinee.kind, ExprKind::Path(_))
@@ -1843,10 +1849,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let is_supported_binary_tail = matches!(tail.kind, ExprKind::Binary(..));
         let is_supported_literal_tail = matches!(tail.kind, ExprKind::Lit(literal) if primitive_literal_kind(literal).is_some());
         let is_supported_if_tail = matches!(tail.kind, ExprKind::If { els: Some(_), .. });
+        // `if let`/`while let` desugar to spec-equivalent matches (spec
+        // 6.14.2): tail admission is source-agnostic.
         let is_supported_match_tail = matches!(
             tail.kind,
             ExprKind::Match {
-                source: MatchSource::Normal,
+                source: MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet,
                 ..
             }
         );
@@ -5732,7 +5740,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         if matches!(scrutinee.kind, ExprKind::Path(_))
@@ -9134,7 +9148,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         source: MatchSource,
         expected: LocalType,
     ) -> Result<LocalType, ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         if matches!(scrutinee.kind, ExprKind::Path(_))
@@ -9493,7 +9513,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<LocalType, ()> {
-        if !matches!(source, MatchSource::Normal) {
+        // `if let`/`while let` desugar to spec-equivalent matches
+        // (spec 6.14.2): the arm and scrutinee checking is
+        // source-agnostic, so all three sources admit alike.
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
             return Err(());
         }
         // An enum scrutinee joins the arm bodies through the same

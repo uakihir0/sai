@@ -4,6 +4,14 @@
 
 ## Open for review
 
+### IR-1285: `if let`/`while let` check through their match desugarings
+
+- `if let`/`while let` lower to `MatchSource::IfLet`/`WhileLet` matches (spec 6.14.2: "`if let` is equivalent to the match below"). The primitive walk's match admission gated on `MatchSource::Normal` at every level — driver tail/operand mirrors, driver scan admission, and kernel checkers (`check_match_tail`, `check_match_stmt`, `check_unit_match_tail`, `check_literal_join_match`, plus `check_block_expected`'s tail dispatch) — so the desugared forms gated wholesale even though arm and scrutinee checking is source-agnostic. All these gates now admit the three sources alike; `for`/`try` desugarings stay gated.
+- `if let E.A(x) = e { x } else { 0 }` checks in tail, branch-tail, statement, and loop positions — payload bindings install in the then branch, branch type mismatches diagnose `TYPE_MISMATCH` through the shared match join, and `else if let` chains recurse through the synthesized fallback arm.
+- The scan's enum pattern-site indexing and literal-join admission already covered all three sources; no scan changes were needed.
+- Boundary: positions where explicit `match` expressions still gate gate for `if let` alike — `let` initializers (`let y = if let ...`), statement-bearing arm bodies, and the no-`else` unit case whose synthesized `()` fallback body is not a block. These are the match walk's own pre-existing boundaries, not if-let-specific gaps.
+- The spec's `IRREFUTABLE_CONDITION_PATTERN` warning (spec 6.14.2) is not yet implemented — an irrefutable `if let` pattern checks silently like an irrefutable match arm does.
+
 ### IR-1284: let-else admits call scrutinees
 
 - `let E.A(x) = make() else { return 0 }` — a signed direct call to an enum-returning function checks as the scrutinee through the shared `check_direct_call` walk (arguments validate like any other position), reusing the scan's nominal output typing, which already resolves enum defs alongside records.

@@ -28682,6 +28682,43 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn if_let_and_while_let_desugar_to_matches() {
+    // `if let`/`while let` lower to matches (spec 6.14.2): constructor
+    // patterns bind their payloads in the then branch, the arm bodies
+    // join like a `match`, and every position an explicit `match`
+    // checks in admits the desugared forms alike.
+    for source in [
+        // Tail position with payload use.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    if let E.A(x) = e {\n        x\n    } else {\n        0\n    }\n}\n",
+        // Statement position.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    var r = 0\n    if let E.A(x) = e {\n        r = x\n    }\n    r\n}\n",
+        // Literal patterns over primitive scrutinees.
+        "pub fn f(x: I32) -> I32 {\n    if let 4 = x {\n        1\n    } else {\n        0\n    }\n}\n",
+        // `else if let` chains recurse through the fallback arm.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    if let E.A(x) = e {\n        x\n    } else if let E.B = e {\n        1\n    } else {\n        0\n    }\n}\n",
+        // `while let` loops while the pattern matches.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    while let E.A(x) = e {\n        return x\n    }\n    0\n}\n",
+        // Nested in a branch tail.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E, c: Bool) -> I32 {\n    if c {\n        if let E.A(x) = e {\n            x\n        } else {\n            0\n        }\n    } else {\n        1\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // A wrong-typed branch tail still diagnoses through the desugared
+    // match like an explicit one.
+    let output = run_check(
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> Bool {\n    if let E.A(x) = e {\n        x\n    } else {\n        false\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "if-let branch type mismatch must diagnose TYPE_MISMATCH:\n{stdout}"
+    );
+}
+
+#[test]
 fn let_else_admits_call_scrutinees() {
     // `let E.A(x) = make() else` — a signed call to an
     // enum-returning function checks as the scrutinee like a path
