@@ -7906,11 +7906,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ..
                 } = pat.kind
                 {
-                    if let ExprKind::Path(_) = init.kind {
-                        if let Ok(init_type) = self.check_local_path(init) {
-                            self.binding_nodes.insert(binding, pat.hir_id);
-                            self.known_bindings.insert(binding, init_type);
-                        }
+                    let recovered = match init.kind {
+                        ExprKind::Path(_) => self.check_local_path(init).ok(),
+                        ExprKind::Call { .. } => self.check_direct_call(init, false).ok(),
+                        _ => None,
+                    };
+                    if let Some(init_type) = recovered {
+                        self.binding_nodes.insert(binding, pat.hir_id);
+                        self.known_bindings.insert(binding, init_type);
                     }
                 }
                 return Ok(());
@@ -7949,6 +7952,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         };
         if enum_def != site.def {
             return Err(());
+        }
+        // A constructor over the only variant of its enum cannot
+        // fail to match — the payload positions this kernel admits
+        // are plain bindings, which never refuse either. The spec
+        // diagnoses instead of rejecting (spec 6.12.2); payload
+        // bindings still install so uses after the statement resolve.
+        let single_variant = self
+            .input
+            .enum_variant_counts
+            .and_then(|counts| counts.get(&site.def))
+            .is_some_and(|count| *count == 1);
+        if single_variant {
+            self.errors.push(PrimitiveBodyError {
+                node: pat.hir_id,
+                kind: PrimitiveBodyErrorKind::LetElseIrrefutable,
+            });
         }
         // An annotation must name the same enum — `let E.A(x): I32`
         // constrains the binding to a type the pattern can never
