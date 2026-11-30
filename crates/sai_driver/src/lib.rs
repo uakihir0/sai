@@ -14302,15 +14302,18 @@ fn check_function_body_primitive_local_block(
                     // through it.
                     if let Some(ty) = ty {
                         if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
-                            // The reverse lookup must name the
-                            // declaration — re-export aliases share
-                            // the DefId, and `records` keys only the
-                            // declared name.
+                            // Any scope name mapping to the def seeds
+                            // the binding: receiver-method resolution
+                            // round-trips the name through the same
+                            // map back to the identical DefId, so an
+                            // alias is as good as the declared name —
+                            // and enum types never key `records` at
+                            // all, so requiring membership there
+                            // would gate enum-typed locals wholesale.
                             if let Some(record_name) =
                                 inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
                                     defs.iter().find_map(|(name, record_def)| {
-                                        (*record_def == def && records.contains_key(name.as_str()))
-                                            .then(|| name.clone())
+                                        (*record_def == def).then(|| name.clone())
                                     })
                                 })
                             {
