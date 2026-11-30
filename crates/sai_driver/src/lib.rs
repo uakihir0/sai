@@ -20959,6 +20959,11 @@ fn primitive_match_stmt_shape_is_supported(
                     let mut extended = preceding_bindings.clone();
                     if let Some(args) = args {
                         for arg in args {
+                            // Wildcard payloads bind nothing — the
+                            // kernel checks them in place.
+                            if matches!(arg.pat.kind, PatKind::Wild) {
+                                continue;
+                            }
                             let PatKind::Binding {
                                 mode: sai_hir::patterns::BindingMode::Value,
                                 binding,

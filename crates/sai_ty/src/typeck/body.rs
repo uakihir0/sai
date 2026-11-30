@@ -9755,6 +9755,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             None => {
                 match self.local_type_for_unannotated_literal(literal, kind, expression.hir_id) {
                     local @ LocalType::LiteralVariable(_) => *joined = Some(local),
+                    // Bool/byte/char literals carry their type — they
+                    // seed the join concrete like a typed path site, so
+                    // `E.B => false` joins in either arm order.
+                    local @ LocalType::Concrete(_) => *joined = Some(local),
                     _ => return Err(()),
                 }
             }

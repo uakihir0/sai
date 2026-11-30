@@ -28698,6 +28698,11 @@ fn enum_match_initializers_join_payload_types() {
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = if let E.A(_) = e {\n        1\n    } else {\n        0\n    }\n    y\n}\n",
         // Wildcard payloads in tail position.
         "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) => 1,\n        E.B => 0,\n    }\n}\n",
+        // Wildcard payloads in statement position.
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(_) => {},\n        E.B => {},\n    }\n    0\n}\n",
+        // Bool payloads join bool literals in either arm order.
+        "pub enum EB {\n    A(Bool),\n    B,\n}\npub fn f(e: EB) -> Bool {\n    let y = match e {\n        EB.B => false,\n        EB.A(x) => x,\n    }\n    y\n}\n",
+        "pub enum EB {\n    A(Bool),\n    B,\n}\npub fn f(e: EB) -> Bool {\n    let y = match e {\n        EB.A(x) => x,\n        EB.B => false,\n    }\n    y\n}\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
