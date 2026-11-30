@@ -14671,6 +14671,24 @@ fn check_function_body_primitive_local_block(
             // whose base is a plain single-segment path naming a scanned enum
             // and whose member names one of its unit variants.
             if !enum_unit_variants.is_empty() || !enum_tuple_variants.is_empty() {
+                // A field path in callee position — the `E.count` inside
+                // `E.count(..)` — is not a variant construction when the
+                // call signed as an inherent associated function: the
+                // scan's assoc signing already validated the member, so
+                // the unknown-variant recovery must skip it.
+                let mut signed_assoc_callees: HashSet<HirId> = HashSet::new();
+                if let Some(signatures) = direct_call_signatures {
+                    visit_block_expressions(body_block, &mut |expression| {
+                        if let ExprKind::Call {
+                            callee, base: None, ..
+                        } = expression.kind
+                            && signatures.contains_key(&expression.hir_id)
+                        {
+                            signed_assoc_callees.insert(callee.hir_id);
+                        }
+                    });
+                }
+                let signed_assoc_callees = &signed_assoc_callees;
                 visit_block_expressions(body_block, &mut |expression| {
                     // Tuple variant constructions are calls whose callee
                     // is the `Enum.Variant` field path — `Shape.Circle(1)`.
@@ -14733,6 +14751,7 @@ fn check_function_body_primitive_local_block(
                         // unsupported shape: recover the path as the enum
                         // type so valid positions still typecheck.
                         if matches!(expression.kind, ExprKind::Field { .. })
+                            && !signed_assoc_callees.contains(&expression.hir_id)
                             && enum_variant_order
                                 .get(&normalized_type)
                                 .is_some_and(|variants| !variants.contains(&normalized_variant))
@@ -23506,7 +23525,7 @@ fn direct_primitive_call_site(
             // is looked up in the selfless-method index. The signed
             // signature short-circuits the ordinary target pipeline
             // because assoc methods are not `DefKind::Fn` owners.
-            if let Res::Def(DefKind::Struct, type_def) = base_res {
+            if let Res::Def(DefKind::Struct | DefKind::Enum, type_def) = base_res {
                 let method_name = inputs
                     .source
                     .text()
