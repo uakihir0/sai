@@ -282,6 +282,44 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn payload_literal_patterns_check() {
+    for source in [
+        "enum E {\n    A(Bool),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(true) => 1,\n        E.A(false) => 2,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(5) => 1,\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(Bool, I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(true, x) => x,\n        E.A(false, x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(Bool),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(true) => 1,\n        E.A(false) => 2,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(Bool),\n    B,\n}\npub fn f(e: E) -> I32 {\n    let y = match e {\n        E.A(true) => 1,\n        _ => 0,\n    }\n    y\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "enum E {\n    A(Bool),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(5) => 1,\n        _ => 0,\n    }\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "enum E {\n    A(I8),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(500) => 1,\n        _ => 0,\n    }\n}\n\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(5) => 1,\n        E.B => 0,\n    }\n}\n\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "enum E {\n    A(Bool, Bool),\n    B,\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(true, false) => 1,\n        _ => 0,\n    }\n}\n\n",
+            "FEATURE_NOT_IMPLEMENTED",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the payload literal pattern must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn constructor_match_scrutinees_check() {
     // Constructor expressions as match scrutinees — `match E.A(5) { .. }`
     // — type through the same kernel machinery constructors use in every
