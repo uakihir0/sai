@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1288: enum inherent impls admit selfless methods
+
+- `impl E { pub fn make() -> E { E.B } }` — an inherent impl on an enum type no longer gates the whole check: the impl head resolution admits `DefKind::Enum` alongside `DefKind::Struct` (two sites), and selfless methods check through the shared free-function dispatch exactly like struct impls do since IR-1136 — parameterized associated functions, enum-returning constructors, and mixed enum+struct impl files all admit, and body type errors diagnose in place.
+- Boundary: methods with a `self` receiver still gate — the receiver-body walk keys off record field tables, which enums do not have; `Type.method(..)` calls into enum impls gate for the same reason (the sibling method tables are record-shaped). Duplicate method definitions across enum impls gate rather than reaching the upstream redefinition diagnostic — an error either way, no wrong acceptance. Receiver methods and enum method calls are the next slices.
+
 ### IR-1287: match scrutinees admit signed direct calls
 
 - `match make() { .. }` — a direct call scrutinee — types through the scan's call signing in every match position: tail, statement, literal-join initializer, and the `if let`/`while let` desugarings. Nominal outputs drive enum pattern checking (`match make() { E.A(x) => x, E.B => 0 }` checks, missing arms report `NON_EXHAUSTIVE_MATCH`), primitive outputs drive literal/range/bool patterns (`match make() { 0 => 1, _ => 2 }` checks, `300` against a `U8` output reports `LITERAL_OUT_OF_RANGE`), and the call's own arguments validate in place (`make(true)` against `x: I32` reports `TYPE_MISMATCH`). The kernel sites type the scrutinee exactly once — the call walk both checks arguments and yields the output type, so no double diagnostics.

@@ -11075,7 +11075,7 @@ fn check_inherent_method_body_type<'a>(
             })
             .and_then(|symbol| module_scope.scope.get(&symbol))
             .and_then(|binding| match binding.res {
-                Res::Def(DefKind::Struct, def_id) => Some((def_id, binding.origin)),
+                Res::Def(DefKind::Struct | DefKind::Enum, def_id) => Some((def_id, binding.origin)),
                 _ => None,
             });
         match resolution {
@@ -11841,7 +11841,7 @@ fn impl_file_record_field_target_is_admissible(
         .ok()
         .and_then(|symbol| module_scope.scope.get(&symbol))
         .and_then(|binding| match binding.res {
-            Res::Def(DefKind::Struct, def_id) => Some((def_id, binding.origin)),
+            Res::Def(DefKind::Struct | DefKind::Enum, def_id) => Some((def_id, binding.origin)),
             _ => None,
         })
     else {
