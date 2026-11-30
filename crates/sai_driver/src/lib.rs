@@ -14302,16 +14302,36 @@ fn check_function_body_primitive_local_block(
                     // through it.
                     if let Some(ty) = ty {
                         if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
-                            // The reverse lookup must name the
-                            // declaration — re-export aliases share
-                            // the DefId, and `records` keys only the
-                            // declared name.
+                            // Any scope name mapping to the def seeds
+                            // the binding: receiver-method resolution
+                            // round-trips the name through the same
+                            // map back to the identical DefId, so an
+                            // alias is as good as the declared name —
+                            // and enum types never key `records` at
+                            // all, so requiring membership there
+                            // would gate enum-typed locals wholesale.
                             if let Some(record_name) =
                                 inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                    defs.iter().find_map(|(name, record_def)| {
-                                        (*record_def == def && records.contains_key(name.as_str()))
+                                    // Prefer the declared name — the
+                                    // field-projection walk keys
+                                    // `records` by it — and fall back
+                                    // to any scope name otherwise:
+                                    // receiver-method resolution
+                                    // round-trips either through the
+                                    // same map to the identical DefId,
+                                    // and enum types never key
+                                    // `records` at all.
+                                    defs.iter()
+                                        .find_map(|(name, record_def)| {
+                                            (*record_def == def
+                                                && records.contains_key(name.as_str()))
                                             .then(|| name.clone())
-                                    })
+                                        })
+                                        .or_else(|| {
+                                            defs.iter().find_map(|(name, record_def)| {
+                                                (*record_def == def).then(|| name.clone())
+                                            })
+                                        })
                                 })
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
@@ -46861,7 +46881,7 @@ impl RootDatabase {
             let Some(binding) = module_scope.scope.get(&head_sym) else {
                 continue;
             };
-            let Res::Def(DefKind::Struct, type_def) = binding.res else {
+            let Res::Def(DefKind::Struct | DefKind::Enum, type_def) = binding.res else {
                 continue;
             };
             let table = index.entry(type_def).or_default();

@@ -28681,6 +28681,48 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn enum_receiver_method_calls_sign_and_check() {
+    // Receiver method calls on enum-typed values sign through the same
+    // scan fixpoint as record receivers once the inherent-impl index
+    // admits enum targets: `e.value()` in tail, operator, annotated-let,
+    // condition, and match-scrutinee positions all check, and enum
+    // outputs feed downstream matches.
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    e.value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    e.value() + e.value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    let x: I32 = e.value()\n    x + 1\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn is_a(self: borrow Self) -> Bool {\n        match self {\n            E.A(_) => true,\n            E.B => false,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    if e.is_a() {\n        1\n    } else {\n        0\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn flip(self: borrow Self) -> E {\n        E.B\n    }\n}\npub fn f(e: E) -> I32 {\n    let g = e.flip()\n    match g {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    match e.value() {\n        0 => 1,\n        _ => 2,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn poke(self: borrow Self) {\n    }\n}\npub fn f(e: E) -> I32 {\n    e.poke()\n    0\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    let e: E = E.B\n    e.value()\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn is_ready(self: borrow Self, extra: I32) -> I32 {\n        match self {\n            E.A(x) => x + extra,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    e.is_ready(true)\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn is_ready(self: borrow Self, extra: I32) -> I32 {\n        match self {\n            E.A(x) => x + extra,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> I32 {\n    e.is_ready(1, 2)\n}\n\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(e: E) -> Bool {\n    e.value()\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the receiver call must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn enum_receiver_methods_check_match_self() {
     // Enum inherent methods with a `self` receiver: the receiver seeds
     // the nominal binding map exactly like an enum-typed parameter, so
