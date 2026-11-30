@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1300: enum constructor values seed receiver methods — `let e = E.A(5)` and `E.A(5).value()`
+
+- `let e = E.A(5)` — direct tuple-variant constructor initializers now infer the binding's enum type through the scan's structural-init inference, so `e.value()` receiver calls, chains (`e.flip().value()`), and match scrutinees all check. Direct constructor receivers — `E.A(5).value()` — sign as well. Two structural gaps made this a slice: constructor *call* initializers were never collected for structural inference (only if/match/block initializers were), and the leaf resolution read the kernel-input variant-site tables, which the scan only writes after its fixpoint — the inference now reads the scan-local site tables threaded through as parameters. Payload type errors diagnose `TYPE_MISMATCH` and missing arms `NON_EXHAUSTIVE_MATCH` unchanged.
+Unit-variant constructor bindings (`let e = E.B`) infer the same way: the projection-copy inference pass admits inits keyed as unit-variant construction sites in the scan-local table, and its reverse name lookup no longer requires record membership — enum defs resolve through the shared type table.
+
 ### IR-1299: enum-output receiver methods — `fn flip(self) -> E` — and their chains
 
 - `impl E { pub fn flip(self: borrow Self) -> E { match self { E.A(x) => E.B, E.B => E.A(0) } } }` — enum-output receiver methods no longer gate, and with them every downstream shape: chains (`e.flip().value()`), annotated and unannotated two-step bindings (`let g: E = e.flip()`), and match scrutinees (`match e.flip() { .. }`) all check. The single gate was the if-branch tail mirror: it admitted constructor *calls* (`E.A(0)`) as arm bodies but not unit-variant constructions (`E.B`, field-shaped expressions), so any match tail yielding a unit variant in a nominal-output position failed the scan mirror while the scan's receiver signing, the reverse type lookups, and the kernel's nominal output handling already worked unchanged. The mirror now admits field expressions keyed as unit-variant construction sites, exactly like the IR-1298 scrutinee admission. Missing arms diagnose `NON_EXHAUSTIVE_MATCH` unchanged.

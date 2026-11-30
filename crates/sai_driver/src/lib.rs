@@ -14347,11 +14347,12 @@ fn check_function_body_primitive_local_block(
                     ) {
                         structural_copy_inits.push((init.hir_id, binding));
                     }
-                    // `let n: N = ..` — the annotation fixes the
-                    // binding's record type regardless of the
-                    // initializer's shape (if/match/block
-                    // initializers included), so projections read
-                    // through it.
+                    // `let e = E.A(5)` — direct constructor calls infer
+                    // through the scan's leaf resolution once the variant
+                    // construction sites are keyed.
+                    if matches!(init.kind, ExprKind::Call { .. }) {
+                        structural_copy_inits.push((init.hir_id, binding));
+                    }
                     if let Some(ty) = ty {
                         if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
                             // Any scope name mapping to the def seeds
@@ -15285,15 +15286,27 @@ fn check_function_body_primitive_local_block(
                         if nominal_binding_record_names.contains_key(binding) {
                             continue;
                         }
-                        let Some(projection_def) = merged_nominal_fields.get(init_id) else {
+                        let Some(projection_def) = merged_nominal_fields
+                            .get(init_id)
+                            .copied()
+                            .or_else(|| enum_variant_sites.get(init_id).copied())
+                        else {
                             continue;
                         };
+                        let projection_def = &projection_def;
                         if let Some(record_name) =
                             inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                defs.iter().find_map(|(name, def)| {
-                                    (*def == *projection_def && records.contains_key(name.as_str()))
+                                defs.iter()
+                                    .find_map(|(name, def)| {
+                                        (*def == *projection_def
+                                            && records.contains_key(name.as_str()))
                                         .then(|| name.clone())
-                                })
+                                    })
+                                    .or_else(|| {
+                                        defs.iter().find_map(|(name, def)| {
+                                            (*def == *projection_def).then(|| name.clone())
+                                        })
+                                    })
                             })
                         {
                             nominal_binding_record_names.insert(*binding, record_name);
@@ -15356,6 +15369,15 @@ fn check_function_body_primitive_local_block(
                                     .as_ref()
                                     .and_then(|defs| defs.get(record_name.as_str()))
                                     .copied()
+                                    .or_else(|| {
+                                        // Enum-typed bindings seed with the enum's
+                                        // name — the scan's record table is
+                                        // records-only, so the enum def resolves
+                                        // through the shared type table.
+                                        inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                            defs.get(record_name.as_str()).copied()
+                                        })
+                                    })
                                 else {
                                     return;
                                 };
@@ -15377,6 +15399,12 @@ fn check_function_body_primitive_local_block(
                                         return;
                                     };
                                     type_def
+                                } else if let Some((enum_def, _)) =
+                                    enum_tuple_variant_sites.get(&base.hir_id)
+                                {
+                                    // `E.A(5).value()` — a variant constructor
+                                    // as the receiver types as the enum itself.
+                                    *enum_def
                                 } else {
                                     let Some(output_def) = receiver_augmented_signatures
                                         .get(&base.hir_id)
@@ -15474,15 +15502,28 @@ fn check_function_body_primitive_local_block(
                             scan_record_defs.as_ref(),
                             locals,
                             inputs,
+                            &enum_tuple_variant_sites,
                         ) else {
                             continue;
                         };
                         if let Some(record_name) =
                             inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                defs.iter().find_map(|(name, record_def)| {
-                                    (*record_def == def && records.contains_key(name.as_str()))
-                                        .then(|| name.clone())
-                                })
+                                // Prefer the declared name — the
+                                // field-projection walk keys `records` by
+                                // it — and fall back to any scope name
+                                // otherwise: receiver-method resolution
+                                // round-trips either through the same
+                                // table to the identical DefId.
+                                defs.iter()
+                                    .find_map(|(name, record_def)| {
+                                        (*record_def == def && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
+                                    })
+                                    .or_else(|| {
+                                        defs.iter().find_map(|(name, record_def)| {
+                                            (*record_def == def).then(|| name.clone())
+                                        })
+                                    })
                             })
                         {
                             nominal_binding_record_names.insert(*binding, record_name);
@@ -16294,11 +16335,17 @@ fn leaf_nominal_def(
     record_defs: Option<&HashMap<String, sai_hir::DefId>>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    tuple_variant_sites: &HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>,
 ) -> Option<sai_hir::DefId> {
     match expression.kind {
         ExprKind::Call { .. } => {
             if let Some(site) = constructor_sites.get(&expression.hir_id) {
                 return Some(site.def);
+            }
+            if let Some((enum_def, _)) = tuple_variant_sites.get(&expression.hir_id) {
+                // `let e = E.A(5)` — a tuple-variant constructor types as
+                // the enum itself.
+                return Some(*enum_def);
             }
             signatures
                 .get(&expression.hir_id)
@@ -16307,7 +16354,14 @@ fn leaf_nominal_def(
                     _ => None,
                 })
         }
-        ExprKind::Field { .. } => nominal_fields.get(&expression.hir_id).copied(),
+        ExprKind::Field { .. } => nominal_fields.get(&expression.hir_id).copied().or_else(|| {
+            inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&expression.hir_id))
+                .copied()
+        }),
         ExprKind::Path(path) => {
             let binding = resolved_plain_local_path_binding(path, locals, inputs)?;
             let record_name = binding_record_names.get(&binding)?;
@@ -16329,6 +16383,7 @@ fn structural_init_nominal_def(
     record_defs: Option<&HashMap<String, sai_hir::DefId>>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    tuple_variant_sites: &HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>,
 ) -> Option<sai_hir::DefId> {
     match expression.kind {
         ExprKind::Block(block) => block.tail.and_then(|tail| {
@@ -16341,6 +16396,7 @@ fn structural_init_nominal_def(
                 record_defs,
                 locals,
                 inputs,
+                tuple_variant_sites,
             )
         }),
         ExprKind::If { then, els, .. } => {
@@ -16354,6 +16410,7 @@ fn structural_init_nominal_def(
                 record_defs,
                 locals,
                 inputs,
+                tuple_variant_sites,
             )?;
             let els = els?;
             let els_def = structural_init_nominal_def(
@@ -16365,6 +16422,7 @@ fn structural_init_nominal_def(
                 record_defs,
                 locals,
                 inputs,
+                tuple_variant_sites,
             )?;
             (then_def == els_def).then_some(then_def)
         }
@@ -16380,6 +16438,7 @@ fn structural_init_nominal_def(
                     record_defs,
                     locals,
                     inputs,
+                    tuple_variant_sites,
                 )?;
                 match inferred {
                     None => inferred = Some(arm_def),
@@ -16398,6 +16457,7 @@ fn structural_init_nominal_def(
             record_defs,
             locals,
             inputs,
+            tuple_variant_sites,
         ),
     }
 }
