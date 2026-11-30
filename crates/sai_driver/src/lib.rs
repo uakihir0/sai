@@ -8646,6 +8646,7 @@ fn check_function_body_shape_dispatch(
             body,
             locals,
             type_paths,
+            None,
             direct_call_signatures,
             const_path_types,
             semantic_types,
@@ -11075,12 +11076,16 @@ fn check_inherent_method_body_type<'a>(
             })
             .and_then(|symbol| module_scope.scope.get(&symbol))
             .and_then(|binding| match binding.res {
-                Res::Def(DefKind::Struct | DefKind::Enum, def_id) => Some((def_id, binding.origin)),
+                Res::Def(kind @ (DefKind::Struct | DefKind::Enum), def_id) => {
+                    Some((def_id, binding.origin, kind))
+                }
                 _ => None,
             });
         match resolution {
-            Some((def_id, BindingOrigin::Decl)) => Some(def_id),
-            Some((def_id, _)) if foreign_records.contains_key(&def_id) => Some(def_id),
+            Some((def_id, BindingOrigin::Decl, kind)) => Some((def_id, kind)),
+            Some((def_id, _, kind)) if foreign_records.contains_key(&def_id) => {
+                Some((def_id, kind))
+            }
             _ => return Ok(FunctionBodyTypeCheck::Unsupported),
         }
     };
@@ -11118,7 +11123,7 @@ fn check_inherent_method_body_type<'a>(
     // coverage gate cannot represent. Name resolution uses the impl
     // target's DefId, so aliases of the same record collide — across
     // files and within this file alike.
-    if let Some(def_id) = impl_head_def_id {
+    if let Some((def_id, _)) = impl_head_def_id {
         let method_name = symbols.resolve(method.name.sym).ok().map(|spelling| {
             sai_syntax::normalize_identifier(
                 spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
@@ -11200,6 +11205,50 @@ fn check_inherent_method_body_type<'a>(
     let ExprKind::Block(method_block) = body.value.kind else {
         return Ok(FunctionBodyTypeCheck::Unsupported);
     };
+    // Enum receiver methods keep the receiver in the signature and
+    // seed it as a nominal enum binding: `match self` then types
+    // through the same machinery `match e` uses for a `pub fn f(e: E)`
+    // parameter — there are no fields to project, so the record
+    // field-table walk below never applies. `-> Str` methods stay
+    // gated: the Str walk does not bind `self` at all.
+    if let Some((enum_def, DefKind::Enum)) = impl_head_def_id {
+        if method_block.safety != sai_hir::Safety::Safe
+            || matches!(
+                sig.ret.and_then(|ty| {
+                    resolve_function_direct_type(*ty, type_paths, symbols, inputs)
+                }),
+                Some(FunctionDirectType::Str)
+            )
+        {
+            return Ok(FunctionBodyTypeCheck::Unsupported);
+        }
+        return match check_function_body_primitive_local_block(
+            method_owner,
+            sig,
+            body,
+            locals,
+            type_paths,
+            Some(enum_def),
+            direct_call_signatures,
+            const_path_types,
+            semantic_types,
+            symbols,
+            None,
+            None,
+            None,
+            inputs,
+            snapshot,
+            target_cfg,
+        )? {
+            Some((type_diagnostics, type_results)) => {
+                *primitive_type_results = Some(type_results);
+                Ok(FunctionBodyTypeCheck::Supported {
+                    diagnostics: type_diagnostics,
+                })
+            }
+            None => Ok(FunctionBodyTypeCheck::Unsupported),
+        };
+    }
     // `-> Str` methods run the Str walk on the explicit body — `self`
     // is unbound there, so `self.<field>` operand shapes stay gated
     // until the Str walk admits field reads.
@@ -11510,6 +11559,7 @@ fn check_inherent_method_body_type<'a>(
         &explicit_body,
         locals,
         type_paths,
+        None,
         Some(&prim_calls),
         const_path_types,
         semantic_types,
@@ -13900,6 +13950,7 @@ fn check_function_body_primitive_local_block(
     body: &sai_hir::body::Body<'_>,
     locals: &LocalResolution,
     type_paths: Option<&TypeOwnerPathResolution>,
+    enum_receiver_def: Option<sai_hir::DefId>,
     direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     const_path_types: Option<&HashMap<HirId, FunctionDirectType>>,
     semantic_types: &sai_ty::ty::TyInterner,
@@ -13952,8 +14003,20 @@ fn check_function_body_primitive_local_block(
     }
     let mut mutable_params = HashSet::new();
     for (parameter, body_parameter) in sig.params.iter().zip(body.params) {
-        if parameter.is_self
-            || parameter.mutable != body_parameter.mutable
+        // An enum receiver (`self: borrow Self` in an enum's inherent
+        // impl) seeds the nominal binding map exactly like an
+        // enum-typed parameter: the kernel matches `self` through the
+        // same machinery `match e` uses for a `pub fn f(e: E)` param.
+        // The receiver's shape is validated by the method dispatch —
+        // the borrow itself is outside this stage's model either way.
+        if parameter.is_self {
+            let Some(enum_def) = enum_receiver_def else {
+                return Ok(None);
+            };
+            nominal_initial_bindings.insert(body_parameter.binding, enum_def);
+            continue;
+        }
+        if parameter.mutable != body_parameter.mutable
             || !parameter
                 .name
                 .is_some_and(|name| function_name_is_supported(name, symbols, inputs))
@@ -15973,7 +16036,8 @@ fn check_function_body_primitive_local_block(
         .iter()
         .filter_map(|(hir_id, resolution)| match resolution.base {
             Res::Local(binding)
-                if resolution.resolved_segments == 1 && resolution.segment_count == 1 =>
+                if (resolution.resolved_segments == 1 && resolution.segment_count == 1)
+                    || (resolution.resolved_segments == 0 && resolution.segment_count == 0) =>
             {
                 Some((*hir_id, binding))
             }
@@ -16321,6 +16385,18 @@ fn resolved_plain_local_path_binding(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
 ) -> Option<sai_hir::BindingId> {
+    // A `self` value path resolves to the receiver binding with zero
+    // segments — the receiver is a local like any parameter.
+    if path.root == PathRoot::SelfValue && path.segments.is_empty() {
+        return match locals.paths.get(&path.hir_id) {
+            Some(PathRes {
+                base: Res::Local(binding),
+                resolved_segments: 0,
+                segment_count: 0,
+            }) => Some(*binding),
+            _ => None,
+        };
+    }
     if path.root != PathRoot::Plain
         || path.segments.len() != 1
         || path.segments[0].args.is_some()

@@ -28681,6 +28681,42 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn enum_receiver_methods_check_match_self() {
+    // Enum inherent methods with a `self` receiver: the receiver seeds
+    // the nominal binding map exactly like an enum-typed parameter, so
+    // `match self` types through the same machinery — payload bindings,
+    // wildcard payloads, if-let/let-else forms, nested matches, explicit
+    // parameters, and `self` passed to enum-typed functions all check.
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn is_ready(self: borrow Self) -> Bool {\n        match self {\n            E.A(_) => true,\n            E.B => false,\n        }\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn add(self: borrow Self, n: I32) -> I32 {\n        match self {\n            E.A(x) => x + n,\n            E.B => n,\n        }\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        if let E.A(x) = self {\n            x\n        } else {\n            0\n        }\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        let E.A(x) = self else {\n            return 0\n        }\n        x\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\npub fn take(e: E) -> I32 {\n    match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        take(self)\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => true,\n        }\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n        }\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the enum method body must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn loop_break_values_infer_against_downstream_uses() {
     // `let x = loop { break 5 }` — the break value's literal variable is
     // the loop's `β` and outlives the loop frame instead of defaulting

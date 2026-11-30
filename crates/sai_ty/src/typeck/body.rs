@@ -12456,10 +12456,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let ExprKind::Path(path) = expression.kind else {
             return Err(());
         };
-        if path.root != PathRoot::Plain
-            || path.segments.len() != 1
-            || path.segments[0].args.is_some()
-        {
+        let plain = path.root == PathRoot::Plain
+            && path.segments.len() == 1
+            && path.segments[0].args.is_none();
+        let self_value = path.root == PathRoot::SelfValue && path.segments.is_empty();
+        if !plain && !self_value {
             return Err(());
         }
 
@@ -12553,10 +12554,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let ExprKind::Path(path) = expression.kind else {
             return None;
         };
-        if path.root != PathRoot::Plain
-            || path.segments.len() != 1
-            || path.segments[0].args.is_some()
-        {
+        // A `self` value path resolves to the receiver binding with
+        // zero segments — the driver keys the map by hir id either
+        // way, so both shapes read the same entry.
+        let plain = path.root == PathRoot::Plain
+            && path.segments.len() == 1
+            && path.segments[0].args.is_none();
+        let self_value = path.root == PathRoot::SelfValue && path.segments.is_empty();
+        if !plain && !self_value {
             return None;
         }
         self.input.local_paths.get(&path.hir_id).copied()

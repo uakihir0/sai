@@ -220,12 +220,25 @@ pub fn resolve_owner_locals(
         module_aliases,
     );
     let mut ribs = vec![LocalRib::default()];
-    for param in body.params {
+    // The `self` keyword in value position denotes the receiver and
+    // only the receiver: a user binding spelled `r#self` interns to
+    // the same symbol but is never its referent. Track the receiver
+    // parameter — always the first parameter when present — directly
+    // instead of looking the symbol up in the ribs.
+    let self_sym = symbols.intern("self").ok();
+    let mut receiver_binding = None;
+    for (index, param) in body.params.iter().enumerate() {
         let kind = if param.mutable {
             BindingKind::VarParam
         } else {
             BindingKind::Param
         };
+        if index == 0
+            && receiver_binding.is_none()
+            && self_sym.is_some_and(|sym| param.name.is_some_and(|name| name.sym == sym))
+        {
+            receiver_binding = Some(param.binding);
+        }
         register_optional_binding(
             param.binding,
             param.name,
@@ -270,6 +283,22 @@ pub fn resolve_owner_locals(
                 ExprKind::Path(path) => {
                     if path.hir_id.owner != body.owner {
                         return Err(LocalResolutionError::MismatchedOwner);
+                    }
+                    // A `self` value path carries no segments — the
+                    // receiver registers in the ribs under the `self`
+                    // symbol like any parameter, so it resolves to its
+                    // binding exactly like a plain one-segment path.
+                    if path.root == PathRoot::SelfValue && path.segments.is_empty() {
+                        if let Some(binding) = receiver_binding {
+                            result.paths.insert(
+                                path.hir_id,
+                                PathRes {
+                                    base: Res::Local(binding),
+                                    resolved_segments: 0,
+                                    segment_count: 0,
+                                },
+                            );
+                        }
                     }
                     if path.root == PathRoot::Plain && !path.segments.is_empty() {
                         let name = path.segments[0].name;
