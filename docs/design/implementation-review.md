@@ -15,6 +15,12 @@
 - Diagnostics are unchanged where the methods already checked: wrong field types report `TYPE_MISMATCH`, unknown fields report `UNKNOWN_FIELD`, and impls targeting genuinely unknown types still gate conservatively (no record, no enum, no foreign record — the scan cannot reason about the type).
 - Boundary: enum-targeted sibling impls join the scan by name only — their method signatures already enter through the inherent-impl index (IR-1292/1293), so this is purely admission. Impls on type aliases, generic impls, and trait impls keep their existing gates.
 
+### IR-1294: associated function calls on enum types — `E.make(..)` — sign and check
+
+- Two gates composed the slice: the scan's assoc signing resolved the base type for `DefKind::Struct` alone, and the scan's enum-variant recovery treated the callee-position field path `E.make` as a failed variant construction — emitting spurious `UNKNOWN_VARIANT` even when the call signed correctly. The signing now admits `DefKind::Enum`, and a pre-pass collects callee field paths whose call signed as an inherent associated function so the variant recovery skips them.
+- `E.count()` (primitive output), `E.make()`/`E.make(5)` (enum output feeding downstream matches), and `E.make().value()` chains all check; wrong argument types diagnose `TYPE_MISMATCH`, arity mismatches `WRONG_ARGUMENT_COUNT`, wrong output uses `TYPE_MISMATCH` — the same shapes as record associated calls.
+- Boundary: unknown member calls (`E.nope()`) gate conservatively rather than diagnosing `UNKNOWN_VARIANT` — the callee-position skip means the recovery no longer sees them, and re-emitting there is the resolver-deep follow-up. Constructor syntax in match scrutinee position (`match E.A(5) { .. }`) stays gated with the pre-existing constructor-scrutinee boundary. Foreign enum impls gate with the foreign-type boundary.
+
 ### IR-1293: receiver method calls on enum-typed values sign and check
 
 - `e.value()` — a receiver method call on an enum-typed binding — signs through the scan's fixpoint and checks through the kernel exactly like record receivers do: the inherent-impl signature index gated its impl-target resolution on `DefKind::Struct` alone, so enum impls never entered the receiver/associated tables even though every downstream consumer (receiver-type resolution through `nominal_binding_record_names`/`record_type_defs`, the scan's receiver signer, the kernel's nominal-receiver call typing) is struct/enum-agnostic. Admitting `DefKind::Enum` there is the whole slice.

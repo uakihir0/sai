@@ -28714,6 +28714,46 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn enum_associated_function_calls_sign_and_check() {
+    // Associated function calls on enum types — `E.make(..)` — sign
+    // through the scan's assoc signing once enum impl targets index:
+    // primitive and enum outputs both check, arguments validate, and
+    // chained receiver calls read through the output. A callee-position
+    // field path whose call signed is not a variant construction, so
+    // the unknown-variant recovery skips it.
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn count() -> I32 {\n        3\n    }\n}\npub fn f() -> I32 {\n    E.count()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make() -> E {\n        E.B\n    }\n}\npub fn f() -> I32 {\n    let e = E.make()\n    match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make(n: I32) -> E {\n        E.A(n)\n    }\n}\npub fn f() -> I32 {\n    let e = E.make(5)\n    match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make() -> E {\n        E.B\n    }\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f() -> I32 {\n    E.make().value()\n}\n\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn count() -> I32 {\n        3\n    }\n    pub fn use_it() -> I32 {\n        Self.count()\n    }\n}\npub fn f() -> I32 {\n    E.use_it()\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn count() -> I32 {\n        3\n    }\n}\npub fn f() -> I32 {\n    E.count(1, 2)\n}\n\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make(n: I32) -> E {\n        E.A(n)\n    }\n}\npub fn f() -> I32 {\n    let e = E.make(true)\n    match e {\n        E.A(x) => x,\n        E.B => 0,\n    }\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn count() -> I32 {\n        3\n    }\n}\npub fn f() -> Bool {\n    E.count()\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the associated call must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn enum_receiver_method_calls_sign_and_check() {
     // Receiver method calls on enum-typed values sign through the same
     // scan fixpoint as record receivers once the inherent-impl index
