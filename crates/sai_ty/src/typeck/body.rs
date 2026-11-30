@@ -5755,7 +5755,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return Err(());
         }
-        let LocalType::Concrete(scrutinee_type) = self.check_local_path(scrutinee)? else {
+        let local_type = self.check_local_path(scrutinee)?;
+        // A resolved literal-variable binding is concrete for pattern
+        // checking (`match x` after `take(x)` fixed the variable's
+        // type); a still-unresolved one stays gated — defaulting it
+        // here would fire before downstream constraints (the reverted
+        // first iteration mis-diagnosed `match x { _ => x }` in an
+        // `-> I32` body exactly that way).
+        let Some(scrutinee_type) = self.concrete_local_type(local_type) else {
             return Err(());
         };
         Ok(scrutinee_type)
