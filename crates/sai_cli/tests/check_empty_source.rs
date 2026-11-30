@@ -28681,6 +28681,38 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn literal_joins_admit_call_arm_bodies() {
+    // A signed direct call in a `match`/`if` arm body contributes its
+    // output type to the unannotated join — `match v { 0 => one(),
+    // _ => 2 }` types the join `I32` exactly like the annotated form,
+    // and the call's own arguments validate in place.
+    for source in [
+        "pub fn one() -> I32 {\n    1\n}\npub fn f(v: I32) -> I32 {\n    let y = match v {\n        0 => one(),\n        _ => 2,\n    }\n    y\n}\n",
+        "pub fn one() -> I32 {\n    1\n}\npub fn f(c: Bool) -> I32 {\n    let y = if c {\n        one()\n    } else {\n        2\n    }\n    y\n}\n",
+        "pub enum E {\n    A(I32),\n    B,\n}\npub fn one() -> I32 {\n    1\n}\npub fn f(e: E) -> I32 {\n    let y = match e {\n        E.A(x) => one(),\n        E.B => 0,\n    }\n    y\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "pub fn one(x: I32) -> I32 {\n    x\n}\npub fn f(v: I32) -> I32 {\n    let y = match v {\n        0 => one(true),\n        _ => 2,\n    }\n    y\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn one() -> U8 {\n    1\n}\npub fn f(v: I32) -> U8 {\n    let y = match v {\n        0 => one(),\n        _ => 300,\n    }\n    y\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the join must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn str_bodies_admit_call_match_scrutinees_in_statement_position() {
     // `match make() { .. }` as a statement in a `-> Str` body: the
     // scrutinee validates through the general expression walk — a

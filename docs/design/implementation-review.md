@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1290: literal joins admit direct-call arm bodies
+
+- `let y = match v { 0 => one(), _ => 2 }` — a signed direct call in an arm body contributes its output type to the unannotated join through the same concrete-site machinery paths use (IR-1286): the join types `I32`, literal arms range-check against it in either order, and the call's own arguments validate exactly once in place (`one(true)` reports `TYPE_MISMATCH`). Covers `match` and `if` joins, primitive and enum scrutinees alike — the annotated forms already checked, so this is pure inference completion.
+- Boundary: calls whose output the scan cannot sign (unannotated-literal arguments) stay gated with the scan-time inference boundary; record/nominal outputs gate since the literal join is primitive-only.
+
 ### IR-1289: `-> Str` bodies admit call scrutinees in statement-position matches
 
 - `match make() { true => {}, false => {} }` as a statement in a `-> Str` body checks: the statement-position mirror's scrutinee resolution gains the value-position matcher's fallback — locals and literals first, then the general expression walk — so a signed call validates its arguments in place (`make(true)` against `x: I32` reports `TYPE_MISMATCH`) and yields the output family driving the pattern checking. `Str` literal scrutinees admit alike, matching the value-position walker.
