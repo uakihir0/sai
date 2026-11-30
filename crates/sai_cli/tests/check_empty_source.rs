@@ -28681,6 +28681,32 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn enum_impl_selfless_methods_check() {
+    // Inherent impls on enum types: selfless methods check through the
+    // shared free-function dispatch — enum-returning constructors,
+    // parameterized associated functions, and mixed enum+struct impl
+    // files all admit; body type errors diagnose in place.
+    for source in [
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make() -> E {\n        E.B\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn from(x: I32) -> I32 {\n        x + 1\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "enum E {\n    A(I32),\n    B,\n}\ntype R { v: I32 }\nimpl E {\n    pub fn make() -> I32 {\n        0\n    }\n}\nimpl R {\n    pub fn new() -> R {\n        R(v: 0)\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    let output = run_check(
+        "enum E {\n    A(I32),\n    B,\n}\nimpl E {\n    pub fn make() -> I32 {\n        true\n    }\n}\npub fn f() -> I32 {\n    0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "a type error inside an enum impl method must diagnose:\n{stdout}"
+    );
+}
+
+#[test]
 fn primitive_match_admits_call_scrutinees() {
     // `match make() { .. }` with a primitive-returning call: the scan's
     // call signing types the scrutinee, literals range-check against
