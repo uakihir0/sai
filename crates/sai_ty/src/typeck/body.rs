@@ -9453,8 +9453,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     &mut scratch_bool_cover,
                     &mut arm_binding,
                 );
-                self.restore_arm_binding(&mut arm_binding);
-                arm_binding = None;
                 let body_result = self.check_match_arm_body_expected(arm.body, expected);
                 self.restore_arm_binding(&mut arm_binding);
                 body_result?;
