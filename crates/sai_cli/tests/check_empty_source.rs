@@ -28681,6 +28681,40 @@ fn record_method_output_projections_check() {
 }
 
 #[test]
+fn loop_break_values_infer_against_downstream_uses() {
+    // `let x = loop { break 5 }` — the break value's literal variable is
+    // the loop's `β` and outlives the loop frame instead of defaulting
+    // at its end (spec 6.16.1: `τ = β`), so `x` infers against its
+    // downstream uses exactly like an if-join initializer. Range checks
+    // and mismatches still diagnose against the resolved type.
+    for source in [
+        "pub fn f() -> I32 {\n    let x = loop {\n        break 5\n    }\n    x\n}\n",
+        "pub fn f() -> I64 {\n    let x = loop {\n        break 5\n    }\n    x\n}\n",
+        "pub fn f() -> I32 {\n    let x: I32 = loop {\n        break 5\n    }\n    x\n}\n",
+        "pub fn take(v: U8) -> U8 {\n    v\n}\npub fn f() -> I32 {\n    let x = loop {\n        break 5\n    }\n    take(x)\n    0\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "pub fn f() -> U8 {\n    let x = loop {\n        break 300\n    }\n    x\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pub fn f() -> Bool {\n    let x = loop {\n        break 5\n    }\n    x\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the loop break value must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn literal_joins_admit_call_arm_bodies() {
     // A signed direct call in a `match`/`if` arm body contributes its
     // output type to the unannotated join — `match v { 0 => one(),

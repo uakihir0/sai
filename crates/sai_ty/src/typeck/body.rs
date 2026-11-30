@@ -5223,9 +5223,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 },
             }
         })();
+        // Default the body's literals while the frame is still on the
+        // stack: the loop's own `β` is then excluded like any enclosing
+        // loop's, so a `break` value's literal outlives the loop and
+        // resolves against downstream constraints — `let x = loop {
+        // break 5 }` infers `x` from its uses exactly like an if-join
+        // initializer does (spec 6.16.1: `τ = β`). An unconstrained `β`
+        // still defaults at the enclosing scope's floor with the same
+        // type it would have received here.
+        if result.is_ok() {
+            self.default_unresolved_literals(literal_floor);
+        }
         let frame = self.loop_stack.pop();
         result?;
-        self.default_unresolved_literals(literal_floor);
         Ok(frame
             .map(|frame| frame.break_state)
             .unwrap_or(LoopBreakState::Unfixed))
