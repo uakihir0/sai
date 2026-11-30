@@ -4,7 +4,13 @@
 
 ## Open for review
 
-### IR-1282: let-else diagnostics — LET_ELSE_IRREFUTABLE / LET_ELSE_NOT_DIVERGING
+### IR-1283: nested-block return values in let-else validate through check_return
+
+- Plain nested blocks are transparent for divergence: `else { { return 0 } }` diverges and the return value validates through `check_return` like a direct one — `else { { return true } }` in an `I32` function no longer passes unchecked.
+- The validation walk covers every nested return position and skips direct returns so diagnostics do not duplicate.
+- Known limitation: wrong-type returns in let-else (direct or nested) gate conservatively rather than diagnosing `TYPE_MISMATCH` — the mismatch affects direct returns equally and predates this slice; lifting it needs the primitive return walk's literal inference in divergence positions.
+
+## IR-1282: let-else diagnostics — LET_ELSE_IRREFUTABLE / LET_ELSE_NOT_DIVERGING
 
 - `let x = y else { ... }` and `let _ = ...` diagnose `LET_ELSE_IRREFUTABLE` (spec 6.12.2); binding patterns recover like a plain `let` so uses after the statement still resolve.
 - A non-diverging else block diagnoses `LET_ELSE_NOT_DIVERGING`; payload bindings still install for recovery.
