@@ -18432,8 +18432,10 @@ fn primitive_let_statement_shape_is_supported(
         // can diagnose `LET_ELSE_IRREFUTABLE`; other non-constructor
         // shapes (literal patterns can be refutable) stay gated.
         let constructor_pattern = matches!(pat.kind, PatKind::Ctor { .. });
+        // Signed calls admit as scrutinees alongside paths — the
+        // kernel checks them through the shared direct-call walk.
         if !(constructor_pattern || matches!(pat.kind, PatKind::Binding { .. } | PatKind::Wild))
-            || !matches!(init.kind, ExprKind::Path(_))
+            || !matches!(init.kind, ExprKind::Path(_) | ExprKind::Call { .. })
         {
             return false;
         }
@@ -22016,6 +22018,10 @@ fn primitive_body_error_span(expression: &HirExpr<'_>, node: HirId) -> Option<sa
             primitive_body_error_span(left, node).or_else(|| primitive_body_error_span(right, node))
         }
         ExprKind::TupleField { base, .. } => primitive_body_error_span(base, node),
+        // Method-call chains (`N(v: ..).get()`) reach constructor
+        // interiors through the receiver base; the type arguments
+        // carry no expressions worth anchoring.
+        ExprKind::Field { base, .. } => primitive_body_error_span(base, node),
         ExprKind::Index(base, index) => {
             primitive_body_error_span(base, node).or_else(|| primitive_body_error_span(index, node))
         }

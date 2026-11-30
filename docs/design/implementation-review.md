@@ -4,7 +4,14 @@
 
 ## Open for review
 
-### IR-1283: nested-block return values in let-else validate through check_return
+### IR-1284: let-else admits call scrutinees
+
+- `let E.A(x) = make() else { return 0 }` — a signed direct call to an enum-returning function checks as the scrutinee through the shared `check_direct_call` walk (arguments validate like any other position), reusing the scan's nominal output typing, which already resolves enum defs alongside records.
+- Primitive-returning calls and calls to functions returning a different enum gate conservatively; a type-mismatch diagnostic for the mismatch is a later slice.
+- Follow-up (escalated review finding): irrefutable recovery ignores annotations — `let x: Bool = num() else` reports LET_ELSE_IRREFUTABLE but misses the annotation mismatch, and the binding registers the initializer's type rather than the annotation's. The correct fix restructures irrefutable recovery to fall through into normal let checking after diagnosing.
+
+
+## IR-1283: nested-block return values in let-else validate through check_return
 
 - Plain nested blocks are transparent for divergence: `else { { return 0 } }` diverges and the return value validates through `check_return` like a direct one — `else { { return true } }` in an `I32` function no longer passes unchecked.
 - The validation walk covers every nested return position and skips direct returns so diagnostics do not duplicate.

@@ -7906,11 +7906,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ..
                 } = pat.kind
                 {
-                    if let ExprKind::Path(_) = init.kind {
-                        if let Ok(init_type) = self.check_local_path(init) {
-                            self.binding_nodes.insert(binding, pat.hir_id);
-                            self.known_bindings.insert(binding, init_type);
-                        }
+                    let recovered = match init.kind {
+                        ExprKind::Path(_) => self.check_local_path(init).ok(),
+                        ExprKind::Call { .. } => self.check_direct_call(init, false).ok(),
+                        _ => None,
+                    };
+                    if let Some(init_type) = recovered {
+                        self.binding_nodes.insert(binding, pat.hir_id);
+                        self.known_bindings.insert(binding, init_type);
                     }
                 }
                 return Ok(());
@@ -7928,14 +7931,43 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if site.variant == usize::MAX {
             return Err(());
         }
-        if !matches!(init.kind, ExprKind::Path(_)) {
-            return Err(());
-        }
-        let LocalType::Nominal(enum_def) = self.check_local_path(init)? else {
-            return Err(());
+        // The scrutinee is a path to an enum local or a signed call
+        // whose output types as the enum — `let E.A(x) = make()
+        // else` checks the call exactly like any other position
+        // through the shared direct-call walk.
+        let enum_def = match init.kind {
+            ExprKind::Path(_) => {
+                let LocalType::Nominal(def) = self.check_local_path(init)? else {
+                    return Err(());
+                };
+                def
+            }
+            ExprKind::Call { .. } => {
+                let LocalType::Nominal(def) = self.check_direct_call(init, false)? else {
+                    return Err(());
+                };
+                def
+            }
+            _ => return Err(()),
         };
         if enum_def != site.def {
             return Err(());
+        }
+        // A constructor over the only variant of its enum cannot
+        // fail to match — the payload positions this kernel admits
+        // are plain bindings, which never refuse either. The spec
+        // diagnoses instead of rejecting (spec 6.12.2); payload
+        // bindings still install so uses after the statement resolve.
+        let single_variant = self
+            .input
+            .enum_variant_counts
+            .and_then(|counts| counts.get(&site.def))
+            .is_some_and(|count| *count == 1);
+        if single_variant {
+            self.errors.push(PrimitiveBodyError {
+                node: pat.hir_id,
+                kind: PrimitiveBodyErrorKind::LetElseIrrefutable,
+            });
         }
         // An annotation must name the same enum — `let E.A(x): I32`
         // constrains the binding to a type the pattern can never
