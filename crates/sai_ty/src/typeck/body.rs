@@ -8915,6 +8915,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let mut joined: Option<LocalType> = None;
         let mut catch_all = false;
         let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        // Boolean literal payload positions can exhaust their type:
+        // `[seen false, seen true]` per variant index, marked only for
+        // unguarded arms whose remaining payload positions all cover.
+        let mut bool_lit_marks: std::collections::HashMap<(usize, usize), [bool; 2]> =
+            std::collections::HashMap::new();
         for arm in arms {
             let mut installed: Vec<(BindingId, Option<LocalType>)> = Vec::new();
             // A synthesized `_` arm — the `if let`/`while let` desugar's
@@ -8981,7 +8986,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // without cascading.
                         if let Some(args) = args {
                             for arg in args {
-                                if matches!(arg.pat.kind, PatKind::Wild) {
+                                if matches!(arg.pat.kind, PatKind::Wild | PatKind::Lit(_)) {
                                     continue;
                                 }
                                 let PatKind::Binding {
@@ -9025,9 +9030,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             kind: PrimitiveBodyErrorKind::UnreachablePattern,
                         });
                     }
-                    if arm.guard.is_none() {
-                        covered.insert(site.variant);
-                    }
                     let payload = site.payload.clone();
                     let arg_count = args.map(|args| args.len()).unwrap_or(0);
                     // A rest marker `..` fills the missing trailing
@@ -9047,7 +9049,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             },
                         });
                     }
+                    let mut arm_covers = arm.guard.is_none();
                     if let Some(args) = args {
+                        let mut literal_positions = 0usize;
+                        let mut lit_checks: Vec<(usize, Lit<'_>)> = Vec::new();
                         for (index, arg) in args.iter().enumerate() {
                             let Some(payload_type) = payload.get(index).copied() else {
                                 break;
@@ -9056,6 +9061,33 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             // payload value without binding it — nothing
                             // installs, nothing checks (spec 6.21.3).
                             if matches!(arg.pat.kind, PatKind::Wild) {
+                                continue;
+                            }
+                            if let PatKind::Lit(literal) = arg.pat.kind {
+                                // A literal payload pattern constrains the
+                                // payload value in place: the literal
+                                // checks against the payload type exactly
+                                // like a top-level literal pattern checks
+                                // against the scrutinee type. The arm can
+                                // never cover the variant by itself; bool
+                                // positions recover coverage across arms
+                                // through `bool_lit_marks`.
+                                literal_positions += 1;
+                                if literal_positions > 1 {
+                                    // Cross-product coverage of several
+                                    // literal positions is the decision-
+                                    // tree analysis this kernel does not
+                                    // perform — gate rather than risk a
+                                    // wrong exhaustiveness verdict.
+                                    return Err(());
+                                }
+                                arm_covers = false;
+                                self.check_match_literal_pattern(
+                                    literal,
+                                    arg.pat.hir_id,
+                                    payload_type,
+                                )?;
+                                lit_checks.push((index, literal));
                                 continue;
                             }
                             let PatKind::Binding {
@@ -9073,6 +9105,35 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     .insert(binding, LocalType::Concrete(payload_type)),
                             ));
                         }
+                        if arm.guard.is_none() && lit_checks.len() == 1 {
+                            let (lit_index, literal) = lit_checks[0];
+                            let others_cover = args.iter().enumerate().all(|(index, arg)| {
+                                index == lit_index
+                                    || matches!(
+                                        arg.pat.kind,
+                                        PatKind::Wild
+                                            | PatKind::Binding {
+                                                mode: BindingMode::Value,
+                                                sub: None,
+                                                ..
+                                            }
+                                    )
+                            });
+                            if others_cover
+                                && payload.get(lit_index).is_some_and(|ty| *ty == PrimTy::Bool)
+                            {
+                                let marks =
+                                    bool_lit_marks.entry((site.variant, lit_index)).or_default();
+                                match literal {
+                                    Lit::Bool(true) => marks[1] = true,
+                                    Lit::Bool(false) => marks[0] = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if arm_covers {
+                        covered.insert(site.variant);
                     }
                 }
                 PatKind::Or(alternatives) => {
@@ -9147,6 +9208,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             body_result?;
         }
         if !catch_all {
+            // Coverage is per-position: both boolean literals must
+            // appear in the SAME payload position across the unguarded
+            // arms — `true` in one position and `false` in another leave
+            // the cross-product unmatched.
+            for ((variant, _position), marks) in &bool_lit_marks {
+                if marks[0] && marks[1] {
+                    covered.insert(*variant);
+                }
+            }
             let variant_count = self
                 .input
                 .enum_variant_counts
@@ -9522,7 +9592,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         scrutinee_type: PrimTy,
     ) -> Result<(), ()> {
         let Some(kind) = primitive_literal_kind(literal) else {
-            return Err(());
+            // `Str` and byte-string literals never match a primitive
+            // scrutinee — they mismatch unconditionally rather than
+            // gating the whole body.
+            self.errors.push(PrimitiveBodyError {
+                node,
+                kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                    expected: ScalarType::Primitive(scrutinee_type),
+                    found: scalar_literal_kind(literal),
+                },
+            });
+            return Ok(());
         };
         match check_primitive_literal(
             scrutinee_type,

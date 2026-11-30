@@ -20690,6 +20690,9 @@ fn primitive_match_tail_shape_is_supported(
                     for arg in args {
                         // Wildcard payloads bind nothing — the kernel
                         // checks them in place.
+                        if matches!(arg.pat.kind, PatKind::Lit(_)) {
+                            continue;
+                        }
                         if matches!(arg.pat.kind, PatKind::Wild) {
                             continue;
                         }
@@ -21190,6 +21193,9 @@ fn primitive_match_stmt_shape_is_supported(
                         for arg in args {
                             // Wildcard payloads bind nothing — the
                             // kernel checks them in place.
+                            if matches!(arg.pat.kind, PatKind::Lit(_)) {
+                                continue;
+                            }
                             if matches!(arg.pat.kind, PatKind::Wild) {
                                 continue;
                             }
@@ -22292,8 +22298,7 @@ fn primitive_body_error_span(expression: &HirExpr<'_>, node: HirId) -> Option<sa
             scrutinee, arms, ..
         } => primitive_body_error_span(scrutinee, node).or_else(|| {
             arms.iter().find_map(|arm| {
-                (arm.pat.hir_id == node)
-                    .then_some(arm.pat.span)
+                primitive_destructuring_pattern_error_span(arm.pat, node)
                     .or_else(|| {
                         arm.guard
                             .and_then(|guard| primitive_body_error_span(guard, node))
@@ -22325,6 +22330,14 @@ fn primitive_destructuring_pattern_error_span(
         PatKind::Tuple(elements) | PatKind::Or(elements) => elements
             .iter()
             .find_map(|element| primitive_destructuring_pattern_error_span(element, node)),
+        PatKind::Ctor {
+            args: Some(args), ..
+        }
+        | PatKind::ImplicitMember {
+            args: Some(args), ..
+        } => args
+            .iter()
+            .find_map(|arg| primitive_destructuring_pattern_error_span(arg.pat, node)),
         PatKind::Binding { sub: Some(sub), .. } => {
             primitive_destructuring_pattern_error_span(sub, node)
         }
