@@ -16546,8 +16546,18 @@ fn primitive_match_scrutinee_shape_is_supported(
                 primitive_types,
             )
         }
-        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
-            .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        ExprKind::Path(path) => {
+            resolved_plain_local_path_binding(path, locals, inputs)
+                .is_some_and(|binding| preceding_bindings.contains(&binding))
+                // A unit variant construction — `match E.B { .. }` — is
+                // the path-shaped constructor; the kernel types it
+                // through the same machinery tuple payloads use.
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
+        }
         ExprKind::Field { .. } => {
             inputs
                 .const_path_sites
@@ -16561,6 +16571,23 @@ fn primitive_match_scrutinee_shape_is_supported(
         // admits like a call operand: the scan's fixpoint typed the
         // call's output (primitive or nominal), and each argument must
         // pass the shared argument-shape check.
+        ExprKind::Call { .. }
+            if inputs
+                .record_constructor_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
+                || inputs
+                    .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id)) =>
+        {
+            // Constructor scrutinees — `match E.A(5) { .. }` — type
+            // through the same kernel machinery constructor expressions
+            // use in every other position; the mirror only admits them.
+            true
+        }
         ExprKind::Call { base: None, .. } => primitive_direct_call_operand_shape_is_supported(
             scrutinee,
             preceding_bindings,

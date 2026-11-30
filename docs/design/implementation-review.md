@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1296: constructor expressions as match scrutinees
+
+- `match E.A(5) { E.A(x) => x, E.B => 0 }` — constructor scrutinees no longer gate. The scan already collected enum tuple-variant constructor sites and the kernel already typed constructor expressions in every other position (`let e = E.A(5)`, call arguments); the only gap was the scrutinee admission mirror, which now admits calls whose hir id is a known record-constructor or enum-tuple-variant site — the same pattern constructor tails and operand positions already used. Covers tail, unannotated initializer, statement, if-let, and while-let positions; record constructors (`match R(v: 5)`) admit alike; payload type errors diagnose `TYPE_MISMATCH` and missing arms `NON_EXHAUSTIVE_MATCH`.
+- Boundary: unit-variant path scrutinees (`match E.B { .. }`) stay gated — the unit-construction recovery keys sites in positions the scrutinee walk does not produce, a separate recovery-ordering investigation. `-> Str` bodies keep the Str walk's pre-existing enum-match boundary for path scrutinees alike.
+
 ### Follow-up: literal-typed match scrutinees need kernel group constraints
 
 - Probe-verified boundary after IR-1291: `match x` where `x` is an unannotated literal binding gates ONLY while `x` is unconstrained — `let x = 5` followed by any constraining use (`take(x)` with an `I32` parameter, an annotated `let y: I32 = x + 1`) admits the match through the scan's existing constraint propagation, including literal-pattern range checks. The true residue is two shapes: the unconstrained pending-literal scrutinee (`let x = 5` used nowhere else, or constrained only through the match itself as in `match x { _ => x }` in an `-> I32` tail — circular through the arm types) and the direct literal scrutinee `match 5 { .. }`.
