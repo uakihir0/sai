@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1301: wildcard constructor alternatives in or-patterns — `E.A(_) | E.B(_)`
+
+- Or-patterns whose alternatives are payload-carrying constructors admit when every payload position is a wildcard: `match e { E.A(_) | E.B(_) => 1 }` checks in tail, initializer, and if-let positions, mixing freely with unit constructors (`E.A(_) | E.B`). Coverage merges across alternatives — a missing variant diagnoses `NON_EXHAUSTIVE_MATCH` and an arity-wrong alternative `PATTERN_ARITY_MISMATCH`. The kernel gains the or-pattern arm in its enum match checker (alternatives resolve their constructor sites per-alternative and contribute their variants to coverage), the scan keys constructor pattern sites for payload-carrying or-alternatives — it previously keyed only unit alternatives — and both match mirrors admit wildcard-only payload alternatives.
+- Boundary: binding-carrying alternatives (`E.A(x) | E.B(x) => x`) keep the gate — binding consistency across alternatives is the deeper follow-up.
+
 ### IR-1300: enum constructor values seed receiver methods — `let e = E.A(5)` and `E.A(5).value()`
 
 - `let e = E.A(5)` — direct tuple-variant constructor initializers now infer the binding's enum type through the scan's structural-init inference, so `e.value()` receiver calls, chains (`e.flip().value()`), and match scrutinees all check. Direct constructor receivers — `E.A(5).value()` — sign as well. Two structural gaps made this a slice: constructor *call* initializers were never collected for structural inference (only if/match/block initializers were), and the leaf resolution read the kernel-input variant-site tables, which the scan only writes after its fixpoint — the inference now reads the scan-local site tables threaded through as parameters. Payload type errors diagnose `TYPE_MISMATCH` and missing arms `NON_EXHAUSTIVE_MATCH` unchanged.

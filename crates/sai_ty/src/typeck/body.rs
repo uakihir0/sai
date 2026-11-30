@@ -8983,6 +8983,83 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             .insert(binding, LocalType::Nominal(enum_def)),
                     ));
                 }
+                PatKind::Or(alternatives) => {
+                    // `E.A(_) | E.B(_)` — payload-carrying constructor
+                    // alternatives admit when every payload position is a
+                    // wildcard: nothing binds, so the alternatives only
+                    // merge their coverage. Binding-carrying alternatives
+                    // stay gated — consistency across alternatives is the
+                    // deeper follow-up.
+                    if alternatives.is_empty() {
+                        return Err(());
+                    }
+                    for alternative in alternatives {
+                        let PatKind::Ctor { args, has_rest, .. } = alternative.kind else {
+                            return Err(());
+                        };
+                        let Some(site) = self
+                            .input
+                            .enum_pattern_sites
+                            .and_then(|sites| sites.get(&alternative.hir_id))
+                        else {
+                            return Err(());
+                        };
+                        if site.def != enum_def {
+                            return Err(());
+                        }
+                        // Unknown variants recover as match-nothing: the
+                        // scan already diagnosed `UNKNOWN_VARIANT`, and the
+                        // alternative never counts toward coverage.
+                        let unknown = site.variant == usize::MAX;
+                        let payload_len = site.payload.len();
+                        let arg_count = args.map(|args| args.len()).unwrap_or(0);
+                        let arity_wrong = if has_rest {
+                            arg_count > payload_len
+                        } else {
+                            arg_count != payload_len
+                        };
+                        if arity_wrong {
+                            self.errors.push(PrimitiveBodyError {
+                                node: alternative.hir_id,
+                                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                    expected: payload_len,
+                                    found: arg_count,
+                                },
+                            });
+                        }
+                        if let Some(args) = args {
+                            if !args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)) {
+                                return Err(());
+                            }
+                        }
+                        self.record_expression_type(
+                            alternative.hir_id,
+                            LocalType::Nominal(enum_def),
+                        );
+                        if !unknown {
+                            if covered.contains(&site.variant) {
+                                self.errors.push(PrimitiveBodyError {
+                                    node: alternative.hir_id,
+                                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                                });
+                            }
+                            if arm.guard.is_none() {
+                                covered.insert(site.variant);
+                            }
+                        }
+                    }
+                    self.record_expression_type(arm.pat.hir_id, LocalType::Nominal(enum_def));
+                    let body_result = arm
+                        .guard
+                        .map(|guard| self.check_if_condition(guard))
+                        .unwrap_or(Ok(()))
+                        .and_then(|_| {
+                            self.check_enum_match_arm_body(arm.body, mode, expected, &mut joined)
+                        });
+                    self.restore_installed_bindings(&mut installed);
+                    body_result?;
+                    continue;
+                }
                 PatKind::Ctor { args, has_rest, .. } => {
                     let Some(site) = self
                         .input

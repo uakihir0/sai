@@ -14890,13 +14890,19 @@ fn check_function_body_primitive_local_block(
                             }
                             sai_hir::patterns::PatKind::Or(alternatives) => {
                                 for alternative in alternatives {
-                                    let sai_hir::patterns::PatKind::Ctor {
-                                        path, args: None, ..
-                                    } = alternative.kind
+                                    let sai_hir::patterns::PatKind::Ctor { path, args, .. } =
+                                        alternative.kind
                                     else {
                                         continue;
                                     };
-                                    ctor_sites.push((alternative.hir_id, path, Vec::new()));
+                                    let spans = args
+                                        .map(|args| {
+                                            args.iter()
+                                                .filter_map(|arg| arg.name.map(|name| name.span))
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    ctor_sites.push((alternative.hir_id, path, spans));
                                 }
                             }
                             _ => continue,
@@ -20725,6 +20731,13 @@ fn primitive_match_tail_shape_is_supported(
                                     .borrow()
                                     .as_ref()
                                     .is_some_and(|sites| sites.contains_key(&alternative.hir_id)))
+                            || (matches!(alternative.kind, PatKind::Ctor { args: Some(_), .. })
+                                && matches!(alternative.kind, PatKind::Ctor { args: Some(args), .. } if args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)))
+                                && inputs
+                                    .enum_pattern_sites
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|sites| sites.contains_key(&alternative.hir_id)))
                     })
                 {
                     return false;
@@ -21233,6 +21246,11 @@ fn primitive_match_stmt_shape_is_supported(
                                     inputs,
                                 )
                                 || (matches!(alternative.kind, PatKind::Ctor { args: None, .. })
+                                    && inputs.enum_pattern_sites.borrow().as_ref().is_some_and(
+                                        |sites| sites.contains_key(&alternative.hir_id),
+                                    ))
+                                || (matches!(alternative.kind, PatKind::Ctor { args: Some(_), .. })
+                                    && matches!(alternative.kind, PatKind::Ctor { args: Some(args), .. } if args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)))
                                     && inputs.enum_pattern_sites.borrow().as_ref().is_some_and(
                                         |sites| sites.contains_key(&alternative.hir_id),
                                     ))
