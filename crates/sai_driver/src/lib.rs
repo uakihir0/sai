@@ -11995,10 +11995,24 @@ fn inherent_method_primitive_field_types(
     // unsupported boundary.
     let mut type_decls = Vec::new();
     let mut impl_decls = Vec::new();
+    let mut enum_names = Vec::new();
     for item in source_file.items() {
         match item {
             ast::Item::Type(decl) => type_decls.push(decl),
             ast::Item::Impl(decl) => impl_decls.push(decl),
+            // Enums are ordinary type declarations; they parse as no
+            // record below, which every lookup treats conservatively.
+            ast::Item::Enum(enumeration) => {
+                if let Some(enum_name) = enumeration
+                    .name()
+                    .and_then(|name| name.token())
+                    .map(|token| token.text().to_owned())
+                {
+                    enum_names.push(sai_syntax::normalize_identifier(
+                        enum_name.strip_prefix("r#").unwrap_or(&enum_name),
+                    ));
+                }
+            }
             ast::Item::Function(_) | ast::Item::Const(_) | ast::Item::Use(_) => {}
             _ => return None,
         }
@@ -12008,7 +12022,14 @@ fn inherent_method_primitive_field_types(
     }
     let mut records = Vec::new();
     for type_decl in &type_decls {
-        records.push(parse_inherent_method_record(type_decl, inputs)?);
+        // Type declarations that do not parse as records — enums and
+        // aliases carry no struct definition, and advanced or malformed
+        // structs stay outside this slice — are simply not records: every
+        // lookup treats a missing entry conservatively, so one non-record
+        // type must not gate the method bodies of every other type.
+        if let Some(record) = parse_inherent_method_record(type_decl, inputs) {
+            records.push(record);
+        }
     }
     // The self record is the decl spelling the `self` type's name;
     // every other record in the file is a receiver `self.<field>` may
@@ -12221,6 +12242,7 @@ fn inherent_method_primitive_field_types(
             self_impl_found = true;
         } else if !nested.contains_key(inherent_name.as_str())
             && !foreign_record_name(inherent_name.as_str())
+            && !enum_names.iter().any(|name| name == &inherent_name)
         {
             return None;
         }
@@ -12959,10 +12981,24 @@ fn str_inherent_method_field_types(
     }
     let mut type_decls = Vec::new();
     let mut impl_decls = Vec::new();
+    let mut enum_names = Vec::new();
     for item in source_file.items() {
         match item {
             ast::Item::Type(decl) => type_decls.push(decl),
             ast::Item::Impl(decl) => impl_decls.push(decl),
+            // Enums are ordinary type declarations; they parse as no
+            // record below, which every lookup treats conservatively.
+            ast::Item::Enum(enumeration) => {
+                if let Some(enum_name) = enumeration
+                    .name()
+                    .and_then(|name| name.token())
+                    .map(|token| token.text().to_owned())
+                {
+                    enum_names.push(sai_syntax::normalize_identifier(
+                        enum_name.strip_prefix("r#").unwrap_or(&enum_name),
+                    ));
+                }
+            }
             ast::Item::Function(_) | ast::Item::Const(_) | ast::Item::Use(_) => {}
             _ => return None,
         }
@@ -12972,7 +13008,14 @@ fn str_inherent_method_field_types(
     }
     let mut records = Vec::new();
     for type_decl in &type_decls {
-        records.push(parse_inherent_method_record(type_decl, inputs)?);
+        // Type declarations that do not parse as records — enums and
+        // aliases carry no struct definition, and advanced or malformed
+        // structs stay outside this slice — are simply not records: every
+        // lookup treats a missing entry conservatively, so one non-record
+        // type must not gate the method bodies of every other type.
+        if let Some(record) = parse_inherent_method_record(type_decl, inputs) {
+            records.push(record);
+        }
     }
     // The self record is the decl spelling the `self` type's name;
     // every other record in the file is a receiver `self.<field>` may
@@ -13197,6 +13240,7 @@ fn str_inherent_method_field_types(
             self_impl_found = true;
         } else if !nested.contains_key(inherent_name.as_str())
             && !foreign_record_name(inherent_name.as_str())
+            && !enum_names.iter().any(|name| name == &inherent_name)
         {
             return None;
         }

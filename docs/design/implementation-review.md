@@ -4,6 +4,12 @@
 
 ## Open for review
 
+### IR-1295: inherent method scans tolerate enum types in the same file
+
+- `type R { v: I32 } enum E { A(I32), B } impl R { pub fn value(self: borrow Self) -> I32 { self.v } }` — a struct's inherent methods and receiver calls no longer gate when an enum type or enum impl shares the file. Three compounding scan gates did this: the item scan rejected the enum declaration as an unrecognized item, the method-record parse propagated its `None` for the enum (enums carry no struct definition) and killed the whole file's record analysis, and the sibling-impl scan rejected any impl targeting a non-record type. The scans now treat enums as ordinary declarations that simply parse as no record — every lookup already treats a missing record conservatively — and accept impls targeting known enum names alongside record and foreign-record targets.
+- Diagnostics are unchanged where the methods already checked: wrong field types report `TYPE_MISMATCH`, unknown fields report `UNKNOWN_FIELD`, and impls targeting genuinely unknown types still gate conservatively (no record, no enum, no foreign record — the scan cannot reason about the type).
+- Boundary: enum-targeted sibling impls join the scan by name only — their method signatures already enter through the inherent-impl index (IR-1292/1293), so this is purely admission. Impls on type aliases, generic impls, and trait impls keep their existing gates.
+
 ### IR-1293: receiver method calls on enum-typed values sign and check
 
 - `e.value()` — a receiver method call on an enum-typed binding — signs through the scan's fixpoint and checks through the kernel exactly like record receivers do: the inherent-impl signature index gated its impl-target resolution on `DefKind::Struct` alone, so enum impls never entered the receiver/associated tables even though every downstream consumer (receiver-type resolution through `nominal_binding_record_names`/`record_type_defs`, the scan's receiver signer, the kernel's nominal-receiver call typing) is struct/enum-agnostic. Admitting `DefKind::Enum` there is the whole slice.

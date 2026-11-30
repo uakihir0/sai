@@ -282,6 +282,39 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn inherent_methods_check_with_enum_types_present() {
+    // Enum declarations and enum impls are ordinary file items: inherent
+    // method bodies and receiver calls on record types must keep checking
+    // when an enum type or enum impl shares the file, instead of the scan
+    // giving up on the whole file.
+    for source in [
+        "type R { v: I32 }\nenum E {\n    A(I32),\n    B,\n}\nimpl R {\n    pub fn value(self: borrow Self) -> I32 {\n        self.v\n    }\n}\npub fn f(r: R) -> I32 {\n    r.value()\n}\n\n",
+        "type R { v: I32 }\nenum E {\n    A(I32),\n    B,\n}\nimpl R {\n    pub fn value(self: borrow Self) -> I32 {\n        self.v\n    }\n}\nimpl E {\n    pub fn make() -> E {\n        E.B\n    }\n}\npub fn f(r: R) -> I32 {\n    r.value()\n}\n\n",
+        "type R { v: I32 }\nenum E {\n    A(I32),\n    B,\n}\nimpl R {\n    pub fn value(self: borrow Self) -> I32 {\n        self.v\n    }\n}\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n}\npub fn f(r: R, e: E) -> I32 {\n    r.value() + e.value()\n}\n\n",
+        "type R { v: I32 }\ntype S { r: R }\nenum E {\n    A(I32),\n    B,\n}\nimpl S {\n    pub fn value(self: borrow Self) -> I32 {\n        self.r.v\n    }\n}\npub fn f(s: S) -> I32 {\n    s.value()\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "type R { v: I32 }\nenum E {\n    A(I32),\n    B,\n}\nimpl R {\n    pub fn value(self: borrow Self) -> Str {\n        self.v\n    }\n}\npub fn f(r: R) -> I32 {\n    r.value()\n}\n\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "type R { v: I32 }\nenum E {\n    A(I32),\n    B,\n}\nimpl R {\n    pub fn value(self: borrow Self) -> I32 {\n        self.w\n    }\n}\npub fn f(r: R) -> I32 {\n    r.value()\n}\n\n",
+            "UNKNOWN_FIELD",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "the method body must diagnose {code}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn check_reports_local_enum_call_diagnostics_without_claiming_full_coverage() {
     let source = concat!(
         "enum Payload { Pair(U8, Bool), Named(value: Bool), UnitPayload(()), CharPayload(Char) }\n",
