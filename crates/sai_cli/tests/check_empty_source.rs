@@ -28692,6 +28692,7 @@ fn loop_break_values_infer_against_downstream_uses() {
         "pub fn f() -> I64 {\n    let x = loop {\n        break 5\n    }\n    x\n}\n",
         "pub fn f() -> I32 {\n    let x: I32 = loop {\n        break 5\n    }\n    x\n}\n",
         "pub fn take(v: U8) -> U8 {\n    v\n}\npub fn f() -> I32 {\n    let x = loop {\n        break 5\n    }\n    take(x)\n    0\n}\n",
+        "pub fn f() -> I32 {\n    let x = loop {\n        break 5\n    }\n    match x {\n        5 => 1,\n        _ => 2,\n    }\n}\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
     }
