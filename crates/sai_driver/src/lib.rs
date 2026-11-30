@@ -14781,6 +14781,13 @@ fn check_function_body_primitive_local_block(
                     if path.root != PathRoot::Plain || path.segments.len() != 1 {
                         return;
                     }
+                    // Type arguments on the type segment (`E<I32>.B`) are
+                    // stage 2 — the recovery must not register the site,
+                    // or the construction type-checks as if the arguments
+                    // were absent.
+                    if path.segments[0].args.is_some() {
+                        return;
+                    }
                     let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
                         return;
                     };
@@ -16585,6 +16592,11 @@ fn primitive_match_scrutinee_shape_is_supported(
                 .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
                 || self_field_projections
                     .is_some_and(|fields| fields.contains_key(&scrutinee.hir_id))
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
         }
         // A signed direct call scrutinee — `match make() { .. }` —
         // admits like a call operand: the scan's fixpoint typed the

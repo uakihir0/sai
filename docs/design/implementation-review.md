@@ -4,6 +4,12 @@
 
 ## Open for review
 
+### IR-1298: unit-variant constructions as match scrutinees — `match E.B`
+
+- `match E.B { E.A(x) => x, E.B => 0 }` — a unit-variant construction in scrutinee position no longer gates. IR-1296 admitted constructor *calls* (`E.A(5)`) but unit constructions are field-shaped expressions rather than calls, so they fell through both admission layers: the scan mirror's field arm consulted only const-path sites and self-field projections, and the kernel's enum-scrutinee detection tried local-path resolution alone. The mirror now admits field scrutinees keyed as unit-variant construction sites, and the kernel's detection — unified into one helper across the four match modes (expected tail, unit statement, literal join, if-let/while-let) — treats a field scrutinee keyed in `enum_unit_variant_sites` as a nominal enum value exactly like the constructor-call scrutinees.
+- Tail, unannotated-initializer, and if-let positions all check; missing arms diagnose `NON_EXHAUSTIVE_MATCH` — exhaustiveness reasoning is unchanged since the scrutinee type machinery is identical.
+- Boundary: `-> Str` bodies keep the Str walk's enum boundary for path scrutinees. Nested-enum payload shapes (`match outer` where a payload is itself an enum) keep their pre-existing gates.
+
 ### IR-1297: literal payload patterns in enum matches — `E.A(true)` — check and cover
 
 - `match e { E.A(true) => 1, E.A(false) => 2, E.B => 0 }` — literal payload patterns no longer gate. The kernel's constructor-payload checker restricted payload args to wildcards and value bindings and hard-errored on anything else; it now accepts literal patterns, checking the literal against the payload type exactly like a top-level literal pattern checks against the scrutinee type. Wrong-type literals diagnose `TYPE_MISMATCH` (`E.A(5)` against a `Bool` payload), out-of-range literals `LITERAL_OUT_OF_RANGE` (`E.A(500)` against `I8`), and literal-carrying arms never cover their variant alone: `match e { E.A(5) => 1, E.B => 0 }` against an `I32` payload still reports `NON_EXHAUSTIVE_MATCH` since the remaining `I32` values match nothing.
