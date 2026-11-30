@@ -4,6 +4,10 @@
 
 ## Open for review
 
+### IR-1303: divergence analysis through statement `if`/`match`
+
+- A value-returning body whose tail position is unreachable because an earlier statement never completes now checks instead of gating: `match x { 0 => return 2, _ => return 1 } let z = 5` and the two-sided-`if` equivalent pass, per spec divergence rules. The kernel grows a sound under-approximating divergence analysis — an expression diverges when it is a `return`/`break`/`continue`, a block with a diverging component, a two-sided `if` whose branches both diverge, or a match that is certainly exhaustive (an unguarded wildcard or binding arm) with every arm body diverging. Anything unsure still answers "maybe" and keeps the conservative gate. Loops stay out of the analysis — a bare `loop` diverges only when it never breaks, and break-nesting makes that a deeper follow-up.
+
 ### IR-1302: `UNREACHABLE_PATTERN` is a warning per spec
 
 - The spec declares the unreachable-arm diagnostic a warning (§6.22: "the warning `UNREACHABLE_PATTERN`"), but every emission site mapped it to error severity and failed the check. Kernel-path diagnostics now map the code to warning severity at construction, and the lint registry classifies it as a hard warning so the level is configurable. An arm that can never match — whether a duplicate constructor arm, an arm after a catch-all, or a redundant or-alternative — warns without failing `sai check`. Fixtures reclassify: warning-only cases exit 0, and the harness derivation treats `UNREACHABLE_PATTERN` as non-failing throughout.

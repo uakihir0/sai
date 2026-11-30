@@ -1808,7 +1808,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // two-sided `if`s, `match`es, bare `loop`s and
                         // direct `break`/`continue` can.
                         ExprKind::If { els: Some(_), .. } | ExprKind::Match { .. } => {
-                            maybe_diverges = true
+                            if expr_diverges(expression) {
+                                diverges = true;
+                            } else {
+                                maybe_diverges = true;
+                            }
                         }
                         ExprKind::Loop {
                             source: LoopSource::Loop,
@@ -14797,6 +14801,44 @@ fn collect_pattern_intervals(pattern: &Pat<'_>, covering: &mut Vec<(i128, i128)>
         }
         _ => {}
     }
+}
+
+/// Whether the expression provably never completes normally — a sound
+/// under-approximation used by the block-tail analysis: anything unsure
+/// answers `false` and keeps the conservative gate.
+fn expr_diverges(expr: &Expr<'_>) -> bool {
+    match expr.kind {
+        ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
+        ExprKind::Block(block) => block_diverges(block),
+        ExprKind::If {
+            then,
+            els: Some(els),
+            ..
+        } => block_diverges(then) && expr_diverges(els),
+        // A match diverges when it is certainly exhaustive — an unguarded
+        // wildcard or binding arm — and every arm body diverges. Guarded
+        // or partial matches fall through and answer `false`.
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().any(|arm| {
+                    arm.guard.is_none()
+                        && matches!(
+                            arm.pat.kind,
+                            PatKind::Wild | PatKind::Binding { sub: None, .. }
+                        )
+                })
+                && arms.iter().all(|arm| expr_diverges(arm.body))
+        }
+        _ => false,
+    }
+}
+
+fn block_diverges(block: &Block<'_>) -> bool {
+    block
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt.kind, StmtKind::Expr(expression) if expr_diverges(expression)))
+        || block.tail.map(expr_diverges).unwrap_or(false)
 }
 
 fn integer_literal_value(literal: Lit<'_>) -> Option<i128> {
