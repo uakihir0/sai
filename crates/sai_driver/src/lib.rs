@@ -27256,16 +27256,81 @@ fn str_expr_family(
             // mismatch of the default `I64` against the operand type.
             let mut left_family = left_family;
             let mut right_family = right_family;
-            for (operand, own_family, other_family) in [
-                (lhs, left_family, right_family),
-                (rhs, right_family, left_family),
-            ] {
-                let Some(seed) = str_binding_entry(operand, locals, str_bindings, inputs)
+            // Two unresolved literal-variable operands of the same kind
+            // share one inference group like the checker's unification —
+            // `let m = 200; n + m` links `m`'s literals into the shared
+            // resolution, so a later concrete use of either range-checks
+            // them all.
+            let unresolved_seed = |operand: &HirExpr<'_>| {
+                str_binding_entry(operand, locals, str_bindings, inputs)
                     .and_then(|entry| entry.literal)
                     .filter(|seed| str_seed_resolved(seed).is_none())
+            };
+            if let (Some(lseed), Some(rseed)) = (unresolved_seed(lhs), unresolved_seed(rhs)) {
+                if str_seed_same_kind(lseed.literal, rseed.literal) {
+                    str_seed_merge(&lseed, &rseed);
+                }
+            }
+            for (operand, other_operand, other_family) in
+                [(lhs, rhs, right_family), (rhs, lhs, left_family)]
+            {
+                // A literal operand — direct or an unresolved literal
+                // variable — is itself undetermined, so it never pins
+                // the other side: `n + 200` leaves `n` open for a later
+                // concrete use like the checker's shared inference
+                // group, instead of fixing it to the literal's default
+                // `I64` prematurely.
+                let other_is_literalish = matches!(other_operand.kind, ExprKind::Lit(_))
+                    || str_binding_entry(other_operand, locals, str_bindings, inputs)
+                        .and_then(|entry| entry.literal)
+                        .is_some_and(|seed| str_seed_resolved(&seed).is_none());
+                let Some(seed) = str_binding_entry(operand, locals, str_bindings, inputs)
+                    .and_then(|entry| entry.literal)
                 else {
                     continue;
                 };
+                if other_is_literalish {
+                    // A same-kind direct literal joins the variable's
+                    // constraint sites like the checker's shared
+                    // inference group: when the variable later resolves
+                    // — `n + 200` then `n + x` with `x: I8` — the
+                    // literal range-checks against the resolved
+                    // primitive instead of passing unchecked.
+                    if let ExprKind::Lit(literal) = other_operand.kind {
+                        let same_kind = matches!(
+                            (seed.literal, literal),
+                            (Lit::Int { .. }, Lit::Int { .. })
+                                | (Lit::Float { .. }, Lit::Float { .. })
+                        );
+                        if same_kind && str_seed_resolved(&seed).is_none() {
+                            if let Lit::Int { value, negated } = literal {
+                                str_seed_root(&seed)
+                                    .sites
+                                    .borrow_mut()
+                                    .push((Lit::Int { value, negated }, other_operand.span));
+                            }
+                            if let Lit::Float { text, negated } = literal {
+                                str_seed_root(&seed)
+                                    .sites
+                                    .borrow_mut()
+                                    .push((Lit::Float { text, negated }, other_operand.span));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // A seed the nested operand walk already resolved — `n +
+                // (n + x)` resolves `n` inside the right operand — means
+                // the family captured before the walk is stale: the
+                // operand IS the resolved family now.
+                if let Some(resolved) = str_seed_resolved(&seed) {
+                    if std::ptr::eq(operand, lhs) {
+                        left_family = resolved;
+                    } else {
+                        right_family = resolved;
+                    }
+                    continue;
+                }
                 let accepts = match seed.literal {
                     Lit::Int { .. } => matches!(
                         other_family,
@@ -27283,9 +27348,14 @@ fn str_expr_family(
                     Lit::Float { .. } => matches!(other_family, "`F32`" | "`F64`"),
                     _ => false,
                 };
-                if !accepts || own_family == other_family {
+                if !accepts {
                     continue;
                 }
+                // Meeting a concrete operand fixes the variable even
+                // when the temporary family already coincides with it —
+                // `n + x` with `x: I64` binds `n` to `I64` like the
+                // kernel's unification, so a later `n + y` with `y: I32`
+                // reports instead of contradicting the first use.
                 str_seed_resolve(
                     owner,
                     &seed,
