@@ -5937,8 +5937,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
+                let mut scratch_catch_all = false;
+                self.check_str_arm_pattern(arm, &mut scratch_catch_all, &mut arm_binding)?;
+            } else {
+                self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
             }
-            self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
             let body_result = arm
                 .guard
                 .map(|guard| self.check_if_condition(guard))
@@ -9605,8 +9608,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
+                let mut scratch_catch_all = false;
+                self.check_str_arm_pattern(arm, &mut scratch_catch_all, &mut arm_binding)?;
+            } else {
+                self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
             }
-            self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
             let guard_result = arm
                 .guard
                 .map(|guard| self.check_if_condition(guard))
