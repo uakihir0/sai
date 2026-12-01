@@ -6642,6 +6642,39 @@ enum E { A(I32), B(I32) }
 }
 
 #[test]
+fn str_body_bare_expression_statements_check() {
+    // Bare expression statements discard their values in `-> Str`
+    // bodies exactly like primitive bodies — literals, paths,
+    // arithmetic and calls all check and drop (IR-1320).
+    for source in [
+        "pub fn h() -> Str {\n    5\n    true\n    \"discarded\"\n    \"done\"\n}\n",
+        "pub fn h() -> Str {\n    let x = 5\n    x\n    x + 1\n    \"done\"\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn str_body_bare_literal_statement_range_checks() {
+    // An out-of-range bare literal statement reports
+    // LITERAL_OUT_OF_RANGE even though the value is discarded
+    // (IR-1320).
+    let output = run_check(
+        "pub fn h() -> Str {\n    99999999999999999999999\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range bare literal must report: {stdout}"
+    );
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";

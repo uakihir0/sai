@@ -32387,7 +32387,51 @@ fn str_stmt_expr_unit(
                 "type mismatch",
             )?])),
         },
-        _ => Ok(None),
+        // A bare integer or float literal statement still range-checks
+        // against its default primitive — an out-of-range literal must
+        // not pass silently just because the value is discarded.
+        ExprKind::Lit(literal) if matches!(literal, Lit::Int { .. } | Lit::Float { .. }) => {
+            let primitive = if matches!(literal, Lit::Int { .. }) {
+                sai_resolve::prelude::PrimTy::I64
+            } else {
+                sai_resolve::prelude::PrimTy::F64
+            };
+            check_const_literal_against_type(
+                owner.id,
+                ConstLiteralType::Primitive(primitive),
+                expr,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+            )
+        }
+        // Any other statement expression discards its value — walk it
+        // like a call statement: the expression checks through the
+        // general family walk and its family drops. Shapes the bounded
+        // walk cannot type keep gating.
+        _ => {
+            // Discarded-position expressions carry no expectation — the
+            // body's `Str` pin must not flow into their inference.
+            let Some((_, diagnostics)) = str_expr_family(
+                owner,
+                return_ty,
+                expr,
+                locals,
+                str_bindings,
+                None,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(diagnostics))
+        }
     }
 }
 
