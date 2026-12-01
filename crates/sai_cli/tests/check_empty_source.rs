@@ -6751,6 +6751,32 @@ fn str_body_arithmetic_literal_variable_range_checks() {
 }
 
 #[test]
+fn str_body_arithmetic_nested_literal_tree_range_checks() {
+    // Literal leaves of a pure literal arithmetic tree join the
+    // variable constraint sites — `n + (200 + 1)` range-checks the
+    // `200` once a later use fixes `n` to `I8` (IR-1322 review).
+    let output = run_check(
+        "pub fn h(x: I8) -> Str {\n    let n = 1\n    n + (200 + 1)\n    n + x\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range nested literal leaf must report: {stdout}"
+    );
+    let output = run_check(
+        "pub fn h(x: I8) -> Str {\n    let n = 1\n    n + (20 + 1)\n    n + x\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_success_result(output, "wasm32-core", "dev");
+}
+
+#[test]
 fn str_body_unary_literal_range_checks() {
     // An unpinned numeric literal operand of `-`/`~` range-checks
     // against its default primitive — `~9223372036854775808` must

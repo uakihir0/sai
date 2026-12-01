@@ -27325,7 +27325,33 @@ fn str_expr_family(
                 // too — its temporary `I64` family is no concrete pin,
                 // so it neither fixes the variable nor contradicts a
                 // later concrete use.
-                let other_is_literalish = matches!(other_operand.kind, ExprKind::Lit(_))
+                // A pure literal arithmetic tree (`200 + 1`) is
+                // undetermined — its leaves share the tree's type, so
+                // each one joins a variable's constraint sites when the
+                // tree meets it. Shift operands stay out since a shift
+                // amount carries no same-type constraint.
+                fn literal_tree_pure(expr: &HirExpr<'_>) -> bool {
+                    match expr.kind {
+                        ExprKind::Lit(_) => true,
+                        ExprKind::Binary(
+                            BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::Mul
+                            | BinOp::Div
+                            | BinOp::Rem
+                            | BinOp::WrapAdd
+                            | BinOp::WrapSub
+                            | BinOp::WrapMul
+                            | BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor,
+                            left,
+                            right,
+                        ) => literal_tree_pure(left) && literal_tree_pure(right),
+                        _ => false,
+                    }
+                }
+                let other_is_literalish = literal_tree_pure(other_operand)
                     || str_binding_entry(other_operand, locals, str_bindings, inputs)
                         .and_then(|entry| entry.literal)
                         .is_some_and(|seed| str_seed_resolved(&seed).is_none())
@@ -27337,31 +27363,48 @@ fn str_expr_family(
                     continue;
                 };
                 if other_is_literalish {
-                    // A same-kind direct literal joins the variable's
+                    // A same-kind literal joins the variable's
                     // constraint sites like the checker's shared
                     // inference group: when the variable later resolves
                     // — `n + 200` then `n + x` with `x: I8` — the
                     // literal range-checks against the resolved
                     // primitive instead of passing unchecked.
-                    if let ExprKind::Lit(literal) = other_operand.kind {
-                        let same_kind = matches!(
-                            (seed.literal, literal),
-                            (Lit::Int { .. }, Lit::Int { .. })
-                                | (Lit::Float { .. }, Lit::Float { .. })
-                        );
-                        if same_kind && str_seed_resolved(&seed).is_none() {
-                            if let Lit::Int { value, negated } = literal {
-                                str_seed_root(&seed)
-                                    .sites
-                                    .borrow_mut()
-                                    .push((Lit::Int { value, negated }, other_operand.span));
+                    if str_seed_resolved(&seed).is_none() {
+                        fn push_sites(
+                            expr: &HirExpr<'_>,
+                            seed_literal: Lit<'static>,
+                            root: &StrLiteralSeed,
+                        ) {
+                            match expr.kind {
+                                ExprKind::Lit(literal) => {
+                                    let same_kind = matches!(
+                                        (seed_literal, literal),
+                                        (Lit::Int { .. }, Lit::Int { .. })
+                                            | (Lit::Float { .. }, Lit::Float { .. })
+                                    );
+                                    if !same_kind {
+                                        return;
+                                    }
+                                    if let Lit::Int { value, negated } = literal {
+                                        root.sites
+                                            .borrow_mut()
+                                            .push((Lit::Int { value, negated }, expr.span));
+                                    }
+                                    if let Lit::Float { text, negated } = literal {
+                                        root.sites
+                                            .borrow_mut()
+                                            .push((Lit::Float { text, negated }, expr.span));
+                                    }
+                                }
+                                ExprKind::Binary(_, left, right) => {
+                                    push_sites(left, seed_literal, root);
+                                    push_sites(right, seed_literal, root);
+                                }
+                                _ => {}
                             }
-                            if let Lit::Float { text, negated } = literal {
-                                str_seed_root(&seed)
-                                    .sites
-                                    .borrow_mut()
-                                    .push((Lit::Float { text, negated }, other_operand.span));
-                            }
+                        }
+                        if literal_tree_pure(other_operand) {
+                            push_sites(other_operand, seed.literal, &str_seed_root(&seed));
                         }
                     }
                     continue;
