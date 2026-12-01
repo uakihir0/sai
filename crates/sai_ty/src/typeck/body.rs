@@ -9066,9 +9066,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                         sub: None,
                                         ..
                                     } => {
+                                        // Arity/unknown-variant errors are
+                                        // already recorded — skip the
+                                        // out-of-range binding instead of
+                                        // discarding them.
                                         let Some(payload_type) = site.payload.get(index).copied()
                                         else {
-                                            return Err(());
+                                            continue;
                                         };
                                         alternative_bindings.push((binding, payload_type));
                                     }
