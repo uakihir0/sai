@@ -40,6 +40,27 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1310 — Format string interpolation in Str positions
+
+- **Slice:** `f"..."` format strings type as `Str` in stage-0 positions:
+  `-> Str` body tails, `if` branch tails, inferred and annotated `Str`
+  let-initializers (in both `-> Str` and primitive bodies). The spec's
+  `Format` trait is stage 2, so interpolation pieces follow a stage-0
+  approximation: pieces must be literals, locally resolvable paths, or
+  const references; call and other composite piece expressions stay
+  conservatively gated, and format specifiers are unvalidated.
+- **Driver (`sai_driver`):** `-> Str` bodies walk entirely driver-side.
+  `str_format_string_pieces_supported` validates piece shapes; admitted
+  in `str_pure_init_family`, `str_literal_family_init`, the
+  `check_function_str_tail` leaf gate, and
+  `check_const_literal_against_type` (types as `Str`); scan mirrors
+  `str_shaped_local_init` / `str_clean_expr` admit the shape.
+- **Kernel (`sai_ty`):** `check_format_string` validates pieces inside
+  primitive-body `Str` positions (`check_str_branch_tail`,
+  `check_str_annotated_initializer`).
+- **Recorded boundary:** functions with 3+ parameters remain outside
+  the scan's parameter slice (pre-existing, unrelated).
+
 ## IR-1309 — Str scrutinee matches with string literal patterns
 
 - **Slice:** `match` over `Str` scrutinees (spec N-C-33 stage-0 slice):
@@ -59,6 +80,7 @@
 - **Record boundary:** let-initializer-position Str matches still gate
   (asymmetric with primitive let-initializers) — follow-up.
 
+||||||| parent of 03b4d9cc (Check format string interpolation in Str positions (IR-1310))
 ## IR-1308 — Nested direct calls signature through the fixpoint at any depth
 
 - **Slice:** Removed the deliberate one-level nesting boundary on direct

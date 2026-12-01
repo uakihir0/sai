@@ -13494,7 +13494,6 @@ fn function_body_forms_outside_direct_parameter_slice_remain_gated() {
         "pub fn generic_str_identity<T>(value: Str) -> Str { value }\n",
         "pub fn byte_string_return() -> Str { b\"text\" }\n",
         "pub fn string_expression() -> Str { \"a\" + \"b\" }\n",
-        "pub fn format_string_return() -> Str { f\"hello {1}\" }\n",
         "pub fn generic_str_return<T>() -> Str { \"text\" }\n",
         "pub fn raw_str_return() -> r#Str { \"text\" }\n",
         "pub fn local() -> I32 {\nlet (first, second): (I32, I32) = (1, 2)\nfirst\n}\n",
@@ -22587,6 +22586,37 @@ fn nested_direct_call_type_errors_are_reported() {
 }
 
 #[test]
+fn format_string_interpolation_check() {
+    for source in [
+        // Plain format string tails type as `Str`.
+        "pub fn tail() -> Str { f\"hello\" }\n",
+        // Scalar and `Str` interpolation pieces in tails.
+        "pub fn tail(x: I32, s: Str) -> Str { f\"x={x} s={s} x2={x}\" }\n",
+        // Literal interpolation pieces.
+        "pub fn tail() -> Str { f\"num {5} flag {true}\" }\n",
+        // Inferred and annotated `Str` locals from format strings.
+        "pub fn tail(x: I32) -> Str { let s = f\"v{x}\"\n    s }\n",
+        "pub fn tail(x: I32) -> Str { let s: Str = f\"v{x}\"\n    s }\n",
+        // Format strings in `if` branch tails.
+        "pub fn tail(x: I32) -> Str { if x > 0 { f\"pos {x}\" } else { \"neg\" } }\n",
+        // Annotated format string locals inside primitive bodies.
+        "pub fn tail(x: I32) -> I32 { let s: Str = f\"v{x}\"\n    x }\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+fn format_string_unsupported_pieces_remain_gated() {
+    for source in [
+        // Call interpolation pieces stay behind the stage gate.
+        "fn g() -> I32 { 1 }\npub fn tail() -> Str { f\"val {g()}\" }\n",
+        // Unresolvable interpolation pieces stay gated.
+        "pub fn tail() -> Str { f\"val {nope}\" }\n",
+    ] {
+        assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
+    }
+}
+
 fn str_scrutinee_match_check() {
     for source in [
         // String literal arms byte-compare against the `Str` scrutinee;

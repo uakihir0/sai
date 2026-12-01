@@ -19504,6 +19504,15 @@ const STR_LOOP_SCAN_FUEL: usize = 64;
 // literal, a path to an already-tracked `Str` binding, or a nested
 // block whose tail yields `Str` the same way. `str_bindings` carries
 // the `Str` bindings known so far.
+fn str_format_string_shape_is_supported(pieces: &[sai_hir::expressions::FmtPiece<'_>]) -> bool {
+    pieces.iter().all(|piece| match piece {
+        sai_hir::expressions::FmtPiece::Text(_) => true,
+        sai_hir::expressions::FmtPiece::Arg { expr, .. } => {
+            matches!(expr.kind, ExprKind::Lit(_) | ExprKind::Path(_))
+        }
+    })
+}
+
 fn str_shaped_local_init(
     init: &HirExpr<'_>,
     locals: &LocalResolution,
@@ -19535,6 +19544,7 @@ fn str_shaped_local_init(
             fuel,
         ),
         ExprKind::Lit(Lit::Str(_)) => true,
+        ExprKind::FormatString(pieces) => str_format_string_shape_is_supported(pieces),
         ExprKind::Path(path) => {
             resolved_plain_local_path_binding(path, locals, inputs)
                 .is_some_and(|source| str_bindings.contains(&source))
@@ -26428,6 +26438,11 @@ fn str_literal_family_init(
 ) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
     match init.kind {
         ExprKind::Lit(Lit::Str(_)) => return Ok(Some(("`Str`", Vec::new()))),
+        ExprKind::FormatString(pieces)
+            if str_format_string_pieces_supported(pieces, locals, str_bindings, inputs) =>
+        {
+            return Ok(Some(("`Str`", Vec::new())));
+        }
         ExprKind::Lit(literal) => {
             // An annotated primitive pins the literal's family and its
             // check (`let n: I8 = 200` checks `200` against `I8`).
@@ -32418,6 +32433,36 @@ fn str_shadow_str_bindings(str_bindings: &StrLocalBindings) -> StrLocalBindings 
         .collect()
 }
 
+fn str_format_string_pieces_supported(
+    pieces: &[FmtPiece<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    pieces.iter().all(|piece| match piece {
+        FmtPiece::Text(_) => true,
+        FmtPiece::Arg { expr, .. } => match expr.kind {
+            ExprKind::Lit(_) => true,
+            ExprKind::Path(path) => {
+                if path.root != PathRoot::Plain
+                    || path.segments.len() != 1
+                    || path.segments[0].args.is_some()
+                {
+                    return false;
+                }
+                match locals.paths.get(&path.hir_id) {
+                    Some(PathRes {
+                        base: Res::Local(_),
+                        ..
+                    }) => true,
+                    _ => str_const_entry(path.hir_id, inputs).is_some(),
+                }
+            }
+            _ => false,
+        },
+    })
+}
+
 fn str_pure_init_family(
     init: &HirExpr<'_>,
     locals: &LocalResolution,
@@ -32436,6 +32481,11 @@ fn str_pure_init_family(
         // carry their record name, not a call-shape family).
         ExprKind::Field { .. } => str_self_field_projected_family(init, inputs),
         ExprKind::Lit(Lit::Str(_)) => Some("`Str`"),
+        ExprKind::FormatString(pieces)
+            if str_format_string_pieces_supported(pieces, locals, str_bindings, inputs) =>
+        {
+            Some("`Str`")
+        }
         ExprKind::Lit(literal) => str_scalar_family_name(literal),
         ExprKind::Tuple(elements) if elements.is_empty() => Some("`()`"),
         ExprKind::Unary(operator, operand) => {
@@ -34840,6 +34890,7 @@ fn str_clean_expr(
 ) -> bool {
     match expr.kind {
         ExprKind::Lit(Lit::Str(_)) => true,
+        ExprKind::FormatString(pieces) => str_format_string_shape_is_supported(pieces),
         _ if str_self_field_projected_family(expr, inputs) == Some("`Str`") => true,
         ExprKind::If {
             then,
@@ -35763,7 +35814,16 @@ fn check_function_str_tail(
         }
         return Ok(Some(diagnostics));
     }
-    if !matches!(tail.kind, ExprKind::Lit(Lit::Str(_))) && !is_direct_function_scalar_literal(tail)
+    let format_string_tail = matches!(tail.kind, ExprKind::FormatString(_))
+        && match tail.kind {
+            ExprKind::FormatString(pieces) => {
+                str_format_string_pieces_supported(pieces, locals, str_bindings, inputs)
+            }
+            _ => false,
+        };
+    if !matches!(tail.kind, ExprKind::Lit(Lit::Str(_)))
+        && !format_string_tail
+        && !is_direct_function_scalar_literal(tail)
     {
         return Ok(None);
     }
@@ -38738,6 +38798,13 @@ fn check_const_literal_against_type(
     snapshot: &WorkspaceSnapshot,
     target_cfg: &TargetCfg,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if matches!(value.kind, ExprKind::FormatString(_)) {
+        return if matches!(literal_type, ConstLiteralType::Str) {
+            Ok(Some(Vec::new()))
+        } else {
+            Ok(None)
+        };
+    }
     let literal = match value.kind {
         ExprKind::Lit(literal) => Some(literal),
         ExprKind::Tuple(elements) if elements.is_empty() => None,
