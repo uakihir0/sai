@@ -130,6 +130,15 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1316: At-patterns in `-> Str` bodies validate their sub-patterns
+
+- **Status:** implemented.
+- **Gap:** `match x { n @ 5 => "five", _ => "other" }` inside a `-> Str` function body was rejected `FEATURE_NOT_IMPLEMENTED`, although the same match type-checks in a primitive body since IR-1305. The str-walk's arm-pattern admission accepted only plain (`sub: None`) bindings, and its coverage computation treated every binding-shaped pattern — including `n @ 5` — as an unconditional catch-all.
+- **Decision:** `str_match_arm_pattern` validates at-pattern sub-patterns recursively through the same walk, so literal, range, const and or sub-patterns check against the scrutinee primitive exactly like the kernel's admission and the outer binding seeds the scrutinee family like a plain binding. Coverage uses a shared `str_pat_is_catch_all` test: an at-pattern is a catch-all only when its own sub-pattern is irrefutable (`n @ _`, `n @ m`), never for a refining sub — the same rule the kernel applies in `check_match_arm_pattern`. The fix covers value-position, initializer and statement matches in `-> Str` bodies uniformly.
+- **Review required:** Verify `n @ 5` leaves a following `_` arm reachable, `n @ _` still marks later arms unreachable, a missing catch-all after a refining at-pattern reports `NON_EXHAUSTIVE_MATCH`, and mismatched literal subs report `TYPE_MISMATCH`.
+- **Failure boundary:** or-pattern alternatives carrying at-pattern bindings (`n @ 5 | m @ 7`) still gate — admitting them needs binding-consistency seeding across alternatives in the scan, the same open work as IR-1304's deeper follow-up.
+
+
 ## IR-1311 — Const sub-patterns in at-patterns and or-sub-patterns
 
 - **Slice:** const references as pattern sub-positions: `n @ MAX`,
