@@ -32196,9 +32196,57 @@ fn str_stmt_expr_unit(
                         )?,
                         _ => None,
                     },
-                    // A non-block arm body is a valid expression whose
-                    // value the statement match discards — walk it like
-                    // any statement expression instead of gating.
+                    // Control-flow arm bodies walk like block tails in
+                    // unit context — `return`, `break` and nested
+                    // `if`/`match`/`loop` have no value to discard.
+                    ExprKind::Return(_)
+                    | ExprKind::Break { .. }
+                    | ExprKind::Continue { .. }
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. }
+                    | ExprKind::Loop { .. }
+                    | ExprKind::Block(_) => str_stmt_expr_unit(
+                        owner,
+                        return_ty,
+                        arm.body,
+                        locals,
+                        &arm_bindings,
+                        expected,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        break_ctx,
+                        frame,
+                        frame_label,
+                        call_signatures,
+                    )?,
+                    // A bare integer or float literal in discarded
+                    // position still range-checks against its default
+                    // primitive — an out-of-range literal must not pass
+                    // silently just because the value is unused.
+                    ExprKind::Lit(literal)
+                        if matches!(literal, Lit::Int { .. } | Lit::Float { .. }) =>
+                    {
+                        let primitive = if matches!(literal, Lit::Int { .. }) {
+                            sai_resolve::prelude::PrimTy::I64
+                        } else {
+                            sai_resolve::prelude::PrimTy::F64
+                        };
+                        check_const_literal_against_type(
+                            owner.id,
+                            ConstLiteralType::Primitive(primitive),
+                            arm.body,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                        )?
+                    }
+                    // Any other non-block arm body is a valid expression
+                    // whose value the statement match discards — walk it
+                    // like any statement expression instead of gating.
                     _ => match str_expr_family(
                         owner,
                         return_ty,
