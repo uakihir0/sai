@@ -282,6 +282,18 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn at_patterns_check() {
+    for source in [
+        "pub fn f(x: I32) -> I32 {\n    match x {\n        n @ 5 => n,\n        _ => 0,\n    }\n}\n\n",
+        "pub fn f(x: I32) -> I32 {\n    match x {\n        n @ (1 | 2) => n,\n        _ => 0,\n    }\n}\n\n",
+        "pub fn f(x: I32) -> I32 {\n    match x {\n        n @ _ => n + 1,\n    }\n}\n\n",
+        "pub fn f(b: Bool) -> I32 {\n    match b {\n        n @ true => 1,\n        m @ false => 0,\n    }\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn or_pattern_binding_alternatives_check() {
     for source in [
         "enum E {\n    A(I32),\n    B(I32),\n}\npub fn f(e: E) -> I32 {\n    match e {\n        E.A(x) | E.B(x) => x,\n    }\n}\n\n",

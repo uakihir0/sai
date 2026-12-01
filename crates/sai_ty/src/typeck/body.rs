@@ -9749,6 +9749,62 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.check_match_const_pattern(arm.pat.hir_id, arm.pat.hir_id, scrutinee_type)?;
             }
             PatKind::Wild => *catch_all = arm.guard.is_none(),
+            // `x @ P` binds the scrutinee and tests `P` — coverage and
+            // literal checks come from the sub-pattern (spec N-C-24).
+            PatKind::Binding {
+                mode: BindingMode::Value,
+                binding,
+                sub: Some(sub),
+                ..
+            } => {
+                *arm_binding = Some((
+                    binding,
+                    self.known_bindings
+                        .insert(binding, LocalType::Concrete(scrutinee_type)),
+                ));
+                match sub.kind {
+                    PatKind::Wild => *catch_all = arm.guard.is_none(),
+                    PatKind::Lit(literal) => {
+                        if arm.guard.is_none() {
+                            if let Lit::Bool(value) = literal {
+                                if value {
+                                    bool_cover.0 = true;
+                                } else {
+                                    bool_cover.1 = true;
+                                }
+                            }
+                        }
+                        self.check_match_literal_pattern(literal, sub.hir_id, scrutinee_type)?
+                    }
+                    PatKind::Or(alternatives)
+                        if !alternatives.is_empty()
+                            && alternatives
+                                .iter()
+                                .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                    {
+                        for alternative in alternatives {
+                            let PatKind::Lit(literal) = alternative.kind else {
+                                return Err(());
+                            };
+                            if arm.guard.is_none() {
+                                if let Lit::Bool(value) = literal {
+                                    if value {
+                                        bool_cover.0 = true;
+                                    } else {
+                                        bool_cover.1 = true;
+                                    }
+                                }
+                            }
+                            self.check_match_literal_pattern(
+                                literal,
+                                alternative.hir_id,
+                                scrutinee_type,
+                            )?;
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
             PatKind::Binding {
                 mode: BindingMode::Value,
                 binding,

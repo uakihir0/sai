@@ -20785,6 +20785,21 @@ fn primitive_match_tail_shape_is_supported(
             PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value,
                 binding,
+                sub: Some(sub),
+                ..
+            } if matches!(sub.kind, PatKind::Wild | PatKind::Lit(_))
+                || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_)))) =>
+            {
+                if matches!(sub.kind, PatKind::Wild) {
+                    catch_all = arm.guard.is_none();
+                }
+                let mut extended = preceding_bindings.clone();
+                extended.insert(binding);
+                arm_bindings = Some(extended);
+            }
+            PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value,
+                binding,
                 sub: None,
                 ..
             } => {
@@ -21321,6 +21336,21 @@ fn primitive_match_stmt_shape_is_supported(
                     }
                 }
                 PatKind::Wild => catch_all = arm.guard.is_none(),
+                PatKind::Binding {
+                    mode: sai_hir::patterns::BindingMode::Value,
+                    binding,
+                    sub: Some(sub),
+                    ..
+                } if matches!(sub.kind, PatKind::Wild | PatKind::Lit(_))
+                    || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_)))) =>
+                {
+                    if matches!(sub.kind, PatKind::Wild) {
+                        catch_all = arm.guard.is_none();
+                    }
+                    let mut extended = preceding_bindings.clone();
+                    extended.insert(binding);
+                    arm_bindings = Some(extended);
+                }
                 PatKind::Binding {
                     mode: sai_hir::patterns::BindingMode::Value,
                     sub: None,
