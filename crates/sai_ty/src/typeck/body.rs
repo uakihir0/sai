@@ -9482,6 +9482,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 },
                             });
                         }
+                        let mut alternative_constrains = false;
                         if let Some(args) = args {
                             let mut alternative_bindings: Vec<(sai_hir::BindingId, PrimTy)> =
                                 Vec::new();
@@ -9491,7 +9492,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     PatKind::Binding {
                                         mode: BindingMode::Value,
                                         binding,
-                                        sub: None,
+                                        sub,
                                         ..
                                     } => {
                                         // Arity/unknown-variant errors are
@@ -9502,6 +9503,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                         else {
                                             continue;
                                         };
+                                        // `x @ P` in payload position binds
+                                        // the payload and tests `P` — a
+                                        // literal (or or-alternatives of
+                                        // literals) constrains coverage, so
+                                        // the alternative no longer covers
+                                        // its variant by itself; narrower
+                                        // sub-shapes stay gated.
+                                        if let Some(sub) = sub {
+                                            match sub.kind {
+                                                PatKind::Wild => {}
+                                                PatKind::Lit(literal) => {
+                                                    alternative_constrains = true;
+                                                    self.check_match_literal_pattern(
+                                                        literal,
+                                                        sub.hir_id,
+                                                        payload_type,
+                                                    )?;
+                                                }
+                                                PatKind::Or(subs)
+                                                    if !subs.is_empty()
+                                                        && subs.iter().all(|s| {
+                                                            matches!(s.kind, PatKind::Lit(_))
+                                                        }) =>
+                                                {
+                                                    alternative_constrains = true;
+                                                    for s in subs {
+                                                        let PatKind::Lit(literal) = s.kind else {
+                                                            return Err(());
+                                                        };
+                                                        self.check_match_literal_pattern(
+                                                            literal,
+                                                            s.hir_id,
+                                                            payload_type,
+                                                        )?;
+                                                    }
+                                                }
+                                                _ => return Err(()),
+                                            }
+                                        }
                                         alternative_bindings.push((binding, payload_type));
                                     }
                                     _ => return Err(()),
@@ -9555,15 +9595,27 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         if !unknown {
                             // Duplicates inside the or-arm itself are
                             // unreachable regardless of the arm's guard —
-                            // the guard gates coverage, not redundancy.
-                            if covered.contains(&site.variant) || !arm_variants.insert(site.variant)
+                            // the guard gates coverage, not redundancy. A
+                            // constraining alternative (`x @ 1`) never
+                            // covers its variant, so a same-variant
+                            // sibling after it can still match and is not
+                            // unreachable either.
+                            // `arm_variants` tracks covering alternatives
+                            // only — a constraining sibling leaves the
+                            // variant open, but one after a covering
+                            // sibling is still unreachable.
+                            if covered.contains(&site.variant)
+                                || arm_variants.contains(&site.variant)
                             {
                                 self.errors.push(PrimitiveBodyError {
                                     node: alternative.hir_id,
                                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                                 });
                             }
-                            if arm.guard.is_none() {
+                            if !alternative_constrains {
+                                arm_variants.insert(site.variant);
+                            }
+                            if arm.guard.is_none() && !alternative_constrains {
                                 covered.insert(site.variant);
                             }
                         }
@@ -9607,7 +9659,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 let PatKind::Binding {
                                     mode: BindingMode::Value,
                                     binding,
-                                    sub: None,
                                     ..
                                 } = arg.pat.kind
                                 else {
@@ -9710,12 +9761,60 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             let PatKind::Binding {
                                 mode: BindingMode::Value,
                                 binding,
-                                sub: None,
+                                sub,
                                 ..
                             } = arg.pat.kind
                             else {
                                 return Err(());
                             };
+                            // `x @ P` in payload position binds the payload
+                            // and tests `P` against it — a literal sub-pattern
+                            // constrains the payload exactly like an in-place
+                            // literal, so it shares the coverage accounting;
+                            // or-alternatives of literals do the same per
+                            // alternative. Narrower sub-shapes (ranges,
+                            // nested constructors) stay gated.
+                            if let Some(sub) = sub {
+                                match sub.kind {
+                                    PatKind::Wild => {}
+                                    PatKind::Lit(literal) => {
+                                        literal_positions += 1;
+                                        if literal_positions > 1 {
+                                            return Err(());
+                                        }
+                                        arm_covers = false;
+                                        self.check_match_literal_pattern(
+                                            literal,
+                                            sub.hir_id,
+                                            payload_type,
+                                        )?;
+                                        lit_checks.push((index, literal));
+                                    }
+                                    PatKind::Or(subs)
+                                        if !subs.is_empty()
+                                            && subs
+                                                .iter()
+                                                .all(|s| matches!(s.kind, PatKind::Lit(_))) =>
+                                    {
+                                        literal_positions += 1;
+                                        if literal_positions > 1 {
+                                            return Err(());
+                                        }
+                                        arm_covers = false;
+                                        for s in subs {
+                                            let PatKind::Lit(literal) = s.kind else {
+                                                return Err(());
+                                            };
+                                            self.check_match_literal_pattern(
+                                                literal,
+                                                s.hir_id,
+                                                payload_type,
+                                            )?;
+                                        }
+                                    }
+                                    _ => return Err(()),
+                                }
+                            }
                             installed.push((
                                 binding,
                                 self.known_bindings
@@ -9734,6 +9833,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 sub: None,
                                                 ..
                                             }
+                                    )
+                                    || matches!(
+                                        arg.pat.kind,
+                                        PatKind::Binding {
+                                            mode: BindingMode::Value,
+                                            sub: Some(sub),
+                                            ..
+                                        } if matches!(sub.kind, PatKind::Wild)
                                     )
                             });
                             if others_cover
