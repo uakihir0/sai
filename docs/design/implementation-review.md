@@ -4,6 +4,31 @@
 
 ## Open for review
 
+### IR-1314 — `Str` consts are valid patterns in `Str` matches
+
+- **Slice:** `match s { KEY => 1, _ => 2 }` with `const KEY: Str`
+  type-checks in top-level, or-alternative (`KEY | "b"`), and at-sub
+  (`x @ KEY`, `x @ (KEY | "b")`) positions. A primitive const in a
+  `Str` pattern position reports `TYPE_MISMATCH` against the `Str`
+  expectation. At-patterns inside `-> Str` bodies remain gated — a
+  separate boundary that already applied to literal at-patterns there.
+- **Kernel:** `check_str_const_pattern` validates the const path type
+  through `const_path_types` (`ConstPathType::Str` admits; primitives
+  mismatch); the driver scan already recorded the sites generically,
+  so no mirror changes were needed.
+- **Verification:** probes cover all four positions plus the primitive
+  mismatch. CLI fixtures `str_match_const_patterns_check` (4 forms)
+  and `str_match_primitive_const_pattern_mismatch_is_reported` pin the
+  slice.
+
+### Out of scope — `for` loops
+
+- `for` loops stay unimplemented by design: iteration resolves through
+  the iterator protocol (trait method resolution and effect-polymorphic
+  `next` calls), which is stage-2+ machinery outside the primitive walk
+  this stage implements. This is a deliberate deferral, not an
+  overlooked gap.
+
 ### IR-1312 — `Str` bodies with three or more parameters type-check
 
 - **Slice:** the `-> Str` body walk no longer gates at two parameters.

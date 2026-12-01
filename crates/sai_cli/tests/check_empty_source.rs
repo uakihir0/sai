@@ -6390,6 +6390,40 @@ fn str_body_three_parameter_copy_mismatch_is_reported() {
 }
 
 #[test]
+fn str_match_const_patterns_check() {
+    // `Str` consts are valid patterns in `Str` matches: top-level,
+    // or-alternative, and at-sub positions (IR-1314).
+    for source in [
+        "pub fn h(s: Str) -> I32 {\n    match s { KEY => 1, _ => 2 }\n}\nconst KEY: Str = \"a\"\n",
+        "pub fn h(s: Str) -> I32 {\n    match s { KEY | \"b\" => 1, _ => 2 }\n}\nconst KEY: Str = \"a\"\n",
+        "pub fn h(s: Str) -> I32 {\n    match s { x @ KEY => 1, _ => 2 }\n}\nconst KEY: Str = \"a\"\n",
+        "pub fn h(s: Str) -> I32 {\n    match s { x @ (KEY | \"b\") => 1, _ => 2 }\n}\nconst KEY: Str = \"a\"\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "str const patterns must be supported: {stdout}"
+        );
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn str_match_primitive_const_pattern_mismatch_is_reported() {
+    let source =
+        "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("\"code\":\"TYPE_MISMATCH\""), "{stdout}");
+    assert!(
+        !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn public_unannotated_literal_copy_emits_check_result() {
     for source in [
         "pub fn integer_copy() -> I32 {\n    let source = 42\n    let copied = source\n    copied\n}\n",
