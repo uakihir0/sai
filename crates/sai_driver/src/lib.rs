@@ -8805,6 +8805,91 @@ fn check_function_body_shape_dispatch(
         }
     }
 
+    if sig.params.len() >= 3 && sig.params.len() == body.params.len() {
+        let mut pairs = Vec::with_capacity(sig.params.len());
+        let mut names = std::collections::HashSet::new();
+        let mut seen_bindings = std::collections::HashSet::new();
+        let mut valid = true;
+        for (parameter, body_parameter) in sig.params.iter().zip(body.params.iter()) {
+            if parameter.is_self
+                || parameter.mutable != body_parameter.mutable
+                || !parameter
+                    .name
+                    .is_some_and(|name| function_name_is_supported(name, symbols, inputs))
+                || parameter.name != body_parameter.name
+                || !names.insert(parameter.name)
+                || !seen_bindings.insert(body_parameter.binding)
+            {
+                valid = false;
+                break;
+            }
+            pairs.push((parameter, body_parameter));
+        }
+        if valid {
+            let mut families = Vec::with_capacity(pairs.len());
+            let mut all_resolve = true;
+            for (parameter, _) in &pairs {
+                match resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs)
+                    .and_then(str_parameter_family)
+                {
+                    Some(family) => families.push(family),
+                    None => {
+                        all_resolve = false;
+                        break;
+                    }
+                }
+            }
+            if all_resolve
+                && matches!(
+                    sig.ret.and_then(|ty| {
+                        resolve_function_direct_type(*ty, type_paths, symbols, inputs)
+                    }),
+                    Some(FunctionDirectType::Str)
+                )
+            {
+                let mut str_bindings = StrLocalBindings::default();
+                for ((_, body_parameter), family) in pairs.iter().zip(families.iter()) {
+                    str_bindings.insert(
+                        body_parameter.binding,
+                        StrLocalEntry {
+                            family: *family,
+                            literal: None,
+                        },
+                    );
+                }
+                let augmented_str_calls = str_method_call_signatures(
+                    block,
+                    &str_bindings,
+                    direct_call_signatures,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                );
+                let Some(diagnostics) = check_function_str_local_block(
+                    owner,
+                    *sig.ret.expect("Str return is present"),
+                    block,
+                    &mut str_bindings,
+                    locals,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    false,
+                    StrStmtLoopFrame::None,
+                    augmented_str_calls.as_ref().or(direct_call_signatures),
+                )?
+                else {
+                    return Ok(FunctionBodyTypeCheck::Unsupported);
+                };
+                return Ok(FunctionBodyTypeCheck::Supported { diagnostics });
+            }
+        }
+        return Ok(FunctionBodyTypeCheck::Unsupported);
+    }
+
     let (parameter, parameter_pair) = match (sig.params, body.params) {
         ([], []) => (None, None),
         ([parameter], [body_parameter])
