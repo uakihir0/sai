@@ -6023,6 +6023,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         Ok(joined.unwrap_or(LocalType::Error(None)))
     }
 
+    /// A unit-constructor-shaped pattern in a `Str` match is a const
+    /// reference: valid when the const is `Str`-typed, a mismatch when
+    /// primitive. Float consts are never valid patterns.
+    fn check_str_const_pattern(
+        &mut self,
+        pattern_node: HirId,
+        diagnostic_node: HirId,
+    ) -> Result<(), ()> {
+        let Some(const_type) = self
+            .input
+            .const_path_types
+            .and_then(|types| types.get(&pattern_node))
+        else {
+            return Err(());
+        };
+        match const_type {
+            ConstPathType::Str => Ok(()),
+            ConstPathType::Primitive(primitive) => {
+                // Float consts are never valid patterns — the spec-mandated
+                // diagnostic is `CONST_PATTERN_TYPE`, not a mismatch.
+                let kind = if matches!(primitive, PrimTy::F32 | PrimTy::F64) {
+                    PrimitiveBodyErrorKind::ConstPatternType {
+                        found: ScalarType::Primitive(*primitive),
+                    }
+                } else {
+                    PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                        expected: ScalarType::Str,
+                        found: ScalarType::Primitive(*primitive),
+                    }
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: diagnostic_node,
+                    kind,
+                });
+                Ok(())
+            }
+        }
+    }
+
     fn check_str_arm_pattern(
         &mut self,
         arm: &'hir Arm<'hir>,
@@ -6033,17 +6072,38 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             PatKind::Lit(literal) => {
                 self.check_str_literal_pattern(literal, arm.pat.hir_id);
             }
+            PatKind::Ctor {
+                args: None,
+                has_rest: false,
+                path,
+                ..
+            } => {
+                self.check_str_const_pattern(path.hir_id, arm.pat.hir_id)?;
+            }
             PatKind::Or(alternatives)
                 if !alternatives.is_empty()
-                    && alternatives
-                        .iter()
-                        .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                    && alternatives.iter().all(|alternative| {
+                        matches!(alternative.kind, PatKind::Lit(_))
+                            || matches!(
+                                alternative.kind,
+                                PatKind::Ctor {
+                                    args: None,
+                                    has_rest: false,
+                                    ..
+                                }
+                            )
+                    }) =>
             {
                 for alternative in alternatives {
-                    let PatKind::Lit(literal) = alternative.kind else {
-                        return Err(());
-                    };
-                    self.check_str_literal_pattern(literal, alternative.hir_id);
+                    match alternative.kind {
+                        PatKind::Lit(literal) => {
+                            self.check_str_literal_pattern(literal, alternative.hir_id);
+                        }
+                        PatKind::Ctor { path, .. } => {
+                            self.check_str_const_pattern(path.hir_id, alternative.hir_id)?;
+                        }
+                        _ => return Err(()),
+                    }
                 }
             }
             PatKind::Wild => *catch_all = arm.guard.is_none(),
@@ -6068,17 +6128,38 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     PatKind::Lit(literal) => {
                         self.check_str_literal_pattern(literal, sub.hir_id);
                     }
+                    PatKind::Ctor {
+                        args: None,
+                        has_rest: false,
+                        path,
+                        ..
+                    } => {
+                        self.check_str_const_pattern(path.hir_id, sub.hir_id)?;
+                    }
                     PatKind::Or(alternatives)
                         if !alternatives.is_empty()
-                            && alternatives
-                                .iter()
-                                .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                            && alternatives.iter().all(|alternative| {
+                                matches!(alternative.kind, PatKind::Lit(_))
+                                    || matches!(
+                                        alternative.kind,
+                                        PatKind::Ctor {
+                                            args: None,
+                                            has_rest: false,
+                                            ..
+                                        }
+                                    )
+                            }) =>
                     {
                         for alternative in alternatives {
-                            let PatKind::Lit(literal) = alternative.kind else {
-                                return Err(());
-                            };
-                            self.check_str_literal_pattern(literal, alternative.hir_id);
+                            match alternative.kind {
+                                PatKind::Lit(literal) => {
+                                    self.check_str_literal_pattern(literal, alternative.hir_id);
+                                }
+                                PatKind::Ctor { path, .. } => {
+                                    self.check_str_const_pattern(path.hir_id, alternative.hir_id)?;
+                                }
+                                _ => return Err(()),
+                            }
                         }
                     }
                     _ => return Err(()),
