@@ -4,6 +4,26 @@
 
 ## Open for review
 
+### IR-1315 — unreachable enum arm payload literals validate
+
+- **Slice:** constructor patterns in unreachable enum match arms
+  validate their payload literals against the declared payload types:
+  `match e { _ => 1, E.A(false) => 2 }` with `A(I32)` now reports
+  `TYPE_MISMATCH` alongside the unreachable warning, in plain and
+  or-alternative positions. Valid literals pass with only the warning;
+  bindings install for the arm body. Unsupported shapes in unreachable
+  arms stay soft-gated (they cannot execute), while tuple/implicit-member
+  shapes keep the hard gate — the same policy as the primitive and str
+  match checkers.
+- **Kernel:** `validate_unreachable_enum_ctor_pattern` mirrors the
+  reachable path's literal-payload validation without coverage
+  tracking; unknown or foreign variants were already scan-diagnosed.
+- **Boundary:** using a payload binding inside an unreachable arm body
+  (`E.A(x) => x`) still gates — the scan admission there is a separate
+  follow-up.
+- **Verification:** CLI fixture `unreachable_enum_arm_payload_literals_check`
+  pins valid and mismatched forms in both positions.
+
 ### IR-1313 — unannotated `Str` scrutinee match initializers join arm literals
 
 - **Slice:** `let x = match s { "a" => 1, _ => 2 }` (no annotation)

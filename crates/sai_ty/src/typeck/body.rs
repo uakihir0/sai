@@ -335,6 +335,9 @@ pub enum PrimitiveBodyErrorKind {
         expected: usize,
         found: usize,
     },
+    /// Or-pattern alternatives bind the same name at different payload
+    /// types — `OR_PATTERN_BINDING_MISMATCH` (spec 3.14).
+    OrPatternBindingTypeMismatch,
     /// A `let`-`else` whose pattern cannot fail to match — the `else`
     /// clause is dead (spec 6.12.2).
     LetElseIrrefutable,
@@ -9317,7 +9320,75 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
-                self.install_enum_arm_bindings(arm, enum_def, &mut installed)?;
+                let validation = if matches!(arm.pat.kind, PatKind::Or(_)) {
+                    // Or-patterns validate every constructor alternative —
+                    // one unsupported alternative must not stop the rest —
+                    // and binding types must agree across alternatives
+                    // exactly like the reachable path (a disagreement is
+                    // spec-invalid, not merely unsupported).
+                    let PatKind::Or(alternatives) = arm.pat.kind else {
+                        unreachable!()
+                    };
+                    let mut first_error = None;
+                    let mut binding_map: Option<
+                        std::collections::HashMap<sai_hir::BindingId, PrimTy>,
+                    > = None;
+                    let mut consistent = true;
+                    for alternative in alternatives {
+                        match self.validate_unreachable_enum_ctor_pattern(
+                            alternative,
+                            enum_def,
+                            &mut installed,
+                        ) {
+                            Ok(bindings) => {
+                                let alt_map: std::collections::HashMap<sai_hir::BindingId, PrimTy> =
+                                    bindings.iter().copied().collect();
+                                match &binding_map {
+                                    None => binding_map = Some(alt_map),
+                                    Some(expected_map) if *expected_map == alt_map => {}
+                                    Some(_) => consistent = false,
+                                }
+                            }
+                            Err(()) => {
+                                if first_error.is_none() {
+                                    first_error = Some(());
+                                }
+                            }
+                        }
+                    }
+                    if !consistent {
+                        // Binding-type disagreement across alternatives is
+                        // `OR_PATTERN_BINDING_MISMATCH` — diagnose it like
+                        // the reachable path instead of aborting, so the
+                        // sibling literal diagnostics already collected
+                        // survive and the arm body still checks.
+                        self.errors.push(PrimitiveBodyError {
+                            node: arm.pat.hir_id,
+                            kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
+                        });
+                    }
+                    if first_error.is_some() {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                } else if matches!(arm.pat.kind, PatKind::Ctor { .. }) {
+                    self.validate_unreachable_enum_ctor_pattern(arm.pat, enum_def, &mut installed)
+                        .map(|_| ())
+                } else {
+                    self.install_enum_arm_bindings(arm, enum_def, &mut installed)
+                };
+                // Valid-but-unsupported shapes must not hard-fail over an
+                // arm that never executes; shapes that can never match an
+                // enum scrutinee stay gated like reachable position.
+                if validation.is_err()
+                    && matches!(
+                        arm.pat.kind,
+                        PatKind::Tuple(_) | PatKind::ImplicitMember { .. }
+                    )
+                {
+                    validation?;
+                }
                 let body_result = arm
                     .guard
                     .map(|guard| self.check_if_condition(guard))
@@ -9451,6 +9522,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 }
                                 Some(expected_map) => {
                                     if *expected_map != alt_map {
+                                        self.errors.push(PrimitiveBodyError {
+                                            node: alternative.hir_id,
+                                            kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
+                                        });
                                         return Err(());
                                     }
                                 }
@@ -9792,6 +9867,108 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             ));
         }
         Ok(())
+    }
+
+    /// Validates one unreachable enum arm's constructor pattern without
+    /// coverage tracking: literal payloads check against their payload
+    /// types exactly like reachable arms, bindings install for the arm
+    /// body, wildcards skip. Coverage and reachability are irrelevant —
+    /// the arm can never execute — but the pattern's own type errors are
+    /// still spec-mandated diagnostics.
+    fn validate_unreachable_enum_ctor_pattern(
+        &mut self,
+        pattern: &sai_hir::patterns::Pat<'hir>,
+        enum_def: sai_hir::DefId,
+        installed: &mut Vec<(BindingId, Option<LocalType>)>,
+    ) -> Result<Vec<(BindingId, PrimTy)>, ()> {
+        let PatKind::Ctor { args, has_rest, .. } = pattern.kind else {
+            return Err(());
+        };
+        let Some(site) = self
+            .input
+            .enum_pattern_sites
+            .and_then(|sites| sites.get(&pattern.hir_id))
+        else {
+            return Err(());
+        };
+        if site.def != enum_def || site.variant == usize::MAX {
+            // Unknown or foreign variants were already diagnosed by the
+            // scan — nothing more to validate against.
+            return Ok(Vec::new());
+        }
+        let payload = site.payload.clone();
+        let arg_count = args.map(|args| args.len()).unwrap_or(0);
+        // Arity mismatches are spec-mandated diagnostics regardless of
+        // reachability — mirror the reachable path exactly.
+        let arity_wrong = if has_rest {
+            arg_count > payload.len()
+        } else {
+            arg_count != payload.len()
+        };
+        let unit_with_parens = payload.is_empty() && args.is_some() && !has_rest;
+        if arity_wrong || unit_with_parens {
+            self.errors.push(PrimitiveBodyError {
+                node: pattern.hir_id,
+                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                    expected: payload.len(),
+                    found: arg_count,
+                },
+            });
+        }
+        let mut bindings = Vec::new();
+        let mut unsupported = false;
+        if let Some(args) = args {
+            for (index, arg) in args.iter().enumerate() {
+                let Some(payload_type) = payload.get(index).copied() else {
+                    break;
+                };
+                match arg.pat.kind {
+                    PatKind::Wild => {}
+                    PatKind::Lit(literal) => {
+                        // Best-effort: one unsupported or erroring literal
+                        // must not stop the remaining payload positions
+                        // from validating.
+                        let _ =
+                            self.check_match_literal_pattern(literal, arg.pat.hir_id, payload_type);
+                    }
+                    PatKind::Binding {
+                        mode: BindingMode::Value,
+                        binding,
+                        sub,
+                        ..
+                    } => {
+                        // The binding's type is the payload type regardless
+                        // of the sub-pattern — `x @ 0` binds exactly like a
+                        // plain `x` for consistency across or-alternatives.
+                        // Literal sub-patterns validate like payload
+                        // literals; deeper sub-patterns skip soft.
+                        if let Some(sub) = sub {
+                            if let PatKind::Lit(literal) = sub.kind {
+                                let _ = self.check_match_literal_pattern(
+                                    literal,
+                                    sub.hir_id,
+                                    payload_type,
+                                );
+                            } else {
+                                unsupported = true;
+                            }
+                        }
+                        installed.push((
+                            binding,
+                            self.known_bindings
+                                .insert(binding, LocalType::Concrete(payload_type)),
+                        ));
+                        bindings.push((binding, payload_type));
+                    }
+                    // Nested or otherwise unsupported payload shapes skip —
+                    // the arm never executes, so soft-gating must not stop
+                    // the sibling positions from validating.
+                    _ => unsupported = true,
+                }
+            }
+        }
+        let _ = unsupported;
+        Ok(bindings)
     }
 
     fn restore_installed_bindings(&mut self, installed: &mut Vec<(BindingId, Option<LocalType>)>) {
