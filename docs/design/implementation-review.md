@@ -4,6 +4,28 @@
 
 ## Open for review
 
+### IR-1313 — unannotated `Str` scrutinee match initializers join arm literals
+
+- **Slice:** `let x = match s { "a" => 1, _ => 2 }` (no annotation)
+  type-checks in primitive bodies: the str patterns check through the
+  shared str-arm walk and the arm body literals join as sites of one
+  shared literal variable, exactly like the primitive-scrutinee join
+  and the enum `LiteralJoin` mode. Path scrutinees resolving to `Str`
+  and signed call scrutinees with `Str` outputs both admit.
+  `NON_EXHAUSTIVE_MATCH` still requires a catch-all (strings are never
+  exhaustive), non-string literal patterns report `TYPE_MISMATCH`
+  against the `Str` expectation, and arms past a catch-all keep the
+  unreachable warning with scratch-state pattern checking.
+- **Kernel:** `check_str_literal_join_match` mirrors
+  `check_str_match_arms` but drives arm bodies through
+  `join_literal_arm_site`; `check_literal_join_match` detects the `Str`
+  scrutinee the same way `check_match_tail` does.
+- **Verification:** probes cover plain/or/binding patterns, downstream
+  use of the joined local, non-exhaustive and wrong-literal errors.
+  CLI fixtures `unannotated_str_scrutinee_match_initializer_checks`
+  (3 forms) and `unannotated_str_scrutinee_match_initializer_errors`
+  pin the slice.
+
 ### IR-1312 — `Str` bodies with three or more parameters type-check
 
 - **Slice:** the `-> Str` body walk no longer gates at two parameters.

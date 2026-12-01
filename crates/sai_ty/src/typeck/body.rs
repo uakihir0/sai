@@ -5968,6 +5968,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         Ok(())
     }
 
+    /// Unannotated `let x = match s { "a" => 1, _ => 2 }` over a `Str`
+    /// scrutinee: the patterns check through the shared str-arm walk,
+    /// the arm bodies join as literal sites like the primitive join.
+    fn check_str_literal_join_match(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+    ) -> Result<LocalType, ()> {
+        let mut catch_all = false;
+        let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
+        let mut joined = None;
+        for arm in arms {
+            if catch_all && !arm.synthesized {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                });
+                let mut scratch_catch_all = false;
+                self.check_str_arm_pattern(arm, &mut scratch_catch_all, &mut arm_binding)?;
+            } else {
+                self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
+            }
+            let body_result = arm
+                .guard
+                .map(|guard| self.check_if_condition(guard))
+                .unwrap_or(Ok(()))
+                .and_then(|_| self.join_literal_arm_site(arm.body, &mut joined));
+            self.restore_arm_binding(&mut arm_binding);
+            body_result?;
+        }
+        if !catch_all {
+            self.errors.push(PrimitiveBodyError {
+                node: scrutinee.hir_id,
+                kind: PrimitiveBodyErrorKind::NonExhaustiveMatch,
+            });
+        }
+        Ok(joined.unwrap_or(LocalType::Error(None)))
+    }
+
     fn check_str_arm_pattern(
         &mut self,
         arm: &'hir Arm<'hir>,
@@ -10284,6 +10323,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return self
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::LiteralJoin)
                 .map(|joined| joined.unwrap_or(LocalType::Error(None)));
+        }
+        if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            if let Ok(LocalType::Str) = self.check_direct_call(scrutinee) {
+                return self.check_str_literal_join_match(scrutinee, arms);
+            }
+        } else if matches!(scrutinee.kind, ExprKind::Path(_))
+            && self
+                .resolve_local_path(scrutinee)
+                .is_ok_and(|local_type| matches!(local_type, LocalType::Str))
+        {
+            return self.check_str_literal_join_match(scrutinee, arms);
         }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call

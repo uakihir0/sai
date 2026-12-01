@@ -6390,6 +6390,50 @@ fn str_body_three_parameter_copy_mismatch_is_reported() {
 }
 
 #[test]
+fn unannotated_str_scrutinee_match_initializer_checks() {
+    // `let x = match s { "a" => 1, _ => 2 }` joins the arm literals with
+    // str pattern checking (IR-1313); the annotated form already worked.
+    for source in [
+        "pub fn h(s: Str) -> I32 {\n    let x = match s { \"a\" => 1, _ => 2 }\n    x\n}\n",
+        "pub fn h(s: Str) -> I32 {\n    let x = match s { \"a\" | \"b\" => 1, _ => 2 }\n    x + 1\n}\n",
+        "pub fn h(s: Str) -> I32 {\n    let x = match s { \"a\" => 1, other => 3 }\n    x\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "unannotated str-scrutinee match initializers must be supported: {stdout}"
+        );
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn unannotated_str_scrutinee_match_initializer_errors() {
+    // A non-string literal pattern mismatches the `Str` expectation, and
+    // a missing catch-all is non-exhaustive — neither hides behind a gate.
+    for (source, code) in [
+        (
+            "pub fn h(s: Str) -> I32 {\n    let x = match s { 5 => 1, _ => 2 }\n    x\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn h(s: Str) -> I32 {\n    let x = match s { \"a\" => 1 }\n    x\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(stdout.contains(code), "{stdout}");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn public_unannotated_literal_copy_emits_check_result() {
     for source in [
         "pub fn integer_copy() -> I32 {\n    let source = 42\n    let copied = source\n    copied\n}\n",
