@@ -282,6 +282,16 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn at_pattern_range_subs_check() {
+    for source in [
+        "pub fn f(x: I32) -> I32 {\n    match x {\n        n @ 1..=10 => n,\n        _ => 0,\n    }\n}\n\n",
+        "pub fn f(x: U8) -> I32 {\n    match x {\n        n @ 0..=255 => 1,\n    }\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn at_patterns_check() {
     for source in [
         "pub fn f(x: I32) -> I32 {\n    match x {\n        n @ 5 => n,\n        _ => 0,\n    }\n}\n\n",

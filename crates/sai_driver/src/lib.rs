@@ -20786,8 +20786,20 @@ fn primitive_match_tail_shape_is_supported(
                 binding,
                 sub: Some(sub),
                 ..
-            } if matches!(sub.kind, PatKind::Wild | PatKind::Lit(_))
-                || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_)))) =>
+            } if matches!(
+                sub.kind,
+                PatKind::Wild | PatKind::Lit(_) | PatKind::Range { .. }
+            ) || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_))))
+                || (matches!(
+                    sub.kind,
+                    PatKind::Ctor {
+                        args: None,
+                        has_rest: false,
+                        ..
+                    }
+                ) && primitive_const_pattern_shape_is_supported(
+                    sub.hir_id, sub.kind, inputs,
+                )) =>
             {
                 if matches!(sub.kind, PatKind::Wild) {
                     catch_all = arm.guard.is_none();
@@ -21339,8 +21351,20 @@ fn primitive_match_stmt_shape_is_supported(
                     binding,
                     sub: Some(sub),
                     ..
-                } if matches!(sub.kind, PatKind::Wild | PatKind::Lit(_))
-                    || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_)))) =>
+                } if matches!(
+                    sub.kind,
+                    PatKind::Wild | PatKind::Lit(_) | PatKind::Range { .. }
+                ) || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_))))
+                    || (matches!(
+                        sub.kind,
+                        PatKind::Ctor {
+                            args: None,
+                            has_rest: false,
+                            ..
+                        }
+                    ) && primitive_const_pattern_shape_is_supported(
+                        sub.hir_id, sub.kind, inputs,
+                    )) =>
                 {
                     if matches!(sub.kind, PatKind::Wild) {
                         catch_all = arm.guard.is_none();

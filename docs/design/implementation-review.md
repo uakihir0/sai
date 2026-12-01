@@ -4,6 +4,10 @@
 
 ## Open for review
 
+### IR-1306: `@`-patterns with range sub-patterns — `n @ 1..=10`
+
+- Range sub-patterns check through the same leaf machinery as top-level range patterns — type mismatches and empty ranges diagnose, and range coverage joins the integer exhaustiveness computation (`n @ 0..=255` covers `U8`). Const sub-patterns (`n @ SOME_CONST`) stay gated — the const-site keying reaches them but the admission chain drops the shape somewhere between the scan mirrors and the kernel; recorded for follow-up.
+
 ### IR-1305: `@`-patterns with literal, wildcard and or-literal sub-patterns — `n @ 5`, `n @ (1 | 2)`
 
 - `x @ P` binds the scrutinee and tests `P` (spec N-C-24): `match x { n @ 5 => n, _ => 0 }`, the or-literal form `n @ (1 | 2)` and the trivially-exhaustive `n @ _` all check in primitive matches. Coverage comes from the sub-pattern — `n @ _` is a catch-all (arms after it diagnose `UNREACHABLE_PATTERN`), `n @ true`/`m @ false` cover `Bool`, and literal sub-patterns alone stay non-exhaustive. Sub-pattern type mismatches diagnose through the normal literal checking.
