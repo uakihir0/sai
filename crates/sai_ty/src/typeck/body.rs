@@ -9595,13 +9595,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         if !unknown {
                             // Duplicates inside the or-arm itself are
                             // unreachable regardless of the arm's guard —
-                            // the guard gates coverage, not redundancy.
-                            if covered.contains(&site.variant) || !arm_variants.insert(site.variant)
+                            // the guard gates coverage, not redundancy. A
+                            // constraining alternative (`x @ 1`) never
+                            // covers its variant, so a same-variant
+                            // sibling after it can still match and is not
+                            // unreachable either.
+                            // `arm_variants` tracks covering alternatives
+                            // only — a constraining sibling leaves the
+                            // variant open, but one after a covering
+                            // sibling is still unreachable.
+                            if covered.contains(&site.variant)
+                                || arm_variants.contains(&site.variant)
                             {
                                 self.errors.push(PrimitiveBodyError {
                                     node: alternative.hir_id,
                                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                                 });
+                            }
+                            if !alternative_constrains {
+                                arm_variants.insert(site.variant);
                             }
                             if arm.guard.is_none() && !alternative_constrains {
                                 covered.insert(site.variant);
@@ -9647,7 +9659,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 let PatKind::Binding {
                                     mode: BindingMode::Value,
                                     binding,
-                                    sub: None,
                                     ..
                                 } = arg.pat.kind
                                 else {
@@ -9822,6 +9833,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 sub: None,
                                                 ..
                                             }
+                                    )
+                                    || matches!(
+                                        arg.pat.kind,
+                                        PatKind::Binding {
+                                            mode: BindingMode::Value,
+                                            sub: Some(sub),
+                                            ..
+                                        } if matches!(sub.kind, PatKind::Wild)
                                     )
                             });
                             if others_cover
