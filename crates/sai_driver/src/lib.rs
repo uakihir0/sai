@@ -26823,6 +26823,38 @@ fn str_expr_family(
                     if family == "`!`" {
                         return Ok(Some((family, diagnostics)));
                     }
+                    // An unpinned numeric literal operand range-checks
+                    // against its default primitive — the operand can
+                    // only ever be `I64`/`F64` here, so `~9223372036854775808`
+                    // must not pass silently like the checker's bare
+                    // literal positions.
+                    if operand_expected.is_none()
+                        && let ExprKind::Lit(literal) = operand.kind
+                    {
+                        let default_primitive = match literal {
+                            Lit::Int { .. } => Some(sai_resolve::prelude::PrimTy::I64),
+                            Lit::Float { .. } => Some(sai_resolve::prelude::PrimTy::F64),
+                            _ => None,
+                        };
+                        if let Some(primitive) = default_primitive
+                            && sai_ty::typeck::literal::check_primitive_literal(
+                                primitive,
+                                literal,
+                                symbols,
+                                target_cfg.pointer_width(),
+                            ) == sai_ty::typeck::literal::PrimitiveLiteralResult::OutOfRange
+                        {
+                            diagnostics.push(const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                operand.span,
+                                sai_diagnostics::Code::LiteralOutOfRange,
+                                format!("integer literal is out of range for `{:?}`", primitive),
+                                "literal out of range",
+                            )?);
+                        }
+                    }
                     let bit_not = matches!(operator, sai_hir::expressions::UnOp::BitNot);
                     if bit_not
                         && let ExprKind::Lit(literal) = operand.kind

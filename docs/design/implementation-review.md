@@ -137,6 +137,13 @@
 - **Decision:** before the arithmetic family comparison, a literal-seed operand whose group is still unresolved adopts the other operand's concrete integer (or float, for float seeds) family through `str_seed_resolve` — the same resolution path pins and call arguments use — range-checking the seed literal and every joined literal site at the seed's origin. Genuine kind mismatches (`1.5 + x: I32`) still report `TYPE_MISMATCH`, and comparisons (`n < x`) infer alike.
 - **Review required:** Verify `n + x`/`x + n` infer, out-of-range seeds report `LITERAL_OUT_OF_RANGE` against narrow operand types, float seeds adopt float families only, and a later conflicting use of the resolved variable behaves like the kernel.
 
+## IR-1323: Unary numeric literal operands range-check their defaults in `-> Str` bodies
+
+- **Status:** implemented.
+- **Gap:** `~9223372036854775808` in a `-> Str` body passed silently — the unary walk assigned the operand its default `I64` family without range-checking, where the kernel reports `LITERAL_OUT_OF_RANGE` for unpinned literals in every primitive position. The pin path (`let n: I8 = ~5`) already checked against the pin; only the unpinned default was missing.
+- **Decision:** `-`/`~` operands that are direct numeric literals with no incoming pin range-check against their default primitive (`I64`/`F64`) — the only type the operand can ever take in that position. Negated literals keep the checker's folding semantics (`-9223372036854775808` is valid `I64`), and pinned operands keep checking against the pin.
+- **Review required:** Verify out-of-range bitnot/neg operands report, in-range extremes pass, and the pinned path is unchanged.
+
 ## IR-1321: Enum matches in `-> Str` bodies — documented architectural boundary
 
 - **Status:** documented failure boundary (not implemented).

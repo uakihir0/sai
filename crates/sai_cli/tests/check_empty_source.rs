@@ -6751,6 +6751,32 @@ fn str_body_arithmetic_literal_variable_range_checks() {
 }
 
 #[test]
+fn str_body_unary_literal_range_checks() {
+    // An unpinned numeric literal operand of `-`/`~` range-checks
+    // against its default primitive — `~9223372036854775808` must
+    // not pass silently in a `-> Str` body (IR-1323).
+    let output = run_check(
+        "pub fn h() -> Str {\n    ~9223372036854775808\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range unary literal operand must report: {stdout}"
+    );
+    for source in [
+        "pub fn h() -> Str {\n    ~9223372036854775807\n    \"done\"\n}\n",
+        "pub fn h() -> Str {\n    -9223372036854775808\n    \"done\"\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";
