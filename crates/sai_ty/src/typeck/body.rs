@@ -9802,6 +9802,58 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             )?;
                         }
                     }
+                    PatKind::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => {
+                        if !(crate::typeck::literal::is_integer_primitive(scrutinee_type)
+                            || matches!(scrutinee_type, PrimTy::Char | PrimTy::Byte))
+                        {
+                            self.errors.push(PrimitiveBodyError {
+                                node: sub.hir_id,
+                                kind: PrimitiveBodyErrorKind::RangePatternType {
+                                    found: scrutinee_type,
+                                },
+                            });
+                            return Ok(());
+                        }
+                        if start.is_none() && end.is_none() {
+                            return Err(());
+                        }
+                        for bound in [start, end].into_iter().flatten() {
+                            match bound {
+                                PatRangeEnd::Lit(literal) => {
+                                    self.check_match_literal_pattern(
+                                        literal,
+                                        sub.hir_id,
+                                        scrutinee_type,
+                                    )?;
+                                }
+                                PatRangeEnd::Path(path) => {
+                                    self.check_match_const_pattern(
+                                        path.hir_id,
+                                        sub.hir_id,
+                                        scrutinee_type,
+                                    )?;
+                                }
+                            }
+                        }
+                        if literal_range_is_empty(&start, &end, inclusive) == Some(true) {
+                            self.errors.push(PrimitiveBodyError {
+                                node: sub.hir_id,
+                                kind: PrimitiveBodyErrorKind::EmptyRangePattern,
+                            });
+                        }
+                    }
+                    PatKind::Ctor {
+                        args: None,
+                        has_rest: false,
+                        path,
+                        ..
+                    } => {
+                        self.check_match_const_pattern(path.hir_id, sub.hir_id, scrutinee_type)?;
+                    }
                     _ => return Err(()),
                 }
             }
