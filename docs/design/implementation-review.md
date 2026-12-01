@@ -40,6 +40,25 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1309 — Str scrutinee matches with string literal patterns
+
+- **Slice:** `match` over `Str` scrutinees (spec N-C-33 stage-0 slice):
+  string literal arms, or-patterns of string literals, wildcard and
+  binding catch-alls, at-patterns with string literal sub-patterns, and
+  guards — in both expression and statement position, over binding and
+  call scrutinees. String domains are never exhaustive, so a catch-all
+  is required; non-string literals against `Str` report
+  `SCALAR_LITERAL_TYPE_MISMATCH` expecting `Str`; unreachable arms warn
+  with `UNREACHABLE_PATTERN` and still check with scratch catch-all
+  coverage so guarded arms after a wildcard stay correct. Byte-string
+  patterns (`Slice<Byte>` scrutinees) remain outside the stage-0 slice.
+- **Kernel (`sai_ty`):** `check_str_match_arms` / `check_str_match_tail`
+  with the shared `check_str_arm_pattern` helper; detection hooks in
+  `check_match_stmt` / `check_match_tail` for path and call scrutinees
+  typing as `Str`.
+- **Record boundary:** let-initializer-position Str matches still gate
+  (asymmetric with primitive let-initializers) — follow-up.
+
 ## IR-1308 — Nested direct calls signature through the fixpoint at any depth
 
 - **Slice:** Removed the deliberate one-level nesting boundary on direct
