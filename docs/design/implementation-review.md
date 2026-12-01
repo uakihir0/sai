@@ -4,6 +4,11 @@
 
 ## Open for review
 
+### IR-1305: `@`-patterns with literal, wildcard and or-literal sub-patterns — `n @ 5`, `n @ (1 | 2)`
+
+- `x @ P` binds the scrutinee and tests `P` (spec N-C-24): `match x { n @ 5 => n, _ => 0 }`, the or-literal form `n @ (1 | 2)` and the trivially-exhaustive `n @ _` all check in primitive matches. Coverage comes from the sub-pattern — `n @ _` is a catch-all (arms after it diagnose `UNREACHABLE_PATTERN`), `n @ true`/`m @ false` cover `Bool`, and literal sub-patterns alone stay non-exhaustive. Sub-pattern type mismatches diagnose through the normal literal checking.
+- Boundary: constructor, range and const sub-patterns (`n @ E.A(_)`, `n @ 1..=5`, `n @ SOME_CONST`) stay gated — they need the corresponding leaf machinery wired through the sub-pattern recursion.
+
 ### IR-1304: binding-carrying constructor alternatives in or-patterns — `E.A(x) | E.B(x)`
 
 - Or-pattern alternatives may now bind payloads: `match e { E.A(x) | E.B(x) => x }` checks in tail and initializer positions, with arithmetic on the binding and mixed wildcard/binding positions (`E.A(x) | E.B(_, x)`) all admitted. The kernel checks consistency across the alternatives — same names with same payload types — installing the bindings once; the scan seeds arm bindings from the first constructor alternative so arm bodies referencing them admit, and both match mirrors accept binding positions in alternatives. Inconsistent alternatives (`E.A(x) | E.B(y)`) keep the conservative gate; the lowering already diagnoses the syntactic `OR_PATTERN_BINDING_MISMATCH` cases.

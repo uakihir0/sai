@@ -9749,6 +9749,62 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.check_match_const_pattern(arm.pat.hir_id, arm.pat.hir_id, scrutinee_type)?;
             }
             PatKind::Wild => *catch_all = arm.guard.is_none(),
+            // `x @ P` binds the scrutinee and tests `P` — coverage and
+            // literal checks come from the sub-pattern (spec N-C-24).
+            PatKind::Binding {
+                mode: BindingMode::Value,
+                binding,
+                sub: Some(sub),
+                ..
+            } => {
+                *arm_binding = Some((
+                    binding,
+                    self.known_bindings
+                        .insert(binding, LocalType::Concrete(scrutinee_type)),
+                ));
+                match sub.kind {
+                    PatKind::Wild => *catch_all = arm.guard.is_none(),
+                    PatKind::Lit(literal) => {
+                        if arm.guard.is_none() {
+                            if let Lit::Bool(value) = literal {
+                                if value {
+                                    bool_cover.0 = true;
+                                } else {
+                                    bool_cover.1 = true;
+                                }
+                            }
+                        }
+                        self.check_match_literal_pattern(literal, sub.hir_id, scrutinee_type)?
+                    }
+                    PatKind::Or(alternatives)
+                        if !alternatives.is_empty()
+                            && alternatives
+                                .iter()
+                                .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                    {
+                        for alternative in alternatives {
+                            let PatKind::Lit(literal) = alternative.kind else {
+                                return Err(());
+                            };
+                            if arm.guard.is_none() {
+                                if let Lit::Bool(value) = literal {
+                                    if value {
+                                        bool_cover.0 = true;
+                                    } else {
+                                        bool_cover.1 = true;
+                                    }
+                                }
+                            }
+                            self.check_match_literal_pattern(
+                                literal,
+                                alternative.hir_id,
+                                scrutinee_type,
+                            )?;
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
             PatKind::Binding {
                 mode: BindingMode::Value,
                 binding,
@@ -14825,6 +14881,8 @@ fn integer_domain_intervals(scrutinee_type: PrimTy) -> Option<Vec<(i128, i128)>>
 /// patterns, bindings) contributes nothing.
 fn collect_pattern_intervals(pattern: &Pat<'_>, covering: &mut Vec<(i128, i128)>) {
     match pattern.kind {
+        // `x @ P` covers what `P` covers — the binding itself narrows nothing.
+        PatKind::Binding { sub: Some(sub), .. } => collect_pattern_intervals(sub, covering),
         PatKind::Lit(literal) => {
             if let Some(value) = integer_literal_value(literal) {
                 covering.push((value, value));
@@ -14872,6 +14930,17 @@ fn collect_pattern_intervals(pattern: &Pat<'_>, covering: &mut Vec<(i128, i128)>
 /// Whether the expression provably never completes normally — a sound
 /// under-approximation used by the block-tail analysis: anything unsure
 /// answers `false` and keeps the conservative gate.
+/// `_` or a binding without a narrowing sub-pattern — `x`, `x @ _`
+/// match every value (spec 6.22).
+fn pattern_is_catch_all(pat: &Pat<'_>) -> bool {
+    match pat.kind {
+        PatKind::Wild => true,
+        PatKind::Binding { sub: None, .. } => true,
+        PatKind::Binding { sub: Some(sub), .. } => matches!(sub.kind, PatKind::Wild),
+        _ => false,
+    }
+}
+
 fn expr_diverges(expr: &Expr<'_>) -> bool {
     match expr.kind {
         ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
@@ -14886,13 +14955,9 @@ fn expr_diverges(expr: &Expr<'_>) -> bool {
         // or partial matches fall through and answer `false`.
         ExprKind::Match { arms, .. } => {
             !arms.is_empty()
-                && arms.iter().any(|arm| {
-                    arm.guard.is_none()
-                        && matches!(
-                            arm.pat.kind,
-                            PatKind::Wild | PatKind::Binding { sub: None, .. }
-                        )
-                })
+                && arms
+                    .iter()
+                    .any(|arm| arm.guard.is_none() && pattern_is_catch_all(arm.pat))
                 && arms.iter().all(|arm| expr_diverges(arm.body))
         }
         // A bare `loop` diverges when nothing inside it breaks out. Any
