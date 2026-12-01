@@ -77658,9 +77658,8 @@ property "shared"() {}
         );
         assert_eq!(diagnostics[1].code, sai_diagnostics::Code::TypeMismatch);
         assert_eq!(diagnostics[1].message, "expected `I64`, found `Str`");
-        // Gated owners: `Str` arithmetic operands and a `Str` match
-        // scrutinee stay outside the slice.
-        for owner in owners[25..27].iter() {
+        // Gated owners: `Str` arithmetic operands stay outside the slice.
+        for owner in owners[25..26].iter() {
             assert!(matches!(
                 owner
                     .body_type_check()
@@ -77668,6 +77667,18 @@ property "shared"() {}
                 FunctionBodyTypeCheck::Unsupported
             ));
         }
+        // A `Str` match scrutinee checks: the wildcard arm catches the
+        // non-exhaustive domain and the body is clean.
+        let FunctionBodyTypeCheck::Supported { diagnostics } = owners[26]
+            .body_type_check()
+            .expect("str match scrutinee body check is available")
+        else {
+            panic!("a str match scrutinee checks through the slice");
+        };
+        assert!(
+            diagnostics.is_empty(),
+            "str match scrutinee checks clean: {diagnostics:#?}"
+        );
         // `var n = 1; n = "a"` — a string literal can never unify with the
         // integer literal variable (spec 6.3), so the assignment is
         // diagnosed rather than gated.

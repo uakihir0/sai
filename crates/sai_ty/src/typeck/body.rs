@@ -5798,6 +5798,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
                 .map(|_| ());
         }
+        if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            if let Ok(LocalType::Str) = self.check_direct_call(scrutinee) {
+                return self.check_str_match_arms(scrutinee, arms);
+            }
+        } else if matches!(scrutinee.kind, ExprKind::Path(_))
+            && self
+                .resolve_local_path(scrutinee)
+                .is_ok_and(|local_type| matches!(local_type, LocalType::Str))
+        {
+            return self.check_str_match_arms(scrutinee, arms);
+        }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
@@ -5902,6 +5913,131 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // handles. The runtime checkers gate anything this admission covers
     // that stays unsupported, so the predicate only needs to be a
     // superset of the driver mirror.
+    /// `match` over a `Str` scrutinee (spec 6.21.3, N-C-33): string
+    /// literal patterns byte-compare; all other literal kinds mismatch.
+    /// Strings are never exhaustive, so a catch-all arm is required —
+    /// its absence reports `NonExhaustiveMatch` exactly like primitive
+    /// scrutinees that are not fully covered.
+    fn check_str_match_arms(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+    ) -> Result<(), ()> {
+        let mut catch_all = false;
+        let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
+        for arm in arms {
+            let check_body = |this: &mut Self| -> Result<(), ()> {
+                let ExprKind::Block(block) = arm.body.kind else {
+                    return this.check_unit_tail_expression(arm.body);
+                };
+                this.check_stmt_block(block)
+            };
+            if catch_all && !arm.synthesized {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                });
+                let mut scratch_catch_all = false;
+                self.check_str_arm_pattern(arm, &mut scratch_catch_all, &mut arm_binding)?;
+            } else {
+                self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
+            }
+            let body_result = arm
+                .guard
+                .map(|guard| self.check_if_condition(guard))
+                .unwrap_or(Ok(()))
+                .and_then(|_| check_body(self));
+            self.restore_arm_binding(&mut arm_binding);
+            body_result?;
+        }
+        if !catch_all {
+            self.errors.push(PrimitiveBodyError {
+                node: scrutinee.hir_id,
+                kind: PrimitiveBodyErrorKind::NonExhaustiveMatch,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_str_arm_pattern(
+        &mut self,
+        arm: &'hir Arm<'hir>,
+        catch_all: &mut bool,
+        arm_binding: &mut Option<(BindingId, Option<LocalType>)>,
+    ) -> Result<(), ()> {
+        match arm.pat.kind {
+            PatKind::Lit(literal) => {
+                self.check_str_literal_pattern(literal, arm.pat.hir_id);
+            }
+            PatKind::Or(alternatives)
+                if !alternatives.is_empty()
+                    && alternatives
+                        .iter()
+                        .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+            {
+                for alternative in alternatives {
+                    let PatKind::Lit(literal) = alternative.kind else {
+                        return Err(());
+                    };
+                    self.check_str_literal_pattern(literal, alternative.hir_id);
+                }
+            }
+            PatKind::Wild => *catch_all = arm.guard.is_none(),
+            PatKind::Binding {
+                mode: BindingMode::Value,
+                binding,
+                sub: None,
+                ..
+            } => {
+                *catch_all = arm.guard.is_none();
+                *arm_binding = Some((binding, self.known_bindings.insert(binding, LocalType::Str)));
+            }
+            PatKind::Binding {
+                mode: BindingMode::Value,
+                binding,
+                sub: Some(sub),
+                ..
+            } => {
+                *arm_binding = Some((binding, self.known_bindings.insert(binding, LocalType::Str)));
+                match sub.kind {
+                    PatKind::Wild => *catch_all = arm.guard.is_none(),
+                    PatKind::Lit(literal) => {
+                        self.check_str_literal_pattern(literal, sub.hir_id);
+                    }
+                    PatKind::Or(alternatives)
+                        if !alternatives.is_empty()
+                            && alternatives
+                                .iter()
+                                .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                    {
+                        for alternative in alternatives {
+                            let PatKind::Lit(literal) = alternative.kind else {
+                                return Err(());
+                            };
+                            self.check_str_literal_pattern(literal, alternative.hir_id);
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    fn check_str_literal_pattern(&mut self, literal: Lit<'hir>, node: HirId) {
+        if matches!(literal, Lit::Str(_)) {
+            return;
+        }
+        self.errors.push(PrimitiveBodyError {
+            node,
+            kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                expected: ScalarType::Str,
+                found: scalar_literal_kind(literal),
+            },
+        });
+    }
+
     fn unary_tail_operand_is_admissible(&self, operator: UnOp, operand: &Expr<'hir>) -> bool {
         match (operator, operand.kind) {
             (_, ExprKind::Path(_)) => true,
@@ -9456,6 +9592,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
+    /// `Str`-scrutinee match in tail position: arms join against the
+    /// expected tail type exactly like primitive scrutinee matches.
+    fn check_str_match_tail(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+        expected: LocalType,
+    ) -> Result<LocalType, ()> {
+        let mut catch_all = false;
+        let mut arm_binding: Option<(BindingId, Option<LocalType>)> = None;
+        for arm in arms {
+            if catch_all && !arm.synthesized {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                });
+                let mut scratch_catch_all = false;
+                self.check_str_arm_pattern(arm, &mut scratch_catch_all, &mut arm_binding)?;
+            } else {
+                self.check_str_arm_pattern(arm, &mut catch_all, &mut arm_binding)?;
+            }
+            let guard_result = arm
+                .guard
+                .map(|guard| self.check_if_condition(guard))
+                .unwrap_or(Ok(()));
+            let body_result = self.check_match_arm_body_expected(arm.body, expected);
+            self.restore_arm_binding(&mut arm_binding);
+            guard_result?;
+            body_result?;
+        }
+        if !catch_all {
+            self.errors.push(PrimitiveBodyError {
+                node: scrutinee.hir_id,
+                kind: PrimitiveBodyErrorKind::NonExhaustiveMatch,
+            });
+        }
+        Ok(expected)
+    }
+
     fn check_match_tail(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
@@ -9474,6 +9649,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         if let Some(enum_def) = self.enum_scrutinee_def(scrutinee) {
             return self.check_enum_match_tail(scrutinee, arms, enum_def, expected);
+        }
+        if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            if let Ok(LocalType::Str) = self.check_direct_call(scrutinee) {
+                return self.check_str_match_tail(scrutinee, arms, expected);
+            }
+        } else if matches!(scrutinee.kind, ExprKind::Path(_))
+            && self
+                .resolve_local_path(scrutinee)
+                .is_ok_and(|local_type| matches!(local_type, LocalType::Str))
+        {
+            return self.check_str_match_tail(scrutinee, arms, expected);
         }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call

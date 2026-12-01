@@ -4,7 +4,62 @@
 
 ## Open for review
 
-### IR-1308 — Nested direct calls signature through the fixpoint at any depth
+### IR-1309 — `Str` scrutinee matches check string literal patterns (N-C-33)
+
+- **Slice:** `match` over a `Str` scrutinee type-checks in statement
+  and tail position (spec 6.21.3, N-C-33). String literal patterns
+  byte-compare; or-patterns of string literals, wildcard, binding, and
+  `x @ "lit"` at-patterns all check. Binding arms bind the scrutinee
+  as `Str`, so `x => x.len()` / `x => x` use the binding at its type.
+- **Kernel (`sai_ty`):** scrutinee detection in `check_match_stmt` /
+  `check_match_tail` resolves path scrutinees to `LocalType::Str` and
+  signed call scrutinees with `Str` outputs, then runs the parallel
+  `check_str_match_arms` / `check_str_match_tail` walk sharing the
+  `check_str_arm_pattern` helper. Strings are never exhaustive, so a
+  missing catch-all reports `NonExhaustiveMatch`; a non-string literal
+  arm reports `ScalarLiteralTypeMismatch` (`TYPE_MISMATCH`) against the
+  `Str` expectation; arms after a catch-all keep the
+  `UNREACHABLE_PATTERN` warning. Guards check like primitive matches.
+- **Scan:** no mirror changes were needed — the existing arm-pattern
+  admission (`PatKind::Lit` unconditional, or-of-literals) and
+  scrutinee path admission cover the shape; scan admits and the kernel
+  walk validates.
+- **Verification:** probes cover every pattern form (literal, or-lit,
+  wild, binding, at-lit), statement/tail/nested-if positions, call
+  scrutinees, guards, exhaustive and non-exhaustive coverage,
+  wrong-literal mismatch. CLI fixtures `str_scrutinee_match_check` (7
+  forms) and `str_scrutinee_match_diagnostics_check` pin the behavior;
+  driver pin for `str_match_scrutinee` moved from gated to
+  supported-clean. Driver suite 795 passed; CLI suite 665 passed;
+  `sai_ty` 148 passed.
+- **Boundary:** `let x = match s { .. }` initializer-position `Str`
+  matches gate — the initializer join machinery is a separate scan
+  subsystem (primitive scrutinee initializers already join there, so
+  this is an asymmetric follow-up). Byte-string literal patterns
+  (`Slice<Byte>` scrutinees) remain outside the slice — `Slice` is not
+  a stage-0 type. Const patterns on `Str` scrutinees gate with const
+  subpatterns generally.
+
+## IR-1309 — Str scrutinee matches with string literal patterns
+
+- **Slice:** `match` over `Str` scrutinees (spec N-C-33 stage-0 slice):
+  string literal arms, or-patterns of string literals, wildcard and
+  binding catch-alls, at-patterns with string literal sub-patterns, and
+  guards — in both expression and statement position, over binding and
+  call scrutinees. String domains are never exhaustive, so a catch-all
+  is required; non-string literals against `Str` report
+  `SCALAR_LITERAL_TYPE_MISMATCH` expecting `Str`; unreachable arms warn
+  with `UNREACHABLE_PATTERN` and still check with scratch catch-all
+  coverage so guarded arms after a wildcard stay correct. Byte-string
+  patterns (`Slice<Byte>` scrutinees) remain outside the stage-0 slice.
+- **Kernel (`sai_ty`):** `check_str_match_arms` / `check_str_match_tail`
+  with the shared `check_str_arm_pattern` helper; detection hooks in
+  `check_match_stmt` / `check_match_tail` for path and call scrutinees
+  typing as `Str`.
+- **Record boundary:** let-initializer-position Str matches still gate
+  (asymmetric with primitive let-initializers) — follow-up.
+
+## IR-1308 — Nested direct calls signature through the fixpoint at any depth
 
 - **Slice:** Removed the deliberate one-level nesting boundary on direct
   call arguments (staged in "Check one-level nested direct calls"). Nested

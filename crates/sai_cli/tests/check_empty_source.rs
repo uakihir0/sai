@@ -5922,10 +5922,7 @@ fn primitive_body_str_mismatches_report_type_diagnostics() {
 
 #[test]
 fn primitive_body_str_forms_outside_the_slice_remain_gated() {
-    for source in [
-        "pub fn str_arith() -> Bool {\n    let s = \"a\"\n    s + 1 == 2\n}\n",
-        "pub fn str_match() -> Bool {\n    let s = \"a\"\n    match s { \"x\" => true, _ => false }\n}\n",
-    ] {
+    for source in ["pub fn str_arith() -> Bool {\n    let s = \"a\"\n    s + 1 == 2\n}\n"] {
         let output = run_check(source, "", &[], &[]);
         assert_check_stays_gated(&output, source);
     }
@@ -22587,6 +22584,53 @@ fn nested_direct_call_type_errors_are_reported() {
         stdout.contains("\"code\":\"TYPE_MISMATCH\""),
         "expected TYPE_MISMATCH in {stdout}"
     );
+}
+
+#[test]
+fn str_scrutinee_match_check() {
+    for source in [
+        // String literal arms byte-compare against the `Str` scrutinee;
+        // a catch-all covers the non-exhaustive domain.
+        "pub fn tail(s: Str) -> I32 { match s { \"a\" => 1, _ => 2 } }\n",
+        // Or-patterns of string literals.
+        "pub fn tail(s: Str) -> I32 { match s { \"a\" | \"b\" => 1, _ => 2 } }\n",
+        // Binding arms bind the scrutinee as `Str`.
+        "pub fn tail(s: Str) -> Str { match s { \"a\" => s, x => x } }\n",
+        // At-patterns with string literal sub-patterns.
+        "pub fn tail(s: Str) -> I32 { match s { x @ \"a\" => 1, _ => 2 } }\n",
+        // Statement position.
+        "pub fn tail(s: Str) -> I32 { match s { \"a\" => {}, _ => {} }\n    1 }\n",
+        // Guards over binding arms.
+        "pub fn tail(s: Str) -> I32 { match s { x if x.len() > 2 => 1, _ => 2 } }\n",
+        // Call scrutinees returning `Str`.
+        "fn f() -> Str { \"x\" }\npub fn tail() -> I32 { match f() { \"a\" => 1, _ => 2 } }\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn str_scrutinee_match_diagnostics_check() {
+    for (source, code) in [
+        // Strings are never exhaustive — a literal-only match reports
+        // the missing catch-all.
+        (
+            "pub fn tail(s: Str) -> I32 { match s { \"a\" => 1 } }\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        // A non-string literal arm mismatches the `Str` scrutinee.
+        (
+            "pub fn tail(s: Str) -> I32 { match s { 5 => 1, _ => 2 } }\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(format!("\"code\":\"{code}\"").as_str()),
+            "expected {code} in {stdout}"
+        );
+    }
 }
 
 #[test]
