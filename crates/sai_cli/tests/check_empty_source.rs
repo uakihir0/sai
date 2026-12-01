@@ -22555,6 +22555,41 @@ fn direct_function_calls_emit_check_result() {
 }
 
 #[test]
+fn nested_direct_call_fixpoint_depths_check() {
+    for source in [
+        // Depth-two and deeper chains signature through the fixpoint:
+        // each nested call is keyed independently and checks against
+        // the parameter type of its enclosing callee.
+        "pub fn deep_two(value: I32) -> I32 { identity(identity(identity(value))) }\nfn identity(value: I32) -> I32 { value }\n",
+        "pub fn deep_four(value: I32) -> I32 { identity(identity(identity(identity(identity(value))))) }\nfn identity(value: I32) -> I32 { value }\n",
+        // Composite arguments: nested calls inside arithmetic operands
+        // at any depth.
+        "pub fn composite(value: I32) -> I32 { identity(identity(value) + 1) }\nfn identity(value: I32) -> I32 { value }\n",
+        "pub fn composite_deep(value: I32) -> I32 { identity(identity(identity(value) + 1) + 1) }\nfn identity(value: I32) -> I32 { value }\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn nested_direct_call_type_errors_are_reported() {
+    // A wrongly typed leaf inside a nested chain reports TYPE_MISMATCH
+    // rather than gating.
+    let output = run_check(
+        "pub fn bad(value: I32) -> I32 { identity(identity(true)) }\nfn identity(value: I32) -> I32 { value }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "expected TYPE_MISMATCH in {stdout}"
+    );
+}
+
+#[test]
 fn arithmetic_arguments_to_direct_calls_are_checked() {
     let source = concat!(
         "pub fn add_one(value: I32) -> I32 { identity(value + 1) }\n",
