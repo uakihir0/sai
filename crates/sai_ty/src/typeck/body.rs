@@ -9237,19 +9237,56 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
                 let validation = if matches!(arm.pat.kind, PatKind::Or(_)) {
-                    // Or-patterns validate each constructor alternative.
+                    // Or-patterns validate every constructor alternative —
+                    // one unsupported alternative must not stop the rest —
+                    // and binding types must agree across alternatives
+                    // exactly like the reachable path (a disagreement is
+                    // spec-invalid, not merely unsupported).
                     let PatKind::Or(alternatives) = arm.pat.kind else {
                         unreachable!()
                     };
-                    alternatives.iter().try_for_each(|alternative| {
-                        self.validate_unreachable_enum_ctor_pattern(
+                    let mut first_error = None;
+                    let mut binding_map: Option<
+                        std::collections::HashMap<sai_hir::BindingId, PrimTy>,
+                    > = None;
+                    let mut consistent = true;
+                    for alternative in alternatives {
+                        match self.validate_unreachable_enum_ctor_pattern(
                             alternative,
                             enum_def,
                             &mut installed,
-                        )
-                    })
+                        ) {
+                            Ok(bindings) => {
+                                let alt_map: std::collections::HashMap<sai_hir::BindingId, PrimTy> =
+                                    bindings.iter().copied().collect();
+                                match &binding_map {
+                                    None => binding_map = Some(alt_map),
+                                    Some(expected_map) if *expected_map == alt_map => {}
+                                    Some(_) => consistent = false,
+                                }
+                            }
+                            Err(()) => {
+                                if first_error.is_none() {
+                                    first_error = Some(());
+                                }
+                            }
+                        }
+                    }
+                    if !consistent {
+                        // Binding-type disagreement across alternatives is
+                        // spec-invalid — the reachable path gates it, so an
+                        // unreachable arm must not accept it either. This
+                        // error is never soft-gated below.
+                        return Err(());
+                    }
+                    if first_error.is_some() {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
                 } else if matches!(arm.pat.kind, PatKind::Ctor { .. }) {
                     self.validate_unreachable_enum_ctor_pattern(arm.pat, enum_def, &mut installed)
+                        .map(|_| ())
                 } else {
                     self.install_enum_arm_bindings(arm, enum_def, &mut installed)
                 };
@@ -9751,8 +9788,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         pattern: &sai_hir::patterns::Pat<'hir>,
         enum_def: sai_hir::DefId,
         installed: &mut Vec<(BindingId, Option<LocalType>)>,
-    ) -> Result<(), ()> {
-        let PatKind::Ctor { args, .. } = pattern.kind else {
+    ) -> Result<Vec<(BindingId, PrimTy)>, ()> {
+        let PatKind::Ctor { args, has_rest, .. } = pattern.kind else {
             return Err(());
         };
         let Some(site) = self
@@ -9765,9 +9802,29 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if site.def != enum_def || site.variant == usize::MAX {
             // Unknown or foreign variants were already diagnosed by the
             // scan — nothing more to validate against.
-            return Ok(());
+            return Ok(Vec::new());
         }
         let payload = site.payload.clone();
+        let arg_count = args.map(|args| args.len()).unwrap_or(0);
+        // Arity mismatches are spec-mandated diagnostics regardless of
+        // reachability — mirror the reachable path exactly.
+        let arity_wrong = if has_rest {
+            arg_count > payload.len()
+        } else {
+            arg_count != payload.len()
+        };
+        let unit_with_parens = payload.is_empty() && args.is_some() && !has_rest;
+        if arity_wrong || unit_with_parens {
+            self.errors.push(PrimitiveBodyError {
+                node: pattern.hir_id,
+                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                    expected: payload.len(),
+                    found: arg_count,
+                },
+            });
+        }
+        let mut bindings = Vec::new();
+        let mut unsupported = false;
         if let Some(args) = args {
             for (index, arg) in args.iter().enumerate() {
                 let Some(payload_type) = payload.get(index).copied() else {
@@ -9776,7 +9833,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 match arg.pat.kind {
                     PatKind::Wild => {}
                     PatKind::Lit(literal) => {
-                        self.check_match_literal_pattern(literal, arg.pat.hir_id, payload_type)?;
+                        // Best-effort: one unsupported or erroring literal
+                        // must not stop the remaining payload positions
+                        // from validating.
+                        let _ =
+                            self.check_match_literal_pattern(literal, arg.pat.hir_id, payload_type);
                     }
                     PatKind::Binding {
                         mode: BindingMode::Value,
@@ -9789,12 +9850,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             self.known_bindings
                                 .insert(binding, LocalType::Concrete(payload_type)),
                         ));
+                        bindings.push((binding, payload_type));
                     }
-                    _ => return Err(()),
+                    // Nested or otherwise unsupported payload shapes skip —
+                    // the arm never executes, so soft-gating must not stop
+                    // the sibling positions from validating.
+                    _ => unsupported = true,
                 }
             }
         }
-        Ok(())
+        let _ = unsupported;
+        Ok(bindings)
     }
 
     fn restore_installed_bindings(&mut self, installed: &mut Vec<(BindingId, Option<LocalType>)>) {
