@@ -282,6 +282,16 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn enum_impl_self_receiver_calls_check() {
+    for source in [
+        "enum E { A(I32), B }\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n    pub fn other(self: borrow Self) -> I32 {\n        self.value()\n    }\n}\npub fn f(e: E) -> I32 {\n    e.other()\n}\n\n",
+        "enum E { A(I32), B }\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n    pub fn doubled(self: borrow Self) -> I32 {\n        self.value() * 2\n    }\n}\npub fn f(e: E) -> I32 {\n    e.doubled()\n}\n\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn at_pattern_range_subs_check() {
     for source in [
         "pub fn f(x: I32) -> I32 {\n    match x {\n        n @ 1..=10 => n,\n        _ => 0,\n    }\n}\n\n",
