@@ -20684,7 +20684,6 @@ fn primitive_match_tail_shape_is_supported(
             if let PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value,
                 binding,
-                sub: None,
                 ..
             } = arm.pat.kind
             {
@@ -21259,7 +21258,6 @@ fn primitive_match_stmt_shape_is_supported(
         if let PatKind::Binding {
             mode: sai_hir::patterns::BindingMode::Value,
             binding,
-            sub: None,
             ..
         } = arm.pat.kind
         {
