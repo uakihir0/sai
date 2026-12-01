@@ -10312,16 +10312,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
-                // Unreachable arm patterns still type-check — coverage
-                // state past the catch-all is already meaningless, so the
-                // shared checker can run on the live state.
-                self.check_match_arm_pattern(
+                // Unreachable arm patterns still type-check, but on scratch
+                // coverage state: a guarded binding past the catch-all must
+                // not undo the decided exhaustiveness, and an unsupported
+                // pattern shape in an arm that can never execute must not
+                // hard-fail the function — the warning stands on its own.
+                let mut scratch_catch_all = catch_all;
+                let mut scratch_bool_cover = bool_cover;
+                let _ = self.check_match_arm_pattern(
                     arm,
                     scrutinee_type,
-                    &mut catch_all,
-                    &mut bool_cover,
+                    &mut scratch_catch_all,
+                    &mut scratch_bool_cover,
                     &mut arm_binding,
-                )?;
+                );
                 let body_result = arm
                     .guard
                     .map(|guard| self.check_if_condition(guard))
