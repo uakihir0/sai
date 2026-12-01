@@ -130,6 +130,39 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1324: Transparent record and enum aliases expand in function bodies
+
+- **Status:** implemented.
+
+`type P = Point` is transparent (spec §5.6.5), but nominal positions
+in function bodies gated on the alias name. Three resolution layers
+now look through the alias:
+
+- `record_type_defs` — the scope-name-to-def map constructor scans,
+  annotated-let resolution and reverse name lookups share — carries
+  transparent alias entries mapping the alias name to the expansion's
+  nominal def, in both the free-function and the inherent-method
+  pipelines. Annotated lets (`var p: P = ..`) resolve through it with
+  no further work, including chained aliases (converted to fixpoint
+  when the index was built).
+- `resolve_record_type_def` looks through `DefKind::Alias` bases via
+  the owner resolution's `const_aliases` index, so parameters,
+  returns and call signatures type as the expansion. The resolution
+  now also validates the path shape: `P<I32>` applies generic
+  arguments a non-generic type does not take and `P.Missing` leaves
+  trailing segments unresolved — both gate rather than resolve as the
+  plain type (the direct-record path had the same hole).
+- Parameter seeding expands the alias to the record's *declared* name
+  for the projection key, verified against the owner scope: an alias
+  into another module colliding with a local same-named record would
+  otherwise check fields against the wrong record, and an alias never
+  falls back to its own syntactic segment for the same reason — the
+  binding stays opaque instead.
+
+Construction through the alias (`P(x: 1, y: 2)`) and variant
+construction through an enum alias (`C.Red`) gate for their own
+slices.
+
 ## IR-1322: Arithmetic literal variables infer from concrete operands in `-> Str` bodies
 
 - **Status:** implemented.

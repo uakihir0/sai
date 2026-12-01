@@ -29520,6 +29520,89 @@ fn transparent_aliases_expand_in_signatures_and_bodies() {
 }
 
 #[test]
+fn nominal_aliases_expand_in_function_bodies() {
+    // `type P = Point` is transparent (spec 5.6.5): record and enum
+    // aliases annotate, parameterize, copy, return and match as the
+    // underlying nominal type, including chained aliases.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P = Point(x: 1, y: 2)\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f(p: P) {\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f(p: P) {\n    var q = p\n    q.y\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() -> P {\n    Point(x: 1, y: 2)\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: Point = Point(x: 1, y: 2)\n    var q: P = p\n    q.y\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\ntype Q = P\npub fn f(p: Q) {\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "enum Color { Red, Green }\ntype C = Color\npub fn f() {\n    var c: C = Color.Red\n}\n",
+            &[],
+        ),
+        (
+            "enum Color { Red, Green }\ntype C = Color\npub fn f(c: C) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n}\n",
+            &[],
+        ),
+        // The alias does not weaken construction checks.
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P = Point(x: true, y: 2)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "nominal aliases should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+
+    // Invalid annotations gate rather than resolve as the plain type:
+    // `P<I32>` applies generic arguments a non-generic alias does not
+    // take, and `P.Missing` leaves trailing segments unresolved.
+    let gated: &[&str] = &[
+        "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P<I32> = Point(x: 1, y: 2)\n}\n",
+        "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P.Missing = Point(x: 1, y: 2)\n}\n",
+    ];
+    for source in gated {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "invalid nominal alias annotations should gate:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn enum_tuple_variants_construct_with_checked_payloads() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `Shape.Circle(1)` constructs a tuple variant as the enum's
