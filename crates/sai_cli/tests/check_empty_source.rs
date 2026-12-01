@@ -6675,6 +6675,108 @@ fn str_body_bare_literal_statement_range_checks() {
 }
 
 #[test]
+fn str_body_arithmetic_literal_variable_infers() {
+    // A literal-variable operand meeting a concrete arithmetic
+    // operand resolves to the concrete integer/float family like
+    // primitive-body inference — `let n = 1; n + x` with `x: I32`
+    // fixes `n` to `I32` instead of misreporting the default
+    // `I64` against the operand type (IR-1322).
+    for source in [
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    n + x\n    \"done\"\n}\n",
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    x + n\n    \"done\"\n}\n",
+        "pub fn h(x: F32) -> Str {\n    let n = 1.5\n    n + x\n    \"done\"\n}\n",
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    if n < x {\n        return \"y\"\n    }\n    \"done\"\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn str_body_arithmetic_literal_constraints_join() {
+    // Literal operands join the variable's inference group like the
+    // checker's — `n + 200` then a concrete `I8` use range-checks the
+    // 200; variable operands merge groups alike (IR-1322 review).
+    for source in [
+        "pub fn h(x: I8) -> Str {\n    let n = 1\n    n + 200\n    n + x\n    \"done\"\n}\n",
+        "pub fn h(x: I8) -> Str {\n    let n = 1\n    let m = 200\n    n + m\n    n + x\n    \"done\"\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+            "joined literal must range-check at resolution: {stdout}"
+        );
+    }
+    // Contradictory concrete uses report — the first addition fixes
+    // the variable like the kernel's unification.
+    let output = run_check(
+        "pub fn h(x: I64, y: I32) -> Str {\n    let n = 1\n    n + x\n    n + y\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "contradictory uses must report: {stdout}"
+    );
+    // Nested resolution stays consistent — `n + (n + x)` passes.
+    let output = run_check(
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    n + (n + x)\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_success_result(output, "wasm32-core", "dev");
+}
+
+#[test]
+fn str_body_arithmetic_literal_variable_range_checks() {
+    // Resolving a literal variable against a narrow operand
+    // type range-checks the seed literal (IR-1322).
+    let output = run_check(
+        "pub fn h(x: I8) -> Str {\n    let n = 200\n    n + x\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range literal variable must report: {stdout}"
+    );
+}
+
+#[test]
+fn str_body_arithmetic_nested_literal_tree_range_checks() {
+    // Literal leaves of a pure literal arithmetic tree join the
+    // variable constraint sites — `n + (200 + 1)` range-checks the
+    // `200` once a later use fixes `n` to `I8` (IR-1322 review).
+    let output = run_check(
+        "pub fn h(x: I8) -> Str {\n    let n = 1\n    n + (200 + 1)\n    n + x\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range nested literal leaf must report: {stdout}"
+    );
+    let output = run_check(
+        "pub fn h(x: I8) -> Str {\n    let n = 1\n    n + (20 + 1)\n    n + x\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_success_result(output, "wasm32-core", "dev");
+}
+
+#[test]
 fn str_body_unary_literal_range_checks() {
     // An unpinned numeric literal operand of `-`/`~` range-checks
     // against its default primitive — `~9223372036854775808` must
