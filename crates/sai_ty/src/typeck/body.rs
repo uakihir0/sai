@@ -9436,6 +9436,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     let mut or_binding_map: Option<
                         std::collections::HashMap<sai_hir::BindingId, PrimTy>,
                     > = None;
+                    // Once a disagreement is diagnosed the bindings are
+                    // meaningless, but coverage must keep aggregating —
+                    // skipping the remaining alternatives would report a
+                    // spurious NON_EXHAUSTIVE_MATCH on a match that does
+                    // spell out every variant.
+                    let mut bindings_inconsistent = false;
                     for alternative in alternatives {
                         let PatKind::Ctor { args, has_rest, .. } = alternative.kind else {
                             return Err(());
@@ -9507,34 +9513,37 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             // cases; a type disagreement gates here.
                             let alt_map: std::collections::HashMap<sai_hir::BindingId, PrimTy> =
                                 alternative_bindings.iter().copied().collect();
-                            match &or_binding_map {
-                                None => {
-                                    for (binding, payload_type) in &alternative_bindings {
-                                        installed.push((
-                                            *binding,
-                                            self.known_bindings.insert(
+                            if !bindings_inconsistent {
+                                match &or_binding_map {
+                                    None => {
+                                        for (binding, payload_type) in &alternative_bindings {
+                                            installed.push((
                                                 *binding,
-                                                LocalType::Concrete(*payload_type),
-                                            ),
-                                        ));
+                                                self.known_bindings.insert(
+                                                    *binding,
+                                                    LocalType::Concrete(*payload_type),
+                                                ),
+                                            ));
+                                        }
+                                        or_binding_map = Some(alt_map);
                                     }
-                                    or_binding_map = Some(alt_map);
-                                }
-                                Some(expected_map) => {
-                                    if *expected_map != alt_map {
-                                        // The spec-invalid disagreement is
-                                        // already diagnosed — aborting the
-                                        // whole match here would discard
-                                        // that diagnostic (and every other
-                                        // one collected so far) behind the
-                                        // owner's fallback gate. Keep the
-                                        // first alternative's bindings and
-                                        // continue best-effort instead.
-                                        self.errors.push(PrimitiveBodyError {
-                                            node: alternative.hir_id,
-                                            kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
-                                        });
-                                        break;
+                                    Some(expected_map) => {
+                                        if *expected_map != alt_map {
+                                            // The spec-invalid disagreement
+                                            // is diagnosed — aborting the
+                                            // whole match here would discard
+                                            // that diagnostic (and every
+                                            // other one collected so far)
+                                            // behind the owner's fallback
+                                            // gate. Keep the first
+                                            // alternative's bindings and
+                                            // continue best-effort instead.
+                                            self.errors.push(PrimitiveBodyError {
+                                                node: alternative.hir_id,
+                                                kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
+                                            });
+                                            bindings_inconsistent = true;
+                                        }
                                     }
                                 }
                             }

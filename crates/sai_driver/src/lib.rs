@@ -27765,6 +27765,21 @@ fn str_integer_arms_cover_domain(
     sai_ty::typeck::body::integer_patterns_cover_domain(arms, primitive)
 }
 
+// The scrutinee primitive at exhaustiveness time: a literal-variable
+// scrutinee may have been pinned by a guard or a later constraint since
+// the match's provisional family was computed — coverage must use the
+// resolved type, or a match over a `U64`-pinned variable would pass with
+// arms covering only the `I64` domain.
+fn str_exhaustiveness_prim(
+    scrutinee_seed: Option<&std::rc::Rc<StrLiteralSeed>>,
+    scrutinee_prim: Option<sai_resolve::prelude::PrimTy>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    scrutinee_seed
+        .and_then(|seed| str_seed_resolved(seed))
+        .and_then(str_family_prim)
+        .or(scrutinee_prim)
+}
+
 fn str_match_arm_pattern(
     owner: &HirOwner<'_>,
     pat: &HirPat<'_>,
@@ -28421,7 +28436,10 @@ fn str_match_family(
     if !catch_all
         && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
             && bool_cover == (true, true))
-        && !str_integer_arms_cover_domain(arms, scrutinee_prim)
+        && !str_integer_arms_cover_domain(
+            arms,
+            str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+        )
     {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
@@ -32260,7 +32278,10 @@ fn str_stmt_expr_unit(
             if !catch_all
                 && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
                     && bool_cover == (true, true))
-                && !str_integer_arms_cover_domain(arms, scrutinee_prim)
+                && !str_integer_arms_cover_domain(
+                    arms,
+                    str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+                )
             {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -34481,7 +34502,10 @@ fn str_loop_level_expr(
             if !catch_all
                 && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
                     && bool_cover == (true, true))
-                && !str_integer_arms_cover_domain(arms, scrutinee_prim)
+                && !str_integer_arms_cover_domain(
+                    arms,
+                    str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+                )
             {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -35608,7 +35632,10 @@ fn check_function_str_match(
     if !catch_all
         && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
             && bool_cover == (true, true))
-        && !str_integer_arms_cover_domain(arms, scrutinee_prim)
+        && !str_integer_arms_cover_domain(
+            arms,
+            str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+        )
     {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
