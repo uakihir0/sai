@@ -335,6 +335,9 @@ pub enum PrimitiveBodyErrorKind {
         expected: usize,
         found: usize,
     },
+    /// Or-pattern alternatives bind the same name at different payload
+    /// types — `OR_PATTERN_BINDING_MISMATCH` (spec 3.14).
+    OrPatternBindingTypeMismatch,
     /// A `let`-`else` whose pattern cannot fail to match — the `else`
     /// clause is dead (spec 6.12.2).
     LetElseIrrefutable,
@@ -9274,10 +9277,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                     if !consistent {
                         // Binding-type disagreement across alternatives is
-                        // spec-invalid — the reachable path gates it, so an
-                        // unreachable arm must not accept it either. This
-                        // error is never soft-gated below.
-                        return Err(());
+                        // `OR_PATTERN_BINDING_MISMATCH` — diagnose it like
+                        // the reachable path instead of aborting, so the
+                        // sibling literal diagnostics already collected
+                        // survive and the arm body still checks.
+                        self.errors.push(PrimitiveBodyError {
+                            node: arm.pat.hir_id,
+                            kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
+                        });
                     }
                     if first_error.is_some() {
                         Err(())
@@ -9434,6 +9441,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 }
                                 Some(expected_map) => {
                                     if *expected_map != alt_map {
+                                        self.errors.push(PrimitiveBodyError {
+                                            node: alternative.hir_id,
+                                            kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
+                                        });
                                         return Err(());
                                     }
                                 }
@@ -9842,9 +9853,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     PatKind::Binding {
                         mode: BindingMode::Value,
                         binding,
-                        sub: None,
+                        sub,
                         ..
                     } => {
+                        // The binding's type is the payload type regardless
+                        // of the sub-pattern — `x @ 0` binds exactly like a
+                        // plain `x` for consistency across or-alternatives.
+                        // Literal sub-patterns validate like payload
+                        // literals; deeper sub-patterns skip soft.
+                        if let Some(sub) = sub {
+                            if let PatKind::Lit(literal) = sub.kind {
+                                let _ = self.check_match_literal_pattern(
+                                    literal,
+                                    sub.hir_id,
+                                    payload_type,
+                                );
+                            } else {
+                                unsupported = true;
+                            }
+                        }
                         installed.push((
                             binding,
                             self.known_bindings

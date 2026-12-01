@@ -22101,6 +22101,15 @@ fn primitive_body_errors_to_diagnostics(
                     "pattern arity mismatch",
                 )?
             }
+            PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch => const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::OrPatternBindingMismatch,
+                "or-pattern alternatives bind the same name with different types".to_owned(),
+                "inconsistent or-pattern binding types",
+            )?,
             PrimitiveBodyErrorKind::LetElseIrrefutable => const_literal_diagnostic(
                 owner.id,
                 inputs,
