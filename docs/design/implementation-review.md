@@ -130,6 +130,13 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1322: Arithmetic literal variables infer from concrete operands in `-> Str` bodies
+
+- **Status:** implemented.
+- **Gap:** `let n = 1; n + x` with `x: I32` in a `-> Str` body misreported `TYPE_MISMATCH` — the literal variable stayed an undetermined seed whose default `I64` family compared against the operand's concrete family, where the kernel's inference fixes the variable to the operand type. Surfaced by IR-1320's admission of bare expression statements but present in every str-walk arithmetic position.
+- **Decision:** before the arithmetic family comparison, a literal-seed operand whose group is still unresolved adopts the other operand's concrete integer (or float, for float seeds) family through `str_seed_resolve` — the same resolution path pins and call arguments use — range-checking the seed literal and every joined literal site at the seed's origin. Genuine kind mismatches (`1.5 + x: I32`) still report `TYPE_MISMATCH`, and comparisons (`n < x`) infer alike.
+- **Review required:** Verify `n + x`/`x + n` infer, out-of-range seeds report `LITERAL_OUT_OF_RANGE` against narrow operand types, float seeds adopt float families only, and a later conflicting use of the resolved variable behaves like the kernel.
+
 ## IR-1321: Enum matches in `-> Str` bodies — documented architectural boundary
 
 - **Status:** documented failure boundary (not implemented).

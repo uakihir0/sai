@@ -6675,6 +6675,42 @@ fn str_body_bare_literal_statement_range_checks() {
 }
 
 #[test]
+fn str_body_arithmetic_literal_variable_infers() {
+    // A literal-variable operand meeting a concrete arithmetic
+    // operand resolves to the concrete integer/float family like
+    // primitive-body inference — `let n = 1; n + x` with `x: I32`
+    // fixes `n` to `I32` instead of misreporting the default
+    // `I64` against the operand type (IR-1322).
+    for source in [
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    n + x\n    \"done\"\n}\n",
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    x + n\n    \"done\"\n}\n",
+        "pub fn h(x: F32) -> Str {\n    let n = 1.5\n    n + x\n    \"done\"\n}\n",
+        "pub fn h(x: I32) -> Str {\n    let n = 1\n    if n < x {\n        return \"y\"\n    }\n    \"done\"\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn str_body_arithmetic_literal_variable_range_checks() {
+    // Resolving a literal variable against a narrow operand
+    // type range-checks the seed literal (IR-1322).
+    let output = run_check(
+        "pub fn h(x: I8) -> Str {\n    let n = 200\n    n + x\n    \"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+        "out-of-range literal variable must report: {stdout}"
+    );
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";

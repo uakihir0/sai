@@ -27248,6 +27248,60 @@ fn str_expr_family(
                 fold(lhs, left_family, rhs, right_family),
                 fold(rhs, right_family, lhs, left_family),
             );
+            // A literal-variable operand meeting a concrete scalar
+            // operand resolves its seed group to the concrete family
+            // like the checker's inference — `let n = 1; n + x` with
+            // `x: I32` fixes `n` to `I32` (range-checked at the seed's
+            // origin), where leaving it undetermined misreported a
+            // mismatch of the default `I64` against the operand type.
+            let mut left_family = left_family;
+            let mut right_family = right_family;
+            for (operand, own_family, other_family) in [
+                (lhs, left_family, right_family),
+                (rhs, right_family, left_family),
+            ] {
+                let Some(seed) = str_binding_entry(operand, locals, str_bindings, inputs)
+                    .and_then(|entry| entry.literal)
+                    .filter(|seed| str_seed_resolved(seed).is_none())
+                else {
+                    continue;
+                };
+                let accepts = match seed.literal {
+                    Lit::Int { .. } => matches!(
+                        other_family,
+                        "`I8`"
+                            | "`I16`"
+                            | "`I32`"
+                            | "`I64`"
+                            | "`U8`"
+                            | "`U16`"
+                            | "`U32`"
+                            | "`U64`"
+                            | "`ISize`"
+                            | "`USize`"
+                    ),
+                    Lit::Float { .. } => matches!(other_family, "`F32`" | "`F64`"),
+                    _ => false,
+                };
+                if !accepts || own_family == other_family {
+                    continue;
+                }
+                str_seed_resolve(
+                    owner,
+                    &seed,
+                    other_family,
+                    &mut diagnostics,
+                    inputs,
+                    snapshot,
+                    symbols,
+                    target_cfg,
+                )?;
+                if std::ptr::eq(operand, lhs) {
+                    left_family = other_family;
+                } else {
+                    right_family = other_family;
+                }
+            }
             let comparison = matches!(
                 operator,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
