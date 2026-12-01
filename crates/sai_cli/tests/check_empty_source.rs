@@ -6377,14 +6377,12 @@ fn str_body_three_or_more_parameters_emit_check_result() {
 
 #[test]
 fn str_body_three_parameter_copy_mismatch_is_reported() {
-    let source = "pub fn copy_three(a: Str, b: Str, c: Str) -> Str {\n    let copy: I32 = a\n    copy\n}\n";
+    let source =
+        "pub fn copy_three(a: Str, b: Str, c: Str) -> Str {\n    let copy: I32 = a\n    copy\n}\n";
     let output = run_check(source, "", &[], &[]);
     let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
     assert_eq!(output.status.code(), Some(1), "{stdout}");
-    assert!(
-        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
-        "{stdout}"
-    );
+    assert!(stdout.contains("\"code\":\"TYPE_MISMATCH\""), "{stdout}");
     assert!(
         !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
         "3+ parameter mismatch must not be hidden by a feature gate:\n{stdout}"

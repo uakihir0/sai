@@ -4,6 +4,29 @@
 
 ## Open for review
 
+### IR-1312 — `Str` bodies with three or more parameters type-check
+
+- **Slice:** the `-> Str` body walk no longer gates at two parameters.
+  Bodies with three or more parameters seed every supported parameter
+  (`Str` or scalar) into the str-local group and check through the
+  shared `check_function_str_local_block` walk: parameter copies,
+  literal tails, and parameter tails all resolve, and mismatched copy
+  annotations report `TYPE_MISMATCH` instead of falling behind a
+  feature gate.
+- **Driver:** a general N-param path runs before the arity dispatch in
+  `check_function_body`: it validates each signature/body parameter
+  pair (not self, matching mutability, supported matching distinct
+  names and bindings), resolves every parameter family, requires a
+  `Str` return, seeds all bindings, and reuses the same block walk the
+  one- and two-parameter paths use. Unsupported shapes (mismatched
+  arity, self parameters, non-`Str` returns, unresolvable families)
+  still gate conservatively.
+- **Verification:** probes cover 3- and 4-parameter mixes of `Str` and
+  scalars, `let` copies and literal tails; a wrong-return case still
+  reports `TYPE_MISMATCH`. CLI fixtures
+  `str_body_three_or_more_parameters_emit_check_result` (4 forms) and
+  `str_body_three_parameter_copy_mismatch_is_reported` pin the slice.
+
 ### IR-1309 — `Str` scrutinee matches check string literal patterns (N-C-33)
 
 - **Slice:** `match` over a `Str` scrutinee type-checks in statement
