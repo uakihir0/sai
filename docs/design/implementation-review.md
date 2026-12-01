@@ -130,6 +130,14 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1317: Statement matches admit non-block arm bodies in `-> Str` bodies
+
+- **Status:** implemented.
+- **Gap:** `match x { 1 => 5, _ => 6 }` in statement position inside a `-> Str` function body was rejected `FEATURE_NOT_IMPLEMENTED`, although the same statement type-checks in a primitive body — the value of a statement match is discarded, so expression arm bodies are valid.
+- **Decision:** the statement match walker's arm-body dispatch fell through to the unsupported gate for anything but block bodies (and the synthesized `if let`/`while let` desugar shapes). Non-block arm bodies now walk as ordinary statement expressions through `str_expr_family`; the resulting family is discarded, since statement position imposes no type on the value.
+- **Review required:** Verify literal, `Str`-literal and compound expression arm bodies pass in statement position, block arms and the `if let`/`while let` desugar shapes keep their existing behavior, and a missing catch-all still reports `NON_EXHAUSTIVE_MATCH`.
+
+
 ## IR-1311 — Const sub-patterns in at-patterns and or-sub-patterns
 
 - **Slice:** const references as pattern sub-positions: `n @ MAX`,

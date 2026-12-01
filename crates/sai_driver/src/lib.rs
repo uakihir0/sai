@@ -32196,7 +32196,26 @@ fn str_stmt_expr_unit(
                         )?,
                         _ => None,
                     },
-                    _ => None,
+                    // A non-block arm body is a valid expression whose
+                    // value the statement match discards — walk it like
+                    // any statement expression instead of gating.
+                    _ => match str_expr_family(
+                        owner,
+                        return_ty,
+                        arm.body,
+                        locals,
+                        &arm_bindings,
+                        None,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )? {
+                        Some((_, expr_diagnostics)) => Some(expr_diagnostics),
+                        None => None,
+                    },
                 };
                 let Some(mut body_diagnostics) = body_diagnostics else {
                     return Ok(None);
