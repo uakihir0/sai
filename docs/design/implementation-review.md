@@ -164,9 +164,9 @@ scan by the declared record name — initializers check and projections
 read exactly like the direct form, including chained aliases. Variant
 construction through an enum alias (`C.Red`, `S.Circle(1)`) resolves
 the declared enum name the same way — unit and tuple forms construct
-and diagnose exactly like the direct spelling. Constructor *patterns*
-spelled through the alias (`match c { C.Red => .. }`) gate for their
-own slice.
+and diagnose exactly like the direct spelling, and constructor *patterns*
+resolve it too — `match c { C.Red => .. }` matches plain, tuple and or
+patterns with exhaustiveness and unknown-variant diagnostics unchanged.
 
 Review follow-ups: inherent-method bodies resolve their type paths
 with the alias index too (`with_const_aliases`), and the

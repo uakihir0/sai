@@ -15149,22 +15149,47 @@ fn check_function_body_primitive_local_block(
                                     .strip_prefix("r#")
                                     .unwrap_or(variant_name.as_ref()),
                             );
+                            // Constructor patterns spelled through a
+                            // transparent alias — `C.Red` for
+                            // `type C = Color` — resolve the declared enum
+                            // name exactly like construction sites do.
+                            let scan_type = if enum_unit_variants.contains_key(&normalized_type)
+                                || enum_tuple_variants.contains_key(&normalized_type)
+                            {
+                                normalized_type.clone()
+                            } else {
+                                let defs = inputs.record_type_defs.borrow();
+                                let Some(defs) = defs.as_ref() else { continue };
+                                let Some(alias_def) = defs.get(&normalized_type).copied() else {
+                                    continue;
+                                };
+                                let Some(declared) = defs.iter().find_map(|(name, def)| {
+                                    (*def == alias_def
+                                        && (enum_unit_variants.contains_key(name.as_str())
+                                            || enum_tuple_variants.contains_key(name.as_str())))
+                                    .then(|| name.clone())
+                                }) else {
+                                    continue;
+                                };
+                                declared
+                            };
+                            let normalized_type = scan_type.as_str();
                             let is_unit = enum_unit_variants
-                                .get(&normalized_type)
+                                .get(normalized_type)
                                 .is_some_and(|variants| variants.contains(&normalized_variant));
                             let tuple_payload = enum_tuple_variants
-                                .get(&normalized_type)
+                                .get(normalized_type)
                                 .and_then(|variants| variants.get(&normalized_variant))
                                 .cloned();
                             let Some(def) = inputs
                                 .record_type_defs
                                 .borrow()
                                 .as_ref()
-                                .and_then(|defs| defs.get(&normalized_type).copied())
+                                .and_then(|defs| defs.get(normalized_type).copied())
                             else {
                                 continue;
                             };
-                            let Some(order) = enum_variant_order.get(&normalized_type) else {
+                            let Some(order) = enum_variant_order.get(normalized_type) else {
                                 continue;
                             };
                             let Some(variant_index) =

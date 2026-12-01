@@ -29615,6 +29615,29 @@ fn nominal_aliases_expand_in_function_bodies() {
             "pub enum Color { Red, Green }\ntype C = Color\npub fn f() {\n    var c = C.Blue\n}\n",
             &[("UNKNOWN_VARIANT", 1)],
         ),
+        // Constructor patterns spelled through the alias resolve the
+        // declared enum name too — plain, tuple and or patterns match,
+        // and exhaustiveness/unknown-variant diagnostics are unchanged.
+        (
+            "pub enum Color { Red, Green }\ntype C = Color\npub fn f(c: Color) -> I32 {\n    match c {\n        C.Red => 1,\n        C.Green => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\ntype S = Shape\npub fn f(s: Shape) -> I32 {\n    match s {\n        S.Circle(r) => r,\n        S.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green, Blue }\ntype C = Color\npub fn f(c: Color) -> I32 {\n    match c {\n        C.Red | C.Green => 1,\n        C.Blue => 2,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\ntype C = Color\npub fn f(c: Color) -> I32 {\n    match c {\n        C.Red => 1,\n    }\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\ntype C = Color\npub fn f(c: Color) -> I32 {\n    match c {\n        C.Purple => 1,\n        C.Red => 2,\n        C.Green => 3,\n    }\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
     ];
     for (source, code_counts) in cases {
         let output = run_check(source, "", &[], &[]);
