@@ -20732,7 +20732,7 @@ fn primitive_match_tail_shape_is_supported(
                                     .as_ref()
                                     .is_some_and(|sites| sites.contains_key(&alternative.hir_id)))
                             || (matches!(alternative.kind, PatKind::Ctor { args: Some(_), .. })
-                                && matches!(alternative.kind, PatKind::Ctor { args: Some(args), .. } if args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)))
+                                && matches!(alternative.kind, PatKind::Ctor { args: Some(args), .. } if args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild | PatKind::Binding { .. })))
                                 && inputs
                                     .enum_pattern_sites
                                     .borrow()
@@ -20741,6 +20741,32 @@ fn primitive_match_tail_shape_is_supported(
                     })
                 {
                     return false;
+                }
+                // Payload bindings seed from the first constructor
+                // alternative — the kernel checks consistency across
+                // the alternatives, and mismatches gate there.
+                if let Some(ctor) = alternatives.iter().find(|alternative| {
+                    matches!(alternative.kind, PatKind::Ctor { args: Some(_), .. })
+                }) {
+                    let PatKind::Ctor {
+                        args: Some(args), ..
+                    } = ctor.kind
+                    else {
+                        unreachable!()
+                    };
+                    let mut extended = preceding_bindings.clone();
+                    for arg in args {
+                        if let PatKind::Binding {
+                            mode: sai_hir::patterns::BindingMode::Value,
+                            binding,
+                            sub: None,
+                            ..
+                        } = arg.pat.kind
+                        {
+                            extended.insert(binding);
+                        }
+                    }
+                    arm_bindings = Some(extended);
                 }
             }
             // Range patterns admit literal bounds on both ends — open
@@ -21250,13 +21276,39 @@ fn primitive_match_stmt_shape_is_supported(
                                         |sites| sites.contains_key(&alternative.hir_id),
                                     ))
                                 || (matches!(alternative.kind, PatKind::Ctor { args: Some(_), .. })
-                                    && matches!(alternative.kind, PatKind::Ctor { args: Some(args), .. } if args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)))
+                                    && matches!(alternative.kind, PatKind::Ctor { args: Some(args), .. } if args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild | PatKind::Binding { .. })))
                                     && inputs.enum_pattern_sites.borrow().as_ref().is_some_and(
                                         |sites| sites.contains_key(&alternative.hir_id),
                                     ))
                         })
                     {
                         return false;
+                    }
+                    // Payload bindings seed from the first constructor
+                    // alternative — the kernel checks consistency across
+                    // the alternatives, and mismatches gate there.
+                    if let Some(ctor) = alternatives.iter().find(|alternative| {
+                        matches!(alternative.kind, PatKind::Ctor { args: Some(_), .. })
+                    }) {
+                        let PatKind::Ctor {
+                            args: Some(args), ..
+                        } = ctor.kind
+                        else {
+                            unreachable!()
+                        };
+                        let mut extended = preceding_bindings.clone();
+                        for arg in args {
+                            if let PatKind::Binding {
+                                mode: sai_hir::patterns::BindingMode::Value,
+                                binding,
+                                sub: None,
+                                ..
+                            } = arg.pat.kind
+                            {
+                                extended.insert(binding);
+                            }
+                        }
+                        arm_bindings = Some(extended);
                     }
                 }
                 PatKind::Range { start, end, .. } => {

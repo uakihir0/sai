@@ -9011,6 +9011,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                     let mut arm_variants: std::collections::HashSet<usize> =
                         std::collections::HashSet::new();
+                    let mut or_binding_map: Option<
+                        std::collections::HashMap<sai_hir::BindingId, PrimTy>,
+                    > = None;
                     for alternative in alternatives {
                         let PatKind::Ctor { args, has_rest, .. } = alternative.kind else {
                             return Err(());
@@ -9052,8 +9055,54 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             });
                         }
                         if let Some(args) = args {
-                            if !args.iter().all(|arg| matches!(arg.pat.kind, PatKind::Wild)) {
-                                return Err(());
+                            let mut alternative_bindings: Vec<(sai_hir::BindingId, PrimTy)> =
+                                Vec::new();
+                            for (index, arg) in args.iter().enumerate() {
+                                match arg.pat.kind {
+                                    PatKind::Wild => {}
+                                    PatKind::Binding {
+                                        mode: BindingMode::Value,
+                                        binding,
+                                        sub: None,
+                                        ..
+                                    } => {
+                                        // Arity/unknown-variant errors are
+                                        // already recorded — skip the
+                                        // out-of-range binding instead of
+                                        // discarding them.
+                                        let Some(payload_type) = site.payload.get(index).copied()
+                                        else {
+                                            continue;
+                                        };
+                                        alternative_bindings.push((binding, payload_type));
+                                    }
+                                    _ => return Err(()),
+                                }
+                            }
+                            // Every alternative must bind the same names
+                            // with the same payload types — the lowering
+                            // already diagnoses the syntactic mismatch
+                            // cases; a type disagreement gates here.
+                            let alt_map: std::collections::HashMap<sai_hir::BindingId, PrimTy> =
+                                alternative_bindings.iter().copied().collect();
+                            match &or_binding_map {
+                                None => {
+                                    for (binding, payload_type) in &alternative_bindings {
+                                        installed.push((
+                                            *binding,
+                                            self.known_bindings.insert(
+                                                *binding,
+                                                LocalType::Concrete(*payload_type),
+                                            ),
+                                        ));
+                                    }
+                                    or_binding_map = Some(alt_map);
+                                }
+                                Some(expected_map) => {
+                                    if *expected_map != alt_map {
+                                        return Err(());
+                                    }
+                                }
                             }
                         }
                         self.record_expression_type(
