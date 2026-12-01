@@ -6561,6 +6561,87 @@ pub fn h(e: E) -> I32 {
 }
 
 #[test]
+fn ctor_payload_at_patterns_check() {
+    // At-patterns in enum constructor payload positions bind the payload
+    // and validate the sub-pattern — `x @ 1` constrains coverage like an
+    // in-place literal, in single arms and or-alternatives alike
+    // (IR-1319).
+    for source in [
+        "pub fn h(e: E) -> I32 {
+    match e { E.A(x @ 1) => x, E.A(x) => x, E.B(x) => x }
+}
+enum E { A(I32), B(I32) }
+",
+        "pub fn h(e: E) -> I32 {
+    match e { E.A(x @ _) | E.B(x @ _) => x }
+}
+enum E { A(I32), B(I32) }
+",
+        "pub fn h(e: E) -> I32 {
+    match e { E.A(x @ 1) | E.B(x @ 2) => x + 1, _ => 0 }
+}
+enum E { A(I32), B(I32) }
+",
+        "pub fn h(e: E) -> I32 {
+    match e { E.A(x @ (1 | 2)) => x, E.A(x) => x, E.B(x) => x }
+}
+enum E { A(I32), B(I32) }
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn ctor_payload_at_pattern_literal_mismatch_is_reported() {
+    // A mismatched literal in a payload at-sub-pattern reports
+    // TYPE_MISMATCH instead of gating (IR-1319).
+    let output = run_check(
+        "pub fn h(e: E) -> I32 {
+    match e { E.A(x @ false) => x, E.A(x) => x, E.B(x) => x }
+}
+enum E { A(I32), B(I32) }
+",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "mismatched payload at-sub literal must report TYPE_MISMATCH: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn ctor_payload_at_pattern_constrains_coverage() {
+    // `E.A(x @ 1)` alone never covers the variant — the match without a
+    // catch-all is non-exhaustive (IR-1319).
+    let output = run_check(
+        "pub fn h(e: E) -> I32 {
+    match e { E.A(x @ 1) => x, E.B(x) => x }
+}
+enum E { A(I32), B(I32) }
+",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"NON_EXHAUSTIVE_MATCH\""),
+        "constraining payload at-sub must not cover: {stdout}"
+    );
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";

@@ -130,6 +130,14 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1319: At-patterns in enum constructor payload positions bind and validate
+
+- **Status:** implemented.
+- **Gap:** `match e { E.A(x @ 1) => x, ... }` gated `FEATURE_NOT_IMPLEMENTED` in every position — single arms and or-pattern alternatives alike. The kernel's constructor-payload binding loop accepted only plain (`sub: None`) bindings and hard-aborted on at-patterns, and the scan's binding-visibility mirrors rejected them before the kernel ever ran.
+- **Decision:** an at-pattern in payload position binds the payload like a plain binding and validates its sub-pattern in place: `_` subs behave exactly like plain bindings, literal subs check against the payload type like an in-place literal (sharing the single-literal-position coverage accounting, including the cross-product gate on two literal positions), and or-alternatives of literals check each one. Narrower sub-shapes (ranges, nested constructors) stay gated. Coverage treats a constraining sub as non-covering in both single arms and or-alternatives — `E.A(x @ 1)` without a catch-all is `NON_EXHAUSTIVE_MATCH`. The scan mirrors admit any at-binding for visibility seeding and leave validation to the kernel.
+- **Review required:** Verify `E.A(x @ 1)` and `E.A(x @ 1) | E.B(x @ 2)` pass with `x` usable in the arm body, a mismatched literal sub reports `TYPE_MISMATCH`, and a constraining sub without a catch-all reports `NON_EXHAUSTIVE_MATCH`.
+- **Failure boundary:** range and nested-constructor sub-patterns in payload position still gate; bool-literal cross-position coverage marks do not extend to at-sub literals.
+
 ## IR-1318: Or-pattern binding-type mismatch diagnoses instead of aborting
 
 - **Status:** implemented — the kernel change rode in IR-1316's branch and merged with it.
