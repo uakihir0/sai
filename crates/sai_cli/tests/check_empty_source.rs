@@ -6505,6 +6505,33 @@ fn str_body_at_pattern_literal_mismatch_is_reported() {
 }
 
 #[test]
+fn str_body_statement_match_nonblock_arms_check() {
+    // A statement-position match admits expression arm bodies — the
+    // value is discarded — in `-> Str` bodies, primitive and `Str`
+    // scrutinees alike (IR-1317).
+    for source in [
+        "pub fn h(x: I32) -> Str {
+    match x { 1 => 5, _ => 6 }
+    \"done\"
+}
+",
+        "pub fn h(s: Str) -> Str {
+    match s { \"a\" => \"x\", _ => \"y\" }
+    \"done\"
+}
+",
+        "pub fn h(x: I32) -> Str {
+    match x { 1 => x + 1, _ => x }
+    \"done\"
+}
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";
