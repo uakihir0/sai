@@ -781,9 +781,13 @@ const STR_LOOP_SCAN_FUEL: usize = 64;
 impl<'a, 'hir> FnCtxt<'a, 'hir> {
     fn primitive_body_type_results(&self) -> PrimitiveBodyTypeResults {
         let owner = self.input.body.owner;
+        // Warning-class diagnostics (`UNREACHABLE_PATTERN` is a warning per
+        // spec) do not taint: the match still type-checks, so its result
+        // type must flow downstream.
         let error_nodes = self
             .errors
             .iter()
+            .filter(|error| error.kind != PrimitiveBodyErrorKind::UnreachablePattern)
             .map(|error| error.node)
             .collect::<HashSet<_>>();
         let unknown_self_fields = self.input.unknown_self_fields;
