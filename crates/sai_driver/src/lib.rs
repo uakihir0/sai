@@ -26338,13 +26338,11 @@ fn str_const_entry(hir_id: sai_hir::HirId, inputs: &CurrentOwnerInputs) -> Optio
 // The resolution cells bound before a block walk: seeds created inside
 // the block carry fresh cells, so the defaulting pass can tell
 // block-local literals from ones an outer site may still constrain.
-fn str_seed_cells(
-    str_bindings: &StrLocalBindings,
-) -> std::collections::HashSet<*const std::cell::Cell<Option<&'static str>>> {
+fn str_seed_cells(str_bindings: &StrLocalBindings) -> Vec<StrLiteralSeed> {
     str_bindings
         .values()
         .filter_map(|entry| entry.literal.as_ref())
-        .map(|seed| std::rc::Rc::as_ptr(&str_seed_root(seed).resolved))
+        .map(|seed| (*seed).clone())
         .collect()
 }
 
@@ -26355,7 +26353,7 @@ fn str_seed_cells(
 // later site may still constrain them).
 fn str_default_unresolved_literals(
     owner: &HirOwner<'_>,
-    carried: &std::collections::HashSet<*const std::cell::Cell<Option<&'static str>>>,
+    carried: &[StrLiteralSeed],
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
@@ -26363,12 +26361,23 @@ fn str_default_unresolved_literals(
     target_cfg: &TargetCfg,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    // Outer membership follows the merge links as they are NOW — an
+    // outer variable re-rooted under a block-local merge keeps its
+    // protection, so the group stays open for later outer constraints
+    // instead of defaulting prematurely at the block's end.
+    let carried_roots: std::collections::HashSet<*const std::cell::Cell<Option<&'static str>>> =
+        carried
+            .iter()
+            .map(|seed| std::rc::Rc::as_ptr(&str_seed_root(seed).resolved))
+            .collect();
     for entry in str_bindings.values() {
         let Some(seed) = entry.literal.as_ref() else {
             continue;
         };
         let root = str_seed_root(seed);
-        if carried.contains(&std::rc::Rc::as_ptr(&root.resolved)) || root.resolved.get().is_some() {
+        if carried_roots.contains(&std::rc::Rc::as_ptr(&root.resolved))
+            || root.resolved.get().is_some()
+        {
             continue;
         }
         let default_name = match seed.literal {
@@ -27280,10 +27289,16 @@ fn str_expr_family(
                 // concrete use like the checker's shared inference
                 // group, instead of fixing it to the literal's default
                 // `I64` prematurely.
+                // A literal-only operand tree (`2 + 3`) is undetermined
+                // too — its temporary `I64` family is no concrete pin,
+                // so it neither fixes the variable nor contradicts a
+                // later concrete use.
                 let other_is_literalish = matches!(other_operand.kind, ExprKind::Lit(_))
                     || str_binding_entry(other_operand, locals, str_bindings, inputs)
                         .and_then(|entry| entry.literal)
-                        .is_some_and(|seed| str_seed_resolved(&seed).is_none());
+                        .is_some_and(|seed| str_seed_resolved(&seed).is_none())
+                    || str_assign_op_rhs_literal_var(other_operand, locals, str_bindings, inputs)
+                        .is_some();
                 let Some(seed) = str_binding_entry(operand, locals, str_bindings, inputs)
                     .and_then(|entry| entry.literal)
                 else {
