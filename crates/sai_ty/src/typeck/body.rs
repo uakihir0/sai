@@ -10319,13 +10319,32 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // hard-fail the function — the warning stands on its own.
                 let mut scratch_catch_all = catch_all;
                 let mut scratch_bool_cover = bool_cover;
-                let _ = self.check_match_arm_pattern(
+                let pattern_check = self.check_match_arm_pattern(
                     arm,
                     scrutinee_type,
                     &mut scratch_catch_all,
                     &mut scratch_bool_cover,
                     &mut arm_binding,
                 );
+                // Valid-but-unsupported shapes (a wildcard or binding inside
+                // an or-pattern, …) must not hard-fail a function over an
+                // arm that never executes — the warning stands alone.
+                // Shapes that can never match a primitive scrutinee (tuple
+                // or payload-carrying constructor patterns) stay gated the
+                // same as in reachable position: silently passing them
+                // would accept spec-invalid code.
+                if pattern_check.is_err()
+                    && !matches!(
+                        arm.pat.kind,
+                        PatKind::Tuple(_)
+                            | PatKind::Ctor { args: Some(_), .. }
+                            | PatKind::ImplicitMember { .. }
+                    )
+                {
+                    // swallow: valid-per-spec but outside the slice
+                } else {
+                    pattern_check?;
+                }
                 let body_result = arm
                     .guard
                     .map(|guard| self.check_if_condition(guard))
