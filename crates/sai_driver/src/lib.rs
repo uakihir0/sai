@@ -14570,9 +14570,24 @@ fn check_function_body_primitive_local_block(
                         {
                             if let Some(record_name) =
                                 inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                    defs.iter().find_map(|(name, def)| {
-                                        (def == output_def).then(|| name.clone())
-                                    })
+                                    // Prefer the declared name — the
+                                    // field-projection walk keys
+                                    // `records` by it — so a transparent
+                                    // alias entry never wins the hash
+                                    // order and breaks projections;
+                                    // round-tripping either name reaches
+                                    // the identical DefId otherwise.
+                                    defs.iter()
+                                        .find_map(|(name, record_def)| {
+                                            (record_def == output_def
+                                                && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
+                                        })
+                                        .or_else(|| {
+                                            defs.iter().find_map(|(name, record_def)| {
+                                                (record_def == output_def).then(|| name.clone())
+                                            })
+                                        })
                                 })
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
@@ -14665,18 +14680,47 @@ fn check_function_body_primitive_local_block(
                             .strip_prefix("r#")
                             .unwrap_or(callee_name.as_ref()),
                     );
-                    let Some(fields) = records.get(&normalized_type) else {
+                    // A transparent alias constructs the same record
+                    // (spec §5.6.5): key the field scan by the declared
+                    // record name — the callee name itself when it is
+                    // one, otherwise the scope name mapping to the same
+                    // def that keys `records`.
+                    let scan_name = if records.contains_key(&normalized_type) {
+                        normalized_type.clone()
+                    } else {
+                        let Some(def) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(&normalized_type).copied())
+                        else {
+                            return;
+                        };
+                        let Some(declared) =
+                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                defs.iter().find_map(|(name, record_def)| {
+                                    (*record_def == def && records.contains_key(name.as_str()))
+                                        .then(|| name.clone())
+                                })
+                            })
+                        else {
+                            return;
+                        };
+                        declared
+                    };
+                    let normalized_type = scan_name.as_str();
+                    let Some(fields) = records.get(normalized_type) else {
                         return;
                     };
                     let Some((_, candidates, all_fields, str_fields)) =
-                        record_meta.get(&normalized_type)
+                        record_meta.get(normalized_type)
                     else {
                         return;
                     };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
                     // this slice.
-                    let composite_fields = record_composite_fields.get(&normalized_type);
+                    let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
@@ -14697,7 +14741,7 @@ fn check_function_body_primitive_local_block(
                         .record_type_defs
                         .borrow()
                         .as_ref()
-                        .and_then(|defs| defs.get(&normalized_type).copied())
+                        .and_then(|defs| defs.get(normalized_type).copied())
                     else {
                         return;
                     };
@@ -14869,7 +14913,7 @@ fn check_function_body_primitive_local_block(
                             fields: site_fields,
                         },
                     );
-                    constructor_record_names.insert(expression.hir_id, normalized_type.clone());
+                    constructor_record_names.insert(expression.hir_id, normalized_type.to_string());
                 });
             }
             // Unit variant constructions: `Color.Red` — a field expression
@@ -59613,6 +59657,11 @@ impl RootDatabase {
                                         Some(&module_members),
                                         member_owner.def_id.package(),
                                         Some(&source_graph_packages),
+                                    )
+                                    .with_const_aliases(
+                                        std::sync::Arc::clone(
+                                            &primitive_function_call_signature_aliases,
+                                        ),
                                     ))
                                 }
                                 (Err(error), _) => {

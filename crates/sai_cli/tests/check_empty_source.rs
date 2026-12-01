@@ -29562,6 +29562,35 @@ fn nominal_aliases_expand_in_function_bodies() {
             "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P = Point(x: true, y: 2)\n}\n",
             &[("TYPE_MISMATCH", 1)],
         ),
+        // Construction through the alias keys the scan by the declared
+        // record name — initializers check and projections read exactly
+        // like the direct form.
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p = P(x: 1, y: 2)\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\ntype Q = P\npub fn f() {\n    var p = Q(x: 1, y: 2)\n    p.y\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\nfn make() -> Point {\n    Point(x: 1, y: 2)\n}\npub fn f() {\n    var p = make()\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p = P(x: true, y: 2)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p = P(x: 1)\n}\n",
+            &[("MISSING_FIELD", 1)],
+        ),
+        // Alias-typed parameters in inherent methods expand the same
+        // way — the method pipeline carries the alias index too.
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\nimpl Point {\n    fn sum(self: borrow Self, other: P) -> I32 {\n        self.x\n    }\n}\npub fn f(pt: Point, q: P) -> I32 {\n    pt.sum(q)\n}\n",
+            &[],
+        ),
     ];
     for (source, code_counts) in cases {
         let output = run_check(source, "", &[], &[]);

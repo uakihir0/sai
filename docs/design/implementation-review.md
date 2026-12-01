@@ -159,9 +159,16 @@ now look through the alias:
   falls back to its own syntactic segment for the same reason — the
   binding stays opaque instead.
 
-Construction through the alias (`P(x: 1, y: 2)`) and variant
-construction through an enum alias (`C.Red`) gate for their own
-slices.
+Construction through the alias (`P(x: 1, y: 2)`) keys the constructor
+scan by the declared record name — initializers check and projections
+read exactly like the direct form, including chained aliases. Variant
+construction through an enum alias (`C.Red`) gates for its own slice.
+
+Review follow-ups: inherent-method bodies resolve their type paths
+with the alias index too (`with_const_aliases`), and the
+record-returning-call seeding prefers the declared name in its reverse
+lookup — a hash-order win by the alias entry would otherwise break
+projections non-deterministically.
 
 ## IR-1322: Arithmetic literal variables infer from concrete operands in `-> Str` bodies
 
