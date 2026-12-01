@@ -27752,6 +27752,19 @@ fn str_pat_is_catch_all(kind: &PatKind<'_>) -> bool {
     }
 }
 
+// Integer-domain exhaustiveness delegates to the kernel's interval
+// analysis (§6.22.2) — literal and range patterns (including at-pattern
+// subs) can cover the scrutinee type's whole domain without a catch-all.
+fn str_integer_arms_cover_domain(
+    arms: &[sai_hir::expressions::Arm<'_>],
+    scrutinee_prim: Option<sai_resolve::prelude::PrimTy>,
+) -> bool {
+    let Some(primitive) = scrutinee_prim else {
+        return false;
+    };
+    sai_ty::typeck::body::integer_patterns_cover_domain(arms, primitive)
+}
+
 fn str_match_arm_pattern(
     owner: &HirOwner<'_>,
     pat: &HirPat<'_>,
@@ -28408,6 +28421,7 @@ fn str_match_family(
     if !catch_all
         && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
             && bool_cover == (true, true))
+        && !str_integer_arms_cover_domain(arms, scrutinee_prim)
     {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
@@ -31422,7 +31436,6 @@ fn check_function_str_local_block(
                                 sai_hir::patterns::BindingMode::Value
                                 | sai_hir::patterns::BindingMode::Var,
                             binding,
-                            sub: None,
                             ..
                         } = arm.pat.kind
                         {
@@ -32247,6 +32260,7 @@ fn str_stmt_expr_unit(
             if !catch_all
                 && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
                     && bool_cover == (true, true))
+                && !str_integer_arms_cover_domain(arms, scrutinee_prim)
             {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -34467,6 +34481,7 @@ fn str_loop_level_expr(
             if !catch_all
                 && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
                     && bool_cover == (true, true))
+                && !str_integer_arms_cover_domain(arms, scrutinee_prim)
             {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -35464,10 +35479,11 @@ fn check_function_str_match(
         if let PatKind::Binding {
             mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
             binding,
-            sub: None,
             ..
         } = arm.pat.kind
         {
+            // The binding is in scope for the guard regardless of the
+            // sub-pattern — `n @ 5 if n > 0` references `n`.
             arm_bindings.insert(
                 binding,
                 str_scrutinee_arm_entry(scrutinee, scrutinee_family, locals, str_bindings, inputs),
@@ -35592,6 +35608,7 @@ fn check_function_str_match(
     if !catch_all
         && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
             && bool_cover == (true, true))
+        && !str_integer_arms_cover_domain(arms, scrutinee_prim)
     {
         diagnostics.push(const_literal_diagnostic(
             owner.id,

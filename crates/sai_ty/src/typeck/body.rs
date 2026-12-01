@@ -9522,11 +9522,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 }
                                 Some(expected_map) => {
                                     if *expected_map != alt_map {
+                                        // The spec-invalid disagreement is
+                                        // already diagnosed — aborting the
+                                        // whole match here would discard
+                                        // that diagnostic (and every other
+                                        // one collected so far) behind the
+                                        // owner's fallback gate. Keep the
+                                        // first alternative's bindings and
+                                        // continue best-effort instead.
                                         self.errors.push(PrimitiveBodyError {
                                             node: alternative.hir_id,
                                             kind: PrimitiveBodyErrorKind::OrPatternBindingTypeMismatch,
                                         });
-                                        return Err(());
+                                        break;
                                     }
                                 }
                             }
@@ -15562,7 +15570,7 @@ fn block_branches_on_value_tail(block: &Block<'_>) -> bool {
     }
 }
 
-fn integer_patterns_cover_domain(arms: &[Arm<'_>], scrutinee_type: PrimTy) -> bool {
+pub fn integer_patterns_cover_domain(arms: &[Arm<'_>], scrutinee_type: PrimTy) -> bool {
     let Some(domain) = integer_domain_intervals(scrutinee_type) else {
         return false;
     };
