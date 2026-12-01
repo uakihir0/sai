@@ -130,6 +130,13 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1320: Bare expression statements check in `-> Str` bodies
+
+- **Status:** implemented.
+- **Gap:** a bare expression statement — `5`, `x`, `x + 1`, even `true` — inside a `-> Str` body gated `FEATURE_NOT_IMPLEMENTED`, while primitive bodies accept and check them. Only bare direct calls were admitted (they discard a unit-shaped result the walk understood).
+- **Decision:** the statement walk's catch-all now routes through `str_expr_family` exactly like the call-statement arm — the expression type-checks through the general family walk and its family drops; shapes the bounded walk cannot type keep gating. Bare integer and float literals range-check against their default primitives first, so `99999999999999999999999` in discarded position still reports `LITERAL_OUT_OF_RANGE` like primitive bodies do.
+- **Review required:** Verify bare literals/paths/arithmetic pass in `-> Str` bodies, the out-of-range literal still reports, and genuinely unsupported statement expressions keep gating.
+
 ## IR-1318: Or-pattern binding-type mismatch diagnoses instead of aborting
 
 - **Status:** implemented — the kernel change rode in IR-1316's branch and merged with it.
