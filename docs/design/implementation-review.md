@@ -130,6 +130,26 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1321: Enum matches in `-> Str` bodies — documented architectural boundary
+
+- **Status:** documented failure boundary (not implemented).
+- **Concrete failing probes:** the simplest enum match in a `-> Str` body gates `FEATURE_NOT_IMPLEMENTED` regardless of shape —
+
+  ```sai
+  enum E { A(I32), B(I32) }
+  fn f(e: E) -> Str {
+      match e {
+          E.A(x) => "a"
+          E.B(x) => "b"
+      }
+  }
+  ```
+
+  Tail position, statement position, and `let` initializers all gate alike; wildcard or or-pattern alternatives (`E.A(_) | E.B(_)`) make no difference. The same matches type-check in primitive bodies through the kernel.
+- **Root-cause analysis:** the `-> Str` body walk is a *family-based* bounded walk, not a type-based one. It tracks local bindings as opaque family names (`` `I32` ``, `` `Str` ``, literal-variable seeds) and never resolves nominal types: `str_binding_family` answers "which family" for a path, there is no machinery mapping a binding to the enum definition it holds, no equivalent of the driver's `enum_pattern_sites` scan in the walk's inputs for statement expressions, and no concept of variant payload types, constructor coverage sets, or per-variant reachability. An enum match needs all of these: the scrutinee's enum type must resolve to its definition, each constructor pattern must resolve against the declared variants (including `UNKNOWN_VARIANT` recovery), payload bindings must seed with payload types, coverage must aggregate per variant for the exhaustiveness verdict, and arm bodies must check against the `Str` expectation. Implementing this means either re-running the kernel's nominal match analysis inside the str walk — duplicating the largest checker subsystem — or extending the scan fixpoint to seed enum-typed locals with nominal information the walk currently cannot represent. Both are architectural additions, not bug fixes; the conservative gate is the correct behavior until one lands.
+- **Why this is acceptable as a boundary:** primitive-body enum matches are fully checked by the kernel (IR-1296 through IR-1319), so the gap only affects functions returning `Str` — for which a workaround exists (compute the enum-matched value in a helper returning a primitive, or restructure). No wrong results are produced: unsupported shapes hard-gate.
+- **Revisit when:** a nominal-type resolution layer lands in the str walk (the same substrate needed for record/enum field access in `-> Str` positions); at that point this boundary becomes implementable slice work.
+
 ## IR-1319: At-patterns in enum constructor payload positions bind and validate
 
 - **Status:** implemented.
