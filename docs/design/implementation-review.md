@@ -4,6 +4,10 @@
 
 ## Open for review
 
+### IR-1307: receiver-method calls on `self` inside enum impls
+
+- `impl E { pub fn other(self: borrow Self) -> I32 { self.value() } }` — self-receiver method calls inside enum inherent impls sign and check exactly like they already do inside record impls. Root cause was narrow: the scan seeded self params into the nominal DefId binding map but not the receiver-type name map the signer resolves through, while non-self enum-typed parameters seeded both. The self branch now reverse-looks-up the impl target def in the shared name table. Bare calls, composites (`self.value() * 2`), and multi-call expressions (`self.value() + self.value()`) all check; record impls unaffected.
+
 ### IR-1306: `@`-patterns with range sub-patterns — `n @ 1..=10`
 
 - Range sub-patterns check through the same leaf machinery as top-level range patterns — type mismatches and empty ranges diagnose, and range coverage joins the integer exhaustiveness computation (`n @ 0..=255` covers `U8`). Const sub-patterns (`n @ SOME_CONST`) stay gated — the const-site keying reaches them but the admission chain drops the shape somewhere between the scan mirrors and the kernel; recorded for follow-up.

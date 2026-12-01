@@ -14066,6 +14066,16 @@ fn check_function_body_primitive_local_block(
                 return Ok(None);
             };
             nominal_initial_bindings.insert(body_parameter.binding, enum_def);
+            // Seed the name map too — receiver-method signing resolves
+            // receiver types through it, so `self.method()` inside enum
+            // impls needs the reverse def-to-name lookup exactly like
+            // enum-typed parameters get from their type path.
+            if let Some(name) = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                defs.iter()
+                    .find_map(|(name, def)| (*def == enum_def).then(|| name.clone()))
+            }) {
+                nominal_binding_record_names.insert(body_parameter.binding, name);
+            }
             continue;
         }
         if parameter.mutable != body_parameter.mutable
