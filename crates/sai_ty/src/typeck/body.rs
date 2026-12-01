@@ -10159,6 +10159,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .insert(binding, LocalType::Concrete(scrutinee_type)),
                 ));
             }
+            // A tuple pattern can never match a primitive scrutinee — a
+            // type mismatch per spec 6.21.2, diagnosed instead of aborting
+            // so genuine errors in other arms survive.
+            PatKind::Tuple(_) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::TuplePatternOnNonTuple,
+                });
+            }
             _ => return Err(()),
         }
         self.record_expression_type(arm.pat.hir_id, LocalType::Concrete(scrutinee_type));
@@ -10329,16 +10338,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // Valid-but-unsupported shapes (a wildcard or binding inside
                 // an or-pattern, …) must not hard-fail a function over an
                 // arm that never executes — the warning stands alone.
-                // Shapes that can never match a primitive scrutinee (tuple
-                // or payload-carrying constructor patterns) stay gated the
+                // Shapes that can never match a primitive scrutinee
+                // (payload-carrying constructor patterns) stay gated the
                 // same as in reachable position: silently passing them
                 // would accept spec-invalid code.
                 if pattern_check.is_err()
                     && !matches!(
                         arm.pat.kind,
-                        PatKind::Tuple(_)
-                            | PatKind::Ctor { args: Some(_), .. }
-                            | PatKind::ImplicitMember { .. }
+                        PatKind::Ctor { args: Some(_), .. } | PatKind::ImplicitMember { .. }
                     )
                 {
                     // swallow: valid-per-spec but outside the slice
