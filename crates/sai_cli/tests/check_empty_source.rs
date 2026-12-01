@@ -5922,9 +5922,7 @@ fn primitive_body_str_mismatches_report_type_diagnostics() {
 
 #[test]
 fn primitive_body_str_forms_outside_the_slice_remain_gated() {
-    for source in [
-        "pub fn str_arith() -> Bool {\n    let s = \"a\"\n    s + 1 == 2\n}\n",
-    ] {
+    for source in ["pub fn str_arith() -> Bool {\n    let s = \"a\"\n    s + 1 == 2\n}\n"] {
         let output = run_check(source, "", &[], &[]);
         assert_check_stays_gated(&output, source);
     }
