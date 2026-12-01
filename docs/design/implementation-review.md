@@ -130,6 +130,13 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1323: Unary numeric literal operands range-check their defaults in `-> Str` bodies
+
+- **Status:** implemented.
+- **Gap:** `~9223372036854775808` in a `-> Str` body passed silently — the unary walk assigned the operand its default `I64` family without range-checking, where the kernel reports `LITERAL_OUT_OF_RANGE` for unpinned literals in every primitive position. The pin path (`let n: I8 = ~5`) already checked against the pin; only the unpinned default was missing.
+- **Decision:** `-`/`~` operands that are direct numeric literals with no incoming pin range-check against their default primitive (`I64`/`F64`) — the only type the operand can ever take in that position. Negated literals keep the checker's folding semantics (`-9223372036854775808` is valid `I64`), and pinned operands keep checking against the pin.
+- **Review required:** Verify out-of-range bitnot/neg operands report, in-range extremes pass, and the pinned path is unchanged.
+
 ## IR-1321: Enum matches in `-> Str` bodies — documented architectural boundary
 
 - **Status:** documented failure boundary (not implemented).
