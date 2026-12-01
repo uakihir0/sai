@@ -10,7 +10,8 @@ use super::results::{
 use crate::ty::TyInterner;
 use sai_hir::body::Body;
 use sai_hir::expressions::{
-    Arm, BinOp, Block, Expr, ExprKind, Label, LoopSource, MatchSource, Stmt, StmtKind, UnOp,
+    Arm, BinOp, Block, Expr, ExprKind, FmtPiece, Label, LoopSource, MatchSource, Stmt, StmtKind,
+    UnOp,
 };
 use sai_hir::literals::Lit;
 use sai_hir::patterns::{BindingMode, Pat, PatKind, PatRangeEnd};
@@ -4620,6 +4621,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(init.hir_id, LocalType::Str);
                 Ok(LocalType::Str)
             }
+            ExprKind::FormatString(_) => {
+                self.check_format_string(init)?;
+                Ok(LocalType::Str)
+            }
             // `let s: Str = self.text` — a `Str` field projection.
             ExprKind::Field { .. } => {
                 match self
@@ -7166,6 +7171,60 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // A `Str`-yielding branch block: `unsafe` blocks stay gated, each
     // statement checks like a body statement, and the tail yields
     // `Str` through `check_str_branch_tail`.
+    /// f-string interpolation (spec 6.20.3): the expression types as
+    /// `Str` in the stage-0 kernel. Each interpolation argument must
+    /// type as a primitive scalar or `Str` — the stage-0 formattable
+    /// set standing in for the `Format` impls trait resolution will
+    /// select in stage 2. Format specifiers are not yet validated
+    /// (their known set is a library-level question, §16.14).
+    fn check_format_string(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
+        let ExprKind::FormatString(pieces) = expression.kind else {
+            return Err(());
+        };
+        self.record_expression_type(expression.hir_id, LocalType::Str);
+        for piece in pieces {
+            let FmtPiece::Arg { expr, .. } = piece else {
+                continue;
+            };
+            match expr.kind {
+                ExprKind::Lit(literal) => {
+                    if matches!(literal, Lit::ByteStr(_)) {
+                        return Err(());
+                    }
+                    let range_check_type = match literal {
+                        Lit::Int { .. } => Some(PrimTy::I64),
+                        Lit::Float { .. } => Some(PrimTy::F64),
+                        _ => None,
+                    };
+                    if let Some(range_expected) = range_check_type
+                        && let Some(found) = primitive_literal_kind(literal)
+                        && crate::typeck::literal::check_primitive_literal(
+                            range_expected,
+                            literal,
+                            self.input.symbols,
+                            self.input.pointer_width,
+                        ) == crate::typeck::literal::PrimitiveLiteralResult::OutOfRange
+                    {
+                        self.errors.push(PrimitiveBodyError {
+                            node: expr.hir_id,
+                            kind: PrimitiveBodyErrorKind::LiteralOutOfRange {
+                                expected: range_expected,
+                                found,
+                            },
+                        });
+                    }
+                }
+                ExprKind::Path(_) => match self.check_local_path(expr)? {
+                    LocalType::Concrete(_) | LocalType::Str => {}
+                    LocalType::LiteralVariable(_) => {}
+                    _ => return Err(()),
+                },
+                _ => return Err(()),
+            }
+        }
+        Ok(())
+    }
+
     fn check_str_branch_block(&mut self, block: &Block<'hir>) -> Result<(), ()> {
         if block.safety != Safety::Safe {
             return Err(());
@@ -7211,6 +7270,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(expression.hir_id, LocalType::Str);
                 Ok(())
             }
+            ExprKind::FormatString(_) => self.check_format_string(expression),
             ExprKind::Lit(literal) => {
                 self.errors.push(PrimitiveBodyError {
                     node: expression.hir_id,
@@ -8604,6 +8664,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         LocalType::Concrete(expected)
                     } else {
                         element
+                    }
+                }
+                ExprKind::FormatString(_) => {
+                    self.check_format_string(init)?;
+                    if let Some(expected) = annotation {
+                        self.errors.push(PrimitiveBodyError {
+                            node: init.hir_id,
+                            kind: PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                                expected: ScalarType::Primitive(expected),
+                                found: ScalarType::Str,
+                            },
+                        });
+                        LocalType::Concrete(expected)
+                    } else {
+                        LocalType::Str
                     }
                 }
                 ExprKind::Lit(Lit::Str(_)) => {
