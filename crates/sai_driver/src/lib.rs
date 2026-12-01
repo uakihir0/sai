@@ -20644,7 +20644,10 @@ fn primitive_const_pattern_shape_is_supported(
         .is_some_and(|sites| sites.contains_key(&hir_id) || sites.contains_key(&path.hir_id))
 }
 
-fn primitive_const_or_subshape_is_supported(kind: PatKind<'_>, inputs: &CurrentOwnerInputs) -> bool {
+fn primitive_const_or_subshape_is_supported(
+    kind: PatKind<'_>,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
     let PatKind::Or(alternatives) = kind else {
         return false;
     };
