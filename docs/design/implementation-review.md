@@ -130,6 +130,16 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1318: Or-pattern binding-type mismatch diagnoses instead of aborting
+
+- **Status:** implemented — the kernel change rode in IR-1316's branch and merged with it.
+- **Gap:** `match e { E.A(x) | E.B(x) => 1, _ => 2 }` with `A(I32)`/`B(Bool)` in reachable position reported `FEATURE_NOT_IMPLEMENTED`: the kernel pushed the spec-mandated `OR_PATTERN_BINDING_MISMATCH` diagnostic and then aborted the whole match with `Err`, and the owner fallback discarded the collected diagnostics behind the gate.
+- **Decision:** the inconsistency no longer aborts — the first alternative's bindings are kept, the diagnostic is pushed, and checking continues best-effort. Coverage keeps aggregating across the remaining alternatives: skipping them reported a spurious `NON_EXHAUSTIVE_MATCH` on matches that do spell out every variant.
+- **Root-cause analysis of the wider architecture:** the primitive walker's error channel conflates two meanings in one `Result::Err` — "this shape is unsupported, gate conservatively" and "this shape is invalid, here is its diagnostic". Any `Err` aborts the whole owner walk and the driver replaces the collected diagnostics with the fallback gate. Converting the remaining abort sites to diagnose-and-continue requires disentangling the two meanings site by site, and genuinely unsupported shapes must keep hard-gating because continuing could compute wrong types downstream. The or-pattern inconsistency was the one site where the shape is fully understood and the diagnostic fully determined, making continuation safe; the remaining aborts are conservative by design and stay.
+- **Failure boundary:** or-patterns with three or more constructor alternatives still gate scan-side regardless of binding consistency — the scan's admission for multi-alternative constructor or-patterns is a separate feature boundary.
+- **Review required:** Verify `E.A(x) | E.B(x)` with mismatched payload types reports `OR_PATTERN_BINDING_MISMATCH` in reachable position without a spurious `NON_EXHAUSTIVE_MATCH`, and that genuinely unsupported shapes keep gating.
+
+
 ## IR-1316: At-patterns in `-> Str` bodies validate their sub-patterns
 
 - **Status:** implemented.
