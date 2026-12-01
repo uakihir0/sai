@@ -22611,6 +22611,35 @@ fn format_string_interpolation_check() {
 }
 
 #[test]
+fn const_subpattern_check() {
+    for source in [
+        // Const sub-patterns in at-patterns.
+        "const MAX: I32 = 100\npub fn tail(x: I32) -> I32 { match x { n @ MAX => n, _ => 0 } }\n",
+        // Const sub-patterns in statement position.
+        "const MAX: I32 = 100\npub fn tail(x: I32) -> I32 { match x { n @ MAX => {}, _ => {} }\n    1 }\n",
+        // Const alternatives inside or-sub-patterns.
+        "const A: I32 = 1\npub fn tail(x: I32) -> I32 { match x { n @ (A | 5) => n, _ => 0 } }\n",
+        // Char const sub-patterns.
+        "const C: Char = 'a'\npub fn tail(c: Char) -> I32 { match c { n @ C => 1, _ => 0 } }\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn const_subpattern_type_mismatch_is_reported() {
+    let source =
+        "const A: Bool = true\npub fn tail(x: I32) -> I32 { match x { n @ A => n, _ => 0 } }\n";
+    let stdout = std::str::from_utf8(&run_check(source, "", &[], &[]).stdout)
+        .expect("CLI stdout is UTF-8")
+        .to_owned();
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "mismatched const sub-pattern must be diagnosed:\n{stdout}"
+    );
+}
+
+#[test]
 fn format_string_piece_literals_check_ranges() {
     for source in [
         // Interpolated integer literals check against integer ranges.

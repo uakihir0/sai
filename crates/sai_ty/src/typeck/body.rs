@@ -10039,28 +10039,50 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                     PatKind::Or(alternatives)
                         if !alternatives.is_empty()
-                            && alternatives
-                                .iter()
-                                .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                            && alternatives.iter().all(|alternative| {
+                                matches!(alternative.kind, PatKind::Lit(_))
+                                    || matches!(
+                                        alternative.kind,
+                                        PatKind::Ctor {
+                                            args: None,
+                                            has_rest: false,
+                                            ..
+                                        }
+                                    )
+                            }) =>
                     {
                         for alternative in alternatives {
-                            let PatKind::Lit(literal) = alternative.kind else {
-                                return Err(());
-                            };
-                            if arm.guard.is_none() {
-                                if let Lit::Bool(value) = literal {
-                                    if value {
-                                        bool_cover.0 = true;
-                                    } else {
-                                        bool_cover.1 = true;
+                            match alternative.kind {
+                                PatKind::Lit(literal) => {
+                                    if arm.guard.is_none() {
+                                        if let Lit::Bool(value) = literal {
+                                            if value {
+                                                bool_cover.0 = true;
+                                            } else {
+                                                bool_cover.1 = true;
+                                            }
+                                        }
                                     }
+                                    self.check_match_literal_pattern(
+                                        literal,
+                                        alternative.hir_id,
+                                        scrutinee_type,
+                                    )?;
                                 }
+                                PatKind::Ctor {
+                                    args: None,
+                                    has_rest: false,
+                                    path,
+                                    ..
+                                } => {
+                                    self.check_match_const_pattern(
+                                        path.hir_id,
+                                        sub.hir_id,
+                                        scrutinee_type,
+                                    )?;
+                                }
+                                _ => return Err(()),
                             }
-                            self.check_match_literal_pattern(
-                                literal,
-                                alternative.hir_id,
-                                scrutinee_type,
-                            )?;
                         }
                     }
                     PatKind::Range {
