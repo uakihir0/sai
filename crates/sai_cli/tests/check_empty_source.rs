@@ -22616,6 +22616,11 @@ fn format_string_piece_literals_check_ranges() {
         // Interpolated integer literals check against integer ranges.
         "pub fn tail() -> Str { f\"{9223372036854775808}\" }\n",
         "pub fn tail() -> Str { let s = f\"{9223372036854775808}\"\n    s }\n",
+        // Interpolated float literals check against `F64` range.
+        "pub fn tail() -> Str { f\"{1e999}\" }\n",
+        // Range checks also apply inside primitive bodies.
+        "pub fn tail(x: I32) -> I32 { let s: Str = f\"{9223372036854775808}\"\n    x }\n",
+        "pub fn tail(x: I32) -> I32 { let s: Str = f\"{1e999}\"\n    x }\n",
     ] {
         let stdout = std::str::from_utf8(&run_check(source, "", &[], &[]).stdout)
             .expect("CLI stdout is UTF-8")

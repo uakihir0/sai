@@ -7191,10 +7191,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if matches!(literal, Lit::ByteStr(_)) {
                         return Err(());
                     }
-                    if matches!(literal, Lit::Int { .. })
+                    let range_check_type = match literal {
+                        Lit::Int { .. } => Some(PrimTy::I64),
+                        Lit::Float { .. } => Some(PrimTy::F64),
+                        _ => None,
+                    };
+                    if let Some(range_expected) = range_check_type
                         && let Some(found) = primitive_literal_kind(literal)
                         && crate::typeck::literal::check_primitive_literal(
-                            PrimTy::I64,
+                            range_expected,
                             literal,
                             self.input.symbols,
                             self.input.pointer_width,
@@ -7203,7 +7208,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         self.errors.push(PrimitiveBodyError {
                             node: expr.hir_id,
                             kind: PrimitiveBodyErrorKind::LiteralOutOfRange {
-                                expected: PrimTy::I64,
+                                expected: range_expected,
                                 found,
                             },
                         });

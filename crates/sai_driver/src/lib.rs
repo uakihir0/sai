@@ -22446,6 +22446,13 @@ fn primitive_body_error_span(expression: &HirExpr<'_>, node: HirId) -> Option<sa
             value: Some(value), ..
         } => primitive_body_error_span(value, node),
         ExprKind::Return(Some(value)) => primitive_body_error_span(value, node),
+        ExprKind::FormatString(pieces) => pieces.iter().find_map(|piece| {
+            if let FmtPiece::Arg { expr, .. } = piece {
+                primitive_body_error_span(expr, node)
+            } else {
+                None
+            }
+        }),
         _ => None,
     }
 }
@@ -32451,9 +32458,15 @@ fn str_format_piece_literal_diagnostics(
         let FmtPiece::Arg { expr, .. } = piece else {
             continue;
         };
-        if let ExprKind::Lit(literal @ Lit::Int { .. }) = expr.kind
+        let range_type = match expr.kind {
+            ExprKind::Lit(Lit::Int { .. }) => Some(sai_resolve::prelude::PrimTy::I64),
+            ExprKind::Lit(Lit::Float { .. }) => Some(sai_resolve::prelude::PrimTy::F64),
+            _ => None,
+        };
+        if let Some(range_type) = range_type
+            && let ExprKind::Lit(literal) = expr.kind
             && sai_ty::typeck::literal::check_primitive_literal(
-                sai_resolve::prelude::PrimTy::I64,
+                range_type,
                 literal,
                 symbols,
                 target_cfg.pointer_width(),
