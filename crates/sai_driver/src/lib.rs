@@ -20729,6 +20729,24 @@ fn primitive_const_pattern_shape_is_supported(
         .is_some_and(|sites| sites.contains_key(&hir_id) || sites.contains_key(&path.hir_id))
 }
 
+fn primitive_const_or_subshape_is_supported(
+    kind: PatKind<'_>,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    let PatKind::Or(alternatives) = kind else {
+        return false;
+    };
+    !alternatives.is_empty()
+        && alternatives.iter().all(|alternative| {
+            matches!(alternative.kind, PatKind::Lit(_))
+                || primitive_const_pattern_shape_is_supported(
+                    alternative.hir_id,
+                    alternative.kind,
+                    inputs,
+                )
+        })
+}
+
 fn primitive_const_range_end_shape_is_supported(
     bound: &Option<sai_hir::patterns::PatRangeEnd<'_>>,
     inputs: &CurrentOwnerInputs,
@@ -20902,7 +20920,7 @@ fn primitive_match_tail_shape_is_supported(
             } if matches!(
                 sub.kind,
                 PatKind::Wild | PatKind::Lit(_) | PatKind::Range { .. }
-            ) || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_))))
+            ) || primitive_const_or_subshape_is_supported(sub.kind, inputs)
                 || (matches!(
                     sub.kind,
                     PatKind::Ctor {
@@ -21467,7 +21485,7 @@ fn primitive_match_stmt_shape_is_supported(
                 } if matches!(
                     sub.kind,
                     PatKind::Wild | PatKind::Lit(_) | PatKind::Range { .. }
-                ) || matches!(sub.kind, PatKind::Or(alternatives) if !alternatives.is_empty() && alternatives.iter().all(|alternative| matches!(alternative.kind, PatKind::Lit(_))))
+                ) || primitive_const_or_subshape_is_supported(sub.kind, inputs)
                     || (matches!(
                         sub.kind,
                         PatKind::Ctor {
@@ -23435,6 +23453,7 @@ fn record_const_pattern_sites(
                 )
             {
                 sites.insert(pattern.hir_id, const_type);
+                sites.insert(path.hir_id, const_type);
             }
             if let Some(args) = args {
                 for arg in args {

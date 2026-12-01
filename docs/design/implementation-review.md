@@ -63,6 +63,26 @@
   a stage-0 type. Const patterns on `Str` scrutinees gate with const
   subpatterns generally.
 
+## IR-1311 — Const sub-patterns in at-patterns and or-sub-patterns
+
+- **Slice:** const references as pattern sub-positions: `n @ MAX`,
+  `n @ (A | 5)` mixing const and literal alternatives, in both
+  expression and statement position, with type mismatch diagnostics
+  (`TYPE_MISMATCH` when the const's type disagrees with the scrutinee).
+- **Root cause:** `record_const_pattern_sites` keyed const constructor
+  patterns by the pattern node, while the kernel looks up the path node
+  for sub-positions — top-level const patterns worked because the
+  kernel uses the pattern node there, and const range ends worked
+  because they insert the path node. Sites now record both keys.
+- **Kernel (`sai_ty`):** or-sub-patterns in at-position accept const
+  constructor alternatives mixed with literals.
+- **Scan (`sai_driver`):** `primitive_const_or_subshape_is_supported`
+  admits the mixed or-subshape in both match mirrors;
+  `primitive_const_pattern_shape_is_supported` consults both site keys.
+- **Recorded boundary:** consts of type `Str` in pattern position
+  (`match s { NAME => .. }`) remain gated — the Str match walk is a
+  separate machinery.
+
 ## IR-1310 — Format string interpolation in Str positions
 
 - **Slice:** `f"..."` format strings type as `Str` in stage-0 positions:
@@ -81,6 +101,10 @@
 - **Kernel (`sai_ty`):** `check_format_string` validates pieces inside
   primitive-body `Str` positions (`check_str_branch_tail`,
   `check_str_annotated_initializer`).
+- **Validation:** interpolated integer and float literals check
+  against the `I64`/`F64` ranges (`LITERAL_OUT_OF_RANGE`) in both the
+  kernel and the driver Str walk; diagnostic positions inside pieces
+  map through the error-span traversal.
 - **Recorded boundary:** functions with 3+ parameters remain outside
   the scan's parameter slice (pre-existing, unrelated).
 

@@ -781,9 +781,13 @@ const STR_LOOP_SCAN_FUEL: usize = 64;
 impl<'a, 'hir> FnCtxt<'a, 'hir> {
     fn primitive_body_type_results(&self) -> PrimitiveBodyTypeResults {
         let owner = self.input.body.owner;
+        // Warning-class diagnostics (`UNREACHABLE_PATTERN` is a warning per
+        // spec) do not taint: the match still type-checks, so its result
+        // type must flow downstream.
         let error_nodes = self
             .errors
             .iter()
+            .filter(|error| error.kind != PrimitiveBodyErrorKind::UnreachablePattern)
             .map(|error| error.node)
             .collect::<HashSet<_>>();
         let unknown_self_fields = self.input.unknown_self_fields;
@@ -10039,28 +10043,50 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                     PatKind::Or(alternatives)
                         if !alternatives.is_empty()
-                            && alternatives
-                                .iter()
-                                .all(|alternative| matches!(alternative.kind, PatKind::Lit(_))) =>
+                            && alternatives.iter().all(|alternative| {
+                                matches!(alternative.kind, PatKind::Lit(_))
+                                    || matches!(
+                                        alternative.kind,
+                                        PatKind::Ctor {
+                                            args: None,
+                                            has_rest: false,
+                                            ..
+                                        }
+                                    )
+                            }) =>
                     {
                         for alternative in alternatives {
-                            let PatKind::Lit(literal) = alternative.kind else {
-                                return Err(());
-                            };
-                            if arm.guard.is_none() {
-                                if let Lit::Bool(value) = literal {
-                                    if value {
-                                        bool_cover.0 = true;
-                                    } else {
-                                        bool_cover.1 = true;
+                            match alternative.kind {
+                                PatKind::Lit(literal) => {
+                                    if arm.guard.is_none() {
+                                        if let Lit::Bool(value) = literal {
+                                            if value {
+                                                bool_cover.0 = true;
+                                            } else {
+                                                bool_cover.1 = true;
+                                            }
+                                        }
                                     }
+                                    self.check_match_literal_pattern(
+                                        literal,
+                                        alternative.hir_id,
+                                        scrutinee_type,
+                                    )?;
                                 }
+                                PatKind::Ctor {
+                                    args: None,
+                                    has_rest: false,
+                                    path,
+                                    ..
+                                } => {
+                                    self.check_match_const_pattern(
+                                        path.hir_id,
+                                        sub.hir_id,
+                                        scrutinee_type,
+                                    )?;
+                                }
+                                _ => return Err(()),
                             }
-                            self.check_match_literal_pattern(
-                                literal,
-                                alternative.hir_id,
-                                scrutinee_type,
-                            )?;
                         }
                     }
                     PatKind::Range {
@@ -10132,6 +10158,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.known_bindings
                         .insert(binding, LocalType::Concrete(scrutinee_type)),
                 ));
+            }
+            // A tuple pattern can never match a primitive scrutinee — a
+            // type mismatch per spec 6.21.2, diagnosed instead of aborting
+            // so genuine errors in other arms survive.
+            PatKind::Tuple(_) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::TuplePatternOnNonTuple,
+                });
             }
             _ => return Err(()),
         }
@@ -10286,20 +10321,42 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
-                if let PatKind::Binding {
-                    mode: BindingMode::Value,
-                    binding,
-                    sub: None,
-                    ..
-                } = arm.pat.kind
+                // Unreachable arm patterns still type-check, but on scratch
+                // coverage state: a guarded binding past the catch-all must
+                // not undo the decided exhaustiveness, and an unsupported
+                // pattern shape in an arm that can never execute must not
+                // hard-fail the function — the warning stands on its own.
+                let mut scratch_catch_all = catch_all;
+                let mut scratch_bool_cover = bool_cover;
+                let pattern_check = self.check_match_arm_pattern(
+                    arm,
+                    scrutinee_type,
+                    &mut scratch_catch_all,
+                    &mut scratch_bool_cover,
+                    &mut arm_binding,
+                );
+                // Valid-but-unsupported shapes (a wildcard or binding inside
+                // an or-pattern, …) must not hard-fail a function over an
+                // arm that never executes — the warning stands alone.
+                // Shapes that can never match a primitive scrutinee
+                // (payload-carrying constructor patterns) stay gated the
+                // same as in reachable position: silently passing them
+                // would accept spec-invalid code.
+                if pattern_check.is_err()
+                    && !matches!(
+                        arm.pat.kind,
+                        PatKind::Ctor { args: Some(_), .. } | PatKind::ImplicitMember { .. }
+                    )
                 {
-                    arm_binding = Some((
-                        binding,
-                        self.known_bindings
-                            .insert(binding, LocalType::Concrete(scrutinee_type)),
-                    ));
+                    // swallow: valid-per-spec but outside the slice
+                } else {
+                    pattern_check?;
                 }
-                let body_result = self.join_literal_arm_site(arm.body, &mut joined);
+                let body_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()))
+                    .and_then(|_| self.join_literal_arm_site(arm.body, &mut joined));
                 self.restore_arm_binding(&mut arm_binding);
                 body_result?;
                 continue;
@@ -13326,6 +13383,34 @@ fn collect_primitive_block_nodes<'hir>(
     }
 }
 
+fn pattern_has_error_node(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    error_nodes: &HashSet<HirId>,
+) -> bool {
+    if error_nodes.contains(&pattern.hir_id) {
+        return true;
+    }
+    match pattern.kind {
+        PatKind::Tuple(elements) | PatKind::Or(elements) => elements
+            .iter()
+            .any(|element| pattern_has_error_node(element, error_nodes)),
+        PatKind::Ctor {
+            args: Some(args), ..
+        }
+        | PatKind::ImplicitMember {
+            args: Some(args), ..
+        } => args
+            .iter()
+            .any(|arg| pattern_has_error_node(arg.pat, error_nodes)),
+        PatKind::Ctor { path, .. } => error_nodes.contains(&path.hir_id),
+        PatKind::Binding { sub: Some(sub), .. } => pattern_has_error_node(sub, error_nodes),
+        PatKind::Range { start, end, .. } => [start, end].into_iter().flatten().any(
+            |bound| matches!(bound, PatRangeEnd::Path(path) if error_nodes.contains(&path.hir_id)),
+        ),
+        _ => false,
+    }
+}
+
 fn expression_has_primitive_result_taint(
     expression: &Expr<'_>,
     error_nodes: &HashSet<HirId>,
@@ -13454,7 +13539,7 @@ fn expression_has_primitive_result_taint(
                     local_paths,
                     tainted_bindings,
                 ) || arms.iter().any(|arm| {
-                    error_nodes.contains(&arm.pat.hir_id)
+                    pattern_has_error_node(arm.pat, error_nodes)
                         || arm.guard.is_some_and(|guard| {
                             expression_has_primitive_result_taint(
                                 guard,
