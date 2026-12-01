@@ -32415,13 +32415,15 @@ fn str_stmt_expr_unit(
         // general family walk and its family drops. Shapes the bounded
         // walk cannot type keep gating.
         _ => {
+            // Discarded-position expressions carry no expectation — the
+            // body's `Str` pin must not flow into their inference.
             let Some((_, diagnostics)) = str_expr_family(
                 owner,
                 return_ty,
                 expr,
                 locals,
                 str_bindings,
-                expected,
+                None,
                 type_paths,
                 symbols,
                 inputs,
