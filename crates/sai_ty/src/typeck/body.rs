@@ -5986,12 +5986,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match const_type {
             ConstPathType::Str => Ok(()),
             ConstPathType::Primitive(primitive) => {
-                self.errors.push(PrimitiveBodyError {
-                    node: diagnostic_node,
-                    kind: PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                // Float consts are never valid patterns — the spec-mandated
+                // diagnostic is `CONST_PATTERN_TYPE`, not a mismatch.
+                let kind = if matches!(primitive, PrimTy::F32 | PrimTy::F64) {
+                    PrimitiveBodyErrorKind::ConstPatternType {
+                        found: ScalarType::Primitive(*primitive),
+                    }
+                } else {
+                    PrimitiveBodyErrorKind::ScalarTypeMismatch {
                         expected: ScalarType::Str,
                         found: ScalarType::Primitive(*primitive),
-                    },
+                    }
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: diagnostic_node,
+                    kind,
                 });
                 Ok(())
             }
