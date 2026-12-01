@@ -4,7 +4,48 @@
 
 ## Open for review
 
-### IR-1307: receiver-method calls on `self` inside enum impls
+### IR-1308 — Nested direct calls signature through the fixpoint at any depth
+
+- **Slice:** Removed the deliberate one-level nesting boundary on direct
+  call arguments (staged in "Check one-level nested direct calls"). Nested
+  direct calls now check at any depth: `g(g(g(x)))`, and composite
+  arguments mixing nesting with arithmetic — `g(g(x) + 1)` —
+  `g(g(g(x) + 1) + 1)` — check end-to-end.
+- **Kernel (`sai_ty`):** Dropped the `if !nested` guard in
+  `check_signature_call_args` and removed the vestigial `nested`
+  parameter from `check_direct_call` / `check_signature_call_args`.
+  Call-site keying was already complete —
+  `index_direct_call_sites_in_block` keys every direct call by name
+  resolution without argument validation — so the kernel recursion
+  types nested arguments against their callee parameter types at any
+  depth. Wrongly typed leaves inside a chain (`g(g(true))`) still
+  report `TYPE_MISMATCH`.
+- **Scan (`sai_driver`):** The `is_supported_direct_call_argument_shape`
+  nested-call arm recurses into itself rather than the arithmetic-only
+  variant (now dead, deleted). Arithmetic operand mirrors in both scan
+  and kernel admit keyed direct calls as operand leaves, so a call can
+  sit inside arithmetic inside a call argument.
+- **Driver fixtures:** Twenty-three pinned `*_deep_nested_call_*` /
+  deep-chain shapes across arithmetic, remainder, shift, bitwise,
+  logical, comparison, and unary leaf operands moved from the
+  unsupported gate list to supported assertions;
+  `bump(bump(bump(self.count)))` over a `self` field checks clean.
+- **CLI fixtures:** `nested_direct_call_fixpoint_depths_check` covers
+  depth-2/depth-4 chains and composite arithmetic nesting;
+  `nested_direct_call_type_errors_are_reported` pins that a wrongly
+  typed leaf reports `TYPE_MISMATCH` rather than gating.
+- **Verification:** Driver suite 795 passed; CLI suite 663 passed;
+  `sai_ty` 148 passed.
+- **Boundary:** Non-numeric leaf operands in arithmetic arguments
+  (`g(x + true)`) still gate conservatively instead of reporting
+  `TYPE_MISMATCH` (pre-existing staging). Calls as operands of
+  bitwise/logical/comparison/shift operators (`add_one(x) & y`) gate —
+  those operand mirrors do not yet admit keyed calls. `Str` literal
+  arguments in nested position gate. Scan-side over-admission of
+  `if`/`match`/block arguments in nested position resolves to the same
+  conservative gate in the kernel — never wrong-acceptance.
+
+## IR-1307: receiver-method calls on `self` inside enum impls
 
 - `impl E { pub fn other(self: borrow Self) -> I32 { self.value() } }` — self-receiver method calls inside enum inherent impls sign and check exactly like they already do inside record impls. Root cause was narrow: the scan seeded self params into the nominal DefId binding map but not the receiver-type name map the signer resolves through, while non-self enum-typed parameters seeded both. The self branch now reverse-looks-up the impl target def in the shared name table. Bare calls, composites (`self.value() * 2`), and multi-call expressions (`self.value() + self.value()`) all check; record impls unaffected.
 

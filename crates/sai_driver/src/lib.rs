@@ -16814,6 +16814,7 @@ fn is_supported_direct_call_argument_shape(
                 locals,
                 inputs,
                 self_field_projections,
+                direct_call_signatures,
             )
         }
         ExprKind::Binary(
@@ -16888,12 +16889,17 @@ fn is_supported_direct_call_argument_shape(
             args.iter()
                 .take(signature.parameters.len())
                 .all(|argument| {
-                    is_supported_direct_call_arithmetic_argument_shape(
+                    is_supported_direct_call_argument_shape(
                         argument.expr,
                         preceding_bindings,
                         locals,
                         inputs,
+                        symbols,
+                        type_paths,
                         self_field_projections,
+                        unknown_self_fields,
+                        direct_call_signatures,
+                        primitive_types,
                     )
                 })
         }
@@ -21471,107 +21477,6 @@ fn primitive_match_stmt_shape_is_supported(
     true
 }
 
-fn is_supported_direct_call_arithmetic_argument_shape(
-    expression: &HirExpr<'_>,
-    preceding_bindings: &HashSet<sai_hir::BindingId>,
-    locals: &LocalResolution,
-    inputs: &CurrentOwnerInputs,
-    self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
-) -> bool {
-    match expression.kind {
-        ExprKind::Binary(BinOp::Rem, left, right) => {
-            is_supported_direct_call_remainder_argument_shape(
-                left,
-                right,
-                preceding_bindings,
-                locals,
-                inputs,
-                self_field_projections,
-            )
-        }
-        ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, left, right) => {
-            is_supported_direct_call_arithmetic_operands_shape(
-                left,
-                right,
-                preceding_bindings,
-                locals,
-                inputs,
-                self_field_projections,
-            )
-        }
-        ExprKind::Binary(
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
-            left,
-            right,
-        ) => is_supported_direct_call_comparison_operands_shape(
-            left,
-            right,
-            preceding_bindings,
-            locals,
-            inputs,
-            self_field_projections,
-        ),
-        ExprKind::Binary(BinOp::And | BinOp::Or, left, right) => {
-            is_supported_direct_call_logical_operands_shape(
-                left,
-                right,
-                preceding_bindings,
-                locals,
-                inputs,
-                self_field_projections,
-            )
-        }
-        ExprKind::Binary(BinOp::Shl | BinOp::Shr, left, right) => {
-            is_supported_direct_call_shift_operands_shape(
-                left,
-                right,
-                preceding_bindings,
-                locals,
-                inputs,
-                self_field_projections,
-            )
-        }
-        ExprKind::Binary(BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, left, right) => {
-            is_supported_direct_call_bitwise_operands_shape(
-                left,
-                right,
-                preceding_bindings,
-                locals,
-                inputs,
-                self_field_projections,
-            )
-        }
-        ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
-            expression,
-            preceding_bindings,
-            locals,
-            inputs,
-            self_field_projections,
-        ),
-        ExprKind::Unary(UnOp::BitNot, _) => is_supported_direct_call_bitwise_not_argument_shape(
-            expression,
-            preceding_bindings,
-            locals,
-            inputs,
-            self_field_projections,
-        ),
-        ExprKind::Unary(UnOp::Neg, _) => is_supported_direct_call_neg_argument_shape(
-            expression,
-            preceding_bindings,
-            locals,
-            inputs,
-            self_field_projections,
-        ),
-        _ => is_supported_direct_call_leaf_argument_shape(
-            expression,
-            preceding_bindings,
-            locals,
-            inputs,
-            self_field_projections,
-        ),
-    }
-}
-
 fn is_supported_direct_call_not_argument_shape(
     expression: &HirExpr<'_>,
     preceding_bindings: &HashSet<sai_hir::BindingId>,
@@ -21688,9 +21593,12 @@ fn is_supported_direct_call_arithmetic_operands_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     let is_arithmetic_leaf = |expression: &HirExpr<'_>| match expression.kind {
         ExprKind::Lit(Lit::Int { .. } | Lit::Float { .. }) => true,
+        ExprKind::Call { base: None, .. } => direct_call_signatures
+            .is_some_and(|signatures| signatures.contains_key(&expression.hir_id)),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
         ExprKind::Field { .. } => {
@@ -86765,7 +86673,6 @@ property "shared"() {}
         for name in [
             "generic_call",
             "shadowed_call",
-            "deep_nested_call",
             "nested_shadowed_call",
             "nested_generic_unsupported",
             "nested_arithmetic_argument",
@@ -86783,8 +86690,6 @@ property "shared"() {}
             "remainder_path_pair_unresolved_right_unsupported",
             "remainder_path_pair_self_right_unsupported",
             "remainder_path_pair_forward_right_unsupported",
-            "remainder_deep_nested_call_argument",
-            "remainder_path_pair_deep_nested_unsupported",
             "remainder_generic_target_call_argument",
             "remainder_path_pair_generic_target_unsupported",
             "remainder_literal_left_float_unsupported",
@@ -86793,7 +86698,6 @@ property "shared"() {}
             "remainder_literal_left_unresolved_rhs_unsupported",
             "remainder_literal_left_self_rhs_unsupported",
             "remainder_literal_left_forward_rhs_unsupported",
-            "remainder_literal_left_deep_nested_unsupported",
             "remainder_literal_left_generic_target_unsupported",
             "remainder_literal_pair_float_left_unsupported",
             "remainder_literal_pair_float_right_unsupported",
@@ -86802,7 +86706,6 @@ property "shared"() {}
             "remainder_literal_pair_char_unsupported",
             "remainder_literal_pair_computed_left_unsupported",
             "remainder_literal_pair_computed_right_unsupported",
-            "remainder_literal_pair_deep_nested_unsupported",
             "remainder_literal_pair_generic_target_unsupported",
             "logical_forward_local_paths_unsupported",
             "logical_integer_literal_operand_unsupported",
@@ -86818,20 +86721,17 @@ property "shared"() {}
             "bitnot_computed_operand_unsupported",
             "bitnot_call_operand_unsupported",
             "bitnot_forward_local_path_unsupported",
-            "bitnot_deep_nested_call_unsupported",
             "direct_neg_double_operand_unsupported",
             "direct_neg_computed_operand_unsupported",
             "direct_neg_call_operand_unsupported",
             "direct_neg_unresolved_path_unsupported",
             "direct_neg_self_path_unsupported",
             "direct_neg_forward_path_unsupported",
-            "direct_neg_deep_nested_call_unsupported",
             "direct_neg_generic_target_unsupported",
             "shift_computed_operand_unsupported",
             "shift_call_operand_unsupported",
             "shift_generic_target_unsupported",
             "shift_forward_local_unsupported",
-            "shift_deep_nested_call_unsupported",
             "shift_integer_literal_rhs_computed_lhs_unsupported",
             "shift_integer_literal_rhs_computed_unsupported",
             "shift_integer_literal_rhs_unary_computed_unsupported",
@@ -86839,7 +86739,6 @@ property "shared"() {}
             "shift_integer_literal_rhs_byte_string_unsupported",
             "shift_byte_rhs_computed_left_unsupported",
             "shift_byte_rhs_computed_right_unsupported",
-            "shift_byte_rhs_deep_nested_unsupported",
             "shift_byte_rhs_generic_target_unsupported",
             "shift_byte_rhs_string_unsupported",
             "shift_byte_rhs_byte_string_unsupported",
@@ -86847,7 +86746,6 @@ property "shared"() {}
             "shift_byte_literal_lhs_byte_string_rhs_unsupported",
             "shift_integer_literal_lhs_path_rhs_computed_unsupported",
             "shift_integer_literal_lhs_computed_path_rhs_unsupported",
-            "shift_integer_literal_lhs_deep_nested_unsupported",
             "shift_integer_literal_lhs_generic_target_unsupported",
             "shift_integer_literal_lhs_forward_path_unsupported",
             "shift_integer_literal_lhs_self_path_unsupported",
@@ -86855,9 +86753,7 @@ property "shared"() {}
             "shift_byte_literal_lhs_computed_left_unsupported",
             "shift_byte_literal_lhs_self_count_unsupported",
             "shift_byte_literal_lhs_forward_count_unsupported",
-            "shift_byte_literal_lhs_deep_nested_unsupported",
             "shift_byte_literal_lhs_generic_target_unsupported",
-            "shift_integer_literal_rhs_deep_nested_unsupported",
             "shift_integer_literal_rhs_generic_target_unsupported",
             "bitwise_literal_rhs_bool_unsupported",
             "bitwise_literal_rhs_byte_string_unsupported",
@@ -86865,7 +86761,6 @@ property "shared"() {}
             "bitwise_literal_rhs_nested_unsupported",
             "bitwise_literal_rhs_self_path_unsupported",
             "bitwise_literal_rhs_forward_path_unsupported",
-            "bitwise_literal_rhs_deep_call_unsupported",
             "bitwise_literal_rhs_generic_target_unsupported",
             "bitwise_literal_rhs_char_unsupported",
             "bitwise_literal_rhs_float_unsupported",
@@ -86875,16 +86770,13 @@ property "shared"() {}
             "bitwise_integer_literal_call_operand_unsupported",
             "bitwise_integer_literal_not_operand_unsupported",
             "bitwise_integer_literal_shift_operand_unsupported",
-            "bitwise_integer_literal_deep_nested_call_unsupported",
             "bitwise_integer_literal_generic_target_unsupported",
             "bitwise_integer_literal_left_generic_target_unsupported",
             "bitwise_integer_literal_left_forward_path_unsupported",
             "bitwise_integer_literal_left_computed_path_unsupported",
             "bitwise_integer_literal_left_call_path_unsupported",
-            "bitwise_integer_literal_left_deep_call_unsupported",
             "bitwise_byte_scalar_literal_rhs_computed_unsupported",
             "bitwise_byte_scalar_literal_rhs_nested_operator_unsupported",
-            "bitwise_byte_scalar_literal_rhs_deep_call_unsupported",
             "bitwise_byte_scalar_literal_rhs_generic_target_unsupported",
             "bitwise_byte_literal_rhs_byte_string_unsupported",
             "bitwise_byte_literal_rhs_computed_unsupported",
@@ -86893,7 +86785,6 @@ property "shared"() {}
             "bitwise_byte_literal_rhs_unresolved_numeric_local_unsupported",
             "bitwise_byte_literal_rhs_self_unsupported",
             "bitwise_byte_literal_rhs_forward_unsupported",
-            "bitwise_byte_literal_deep_call_unsupported",
             "bitwise_byte_literal_generic_target_unsupported",
             "bitwise_bool_literal_left_path_unsupported",
             "bitwise_char_literal_left_path_unsupported",
@@ -86903,12 +86794,10 @@ property "shared"() {}
             "bitwise_byte_integer_literal_unary_rhs_unsupported",
             "bitwise_byte_integer_literal_computed_rhs_unsupported",
             "bitwise_byte_integer_literal_nested_operator_unsupported",
-            "bitwise_byte_integer_literal_deep_call_unsupported",
             "bitwise_byte_integer_literal_generic_target_unsupported",
             "bitwise_integer_byte_literal_pair_unsupported",
             "bitwise_byte_literal_pair_computed_unsupported",
             "bitwise_byte_literal_pair_nested_operator_unsupported",
-            "bitwise_byte_literal_pair_deep_call_unsupported",
             "bitwise_byte_literal_pair_generic_target_unsupported",
             "bitwise_bool_literal_pair_unsupported",
             "bitwise_char_literal_pair_unsupported",
@@ -86924,7 +86813,6 @@ property "shared"() {}
             "bitwise_forward_local_unsupported",
             "bitwise_char_unresolved_rhs_unsupported",
             "bitwise_generic_target_unsupported",
-            "bitwise_deep_nested_call_unsupported",
             "not_nested_operand_unsupported",
             "not_call_operand_unsupported",
             "not_logical_operand_unsupported",
@@ -86934,13 +86822,10 @@ property "shared"() {}
             "logical_arithmetic_operand_unsupported",
             "logical_comparison_operand_unsupported",
             "logical_call_operand_unsupported",
-            "deep_logical_call_unsupported",
-            "call_under_arithmetic_argument",
             "literal_pair_comparison_unsupported",
             "nested_comparison_unsupported",
             "computed_comparison_operand_unsupported",
             "call_comparison_operand_unsupported",
-            "deep_comparison_call_unsupported",
         ] {
             // `text_fn(..)` now has a `Str` parameter signature, so
             // non-`Str` arguments report a `Str` mismatch instead of
@@ -86993,6 +86878,45 @@ property "shared"() {}
                     .expect("owner projection is available"),
                 None,
                 "unsupported direct-call target `{name}` publishes no primitive facts"
+            );
+        }
+
+        // Nested direct calls signature through the fixpoint at any
+        // depth: chains over arithmetic, remainder, shift, bitwise,
+        // logical, comparison, and unary leaf operands all check.
+        for name in [
+            "bitnot_deep_nested_call_unsupported",
+            "bitwise_byte_integer_literal_deep_call_unsupported",
+            "bitwise_byte_literal_deep_call_unsupported",
+            "bitwise_byte_literal_pair_deep_call_unsupported",
+            "bitwise_byte_scalar_literal_rhs_deep_call_unsupported",
+            "bitwise_deep_nested_call_unsupported",
+            "bitwise_integer_literal_deep_nested_call_unsupported",
+            "bitwise_integer_literal_left_deep_call_unsupported",
+            "bitwise_literal_rhs_deep_call_unsupported",
+            "call_under_arithmetic_argument",
+            "deep_comparison_call_unsupported",
+            "deep_logical_call_unsupported",
+            "deep_nested_call",
+            "direct_neg_deep_nested_call_unsupported",
+            "remainder_deep_nested_call_argument",
+            "remainder_literal_left_deep_nested_unsupported",
+            "remainder_literal_pair_deep_nested_unsupported",
+            "remainder_path_pair_deep_nested_unsupported",
+            "shift_byte_literal_lhs_deep_nested_unsupported",
+            "shift_byte_rhs_deep_nested_unsupported",
+            "shift_deep_nested_call_unsupported",
+            "shift_integer_literal_lhs_deep_nested_unsupported",
+            "shift_integer_literal_rhs_deep_nested_unsupported",
+        ] {
+            assert!(
+                matches!(
+                    owner_named(&database, &resolved, name)
+                        .body_type_check()
+                        .expect("owner body check is available"),
+                    FunctionBodyTypeCheck::Supported { .. }
+                ),
+                "nested direct-call shape `{name}` checks through the fixpoint"
             );
         }
 
@@ -119491,17 +119415,18 @@ property "shared"() {}
             );
         }
 
-        // `bump(bump(bump(self.count)))` stays gated with the nested-call
-        // depth boundary.
-        for index in [13] {
-            let check = members[index]
-                .body_type_check()
-                .expect("out-of-slice call check has an independent result");
-            assert!(
-                matches!(check, FunctionBodyTypeCheck::Unsupported),
-                "member {index} exceeds the field-argument slice and stays gated: {check:#?}"
-            );
-        }
+        // `bump(bump(bump(self.count)))` signatures through the nested-call
+        // fixpoint and checks clean.
+        let check = members[13]
+            .body_type_check()
+            .expect("nested field-argument call check has an independent result");
+        let FunctionBodyTypeCheck::Supported { diagnostics } = check else {
+            panic!("member 13 nested calls check through the fixpoint: {check:#?}");
+        };
+        assert!(
+            diagnostics.is_empty(),
+            "member 13 nested calls check clean: {diagnostics:#?}"
+        );
     }
 
     #[test]

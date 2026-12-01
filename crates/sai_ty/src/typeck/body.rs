@@ -1063,7 +1063,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     })
                     .cloned()
                 {
-                    self.check_signature_call_args(tail, args, &signature, false)?;
+                    self.check_signature_call_args(tail, args, &signature)?;
                     self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                     return Ok(());
                 }
@@ -1692,7 +1692,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
             // primitive outputs drive the pattern checking below.
-            match self.check_direct_call(scrutinee, false) {
+            match self.check_direct_call(scrutinee) {
                 Ok(LocalType::Nominal(enum_def)) => {
                     return self
                         .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
@@ -4691,7 +4691,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // `let s: Str = make_str()` — a `-> Str` call's output
             // binds directly; a primitive output reports against
             // `Str` like a scalar path.
-            ExprKind::Call { base: None, .. } => match self.check_direct_call(init, false)? {
+            ExprKind::Call { base: None, .. } => match self.check_direct_call(init)? {
                 found @ (LocalType::Str | LocalType::Error(_)) => Ok(found),
                 LocalType::Concrete(found) => {
                     self.errors.push(PrimitiveBodyError {
@@ -5067,7 +5067,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         else {
             return Ok(false);
         };
-        self.check_signature_call_args(expression, args, &signature, false)?;
+        self.check_signature_call_args(expression, args, &signature)?;
         Ok(true)
     }
 
@@ -5802,7 +5802,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
             // primitive outputs drive the pattern checking below.
-            match self.check_direct_call(scrutinee, false) {
+            match self.check_direct_call(scrutinee) {
                 Ok(LocalType::Nominal(enum_def)) => {
                     return self
                         .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
@@ -6018,7 +6018,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         } else {
             match expression.kind {
-                ExprKind::Call { .. } => self.check_direct_call(expression, false)?,
+                ExprKind::Call { .. } => self.check_direct_call(expression)?,
                 ExprKind::Field { .. } => {
                     if let Some(local_type) = self.const_path_local_type(expression) {
                         local_type
@@ -7194,7 +7194,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // join is `expected `Str`, found `USize``, not unsupported.
     fn check_str_branch_tail_mismatch(&mut self, expression: &Expr<'hir>) -> Result<(), ()> {
         let local_type = match expression.kind {
-            ExprKind::Call { .. } => self.check_direct_call(expression, false)?,
+            ExprKind::Call { .. } => self.check_direct_call(expression)?,
             ExprKind::Field { .. } => match self
                 .input
                 .self_field_projections
@@ -7991,7 +7991,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 {
                     let recovered = match init.kind {
                         ExprKind::Path(_) => self.check_local_path(init).ok(),
-                        ExprKind::Call { .. } => self.check_direct_call(init, false).ok(),
+                        ExprKind::Call { .. } => self.check_direct_call(init).ok(),
                         _ => None,
                     };
                     if let Some(init_type) = recovered {
@@ -8026,7 +8026,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 def
             }
             ExprKind::Call { .. } => {
-                let LocalType::Nominal(def) = self.check_direct_call(init, false)? else {
+                let LocalType::Nominal(def) = self.check_direct_call(init)? else {
                     return Err(());
                 };
                 def
@@ -8666,7 +8666,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                 }
                 ExprKind::Call { .. } => {
-                    let call_type = self.check_direct_call(init, false)?;
+                    let call_type = self.check_direct_call(init)?;
                     if let Some(expected) = annotation {
                         self.check_annotated_path(call_type, expected, init.hir_id)?;
                         LocalType::Concrete(expected)
@@ -9479,7 +9479,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
             // primitive outputs drive the pattern checking below.
-            match self.check_direct_call(scrutinee, false) {
+            match self.check_direct_call(scrutinee) {
                 Ok(LocalType::Nominal(enum_def)) => {
                     return self.check_enum_match_tail(scrutinee, arms, enum_def, expected);
                 }
@@ -9993,7 +9993,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
             // primitive outputs drive the pattern checking below.
-            match self.check_direct_call(scrutinee, false) {
+            match self.check_direct_call(scrutinee) {
                 Ok(LocalType::Nominal(enum_def)) => {
                     return self
                         .check_enum_match_arms(
@@ -10102,7 +10102,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // concrete path: `match v { 0 => one(), _ => 2 }` types the
             // join `I32` and range-checks the literal arms against it.
             ExprKind::Call { base: None, .. } => {
-                let LocalType::Concrete(prim) = self.check_direct_call(expression, false)? else {
+                let LocalType::Concrete(prim) = self.check_direct_call(expression)? else {
                     return Err(());
                 };
                 self.join_concrete_site(prim, joined)
@@ -10267,7 +10267,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             ),
             // A `Bool` call in condition position — `if is_ready()` or
             // `if s.is_empty()` — types like the operand-position call.
-            ExprKind::Call { .. } => self.check_direct_call(condition, false)?,
+            ExprKind::Call { .. } => self.check_direct_call(condition)?,
             // `not e` conditions admit the same operand-position logical
             // shapes as `let x = not e` — `not not`, `not true`, and nested
             // `and`/`or`/comparison operands recurse in source order.
@@ -10435,7 +10435,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // checks its fields recursively.
                 ConstructorFieldType::Record(def) => {
                     let found = match argument.expr.kind {
-                        ExprKind::Call { .. } => self.check_direct_call(argument.expr, false)?,
+                        ExprKind::Call { .. } => self.check_direct_call(argument.expr)?,
                         ExprKind::Path(_) => self.check_local_path(argument.expr)?,
                         // `Badge(color: Color.Red, ..)` — a unit variant
                         // construction types as its enum's nominal
@@ -10542,7 +10542,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         };
         match base.kind {
             ExprKind::Call { .. } => {
-                self.check_direct_call(base, false)?;
+                self.check_direct_call(base)?;
             }
             ExprKind::Field { .. } => self.check_projection_base_chain(base)?,
             _ => {}
@@ -10562,11 +10562,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // Paths and literals carry no interior to check — a
             // literal receiver (`"a".len()`) validates by construction.
             ExprKind::Path(_) | ExprKind::Lit(_) => Ok(()),
-            // Receiver depth is not argument nesting — the receiver
-            // call's own arguments check exactly like a projection
-            // base's do, so this passes `nested: false` like the
-            // base-chain validation.
-            ExprKind::Call { .. } => self.check_direct_call(base, false).map(|_| ()),
+            ExprKind::Call { .. } => self.check_direct_call(base).map(|_| ()),
             ExprKind::Field { .. } => {
                 let ExprKind::Field { base: inner, .. } = base.kind else {
                     return Err(());
@@ -10577,11 +10573,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
-    fn check_direct_call(
-        &mut self,
-        expression: &Expr<'hir>,
-        nested: bool,
-    ) -> Result<LocalType, ()> {
+    fn check_direct_call(&mut self, expression: &Expr<'hir>) -> Result<LocalType, ()> {
         let ExprKind::Call { callee, args, base } = expression.kind else {
             return Err(());
         };
@@ -10638,7 +10630,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             .cloned()
             .ok_or(())?;
 
-        self.check_signature_call_args(expression, args, &signature, nested)?;
+        self.check_signature_call_args(expression, args, &signature)?;
 
         match signature.output {
             PrimitiveCallOutput::Primitive(output) => Ok(LocalType::Concrete(output)),
@@ -10661,7 +10653,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         expression: &Expr<'hir>,
         args: &'hir [sai_hir::expressions::Arg<'hir>],
         signature: &PrimitiveCallSignature,
-        nested: bool,
     ) -> Result<(), ()> {
         // A method call's receiver is not among the call's arguments,
         // so nothing else checks its interior — `N(v: true).get()`
@@ -10781,8 +10772,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.record_expression_type(argument.expr.hir_id, local_type);
                     self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
                 }
-                ExprKind::Call { .. } if !nested => {
-                    let local_type = self.check_direct_call(argument.expr, true)?;
+                ExprKind::Call { .. } => {
+                    let local_type = self.check_direct_call(argument.expr)?;
                     self.record_expression_type(argument.expr.hir_id, local_type);
                     self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
                 }
@@ -10805,6 +10796,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     left,
                     right,
                     self.input.self_field_projections,
+                    self.input.call_signatures,
                 ) =>
                 {
                     let local_type = self.check_direct_call_arithmetic(
@@ -14661,10 +14653,14 @@ fn is_supported_direct_call_arithmetic_operands(
     left: &Expr<'_>,
     right: &Expr<'_>,
     fields: Option<&HashMap<HirId, PrimTy>>,
+    call_signatures: Option<&HashMap<HirId, PrimitiveCallSignature>>,
 ) -> bool {
     let is_numeric_literal_or_path = |expression: &Expr<'_>| match expression.kind {
         ExprKind::Lit(Lit::Int { .. } | Lit::Float { .. }) | ExprKind::Path(_) => true,
         ExprKind::Field { .. } => is_direct_call_known_self_field(expression, fields),
+        ExprKind::Call { base: None, .. } => {
+            call_signatures.is_some_and(|signatures| signatures.contains_key(&expression.hir_id))
+        }
         _ => false,
     };
     if !is_numeric_literal_or_path(left) || !is_numeric_literal_or_path(right) {
