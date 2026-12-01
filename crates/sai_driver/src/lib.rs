@@ -17572,8 +17572,12 @@ fn primitive_let_statement_shape_is_supported(
             // Nominal annotations (`let p: Point = ..`) admit
             // syntactically — the precise def resolution and the
             // initializer's nominal type check happen in the owner-aware
-            // pre-pass, mirroring the composite arm.
+            // pre-pass, mirroring the composite arm. `resolve_function_
+            // direct_type` never yields `Record` — nominal annotations
+            // resolve through the same `resolve_record_type_def` fallback
+            // the parameter scan uses.
             Some(FunctionDirectType::Record(_)) => {}
+            None if resolve_record_type_def(*ty, type_paths).is_some() => {}
             // Composite annotations (`let t: (I32, I64) = ..`) admit
             // syntactically — the precise shape resolution happens in the
             // owner-aware pre-pass, and shapes the kernel cannot check

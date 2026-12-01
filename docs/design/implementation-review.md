@@ -10905,6 +10905,36 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1262 — nominal type annotations on let bindings check the initializer
+
+`var p: Point = Point(x: 1, y: 2)` and `var c: Color = Color.Red` now
+check: a nominal annotation on a `let`/`var` binding admits the same
+shapes the unannotated form does and verifies the initializer is the
+annotated nominal type — a construction of the record itself, a unit
+or tuple variant of the same enum, or a copy of a binding already
+typed as it. The annotation does not weaken the construction checks:
+field type mismatches, missing or unknown fields, wrong payload
+counts and out-of-range literals all diagnose exactly as in the
+unannotated form.
+
+Two layers had to line up for the slice:
+
+- The admission walker's nominal arm was dead code —
+  `resolve_function_direct_type` never yields `Record` (it maps only
+  primitive/`Str`/unit annotations), so nominal annotations resolve
+  through the same `resolve_record_type_def` fallback the parameter
+  scan already used.
+- The kernel gained a nominal-annotation channel mirroring the
+  composite one: annotations collect into a map keyed by the type
+  node during the owner-aware pre-pass, and `check_stmt` checks the
+  initializer leaf-wise before binding the local to the nominal type.
+
+Mismatched initializers — a scalar against a nominal annotation, a
+construction of a different nominal type, or a copy of the wrong
+record — gate rather than misdiagnose: their diagnostic needs nominal
+type display, which is its own frontier.
+
+
 ## IR-1261 — constructor pattern edges in enum matches diagnose per spec
 
 **Status**: landed (review follow-ups on the statement-match slice —

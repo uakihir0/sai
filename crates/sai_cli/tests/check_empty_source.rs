@@ -28521,6 +28521,107 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
 }
 
 #[test]
+fn nominal_annotated_bindings_check_against_the_annotation() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `var p: Point = Point(x: 1, y: 2)` — a nominal annotation
+        // checks the initializer is a construction of the same record
+        // and binds the local to it, so field reads and copies flow.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = Point(x: 1, y: 2)\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = Point(x: 1, y: 2)\n    var q: Point = p\n    q.y\n}\n",
+            &[],
+        ),
+        // Parameter copies annotate the same way.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f(p: Point) {\n    var q: Point = p\n    q.x\n}\n",
+            &[],
+        ),
+        // Pass-through returns of annotated bindings type as the
+        // record.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() -> Point {\n    var p: Point = Point(x: 1, y: 2)\n    p\n}\n",
+            &[],
+        ),
+        // Enum annotations accept unit and tuple variant
+        // constructions of the same enum.
+        (
+            "enum Color { Red, Green }\npub fn f() {\n    var c: Color = Color.Red\n}\n",
+            &[],
+        ),
+        (
+            "enum Shape { Circle(I32), Dot }\npub fn f() {\n    var s: Shape = Shape.Circle(5)\n}\n",
+            &[],
+        ),
+        (
+            "enum Color { Red, Green }\npub fn f() -> Color {\n    var c: Color = Color.Red\n    c\n}\n",
+            &[],
+        ),
+        // The annotation does not weaken the construction checks —
+        // field mismatches, missing fields, wrong payload counts and
+        // out-of-range payloads all diagnose.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = Point(x: true, y: 2)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = Point(x: 1)\n}\n",
+            &[("MISSING_FIELD", 1)],
+        ),
+        (
+            "enum Shape { Circle(I32), Dot }\npub fn f() {\n    var s: Shape = Shape.Circle(1, 2)\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        (
+            "enum Shape { Circle(U8), Dot }\npub fn f() {\n    var s: Shape = Shape.Circle(300)\n}\n",
+            &[("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "nominal annotated bindings should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+
+    // Mismatched initializers — a scalar against a nominal annotation,
+    // a different nominal type, or a copy of the wrong record — gate
+    // rather than misdiagnose: the mismatch diagnostic needs nominal
+    // type display, which is its own frontier.
+    let gated: &[&str] = &[
+        "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = 5\n}\n",
+        "type Point { x: I32, y: I32 }\nenum Color { Red }\npub fn f() {\n    var p: Point = Color.Red\n}\n",
+        "enum Color { Red }\nenum Other { Blue }\npub fn f() {\n    var c: Color = Other.Blue\n}\n",
+        "type Point { x: I32, y: I32 }\ntype Other { a: I32 }\npub fn f(p: Point) {\n    var q: Other = p\n}\n",
+    ];
+    for source in gated {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "mismatched nominal initializers should gate:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn record_str_field_reads_bind_strings() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `n.first` reads a `Str` field off a constructed binding, a
