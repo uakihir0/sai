@@ -6532,6 +6532,35 @@ fn str_body_statement_match_nonblock_arms_check() {
 }
 
 #[test]
+fn reachable_or_pattern_binding_type_mismatch_is_reported() {
+    // Binding-type disagreement across or-pattern alternatives reports
+    // the spec-mandated diagnostic in reachable position rather than
+    // disappearing behind the fallback gate (IR-1318).
+    let output = run_check(
+        "enum E {
+    A(I32),
+    B(Bool),
+}
+pub fn h(e: E) -> I32 {
+    match e { E.A(x) | E.B(x) => 1, _ => 2 }
+}
+",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"OR_PATTERN_BINDING_MISMATCH\""),
+        "reachable or-pattern binding mismatch must be diagnosed: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\"code\":\"NON_EXHAUSTIVE_MATCH\""),
+        "exhaustive or-arms must not report spurious non-exhaustive: {stdout}"
+    );
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";
