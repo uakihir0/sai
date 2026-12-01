@@ -7187,9 +7187,26 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 continue;
             };
             match expr.kind {
-                ExprKind::Lit(_) => {
-                    if self.check_operand_local_type(expr).is_err() {
+                ExprKind::Lit(literal) => {
+                    if matches!(literal, Lit::ByteStr(_)) {
                         return Err(());
+                    }
+                    if matches!(literal, Lit::Int { .. })
+                        && let Some(found) = primitive_literal_kind(literal)
+                        && crate::typeck::literal::check_primitive_literal(
+                            PrimTy::I64,
+                            literal,
+                            self.input.symbols,
+                            self.input.pointer_width,
+                        ) == crate::typeck::literal::PrimitiveLiteralResult::OutOfRange
+                    {
+                        self.errors.push(PrimitiveBodyError {
+                            node: expr.hir_id,
+                            kind: PrimitiveBodyErrorKind::LiteralOutOfRange {
+                                expected: PrimTy::I64,
+                                found,
+                            },
+                        });
                     }
                 }
                 ExprKind::Path(_) => match self.check_local_path(expr)? {
@@ -8642,6 +8659,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         LocalType::Concrete(expected)
                     } else {
                         element
+                    }
+                }
+                ExprKind::FormatString(_) => {
+                    self.check_format_string(init)?;
+                    if let Some(expected) = annotation {
+                        self.errors.push(PrimitiveBodyError {
+                            node: init.hir_id,
+                            kind: PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                                expected: ScalarType::Primitive(expected),
+                                found: ScalarType::Str,
+                            },
+                        });
+                        LocalType::Concrete(expected)
+                    } else {
+                        LocalType::Str
                     }
                 }
                 ExprKind::Lit(Lit::Str(_)) => {

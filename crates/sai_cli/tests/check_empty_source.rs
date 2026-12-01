@@ -22601,8 +22601,29 @@ fn format_string_interpolation_check() {
         "pub fn tail(x: I32) -> Str { if x > 0 { f\"pos {x}\" } else { \"neg\" } }\n",
         // Annotated format string locals inside primitive bodies.
         "pub fn tail(x: I32) -> I32 { let s: Str = f\"v{x}\"\n    x }\n",
+        // Literal interpolation pieces inside primitive bodies.
+        "pub fn tail(x: I32) -> I32 { let s: Str = f\"v{5}\"\n    x }\n",
+        // Inferred format string locals inside primitive bodies.
+        "pub fn tail(x: I32) -> I32 { let s = f\"v{x}\"\n    x }\n",
     ] {
         assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn format_string_piece_literals_check_ranges() {
+    for source in [
+        // Interpolated integer literals check against integer ranges.
+        "pub fn tail() -> Str { f\"{9223372036854775808}\" }\n",
+        "pub fn tail() -> Str { let s = f\"{9223372036854775808}\"\n    s }\n",
+    ] {
+        let stdout = std::str::from_utf8(&run_check(source, "", &[], &[]).stdout)
+            .expect("CLI stdout is UTF-8")
+            .to_owned();
+        assert!(
+            stdout.contains("\"code\":\"LITERAL_OUT_OF_RANGE\""),
+            "out-of-range interpolation literal must be diagnosed:\n{stdout}"
+        );
     }
 }
 

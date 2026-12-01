@@ -20628,18 +20628,20 @@ fn primitive_const_pattern_shape_is_supported(
     kind: PatKind<'_>,
     inputs: &CurrentOwnerInputs,
 ) -> bool {
-    matches!(
-        kind,
-        PatKind::Ctor {
-            args: None,
-            has_rest: false,
-            ..
-        }
-    ) && inputs
+    let PatKind::Ctor {
+        args: None,
+        has_rest: false,
+        path,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    inputs
         .const_path_sites
         .borrow()
         .as_ref()
-        .is_some_and(|sites| sites.contains_key(&hir_id))
+        .is_some_and(|sites| sites.contains_key(&hir_id) || sites.contains_key(&path.hir_id))
 }
 
 fn primitive_const_range_end_shape_is_supported(
@@ -26441,7 +26443,10 @@ fn str_literal_family_init(
         ExprKind::FormatString(pieces)
             if str_format_string_pieces_supported(pieces, locals, str_bindings, inputs) =>
         {
-            return Ok(Some(("`Str`", Vec::new())));
+            let diagnostics = str_format_piece_literal_diagnostics(
+                owner.id, pieces, symbols, inputs, snapshot, target_cfg,
+            )?;
+            return Ok(Some(("`Str`", diagnostics)));
         }
         ExprKind::Lit(literal) => {
             // An annotated primitive pins the literal's family and its
@@ -32431,6 +32436,41 @@ fn str_shadow_str_bindings(str_bindings: &StrLocalBindings) -> StrLocalBindings 
             )
         })
         .collect()
+}
+
+fn str_format_piece_literal_diagnostics(
+    owner: OwnerId,
+    pieces: &[FmtPiece<'_>],
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+) -> Result<Vec<Diagnostic>, OwnerControlFlowResolutionError> {
+    let mut diagnostics = Vec::new();
+    for piece in pieces {
+        let FmtPiece::Arg { expr, .. } = piece else {
+            continue;
+        };
+        if let ExprKind::Lit(literal @ Lit::Int { .. }) = expr.kind
+            && sai_ty::typeck::literal::check_primitive_literal(
+                sai_resolve::prelude::PrimTy::I64,
+                literal,
+                symbols,
+                target_cfg.pointer_width(),
+            ) == sai_ty::typeck::literal::PrimitiveLiteralResult::OutOfRange
+        {
+            diagnostics.push(const_literal_diagnostic(
+                owner,
+                inputs,
+                snapshot,
+                expr.span,
+                sai_diagnostics::Code::LiteralOutOfRange,
+                "integer literal out of range for every integer type".to_string(),
+                "literal out of range",
+            )?);
+        }
+    }
+    Ok(diagnostics)
 }
 
 fn str_format_string_pieces_supported(
@@ -38798,9 +38838,12 @@ fn check_const_literal_against_type(
     snapshot: &WorkspaceSnapshot,
     target_cfg: &TargetCfg,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    if matches!(value.kind, ExprKind::FormatString(_)) {
+    if let ExprKind::FormatString(pieces) = value.kind {
         return if matches!(literal_type, ConstLiteralType::Str) {
-            Ok(Some(Vec::new()))
+            let diagnostics = str_format_piece_literal_diagnostics(
+                owner, pieces, symbols, inputs, snapshot, target_cfg,
+            )?;
+            Ok(Some(diagnostics))
         } else {
             Ok(None)
         };
