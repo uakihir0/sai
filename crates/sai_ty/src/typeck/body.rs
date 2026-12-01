@@ -13348,6 +13348,34 @@ fn collect_primitive_block_nodes<'hir>(
     }
 }
 
+fn pattern_has_error_node(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    error_nodes: &HashSet<HirId>,
+) -> bool {
+    if error_nodes.contains(&pattern.hir_id) {
+        return true;
+    }
+    match pattern.kind {
+        PatKind::Tuple(elements) | PatKind::Or(elements) => elements
+            .iter()
+            .any(|element| pattern_has_error_node(element, error_nodes)),
+        PatKind::Ctor {
+            args: Some(args), ..
+        }
+        | PatKind::ImplicitMember {
+            args: Some(args), ..
+        } => args
+            .iter()
+            .any(|arg| pattern_has_error_node(arg.pat, error_nodes)),
+        PatKind::Ctor { path, .. } => error_nodes.contains(&path.hir_id),
+        PatKind::Binding { sub: Some(sub), .. } => pattern_has_error_node(sub, error_nodes),
+        PatKind::Range { start, end, .. } => [start, end].into_iter().flatten().any(
+            |bound| matches!(bound, PatRangeEnd::Path(path) if error_nodes.contains(&path.hir_id)),
+        ),
+        _ => false,
+    }
+}
+
 fn expression_has_primitive_result_taint(
     expression: &Expr<'_>,
     error_nodes: &HashSet<HirId>,
@@ -13476,7 +13504,7 @@ fn expression_has_primitive_result_taint(
                     local_paths,
                     tainted_bindings,
                 ) || arms.iter().any(|arm| {
-                    error_nodes.contains(&arm.pat.hir_id)
+                    pattern_has_error_node(arm.pat, error_nodes)
                         || arm.guard.is_some_and(|guard| {
                             expression_has_primitive_result_taint(
                                 guard,
