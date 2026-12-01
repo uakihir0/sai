@@ -9236,7 +9236,34 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
-                self.install_enum_arm_bindings(arm, enum_def, &mut installed)?;
+                let validation = if matches!(arm.pat.kind, PatKind::Or(_)) {
+                    // Or-patterns validate each constructor alternative.
+                    let PatKind::Or(alternatives) = arm.pat.kind else {
+                        unreachable!()
+                    };
+                    alternatives.iter().try_for_each(|alternative| {
+                        self.validate_unreachable_enum_ctor_pattern(
+                            alternative,
+                            enum_def,
+                            &mut installed,
+                        )
+                    })
+                } else if matches!(arm.pat.kind, PatKind::Ctor { .. }) {
+                    self.validate_unreachable_enum_ctor_pattern(arm.pat, enum_def, &mut installed)
+                } else {
+                    self.install_enum_arm_bindings(arm, enum_def, &mut installed)
+                };
+                // Valid-but-unsupported shapes must not hard-fail over an
+                // arm that never executes; shapes that can never match an
+                // enum scrutinee stay gated like reachable position.
+                if validation.is_err()
+                    && matches!(
+                        arm.pat.kind,
+                        PatKind::Tuple(_) | PatKind::ImplicitMember { .. }
+                    )
+                {
+                    validation?;
+                }
                 let body_result = arm
                     .guard
                     .map(|guard| self.check_if_condition(guard))
@@ -9709,6 +9736,63 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.known_bindings
                     .insert(binding, LocalType::Nominal(enum_def)),
             ));
+        }
+        Ok(())
+    }
+
+    /// Validates one unreachable enum arm's constructor pattern without
+    /// coverage tracking: literal payloads check against their payload
+    /// types exactly like reachable arms, bindings install for the arm
+    /// body, wildcards skip. Coverage and reachability are irrelevant —
+    /// the arm can never execute — but the pattern's own type errors are
+    /// still spec-mandated diagnostics.
+    fn validate_unreachable_enum_ctor_pattern(
+        &mut self,
+        pattern: &sai_hir::patterns::Pat<'hir>,
+        enum_def: sai_hir::DefId,
+        installed: &mut Vec<(BindingId, Option<LocalType>)>,
+    ) -> Result<(), ()> {
+        let PatKind::Ctor { args, .. } = pattern.kind else {
+            return Err(());
+        };
+        let Some(site) = self
+            .input
+            .enum_pattern_sites
+            .and_then(|sites| sites.get(&pattern.hir_id))
+        else {
+            return Err(());
+        };
+        if site.def != enum_def || site.variant == usize::MAX {
+            // Unknown or foreign variants were already diagnosed by the
+            // scan — nothing more to validate against.
+            return Ok(());
+        }
+        let payload = site.payload.clone();
+        if let Some(args) = args {
+            for (index, arg) in args.iter().enumerate() {
+                let Some(payload_type) = payload.get(index).copied() else {
+                    break;
+                };
+                match arg.pat.kind {
+                    PatKind::Wild => {}
+                    PatKind::Lit(literal) => {
+                        self.check_match_literal_pattern(literal, arg.pat.hir_id, payload_type)?;
+                    }
+                    PatKind::Binding {
+                        mode: BindingMode::Value,
+                        binding,
+                        sub: None,
+                        ..
+                    } => {
+                        installed.push((
+                            binding,
+                            self.known_bindings
+                                .insert(binding, LocalType::Concrete(payload_type)),
+                        ));
+                    }
+                    _ => return Err(()),
+                }
+            }
         }
         Ok(())
     }

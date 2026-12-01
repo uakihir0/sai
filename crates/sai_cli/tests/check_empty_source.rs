@@ -6434,6 +6434,38 @@ fn unannotated_str_scrutinee_match_initializer_errors() {
 }
 
 #[test]
+fn unreachable_enum_arm_payload_literals_check() {
+    // Literal payloads in unreachable enum arms validate against their
+    // payload types (IR-1315) — valid literals pass with only the
+    // unreachable warning, mismatched ones report TYPE_MISMATCH.
+    let output = run_check(
+        "pub fn h(e: E) -> I32 {\n    match e { _ => 1, E.A(5) => 2, E.B => 3 }\n}\nenum E { A(I32), B }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert!(
+        !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\"")
+            && !stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "valid payload literals must not error: {stdout}"
+    );
+    for source in [
+        "pub fn h(e: E) -> I32 {\n    match e { _ => 1, E.A(false) => 2, E.B => 3 }\n}\nenum E { A(I32), B }\n",
+        "pub fn h(e: E) -> I32 {\n    match e { _ => 1, E.A(false) | E.B => 2 }\n}\nenum E { A(I32), B }\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(stdout.contains("\"code\":\"TYPE_MISMATCH\""), "{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"UNREACHABLE_PATTERN\""),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn public_unannotated_literal_copy_emits_check_result() {
     for source in [
         "pub fn integer_copy() -> I32 {\n    let source = 42\n    let copied = source\n    copied\n}\n",
