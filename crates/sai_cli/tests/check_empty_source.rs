@@ -6454,6 +6454,57 @@ fn str_match_const_patterns_check() {
 }
 
 #[test]
+fn str_body_at_patterns_check() {
+    // At-patterns in `-> Str` bodies validate the sub-pattern like the
+    // primitive matcher: literal and range subs refine the match (a
+    // following `_` arm stays reachable), value position and statement
+    // position alike (IR-1316).
+    for source in [
+        "pub fn h(x: I32) -> Str {
+    match x { n @ 5 => \"five\", _ => \"other\" }
+}
+",
+        "pub fn h(x: I32) -> Str {
+    match x { n @ 1..=10 => \"low\", _ => \"high\" }
+}
+",
+        "pub fn h(x: I32) -> Str {
+    match x { n @ 5 => { }, _ => { } }
+    \"done\"
+}
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"UNREACHABLE_PATTERN\""),
+            "refining at-patterns must not mark the catch-all unreachable: {stdout}"
+        );
+        assert_success_result(output, "wasm32-core", "dev");
+    }
+}
+
+#[test]
+fn str_body_at_pattern_literal_mismatch_is_reported() {
+    // A literal sub-pattern of the wrong type reports `TYPE_MISMATCH`
+    // even though the arm is admitted (IR-1316).
+    let output = run_check(
+        "pub fn h(x: I32) -> Str {
+    match x { n @ true => \"bad\", _ => \"other\" }
+}
+",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "mismatched at-sub literal must report TYPE_MISMATCH: {stdout}"
+    );
+}
+
+#[test]
 fn str_match_primitive_const_pattern_mismatch_is_reported() {
     let source =
         "pub fn h(s: Str) -> I32 {\n    match s { NUM => 1, _ => 2 }\n}\nconst NUM: I32 = 5\n";

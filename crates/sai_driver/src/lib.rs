@@ -27739,6 +27739,47 @@ fn str_expr_family(
 // binding seeds the scrutinee family — returned for the caller to
 // install). Returns `None` when the pattern gates.
 #[allow(clippy::too_many_arguments)]
+// A pattern is a catch-all for coverage purposes when it is a wildcard,
+// a plain binding, or an at-pattern whose own sub-pattern is a catch-all
+// — `n @ 5` refines, so later arms stay reachable, while `n @ _` and
+// `n @ m` are unconditional.
+fn str_pat_is_catch_all(kind: &PatKind<'_>) -> bool {
+    match kind {
+        PatKind::Wild => true,
+        PatKind::Binding { sub: None, .. } => true,
+        PatKind::Binding { sub: Some(sub), .. } => str_pat_is_catch_all(&sub.kind),
+        _ => false,
+    }
+}
+
+// Integer-domain exhaustiveness delegates to the kernel's interval
+// analysis (§6.22.2) — literal and range patterns (including at-pattern
+// subs) can cover the scrutinee type's whole domain without a catch-all.
+fn str_integer_arms_cover_domain(
+    arms: &[sai_hir::expressions::Arm<'_>],
+    scrutinee_prim: Option<sai_resolve::prelude::PrimTy>,
+) -> bool {
+    let Some(primitive) = scrutinee_prim else {
+        return false;
+    };
+    sai_ty::typeck::body::integer_patterns_cover_domain(arms, primitive)
+}
+
+// The scrutinee primitive at exhaustiveness time: a literal-variable
+// scrutinee may have been pinned by a guard or a later constraint since
+// the match's provisional family was computed — coverage must use the
+// resolved type, or a match over a `U64`-pinned variable would pass with
+// arms covering only the `I64` domain.
+fn str_exhaustiveness_prim(
+    scrutinee_seed: Option<&std::rc::Rc<StrLiteralSeed>>,
+    scrutinee_prim: Option<sai_resolve::prelude::PrimTy>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    scrutinee_seed
+        .and_then(|seed| str_seed_resolved(seed))
+        .and_then(str_family_prim)
+        .or(scrutinee_prim)
+}
+
 fn str_match_arm_pattern(
     owner: &HirOwner<'_>,
     pat: &HirPat<'_>,
@@ -28050,6 +28091,32 @@ fn str_match_arm_pattern(
             sub: None,
             ..
         } => Ok(Some(Some(binding))),
+        // An at-pattern `x @ sub` validates the sub-pattern through the
+        // same walk — literal, range, const and or sub-patterns check
+        // against the scrutinee primitive exactly like the kernel's
+        // admission — and the outer binding seeds the scrutinee family
+        // like a plain binding arm.
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub: Some(sub),
+            ..
+        } => match str_match_arm_pattern(
+            owner,
+            sub,
+            is_unguarded,
+            scrutinee_prim,
+            scrutinee_seed,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            diagnostics,
+            bool_cover,
+        )? {
+            Some(_) => Ok(Some(Some(binding))),
+            None => Ok(None),
+        },
         _ => Ok(None),
     }
 }
@@ -28263,8 +28330,11 @@ fn str_match_family(
             else {
                 return Ok(None);
             };
-            catch_all = arm.guard.is_none()
-                && matches!(arm.pat.kind, PatKind::Wild | PatKind::Binding { .. });
+            // An at-pattern is a catch-all only when its sub-pattern is
+            // itself irrefutable — `n @ _` or `n @ m` — never for a
+            // literal or range sub (`n @ 5` refines, so a following `_`
+            // arm stays reachable).
+            catch_all = arm.guard.is_none() && str_pat_is_catch_all(&arm.pat.kind);
             if let Some(binding) = binding {
                 arm_bindings.insert(
                     binding,
@@ -28366,6 +28436,10 @@ fn str_match_family(
     if !catch_all
         && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
             && bool_cover == (true, true))
+        && !str_integer_arms_cover_domain(
+            arms,
+            str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+        )
     {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
@@ -31380,7 +31454,6 @@ fn check_function_str_local_block(
                                 sai_hir::patterns::BindingMode::Value
                                 | sai_hir::patterns::BindingMode::Var,
                             binding,
-                            sub: None,
                             ..
                         } = arm.pat.kind
                         {
@@ -32126,8 +32199,7 @@ fn str_stmt_expr_unit(
                             ),
                         );
                     }
-                    catch_all =
-                        !guarded && matches!(arm.pat.kind, PatKind::Wild | PatKind::Binding { .. });
+                    catch_all = !guarded && str_pat_is_catch_all(&arm.pat.kind);
                     if let Some(guard) = arm.guard {
                         let Some(mut guard_diagnostics) = str_condition(
                             owner,
@@ -32206,6 +32278,10 @@ fn str_stmt_expr_unit(
             if !catch_all
                 && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
                     && bool_cover == (true, true))
+                && !str_integer_arms_cover_domain(
+                    arms,
+                    str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+                )
             {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -34347,8 +34423,7 @@ fn str_loop_level_expr(
                             ),
                         );
                     }
-                    catch_all =
-                        !guarded && matches!(arm.pat.kind, PatKind::Wild | PatKind::Binding { .. });
+                    catch_all = !guarded && str_pat_is_catch_all(&arm.pat.kind);
                     if let Some(guard) = arm.guard {
                         let Some(mut guard_diagnostics) = str_condition(
                             owner,
@@ -34427,6 +34502,10 @@ fn str_loop_level_expr(
             if !catch_all
                 && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
                     && bool_cover == (true, true))
+                && !str_integer_arms_cover_domain(
+                    arms,
+                    str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+                )
             {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -35424,10 +35503,11 @@ fn check_function_str_match(
         if let PatKind::Binding {
             mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
             binding,
-            sub: None,
             ..
         } = arm.pat.kind
         {
+            // The binding is in scope for the guard regardless of the
+            // sub-pattern — `n @ 5 if n > 0` references `n`.
             arm_bindings.insert(
                 binding,
                 str_scrutinee_arm_entry(scrutinee, scrutinee_family, locals, str_bindings, inputs),
@@ -35498,7 +35578,7 @@ fn check_function_str_match(
             else {
                 return Ok(None);
             };
-            catch_all = !guarded && matches!(arm.pat.kind, PatKind::Wild | PatKind::Binding { .. });
+            catch_all = !guarded && str_pat_is_catch_all(&arm.pat.kind);
             if let Some(binding) = binding {
                 arm_bindings.insert(
                     binding,
@@ -35552,6 +35632,10 @@ fn check_function_str_match(
     if !catch_all
         && !(scrutinee_prim == Some(sai_resolve::prelude::PrimTy::Bool)
             && bool_cover == (true, true))
+        && !str_integer_arms_cover_domain(
+            arms,
+            str_exhaustiveness_prim(scrutinee_seed.as_ref(), scrutinee_prim),
+        )
     {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
