@@ -29591,6 +29591,30 @@ fn nominal_aliases_expand_in_function_bodies() {
             "type Point { x: I32, y: I32 }\ntype P = Point\nimpl Point {\n    fn sum(self: borrow Self, other: P) -> I32 {\n        self.x\n    }\n}\npub fn f(pt: Point, q: P) -> I32 {\n    pt.sum(q)\n}\n",
             &[],
         ),
+        // Variant construction through an enum alias resolves the
+        // declared enum name — unit and tuple forms construct, chained
+        // aliases expand, and payload mismatches diagnose exactly like
+        // the direct spelling.
+        (
+            "pub enum Color { Red, Green }\ntype C = Color\npub fn f() {\n    var c = C.Red\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\ntype S = Shape\npub fn f() {\n    var s = S.Circle(1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\ntype C = Color\ntype D = C\npub fn f() {\n    var c = D.Red\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(I32), Dot }\ntype S = Shape\npub fn f() {\n    var s = S.Circle(true)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\ntype C = Color\npub fn f() {\n    var c = C.Blue\n}\n",
+            &[("UNKNOWN_VARIANT", 1)],
+        ),
     ];
     for (source, code_counts) in cases {
         let output = run_check(source, "", &[], &[]);

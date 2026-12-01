@@ -162,7 +162,11 @@ now look through the alias:
 Construction through the alias (`P(x: 1, y: 2)`) keys the constructor
 scan by the declared record name — initializers check and projections
 read exactly like the direct form, including chained aliases. Variant
-construction through an enum alias (`C.Red`) gates for its own slice.
+construction through an enum alias (`C.Red`, `S.Circle(1)`) resolves
+the declared enum name the same way — unit and tuple forms construct
+and diagnose exactly like the direct spelling. Constructor *patterns*
+spelled through the alias (`match c { C.Red => .. }`) gate for their
+own slice.
 
 Review follow-ups: inherent-method bodies resolve their type paths
 with the alias index too (`with_const_aliases`), and the

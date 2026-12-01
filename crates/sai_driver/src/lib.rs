@@ -14999,13 +14999,40 @@ fn check_function_body_primitive_local_block(
                             .strip_prefix("r#")
                             .unwrap_or(variant_name.as_ref()),
                     );
+                    // Construction through a transparent alias —
+                    // `C.Red` for `type C = Color` — spells the type
+                    // segment with the alias name, which never keys the
+                    // variant scans: resolve it through the def map to
+                    // the declared enum name so construction type-checks
+                    // exactly like the direct form.
+                    let scan_type = if enum_unit_variants.contains_key(&normalized_type)
+                        || enum_tuple_variants.contains_key(&normalized_type)
+                    {
+                        normalized_type.clone()
+                    } else {
+                        let defs = inputs.record_type_defs.borrow();
+                        let Some(defs) = defs.as_ref() else { return };
+                        let Some(alias_def) = defs.get(&normalized_type).copied() else {
+                            return;
+                        };
+                        let Some(declared) = defs.iter().find_map(|(name, def)| {
+                            (*def == alias_def
+                                && (enum_unit_variants.contains_key(name.as_str())
+                                    || enum_tuple_variants.contains_key(name.as_str())))
+                            .then(|| name.clone())
+                        }) else {
+                            return;
+                        };
+                        declared
+                    };
+                    let normalized_type = scan_type.as_str();
                     let is_unit = matches!(expression.kind, ExprKind::Field { .. })
                         && enum_unit_variants
-                            .get(&normalized_type)
+                            .get(normalized_type)
                             .is_some_and(|variants| variants.contains(&normalized_variant));
                     let tuple_payload = if matches!(expression.kind, ExprKind::Call { .. }) {
                         enum_tuple_variants
-                            .get(&normalized_type)
+                            .get(normalized_type)
                             .and_then(|variants| variants.get(&normalized_variant))
                             .cloned()
                     } else {
@@ -15015,7 +15042,7 @@ fn check_function_body_primitive_local_block(
                         .record_type_defs
                         .borrow()
                         .as_ref()
-                        .and_then(|defs| defs.get(&normalized_type).copied())
+                        .and_then(|defs| defs.get(normalized_type).copied())
                     else {
                         return;
                     };
@@ -15028,11 +15055,11 @@ fn check_function_body_primitive_local_block(
                         if matches!(expression.kind, ExprKind::Field { .. })
                             && !signed_assoc_callees.contains(&expression.hir_id)
                             && enum_variant_order
-                                .get(&normalized_type)
+                                .get(normalized_type)
                                 .is_some_and(|variants| !variants.contains(&normalized_variant))
                         {
                             enum_variant_sites.insert(site_hir_id, def);
-                            if let Some(candidates) = enum_variant_order.get(&normalized_type) {
+                            if let Some(candidates) = enum_variant_order.get(normalized_type) {
                                 match unknown_enum_variant_diagnostic(
                                     owner.id,
                                     &normalized_type,
