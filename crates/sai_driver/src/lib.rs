@@ -13809,16 +13809,39 @@ fn check_function_body_primitive_local_block(
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
                     if let TyKind::Path(path) = parameter.ty.kind {
-                        if path.root == PathRoot::Plain
-                            && path.segments.len() == 1
-                            && let Ok(name) = symbols.resolve(path.segments[0].name.sym)
-                        {
-                            nominal_binding_record_names.insert(
-                                body_parameter.binding,
-                                sai_syntax::normalize_identifier(
-                                    name.strip_prefix("r#").unwrap_or(name.as_ref()),
-                                ),
-                            );
+                        if path.root == PathRoot::Plain && path.segments.len() == 1 {
+                            // Field projections key on the record's
+                            // declared name — a transparent alias (`p: P`
+                            // for `type P = Point`) expands to it;
+                            // otherwise the syntactic segment is already
+                            // the declared name.
+                            let alias_name = type_paths
+                                .and_then(|paths| paths.paths().get(&path.hir_id))
+                                .and_then(|res| match res.base {
+                                    Res::Def(DefKind::Alias, alias_def) => type_paths
+                                        .and_then(|paths| paths.const_aliases().get(&alias_def))
+                                        .and_then(|expansion| match expansion {
+                                            ConstConstructorType::Nominal(nominal) => {
+                                                Some(nominal.name.clone())
+                                            }
+                                            _ => None,
+                                        }),
+                                    _ => None,
+                                });
+                            let name = alias_name.or_else(|| {
+                                symbols
+                                    .resolve(path.segments[0].name.sym)
+                                    .ok()
+                                    .map(|name| name.to_string())
+                            });
+                            if let Some(name) = name {
+                                nominal_binding_record_names.insert(
+                                    body_parameter.binding,
+                                    sai_syntax::normalize_identifier(
+                                        name.strip_prefix("r#").unwrap_or(name.as_str()),
+                                    ),
+                                );
+                            }
                         }
                     }
                     continue;
@@ -16852,11 +16875,23 @@ fn resolve_record_type_def(
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
-    match type_paths?.paths().get(&path.hir_id) {
+    let type_paths = type_paths?;
+    match type_paths.paths().get(&path.hir_id) {
         Some(PathRes {
             base: Res::Def(DefKind::Struct | DefKind::Enum, def),
             ..
         }) => Some(*def),
+        // A transparent alias of a record or enum names the same nominal
+        // type (spec §5.6.5). Chained aliases expanded to fixpoint when
+        // the alias index was built; cyclic or unsupported aliases are
+        // absent, so their use positions stay conservatively gated.
+        Some(PathRes {
+            base: Res::Def(DefKind::Alias, alias_def),
+            ..
+        }) => match type_paths.const_aliases().get(alias_def) {
+            Some(ConstConstructorType::Nominal(nominal)) => Some(nominal.def_id),
+            _ => None,
+        },
         _ => None,
     }
 }

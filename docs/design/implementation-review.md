@@ -10905,6 +10905,29 @@ Post-merge review amendment (IR-1004): `check_block` defaulted *all* unresolved 
 - **Remaining scope:** local bindings and projections in composite positions, operators over parameter references, tuple/array types in parameters and locals, borrows/nominal types in function bodies, generalized aggregate compile-time values, literal-value-aware const-pattern semantics, imported `type` names in signatures, cross-package nominal constructors, constructor visibility/lints, and `for` loops (deferred — iterator calls outside the walk).
 
 
+## IR-1263 — transparent record and enum aliases expand in function bodies
+
+`type P = Point` now behaves transparently (spec §5.6.5) everywhere
+the function-body checker resolves a nominal type: `var p: P = ..`
+annotations, `fn f(p: P)` parameters, copy legs, pass-through returns
+and matches over enum aliases all type as the underlying record or
+enum, including chained aliases (`type Q = P`) which expanded to
+fixpoint when the alias index was built.
+
+The resolution point is shared: `resolve_record_type_def` looks
+through `DefKind::Alias` bases via the owner resolution's
+`const_aliases` index, so every consumer — parameter seeding,
+annotation collection, constructor sites — picks up the expansion at
+once. One consumer needed a companion fix: field projections key on
+the record's declared *name*, so parameter seeding now expands the
+alias to the declared name instead of recording the syntactic alias
+segment (`p.x` on a `p: P` parameter resolves `x` against `Point`'s
+fields).
+
+Cyclic or unsupported aliases are absent from the index, so their use
+positions stay conservatively gated rather than misresolved.
+
+
 ## IR-1262 — nominal type annotations on let bindings check the initializer
 
 `var p: Point = Point(x: 1, y: 2)` and `var c: Color = Color.Red` now

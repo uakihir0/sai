@@ -28622,6 +28622,76 @@ fn nominal_annotated_bindings_check_against_the_annotation() {
 }
 
 #[test]
+fn record_and_enum_aliases_expand_transparently() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `type P = Point` is transparent (spec 5.6.5): annotations,
+        // parameter types, copy legs and returns through the alias are
+        // the record itself.
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P = Point(x: 1, y: 2)\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f(p: P) {\n    p.x\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f(p: P) {\n    var q = p\n    q.y\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() -> P {\n    Point(x: 1, y: 2)\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f(p: P) {\n    var q: P = p\n    q.x\n}\n",
+            &[],
+        ),
+        // Chained aliases expanded to fixpoint at the alias index.
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\ntype Q = P\npub fn f(p: Q) {\n    p.x\n}\n",
+            &[],
+        ),
+        // Enum aliases annotate and match the same variants.
+        (
+            "enum Color { Red, Green }\ntype C = Color\npub fn f() {\n    var c: C = Color.Red\n}\n",
+            &[],
+        ),
+        (
+            "enum Color { Red, Green }\ntype C = Color\npub fn f(c: C) -> I32 {\n    match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n}\n",
+            &[],
+        ),
+        // The alias does not weaken diagnostics — construction through
+        // it checks field types exactly like the direct name.
+        (
+            "type Point { x: I32, y: I32 }\ntype P = Point\npub fn f() {\n    var p: P = Point(x: true, y: 2)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "record/enum aliases should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn record_str_field_reads_bind_strings() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `n.first` reads a `Str` field off a constructed binding, a
