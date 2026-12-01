@@ -10312,20 +10312,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     node: arm.pat.hir_id,
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
-                if let PatKind::Binding {
-                    mode: BindingMode::Value,
-                    binding,
-                    sub: None,
-                    ..
-                } = arm.pat.kind
-                {
-                    arm_binding = Some((
-                        binding,
-                        self.known_bindings
-                            .insert(binding, LocalType::Concrete(scrutinee_type)),
-                    ));
-                }
-                let body_result = self.join_literal_arm_site(arm.body, &mut joined);
+                // Unreachable arm patterns still type-check — coverage
+                // state past the catch-all is already meaningless, so the
+                // shared checker can run on the live state.
+                self.check_match_arm_pattern(
+                    arm,
+                    scrutinee_type,
+                    &mut catch_all,
+                    &mut bool_cover,
+                    &mut arm_binding,
+                )?;
+                let body_result = arm
+                    .guard
+                    .map(|guard| self.check_if_condition(guard))
+                    .unwrap_or(Ok(()))
+                    .and_then(|_| self.join_literal_arm_site(arm.body, &mut joined));
                 self.restore_arm_binding(&mut arm_binding);
                 body_result?;
                 continue;
