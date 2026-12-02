@@ -17531,6 +17531,35 @@ fn resolved_plain_local_path_binding(
 // Match scrutinees admit local/const paths and primitive member leaves
 // (consts or record-field projections). Other receivers stay outside.
 #[allow(clippy::too_many_arguments)]
+// Collect the bindings a tuple pattern introduces when every leaf is
+// admissible — wildcards, plain value/var bindings, and nested tuples
+// of the same — returning false when any leaf falls outside them.
+fn tuple_pattern_leaf_bindings(
+    patterns: &[sai_hir::patterns::Pat<'_>],
+    bindings: &mut HashSet<sai_hir::BindingId>,
+) -> bool {
+    for pattern in patterns {
+        match pattern.kind {
+            PatKind::Wild => {}
+            PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub: None,
+                ..
+            } => {
+                bindings.insert(binding);
+            }
+            PatKind::Tuple(nested) => {
+                if !tuple_pattern_leaf_bindings(nested, bindings) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn primitive_match_scrutinee_shape_is_supported(
     scrutinee: &HirExpr<'_>,
     preceding_bindings: &HashSet<sai_hir::BindingId>,
@@ -21745,6 +21774,9 @@ fn primitive_match_tail_shape_is_supported(
             {
                 extended.insert(binding);
             }
+            if let PatKind::Tuple(patterns) = arm.pat.kind {
+                let _ = tuple_pattern_leaf_bindings(patterns, &mut extended);
+            }
             if !primitive_if_branch_tail_shape_is_supported(
                 arm.body,
                 &extended,
@@ -21911,9 +21943,19 @@ fn primitive_match_tail_shape_is_supported(
                 }
                 arm_bindings = Some(extended);
             }
-            // Or-patterns over unit constructors: `Color.Red | Color.Green`
-            // — every alternative must be an argument-less constructor
-            // whose site the scan registered.
+            // Tuple patterns over composite scrutinees — `(a, b)` —
+            // admit when every leaf is a wildcard, a plain value/var
+            // binding, or a nested tuple of the same: the shapes the
+            // kernel's `bind_tuple_pattern` destructures. The leaves are
+            // irrefutable, so an unguarded tuple arm catches all.
+            PatKind::Tuple(patterns) => {
+                let mut extended = preceding_bindings.clone();
+                if !tuple_pattern_leaf_bindings(patterns, &mut extended) {
+                    return false;
+                }
+                catch_all = arm.guard.is_none();
+                arm_bindings = Some(extended);
+            }
             _ => return false,
         }
         // The guard's condition sees the arm's binding when the pattern
@@ -22331,6 +22373,14 @@ fn primitive_match_stmt_shape_is_supported(
             extended.insert(binding);
             arm_bindings = Some(extended);
         }
+        if let PatKind::Tuple(patterns) = arm.pat.kind {
+            let mut extended = arm_bindings
+                .take()
+                .unwrap_or_else(|| preceding_bindings.clone());
+            if tuple_pattern_leaf_bindings(patterns, &mut extended) {
+                arm_bindings = Some(extended);
+            }
+        }
         if catch_all {
             // `UNREACHABLE_PATTERN` — only the body still shape-checks.
         } else {
@@ -22467,6 +22517,18 @@ fn primitive_match_stmt_shape_is_supported(
                             extended.insert(binding);
                         }
                     }
+                    arm_bindings = Some(extended);
+                }
+                // Tuple patterns admit like the tail mirror: every
+                // leaf a wildcard, plain binding, or admissible nested
+                // tuple. The leaves are irrefutable, so an unguarded
+                // tuple arm catches all.
+                PatKind::Tuple(patterns) => {
+                    let mut extended = preceding_bindings.clone();
+                    if !tuple_pattern_leaf_bindings(patterns, &mut extended) {
+                        return false;
+                    }
+                    catch_all = arm.guard.is_none();
                     arm_bindings = Some(extended);
                 }
                 _ => return false,

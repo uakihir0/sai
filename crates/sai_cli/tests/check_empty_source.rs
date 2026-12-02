@@ -32730,3 +32730,92 @@ fn nominal_call_argument_mismatches_diagnose_with_type_names() {
         }
     }
 }
+
+#[test]
+fn tuple_match_patterns_destructure_leaf_wise() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `match t { (a, b) => a + b }` — the tail position destructures
+        // and the leaves drive operator inference.
+        (
+            "pub fn use_tuple(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b) => a + b,\n    }\n}\n",
+            &[],
+        ),
+        // Statement-position matches admit the same patterns.
+        (
+            "pub fn stmt(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b) => {},\n    }\n    t.0\n}\n",
+            &[],
+        ),
+        // Nested tuple patterns destructure nested composites.
+        (
+            "pub fn nested(x: I32) -> I32 {\n    var t = ((x, 2), 1)\n    match t {\n        ((a, b), c) => a + b + c,\n    }\n}\n",
+            &[],
+        ),
+        // Wildcard leaves bind nothing.
+        (
+            "pub fn wild(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, _) => a,\n    }\n}\n",
+            &[],
+        ),
+        // A plain binding arm binds the whole composite — projections
+        // read through it.
+        (
+            "pub fn bindarm(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        whole => whole.0,\n    }\n}\n",
+            &[],
+        ),
+        // A guarded tuple arm is not a catch-all; the unguarded
+        // fallback keeps the match exhaustive.
+        (
+            "pub fn guard(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b) if a > 0 => a,\n        (c, d) => c,\n    }\n}\n",
+            &[],
+        ),
+        // An arity-mismatched tuple pattern diagnoses and recovers.
+        (
+            "pub fn arity(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b, c) => a,\n    }\n}\n",
+            &[("PATTERN_ARITY_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "tuple match patterns should be checked, not gated:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+    // UNREACHABLE_PATTERN is a warning — assert it separately.
+    let output = run_check(
+        "pub fn unreach(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b) => a,\n        (c, d) => c,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"UNREACHABLE_PATTERN\""),
+        "duplicate tuple coverage should warn unreachable:\n{stdout}"
+    );
+    // A guarded-only match is non-exhaustive.
+    let output = run_check(
+        "pub fn nonexhaust(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b) if a > 0 => a,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"NON_EXHAUSTIVE_MATCH\""),
+        "guarded-only coverage should diagnose non-exhaustive:\n{stdout}"
+    );
+}
