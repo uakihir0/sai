@@ -4,6 +4,34 @@
 
 ## Open for review
 
+### IR-1326 — nominal type mismatches diagnose with declared type names
+
+- **Slice:** a nominal expectation (an annotated `var p: Point = ..`
+  or a nominal return type) met by something the kernel types exactly
+  is a certain mismatch, not a gate: literals (`5`, `true`, `"a"`),
+  concrete scalar bindings (`x: I32`), `Str`, a different nominal
+  type's binding, constructor (`Other(z: 1)`), unit variant
+  (`Color.Red`) or call result all produce `TYPE_MISMATCH` rendering
+  the declared type names — `expected `Point`, found `I32``. The
+  construction or call itself validates first, so its own errors
+  survive, and shapes the kernel cannot type exactly still gate.
+- **Decision:** the kernel gains `NominalTypeMismatch` carrying the
+  expectation's `DefId` and a `NominalMismatchOperand` (literal kind,
+  scalar, or the other nominal's `DefId`); the driver renders names
+  through the shared scope-name def map. This is the first nominal
+  display — the infrastructure the record-constructor and variant
+  payload leaves deferred to.
+- Constructor and payload *leaves* diagnose the same way:
+  `Shape.Circle(1)` for `Circle(Color)`, a wrong-record field
+  initializer, or a wrong-typed unit variant leaf emit
+  `NominalTypeMismatch` and recovery continues — sibling leaves still
+  check (`Badge(color: 5, level: 999)` reports both the mismatch and
+  the out-of-range literal).
+- **Boundary:** composite initializers (`var p: Point = (1, 2)`),
+  literal-inference bindings (`var x = 5` — blame needs the
+  inference resolution), and composite leaf positions still gate;
+  each is a follow-up on the same infrastructure.
+
 ### IR-1325 — enum tuple variants construct and match with nominal payloads
 
 - **Slice:** tuple variant payloads whose leaves are nominal types —

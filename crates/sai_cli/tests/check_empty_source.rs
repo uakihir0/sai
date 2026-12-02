@@ -29761,6 +29761,110 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
 }
 
 #[test]
+fn nominal_type_mismatches_display_type_names() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `var p: Point = 5` — a nominal annotation met by a literal,
+        // scalar, or different nominal type is a certain mismatch and
+        // diagnoses with the declared type names instead of gating.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = 5\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = true\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = \"a\"\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub fn f(x: I32) {\n    var p: Point = x\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // A different nominal type — a binding, a constructor, a unit
+        // variant, or a call result — never coerces either.
+        (
+            "type Point { x: I32, y: I32 }\ntype Other { z: I32 }\npub fn f() {\n    var o = Other(z: 1)\n    var p: Point = o\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype Other { z: I32 }\npub fn f() {\n    var p: Point = Other(z: 1)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub enum Color { Red, Green }\npub fn f() {\n    var p: Point = Color.Red\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\ntype Other { z: I32 }\nfn make() -> Other {\n    Other(z: 1)\n}\npub fn f() {\n    var p: Point = make()\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\nfn num() -> I32 {\n    1\n}\npub fn f() {\n    var p: Point = num()\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // Return positions diagnose the same way.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() -> Point {\n    5\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // Constructor and payload leaves diagnose the same way — and
+        // sibling leaves keep checking after the mismatch.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var s = Shape.Circle(1)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Other { Alpha }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var s = Shape.Circle(Other.Alpha)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub type Point { x: I32, y: I32 }\npub fn f() {\n    var p = Point(x: 1, y: 2)\n    var b = Badge(color: p, level: 1)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub fn f() {\n    var b = Badge(color: 5, level: 999)\n}\n",
+            &[("TYPE_MISMATCH", 1), ("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+        // Valid nominal initializers and returns are unaffected.
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = Point(x: 1, y: 2)\n}\n",
+            &[],
+        ),
+        (
+            "type Point { x: I32, y: I32 }\npub fn f() -> Point {\n    Point(x: 1, y: 2)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub fn f() {\n    var c: Color = Color.Red\n}\n",
+            &[],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "nominal mismatches should diagnose, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn enum_tuple_variants_construct_with_nominal_payloads() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `Shape.Circle(Color.Red)` — a nominal enum payload constructs
@@ -30751,15 +30855,19 @@ fn record_returning_bodies_admit_call_tails() {
     let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("WRONG_ARGUMENT_COUNT"), "{stdout}");
-    // A call tail of a different output type stays gated rather than
-    // mis-accepting.
+    // A call tail of a different output type is a certain mismatch —
+    // `M` never coerces to `N` — and diagnoses with the type names
+    // rather than gating.
     let output = run_check(
         "pub type N { v: I32 }\npub type M { w: I32 }\npub fn make_m() -> M {\n    M(w: 0)\n}\npub fn f() -> N {\n    make_m()\n}\n",
         "",
         &[],
         &[],
     );
-    assert_check_stays_gated(&output, "wrong-record call tails gate");
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+    assert!(stdout.contains("expected `N`, found `M`"), "{stdout}");
 }
 
 #[test]
