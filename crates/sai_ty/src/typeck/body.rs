@@ -328,6 +328,15 @@ pub struct PrimitiveBodyError {
     pub kind: PrimitiveBodyErrorKind,
 }
 
+/// What a nominal expectation was met by: a literal (never nominal),
+/// a scalar type, or a different nominal type — all certain mismatches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NominalMismatchOperand {
+    Literal(PrimitiveLiteralKind),
+    Scalar(ScalarType),
+    Nominal(sai_hir::DefId),
+}
+
 /// The semantic error kind, without snapshot-bound diagnostics or source spans.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrimitiveBodyErrorKind {
@@ -413,6 +422,15 @@ pub enum PrimitiveBodyErrorKind {
     LiteralScalarTypeMismatch {
         expected: ScalarLiteralKind,
         found: ScalarType,
+    },
+    /// `expected <nominal type>, found <type-or-literal>` — a nominal
+    /// expectation met by something the kernel types exactly: nothing
+    /// nominal is a literal, and a concrete scalar, `Str` or a
+    /// different nominal type never coerces to the expectation. The
+    /// driver renders the def's declared name.
+    NominalTypeMismatch {
+        expected: sai_hir::DefId,
+        found: NominalMismatchOperand,
     },
     OperatorNotSupported {
         operator: BinOp,
@@ -1032,6 +1050,38 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // initializers like any construction site — `-> Point {
         // Point(x: 1, y: 2) }` is the construction slice's natural
         // return form.
+        // A literal tail never has a nominal type — certain mismatch,
+        // diagnosed rather than gated (spec 6.12.1: the annotation is
+        // a coercion site).
+        if let ExprKind::Lit(literal) = tail.kind {
+            let kind = match literal {
+                Lit::Int { .. } => PrimitiveLiteralKind::Integer,
+                Lit::Float { .. } => PrimitiveLiteralKind::FloatingPoint,
+                Lit::Bool(_) => PrimitiveLiteralKind::Bool,
+                Lit::Byte(_) => PrimitiveLiteralKind::Byte,
+                Lit::Char(_) => PrimitiveLiteralKind::Character,
+                Lit::Str(_) | Lit::ByteStr(_) => {
+                    self.errors.push(PrimitiveBodyError {
+                        node: tail.hir_id,
+                        kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                            expected,
+                            found: NominalMismatchOperand::Scalar(ScalarType::Str),
+                        },
+                    });
+                    self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                    return Ok(());
+                }
+            };
+            self.errors.push(PrimitiveBodyError {
+                node: tail.hir_id,
+                kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                    expected,
+                    found: NominalMismatchOperand::Literal(kind),
+                },
+            });
+            self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+            return Ok(());
+        }
         if let ExprKind::Call { args, base, .. } = tail.kind {
             if let Some(site) = self
                 .input
@@ -1097,6 +1147,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     return Ok(());
                 }
             }
+            // A call the kernel types exactly — a constructor of a
+            // different nominal type or a primitive-returning function
+            // — never yields the expectation: certain mismatch. The
+            // call itself validated inside `check_direct_call`, so its
+            // own errors survive; unsupported shapes still gate.
+            if base.is_none()
+                && let Ok(found) = self.check_direct_call(tail)
+            {
+                let operand = match found {
+                    LocalType::Nominal(def) => NominalMismatchOperand::Nominal(def),
+                    LocalType::Concrete(primitive) => {
+                        NominalMismatchOperand::Scalar(ScalarType::Primitive(primitive))
+                    }
+                    LocalType::Str => NominalMismatchOperand::Scalar(ScalarType::Str),
+                    _ => return Err(()),
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: tail.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                        expected,
+                        found: operand,
+                    },
+                });
+                return Ok(());
+            }
             return Err(());
         }
         // A unit variant tail of the same enum — `-> Color { Color.Red
@@ -1121,6 +1196,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 return Ok(());
             }
+            // A unit variant or projection of a different nominal type
+            // is a certain mismatch — it never coerces.
+            let found_nominal = self
+                .input
+                .enum_unit_variant_sites
+                .and_then(|sites| sites.get(&tail.hir_id))
+                .copied()
+                .or_else(|| {
+                    self.input
+                        .nominal_field_projections
+                        .and_then(|fields| fields.get(&tail.hir_id))
+                        .copied()
+                });
+            if let Some(def) = found_nominal {
+                self.errors.push(PrimitiveBodyError {
+                    node: tail.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                        expected,
+                        found: NominalMismatchOperand::Nominal(def),
+                    },
+                });
+                self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                return Ok(());
+            }
             return Err(());
         }
         let ExprKind::Path(path) = tail.kind else {
@@ -1140,6 +1239,43 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         };
         match self.known_bindings.get(&binding) {
             Some(LocalType::Nominal(def)) if *def == expected => {
+                self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                Ok(())
+            }
+            // A binding whose type the kernel knows exactly never
+            // coerces to the nominal expectation — certain mismatch.
+            // Literal-inference variables stay gated: they could still
+            // resolve, and blame needs the resolution.
+            Some(LocalType::Concrete(primitive)) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: tail.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                        expected,
+                        found: NominalMismatchOperand::Scalar(ScalarType::Primitive(*primitive)),
+                    },
+                });
+                self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                Ok(())
+            }
+            Some(LocalType::Str) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: tail.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                        expected,
+                        found: NominalMismatchOperand::Scalar(ScalarType::Str),
+                    },
+                });
+                self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                Ok(())
+            }
+            Some(LocalType::Nominal(other)) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: tail.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                        expected,
+                        found: NominalMismatchOperand::Nominal(*other),
+                    },
+                });
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 Ok(())
             }

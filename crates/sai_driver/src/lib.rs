@@ -22223,7 +22223,57 @@ fn primitive_body_errors_to_diagnostics(
             ScalarLiteralKind::Str => "a string literal",
             ScalarLiteralKind::ByteStr => "a byte string literal",
         };
+        let nominal_name = |def: sai_hir::DefId| -> Option<String> {
+            // The def map keys scope names — the declared name first,
+            // then any alias reaching the same def: the diagnostic
+            // names a type the user can recognize either way.
+            let defs = inputs.record_type_defs.borrow();
+            let defs = defs.as_ref()?;
+            defs.iter()
+                .find_map(|(name, record_def)| (*record_def == def).then(|| name.clone()))
+        };
         let diagnostic = match error.kind {
+            PrimitiveBodyErrorKind::NominalTypeMismatch { expected, found } => {
+                use sai_ty::typeck::body::NominalMismatchOperand;
+                let Some(expected_name) = nominal_name(expected) else {
+                    return Ok(None);
+                };
+                let found_name = match found {
+                    NominalMismatchOperand::Literal(PrimitiveLiteralKind::Integer) => {
+                        "an integer literal".to_string()
+                    }
+                    NominalMismatchOperand::Literal(PrimitiveLiteralKind::FloatingPoint) => {
+                        "a floating-point literal".to_string()
+                    }
+                    NominalMismatchOperand::Literal(PrimitiveLiteralKind::Bool) => {
+                        "a Bool literal".to_string()
+                    }
+                    NominalMismatchOperand::Literal(PrimitiveLiteralKind::Byte) => {
+                        "a byte literal".to_string()
+                    }
+                    NominalMismatchOperand::Literal(PrimitiveLiteralKind::Character) => {
+                        "a character literal".to_string()
+                    }
+                    NominalMismatchOperand::Scalar(scalar) => {
+                        format!("`{}`", scalar_name(scalar))
+                    }
+                    NominalMismatchOperand::Nominal(def) => {
+                        let Some(name) = nominal_name(def) else {
+                            return Ok(None);
+                        };
+                        format!("`{name}`")
+                    }
+                };
+                const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!("expected `{expected_name}`, found {found_name}"),
+                    "type mismatch",
+                )?
+            }
             PrimitiveBodyErrorKind::LiteralTypeMismatch { expected, found } => {
                 let found = match found {
                     PrimitiveLiteralKind::Integer => "an integer literal",
