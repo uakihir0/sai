@@ -67,6 +67,25 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1333: Tuple match patterns destructure composite scrutinees leaf-wise
+
+`match t { (a, b) => a + b }` over a tuple-typed binding now type-checks
+in tail and statement positions: the scrutinee types through the
+composite binding machinery, tuple patterns destructure through the same
+`bind_tuple_pattern` walk tuple `let` destructuring uses (nested
+patterns recurse, arity mismatches diagnose `PATTERN_ARITY_MISMATCH` and
+recover), wildcard and plain binding arms catch all — binding arms carry
+the whole composite so `whole.0` projects. Tuple patterns whose leaves
+are bindings or wildcards are irrefutable, so the first unguarded one
+exhausts the match; later arms diagnose `UNREACHABLE_PATTERN`, and a
+match whose arms are all guarded diagnoses `NON_EXHAUSTIVE_MATCH`
+(spec 6.21.2, 6.22). Guards check with the arm's bindings visible.
+
+**Boundary:** literal leaves inside tuple patterns, slice patterns over
+arrays, and or-patterns with tuple alternatives stay gated — literal
+leaves make patterns refutable, which the coverage walk does not track
+yet; initializer-position matches (`var x = match t { .. }`) inferring
+through the literal join are a follow-up.
 ## IR-1332: Nominal call argument mismatches diagnose with declared type names
 
 A wrong-type argument against a record or enum parameter — `f(x)` with

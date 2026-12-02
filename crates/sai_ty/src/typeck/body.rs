@@ -6091,6 +6091,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_str_match_arms(scrutinee, arms);
         }
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
+        {
+            return self.check_tuple_match_arms(scrutinee, arms, composite, EnumMatchMode::Unit);
+        }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
@@ -10548,6 +10553,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_str_match_tail(scrutinee, arms, expected);
         }
+        // A tuple scrutinee — `match t { (a, b) => .. }` — destructures
+        // leaf-wise through the same walk tuple `let` destructuring
+        // uses (spec 6.21.2, 6.22).
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
+        {
+            return self
+                .check_tuple_match_arms(
+                    scrutinee,
+                    arms,
+                    composite,
+                    EnumMatchMode::Expected(expected),
+                )
+                .map(|_| expected);
+        }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
@@ -10641,6 +10661,97 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         self.errors[floor..]
             .iter()
             .any(|error| !matches!(error.kind, PrimitiveBodyErrorKind::UnreachablePattern))
+    }
+
+    /// Check the arms of a match over a tuple-typed binding. Every
+    /// admitted pattern is irrefutable — tuple patterns destructure
+    /// through `bind_tuple_pattern` like tuple `let` destructuring, and
+    /// wildcard or plain binding arms catch all — so the first
+    /// unguarded arm exhausts the match and later arms diagnose
+    /// unreachable (spec 6.21.2, 6.22). Guards make their arm
+    /// refutable; a match whose arms are all guarded is non-exhaustive.
+    fn check_tuple_match_arms(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+        composite: usize,
+        mode: EnumMatchMode,
+    ) -> Result<(), ()> {
+        let expected = match mode {
+            EnumMatchMode::Expected(expected) => expected,
+            _ => LocalType::Error(None),
+        };
+        let mut joined: Option<LocalType> = None;
+        let mut exhaustive = false;
+        for arm in arms {
+            if exhaustive && !arm.synthesized {
+                self.errors.push(PrimitiveBodyError {
+                    node: arm.pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::UnreachablePattern,
+                });
+            }
+            let Some(CompositeType::Tuple(element_types)) =
+                self.composite_types.get(composite).cloned()
+            else {
+                // Arrays match through slice patterns — a later slice.
+                return Err(());
+            };
+            match arm.pat.kind {
+                PatKind::Tuple(patterns) => {
+                    if patterns.len() != element_types.len() {
+                        self.errors.push(PrimitiveBodyError {
+                            node: arm.pat.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: element_types.len(),
+                                found: patterns.len(),
+                            },
+                        });
+                    }
+                    self.bind_tuple_pattern(patterns, &element_types)?;
+                    if patterns.len() > element_types.len() {
+                        self.bind_error_pattern_elements(&patterns[element_types.len()..]);
+                    }
+                }
+                PatKind::Wild => {}
+                PatKind::Binding {
+                    mode: bind_mode @ (BindingMode::Value | BindingMode::Var),
+                    binding,
+                    sub: None,
+                    ..
+                } => {
+                    self.binding_nodes.insert(binding, arm.pat.hir_id);
+                    if bind_mode == BindingMode::Var {
+                        self.mutable_bindings.insert(binding);
+                    }
+                    self.known_bindings
+                        .insert(binding, LocalType::Composite(composite));
+                }
+                _ => return Err(()),
+            }
+            let guard_result = arm
+                .guard
+                .map(|guard| self.check_if_condition(guard))
+                .unwrap_or(Ok(()));
+            let body_result = match mode {
+                EnumMatchMode::Unit => self.check_unit_match_arm_body(arm.body),
+                EnumMatchMode::Expected(_) => {
+                    self.check_match_arm_body_expected(arm.body, expected)
+                }
+                EnumMatchMode::LiteralJoin => self.join_literal_arm_site(arm.body, &mut joined),
+            };
+            guard_result?;
+            body_result?;
+            if arm.guard.is_none() {
+                exhaustive = true;
+            }
+        }
+        if !exhaustive {
+            self.errors.push(PrimitiveBodyError {
+                node: scrutinee.hir_id,
+                kind: PrimitiveBodyErrorKind::NonExhaustiveMatch,
+            });
+        }
+        Ok(())
     }
 
     fn check_match_arm_body_expected(
