@@ -14204,16 +14204,73 @@ fn check_function_body_primitive_local_block(
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
                     if let TyKind::Path(path) = parameter.ty.kind {
-                        if path.root == PathRoot::Plain
-                            && path.segments.len() == 1
-                            && let Ok(name) = symbols.resolve(path.segments[0].name.sym)
-                        {
-                            nominal_binding_record_names.insert(
-                                body_parameter.binding,
-                                sai_syntax::normalize_identifier(
-                                    name.strip_prefix("r#").unwrap_or(name.as_ref()),
-                                ),
+                        if path.root == PathRoot::Plain && path.segments.len() == 1 {
+                            // Field projections key on the record's
+                            // declared name — a transparent alias (`p: P`
+                            // for `type P = Point`) expands to it;
+                            // otherwise the syntactic segment is already
+                            // the declared name. The expansion must name
+                            // the same record in this owner's scope: an
+                            // alias into another module colliding with a
+                            // local same-named record would otherwise
+                            // check fields against the wrong record, so
+                            // the binding stays opaque instead.
+                            let is_alias = matches!(
+                                type_paths.and_then(|paths| paths.paths().get(&path.hir_id)),
+                                Some(PathRes {
+                                    base: Res::Def(DefKind::Alias, _),
+                                    ..
+                                })
                             );
+                            let alias_name = if is_alias {
+                                type_paths
+                                    .and_then(|paths| paths.paths().get(&path.hir_id))
+                                    .and_then(|res| match res.base {
+                                        Res::Def(DefKind::Alias, alias_def) => type_paths
+                                            .and_then(|paths| paths.const_aliases().get(&alias_def))
+                                            .and_then(|expansion| match expansion {
+                                                ConstConstructorType::Nominal(nominal) => {
+                                                    Some(nominal.name.clone())
+                                                }
+                                                _ => None,
+                                            }),
+                                        _ => None,
+                                    })
+                                    .filter(|name| {
+                                        let normalized = sai_syntax::normalize_identifier(
+                                            name.strip_prefix("r#").unwrap_or(name.as_str()),
+                                        );
+                                        inputs.record_type_defs.borrow().as_ref().is_some_and(
+                                            |defs| {
+                                                defs.get(normalized.as_str()).copied() == Some(def)
+                                            },
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
+                            // An alias never falls back to its own
+                            // syntactic segment: a colliding record
+                            // literally named `P` would otherwise
+                            // substitute its fields for the expansion's.
+                            let name = alias_name.or_else(|| {
+                                if is_alias {
+                                    None
+                                } else {
+                                    symbols
+                                        .resolve(path.segments[0].name.sym)
+                                        .ok()
+                                        .map(|name| name.to_string())
+                                }
+                            });
+                            if let Some(name) = name {
+                                nominal_binding_record_names.insert(
+                                    body_parameter.binding,
+                                    sai_syntax::normalize_identifier(
+                                        name.strip_prefix("r#").unwrap_or(name.as_str()),
+                                    ),
+                                );
+                            }
                         }
                     }
                     continue;
@@ -14513,9 +14570,24 @@ fn check_function_body_primitive_local_block(
                         {
                             if let Some(record_name) =
                                 inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                    defs.iter().find_map(|(name, def)| {
-                                        (def == output_def).then(|| name.clone())
-                                    })
+                                    // Prefer the declared name — the
+                                    // field-projection walk keys
+                                    // `records` by it — so a transparent
+                                    // alias entry never wins the hash
+                                    // order and breaks projections;
+                                    // round-tripping either name reaches
+                                    // the identical DefId otherwise.
+                                    defs.iter()
+                                        .find_map(|(name, record_def)| {
+                                            (record_def == output_def
+                                                && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
+                                        })
+                                        .or_else(|| {
+                                            defs.iter().find_map(|(name, record_def)| {
+                                                (record_def == output_def).then(|| name.clone())
+                                            })
+                                        })
                                 })
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
@@ -14608,18 +14680,47 @@ fn check_function_body_primitive_local_block(
                             .strip_prefix("r#")
                             .unwrap_or(callee_name.as_ref()),
                     );
-                    let Some(fields) = records.get(&normalized_type) else {
+                    // A transparent alias constructs the same record
+                    // (spec §5.6.5): key the field scan by the declared
+                    // record name — the callee name itself when it is
+                    // one, otherwise the scope name mapping to the same
+                    // def that keys `records`.
+                    let scan_name = if records.contains_key(&normalized_type) {
+                        normalized_type.clone()
+                    } else {
+                        let Some(def) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(&normalized_type).copied())
+                        else {
+                            return;
+                        };
+                        let Some(declared) =
+                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                defs.iter().find_map(|(name, record_def)| {
+                                    (*record_def == def && records.contains_key(name.as_str()))
+                                        .then(|| name.clone())
+                                })
+                            })
+                        else {
+                            return;
+                        };
+                        declared
+                    };
+                    let normalized_type = scan_name.as_str();
+                    let Some(fields) = records.get(normalized_type) else {
                         return;
                     };
                     let Some((_, candidates, all_fields, str_fields)) =
-                        record_meta.get(&normalized_type)
+                        record_meta.get(normalized_type)
                     else {
                         return;
                     };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
                     // this slice.
-                    let composite_fields = record_composite_fields.get(&normalized_type);
+                    let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
@@ -14640,7 +14741,7 @@ fn check_function_body_primitive_local_block(
                         .record_type_defs
                         .borrow()
                         .as_ref()
-                        .and_then(|defs| defs.get(&normalized_type).copied())
+                        .and_then(|defs| defs.get(normalized_type).copied())
                     else {
                         return;
                     };
@@ -14812,7 +14913,7 @@ fn check_function_body_primitive_local_block(
                             fields: site_fields,
                         },
                     );
-                    constructor_record_names.insert(expression.hir_id, normalized_type.clone());
+                    constructor_record_names.insert(expression.hir_id, normalized_type.to_string());
                 });
             }
             // Unit variant constructions: `Color.Red` — a field expression
@@ -14898,13 +14999,40 @@ fn check_function_body_primitive_local_block(
                             .strip_prefix("r#")
                             .unwrap_or(variant_name.as_ref()),
                     );
+                    // Construction through a transparent alias —
+                    // `C.Red` for `type C = Color` — spells the type
+                    // segment with the alias name, which never keys the
+                    // variant scans: resolve it through the def map to
+                    // the declared enum name so construction type-checks
+                    // exactly like the direct form.
+                    let scan_type = if enum_unit_variants.contains_key(&normalized_type)
+                        || enum_tuple_variants.contains_key(&normalized_type)
+                    {
+                        normalized_type.clone()
+                    } else {
+                        let defs = inputs.record_type_defs.borrow();
+                        let Some(defs) = defs.as_ref() else { return };
+                        let Some(alias_def) = defs.get(&normalized_type).copied() else {
+                            return;
+                        };
+                        let Some(declared) = defs.iter().find_map(|(name, def)| {
+                            (*def == alias_def
+                                && (enum_unit_variants.contains_key(name.as_str())
+                                    || enum_tuple_variants.contains_key(name.as_str())))
+                            .then(|| name.clone())
+                        }) else {
+                            return;
+                        };
+                        declared
+                    };
+                    let normalized_type = scan_type.as_str();
                     let is_unit = matches!(expression.kind, ExprKind::Field { .. })
                         && enum_unit_variants
-                            .get(&normalized_type)
+                            .get(normalized_type)
                             .is_some_and(|variants| variants.contains(&normalized_variant));
                     let tuple_payload = if matches!(expression.kind, ExprKind::Call { .. }) {
                         enum_tuple_variants
-                            .get(&normalized_type)
+                            .get(normalized_type)
                             .and_then(|variants| variants.get(&normalized_variant))
                             .cloned()
                     } else {
@@ -14914,7 +15042,7 @@ fn check_function_body_primitive_local_block(
                         .record_type_defs
                         .borrow()
                         .as_ref()
-                        .and_then(|defs| defs.get(&normalized_type).copied())
+                        .and_then(|defs| defs.get(normalized_type).copied())
                     else {
                         return;
                     };
@@ -14927,11 +15055,11 @@ fn check_function_body_primitive_local_block(
                         if matches!(expression.kind, ExprKind::Field { .. })
                             && !signed_assoc_callees.contains(&expression.hir_id)
                             && enum_variant_order
-                                .get(&normalized_type)
+                                .get(normalized_type)
                                 .is_some_and(|variants| !variants.contains(&normalized_variant))
                         {
                             enum_variant_sites.insert(site_hir_id, def);
-                            if let Some(candidates) = enum_variant_order.get(&normalized_type) {
+                            if let Some(candidates) = enum_variant_order.get(normalized_type) {
                                 match unknown_enum_variant_diagnostic(
                                     owner.id,
                                     &normalized_type,
@@ -15021,22 +15149,47 @@ fn check_function_body_primitive_local_block(
                                     .strip_prefix("r#")
                                     .unwrap_or(variant_name.as_ref()),
                             );
+                            // Constructor patterns spelled through a
+                            // transparent alias — `C.Red` for
+                            // `type C = Color` — resolve the declared enum
+                            // name exactly like construction sites do.
+                            let scan_type = if enum_unit_variants.contains_key(&normalized_type)
+                                || enum_tuple_variants.contains_key(&normalized_type)
+                            {
+                                normalized_type.clone()
+                            } else {
+                                let defs = inputs.record_type_defs.borrow();
+                                let Some(defs) = defs.as_ref() else { continue };
+                                let Some(alias_def) = defs.get(&normalized_type).copied() else {
+                                    continue;
+                                };
+                                let Some(declared) = defs.iter().find_map(|(name, def)| {
+                                    (*def == alias_def
+                                        && (enum_unit_variants.contains_key(name.as_str())
+                                            || enum_tuple_variants.contains_key(name.as_str())))
+                                    .then(|| name.clone())
+                                }) else {
+                                    continue;
+                                };
+                                declared
+                            };
+                            let normalized_type = scan_type.as_str();
                             let is_unit = enum_unit_variants
-                                .get(&normalized_type)
+                                .get(normalized_type)
                                 .is_some_and(|variants| variants.contains(&normalized_variant));
                             let tuple_payload = enum_tuple_variants
-                                .get(&normalized_type)
+                                .get(normalized_type)
                                 .and_then(|variants| variants.get(&normalized_variant))
                                 .cloned();
                             let Some(def) = inputs
                                 .record_type_defs
                                 .borrow()
                                 .as_ref()
-                                .and_then(|defs| defs.get(&normalized_type).copied())
+                                .and_then(|defs| defs.get(normalized_type).copied())
                             else {
                                 continue;
                             };
-                            let Some(order) = enum_variant_order.get(&normalized_type) else {
+                            let Some(order) = enum_variant_order.get(normalized_type) else {
                                 continue;
                             };
                             let Some(variant_index) =
@@ -18210,11 +18363,43 @@ fn resolve_record_type_def(
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
-    match type_paths?.paths().get(&path.hir_id) {
-        Some(PathRes {
-            base: Res::Def(DefKind::Struct | DefKind::Enum, def),
-            ..
-        }) => Some(*def),
+    // The path must be fully resolved and argument-free: `P.Missing`
+    // leaves trailing segments unresolved, and `P<I32>` applies generic
+    // arguments a non-generic record or alias does not take — both are
+    // invalid annotations, never the plain type.
+    if path.segments.iter().any(|segment| segment.args.is_some()) {
+        return None;
+    }
+    let fully_resolved = |res: &PathRes| {
+        res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len()
+    };
+    let type_paths = type_paths?;
+    match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) => fully_resolved(res).then_some(*def),
+        // A transparent alias of a record or enum names the same nominal
+        // type (spec §5.6.5). Chained aliases expanded to fixpoint when
+        // the alias index was built; cyclic or unsupported aliases are
+        // absent, so their use positions stay conservatively gated.
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Alias, alias_def),
+                ..
+            },
+        ) => {
+            if !fully_resolved(res) {
+                return None;
+            }
+            match type_paths.const_aliases().get(alias_def) {
+                Some(ConstConstructorType::Nominal(nominal)) => Some(nominal.def_id),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -49390,27 +49575,43 @@ impl RootDatabase {
                                                 .scope
                                                 .iter()
                                                 .filter_map(|(sym, binding)| {
-                                                    if let Res::Def(
-                                                        DefKind::Struct | DefKind::Enum,
-                                                        def,
-                                                    ) = binding.res
-                                                    {
-                                                        self.symbols.resolve(*sym).ok().map(
-                                                            |name| {
-                                                                (
-                                                                    sai_syntax::normalize_identifier(
-                                                                        name.strip_prefix("r#")
-                                                                            .unwrap_or(
-                                                                                name.as_ref(),
-                                                                            ),
+                                                    let def = match binding.res {
+                                                        Res::Def(
+                                                            DefKind::Struct | DefKind::Enum,
+                                                            def,
+                                                        ) => Some(def),
+                                                        // A transparent
+                                                        // alias of a record
+                                                        // or enum names the
+                                                        // same nominal type
+                                                        // in this scope
+                                                        // (spec §5.6.5) —
+                                                        // annotations and
+                                                        // reverse lookups
+                                                        // resolve it to the
+                                                        // expansion's def.
+                                                        Res::Def(DefKind::Alias, alias_def) => {
+                                                            match const_type_aliases.get(&alias_def)
+                                                            {
+                                                                Some(
+                                                                    ConstConstructorType::Nominal(
+                                                                        nominal,
                                                                     ),
-                                                                    def,
-                                                                )
-                                                            },
+                                                                ) => Some(nominal.def_id),
+                                                                _ => None,
+                                                            }
+                                                        }
+                                                        _ => None,
+                                                    }?;
+                                                    self.symbols.resolve(*sym).ok().map(|name| {
+                                                        (
+                                                            sai_syntax::normalize_identifier(
+                                                                name.strip_prefix("r#")
+                                                                    .unwrap_or(name.as_ref()),
+                                                            ),
+                                                            def,
                                                         )
-                                                    } else {
-                                                        None
-                                                    }
+                                                    })
                                                 })
                                                 .collect(),
                                         ),
@@ -59508,6 +59709,11 @@ impl RootDatabase {
                                         Some(&module_members),
                                         member_owner.def_id.package(),
                                         Some(&source_graph_packages),
+                                    )
+                                    .with_const_aliases(
+                                        std::sync::Arc::clone(
+                                            &primitive_function_call_signature_aliases,
+                                        ),
                                     ))
                                 }
                                 (Err(error), _) => {
@@ -59635,28 +59841,45 @@ impl RootDatabase {
                                     // pipeline performs).
                                     *inputs.receiver_method_signatures.borrow_mut() =
                                         Some(std::sync::Arc::clone(&receiver_method_signatures));
+                                    let const_type_aliases =
+                                        &primitive_function_call_signature_aliases;
                                     *inputs.record_type_defs.borrow_mut() = Some(
                                         module_scope
                                             .scope
                                             .iter()
                                             .filter_map(|(sym, binding)| {
-                                                if let Res::Def(
-                                                    DefKind::Struct | DefKind::Enum,
-                                                    def,
-                                                ) = binding.res
-                                                {
-                                                    self.symbols.resolve(*sym).ok().map(|name| {
-                                                        (
-                                                            sai_syntax::normalize_identifier(
-                                                                name.strip_prefix("r#")
-                                                                    .unwrap_or(name.as_ref()),
-                                                            ),
-                                                            def,
-                                                        )
-                                                    })
-                                                } else {
-                                                    None
-                                                }
+                                                let def = match binding.res {
+                                                    Res::Def(
+                                                        DefKind::Struct | DefKind::Enum,
+                                                        def,
+                                                    ) => Some(def),
+                                                    // Transparent aliases
+                                                    // name the expansion's
+                                                    // nominal type in this
+                                                    // scope, same as the
+                                                    // free-function
+                                                    // pipeline.
+                                                    Res::Def(DefKind::Alias, alias_def) => {
+                                                        match const_type_aliases.get(&alias_def) {
+                                                            Some(
+                                                                ConstConstructorType::Nominal(
+                                                                    nominal,
+                                                                ),
+                                                            ) => Some(nominal.def_id),
+                                                            _ => None,
+                                                        }
+                                                    }
+                                                    _ => None,
+                                                }?;
+                                                self.symbols.resolve(*sym).ok().map(|name| {
+                                                    (
+                                                        sai_syntax::normalize_identifier(
+                                                            name.strip_prefix("r#")
+                                                                .unwrap_or(name.as_ref()),
+                                                        ),
+                                                        def,
+                                                    )
+                                                })
                                             })
                                             .collect(),
                                     );
