@@ -8388,8 +8388,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                 }
             }
-            // Composite elements (nested arrays, tuple elements) stay gated
-            // in array positions for this slice.
+            // Composite elements (nested arrays, tuple elements) unify
+            // leaf-wise through the same shape walk annotated composites
+            // use: `[[1, 2], [3, 4]]` joins both element arrays leaf by
+            // leaf, and a structural mismatch diagnoses inside the walk.
+            (LocalType::Composite(_), LocalType::Composite(_)) => {
+                self.unify_composite_element(element_type, join, node)?;
+                Ok(join)
+            }
             _ => Err(()),
         };
         // An anchor constrains every literal that was checked before it

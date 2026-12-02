@@ -4,6 +4,16 @@
 
 ## Open for review
 
+### IR-1330 — Nested array elements unify leaf-wise
+
+Composite array elements — `[[1, 2], [3, 4]]`, `[(1, 2), (3, 4)]` —
+unify leaf-wise through the same shape walk annotated composites use:
+nested arrays build composite locals, index and project through them
+at any depth, and structural mismatches diagnose
+(`ARRAY_LENGTH_MISMATCH` for differing lengths, `TYPE_MISMATCH` for
+tuple/array shape or leaf mismatches). Mixed composite/scalar element
+pairs stay gated.
+
 ### IR-1329 — Nominal pattern payload bindings project fields
 
 Payload bindings out of constructor patterns carry the field's nominal
