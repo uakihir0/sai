@@ -88,6 +88,8 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_unit_variant_sites: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     pub enum_tuple_variant_sites:
         Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<ConstructorFieldType>)>>,
+    pub enum_record_variant_sites:
+        Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<(sai_hir::Symbol, ConstructorFieldType)>)>>,
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
@@ -1123,6 +1125,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 return Ok(());
+            }
+            // `-> Shape { Shape.Circle(radius: 1) }` — a record variant
+            // tail of the same enum checks its field initializers
+            // leaf-wise.
+            if let ExprKind::Call { args, base, .. } = tail.kind {
+                if let Some((_def, fields)) = self
+                    .input
+                    .enum_record_variant_sites
+                    .and_then(|sites| sites.get(&tail.hir_id))
+                    .filter(|(def, _)| *def == expected)
+                    .cloned()
+                {
+                    if base.is_some() {
+                        return Err(());
+                    }
+                    self.check_record_variant_args(args, &fields)?;
+                    self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                    return Ok(());
+                }
             }
         }
         // `-> N { make() }` — a call tail whose resolved signature
@@ -11629,6 +11650,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             return Ok(LocalType::Nominal(def));
         }
+        // `Shape.Circle(radius: 1)` — a record variant construction
+        // checks each named field's initializer leaf-wise. Structural
+        // errors (duplicates, unknown or missing fields, unnamed
+        // arguments) diagnosed scan-side; the kernel checks the
+        // initializers it can key and types as the enum's nominal
+        // identity.
+        if let Some((def, fields)) = self
+            .input
+            .enum_record_variant_sites
+            .and_then(|sites| sites.get(&expression.hir_id))
+            .cloned()
+        {
+            if base.is_some() {
+                return Err(());
+            }
+            self.check_record_variant_args(args, &fields)?;
+            return Ok(LocalType::Nominal(def));
+        }
         // A non-construction call never carries an update base.
         if base.is_some() {
             return Err(());
@@ -11652,6 +11691,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // so value positions stay gated with the unit-type slice.
             PrimitiveCallOutput::Unit => Err(()),
         }
+    }
+
+    /// Checks the arguments of a record-shaped variant construction:
+    /// each argument keys its field by name (or punning path) and the
+    /// initializer checks leaf-wise against the field's type. Unknown
+    /// or duplicate fields already diagnosed scan-side; they recover
+    /// here by skipping the check.
+    fn check_record_variant_args(
+        &mut self,
+        args: &'hir [sai_hir::expressions::Arg<'hir>],
+        fields: &[(sai_hir::Symbol, ConstructorFieldType)],
+    ) -> Result<(), ()> {
+        for argument in args {
+            let field_sym = if let Some(name) = argument.name {
+                Some(name.sym)
+            } else if let ExprKind::Path(path) = argument.expr.kind {
+                if path.root == PathRoot::Plain
+                    && path.segments.len() == 1
+                    && path.segments[0].args.is_none()
+                    && fields
+                        .iter()
+                        .any(|(sym, _)| *sym == path.segments[0].name.sym)
+                {
+                    Some(path.segments[0].name.sym)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(field_sym) = field_sym else {
+                continue;
+            };
+            let Some((_, expected)) = fields.iter().find(|(sym, _)| *sym == field_sym) else {
+                continue;
+            };
+            self.check_constructor_leaf(argument.expr, *expected)?;
+        }
+        Ok(())
     }
 
     /// The argument-checking half of a signed direct call: arity,
