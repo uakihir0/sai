@@ -30121,6 +30121,62 @@ fn pattern_payload_bindings_project_nominal_fields() {
 }
 
 #[test]
+fn nested_array_elements_unify_leaf_wise() {
+    // Composite array elements unify leaf-wise (spec 6.3.1): nested
+    // arrays and arrays of tuples build composite locals, index and
+    // project through them, and structural mismatches diagnose.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub fn f() -> I32 {\n    var a = [[1, 2], [3, 4]]\n    a[1][0]\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f() -> I32 {\n    var a = [(1, 2), (3, 4)]\n    a[0].1\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f() -> I32 {\n    var a = [[[1], [2]], [[3], [4]]]\n    a[1][0][0]\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f() -> Array<Array<I32, 2>, 2> {\n    [[1, 2], [3, 4]]\n}\n",
+            &[],
+        ),
+        (
+            "pub fn f() -> I32 {\n    var a = [[1, 2], [3]]\n    1\n}\n",
+            &[("ARRAY_LENGTH_MISMATCH", 1)],
+        ),
+        (
+            "pub fn f() -> I32 {\n    var a = [[1, 2], (3, 4)]\n    1\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+        if code_counts.is_empty() {
+            assert!(
+                !stdout.contains("\"code\":"),
+                "valid construction should diagnose nothing:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn enum_tuple_variants_construct_with_nominal_payloads() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `Shape.Circle(Color.Red)` — a nominal enum payload constructs
