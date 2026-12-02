@@ -32682,3 +32682,51 @@ fn composite_call_arguments_check_leaf_wise() {
         }
     }
 }
+
+#[test]
+fn nominal_call_argument_mismatches_diagnose_with_type_names() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // A scalar argument against a record parameter diagnoses with
+        // the declared type names instead of gating.
+        (
+            "pub type Point {\n    x: I32,\n    y: I32,\n}\npub fn f(p: Point) -> I32 {\n    p.x\n}\npub fn wrong(x: I32) -> I32 {\n    f(x)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // A bare literal never types as a record.
+        (
+            "pub type Point {\n    x: I32,\n    y: I32,\n}\npub fn f(p: Point) -> I32 {\n    p.x\n}\npub fn wrong() -> I32 {\n    f(1)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // A string literal never types as a record either.
+        (
+            "pub type Point {\n    x: I32,\n    y: I32,\n}\npub fn f(p: Point) -> I32 {\n    p.x\n}\npub fn wrong() -> I32 {\n    f(\"hi\")\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // Valid copies and constructions stay clean.
+        (
+            "pub type Point {\n    x: I32,\n    y: I32,\n}\npub fn f(p: Point) -> I32 {\n    p.x\n}\npub fn ok(p: Point) -> I32 {\n    f(p)\n}\npub fn ctor() -> I32 {\n    f(Point(x: 1, y: 2))\n}\n",
+            &[],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "nominal argument mismatches should diagnose, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}

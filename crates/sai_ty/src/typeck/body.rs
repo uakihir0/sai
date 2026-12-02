@@ -5159,7 +5159,58 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 return match source_type {
                     LocalType::Nominal(found) if found == def => Ok(()),
                     LocalType::Error(_) => Ok(()),
-                    _ => Err(()),
+                    // Everything the kernel types exactly is a certain
+                    // mismatch against a nominal expectation — a scalar,
+                    // `Str`, a literal variable, or a different nominal
+                    // type never coerces. Only composite arguments stay
+                    // gated: their display is the composite type
+                    // frontier.
+                    LocalType::Nominal(found) => {
+                        self.errors.push(PrimitiveBodyError {
+                            node,
+                            kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                                expected: def,
+                                found: NominalMismatchOperand::Nominal(found),
+                            },
+                        });
+                        Ok(())
+                    }
+                    LocalType::Concrete(primitive) => {
+                        self.errors.push(PrimitiveBodyError {
+                            node,
+                            kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                                expected: def,
+                                found: NominalMismatchOperand::Scalar(ScalarType::Primitive(
+                                    primitive,
+                                )),
+                            },
+                        });
+                        Ok(())
+                    }
+                    LocalType::Str => {
+                        self.errors.push(PrimitiveBodyError {
+                            node,
+                            kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                                expected: def,
+                                found: NominalMismatchOperand::Scalar(ScalarType::Str),
+                            },
+                        });
+                        Ok(())
+                    }
+                    LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                        let Some(kind) = self.literal_variables.get(id).map(|v| v.kind) else {
+                            return Err(());
+                        };
+                        self.errors.push(PrimitiveBodyError {
+                            node,
+                            kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                                expected: def,
+                                found: NominalMismatchOperand::Literal(kind),
+                            },
+                        });
+                        Ok(())
+                    }
+                    LocalType::Composite(_) => Err(()),
                 };
             }
             // A composite parameter takes a composite argument whose
@@ -5248,9 +5299,26 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     });
                 }
             }
-            // A literal never types as a record — the mismatch gates
-            // like other nominal mismatches.
-            PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => {
+            // A literal never types as a record — the mismatch is
+            // certain, so it diagnoses with the literal's kind.
+            PrimitiveCallParameter::Record(def) => {
+                let found = if matches!(literal, Lit::Str(_)) {
+                    NominalMismatchOperand::Scalar(ScalarType::Str)
+                } else {
+                    let Some(kind) = primitive_literal_kind(literal) else {
+                        return Err(());
+                    };
+                    NominalMismatchOperand::Literal(kind)
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                        expected: def,
+                        found,
+                    },
+                });
+            }
+            PrimitiveCallParameter::Composite(_) => {
                 return Err(());
             }
         }
