@@ -165,6 +165,10 @@ pub struct EnumPatternSite {
     pub def: sai_hir::DefId,
     pub variant: usize,
     pub payload: Vec<ConstructorFieldType>,
+    /// Record-shaped variant fields keyed by the pattern argument's own
+    /// symbol — the same trick construction sites use, since interning
+    /// is global. `None` for unit and tuple variants.
+    pub record: Option<Vec<(sai_hir::Symbol, ConstructorFieldType)>>,
 }
 
 /// Body-checking mode for enum match arms: primitive-return tails check

@@ -15340,7 +15340,7 @@ fn check_function_body_primitive_local_block(
                         // tuple variants have positional fields only.
                         // Collected per constructor so record variants
                         // (whose named arguments are correct) stay clean.
-                        let mut ctor_sites: Vec<(sai_hir::HirId, _, Vec<sai_hir::Span>)> =
+                        let mut ctor_sites: Vec<(sai_hir::HirId, _, Vec<sai_hir::Span>, _)> =
                             Vec::new();
                         match arm.pat.kind {
                             sai_hir::patterns::PatKind::Ctor { path, args, .. } => {
@@ -15351,7 +15351,7 @@ fn check_function_body_primitive_local_block(
                                             .collect::<Vec<_>>()
                                     })
                                     .unwrap_or_default();
-                                ctor_sites.push((arm.pat.hir_id, path, spans));
+                                ctor_sites.push((arm.pat.hir_id, path, spans, args));
                             }
                             sai_hir::patterns::PatKind::Or(alternatives) => {
                                 for alternative in alternatives {
@@ -15367,12 +15367,12 @@ fn check_function_body_primitive_local_block(
                                                 .collect::<Vec<_>>()
                                         })
                                         .unwrap_or_default();
-                                    ctor_sites.push((alternative.hir_id, path, spans));
+                                    ctor_sites.push((alternative.hir_id, path, spans, args));
                                 }
                             }
                             _ => continue,
                         }
-                        for (site_hir_id, path, arg_name_spans) in ctor_sites {
+                        for (site_hir_id, path, arg_name_spans, ctor_args) in ctor_sites {
                             if path.root != PathRoot::Plain || path.segments.len() != 2 {
                                 continue;
                             }
@@ -15395,9 +15395,12 @@ fn check_function_body_primitive_local_block(
                             // transparent alias — `C.Red` for
                             // `type C = Color` — resolve the declared enum
                             // name exactly like construction sites do.
-                            let scan_type = if enum_unit_variants.contains_key(&normalized_type)
-                                || enum_tuple_variants.contains_key(&normalized_type)
-                            {
+                            let pattern_has_variants = |name: &str| {
+                                enum_unit_variants.contains_key(name)
+                                    || enum_tuple_variants.contains_key(name)
+                                    || enum_record_variants.contains_key(name)
+                            };
+                            let scan_type = if pattern_has_variants(&normalized_type) {
                                 normalized_type.clone()
                             } else {
                                 let defs = inputs.record_type_defs.borrow();
@@ -15406,9 +15409,7 @@ fn check_function_body_primitive_local_block(
                                     continue;
                                 };
                                 let Some(declared) = defs.iter().find_map(|(name, def)| {
-                                    (*def == alias_def
-                                        && (enum_unit_variants.contains_key(name.as_str())
-                                            || enum_tuple_variants.contains_key(name.as_str())))
+                                    (*def == alias_def && pattern_has_variants(name.as_str()))
                                     .then(|| name.clone())
                                 }) else {
                                     continue;
@@ -15420,6 +15421,10 @@ fn check_function_body_primitive_local_block(
                                 .get(normalized_type)
                                 .is_some_and(|variants| variants.contains(&normalized_variant));
                             let tuple_payload = enum_tuple_variants
+                                .get(normalized_type)
+                                .and_then(|variants| variants.get(&normalized_variant))
+                                .cloned();
+                            let record_payload = enum_record_variants
                                 .get(normalized_type)
                                 .and_then(|variants| variants.get(&normalized_variant))
                                 .cloned();
@@ -15448,6 +15453,7 @@ fn check_function_body_primitive_local_block(
                                         def,
                                         variant: usize::MAX,
                                         payload: Vec::new(),
+                                        record: None,
                                     },
                                 );
                                 match unknown_enum_variant_diagnostic(
@@ -15463,7 +15469,7 @@ fn check_function_body_primitive_local_block(
                                 }
                                 continue;
                             };
-                            if !is_unit && tuple_payload.is_none() {
+                            if !is_unit && tuple_payload.is_none() && record_payload.is_none() {
                                 continue;
                             }
                             if tuple_payload.is_some() {
@@ -15481,6 +15487,79 @@ fn check_function_body_primitive_local_block(
                                     }
                                 }
                             }
+                            if record_payload.is_some() {
+                                // Record-variant patterns gate for now:
+                                // the kernel keys payload bindings
+                                // positionally, and name-keyed binding
+                                // (including punned args, which lower as
+                                // positional bindings) is a follow-up
+                                // slice — see the frontier notes.
+                                continue;
+                            }
+                            // Record-variant patterns validate like
+                            // record constructions (spec 6.21.3): each
+                            // field at most once, unknown names, and
+                            // fields left unnamed need the `..` rest.
+                            let mut record_site_fields: Option<
+                                Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
+                            > = None;
+                            if let Some(fields) = record_payload {
+                                let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+                                let mut initialized: HashSet<String> = HashSet::new();
+                                let mut duplicate_spans = Vec::new();
+                                let mut unknown_spans = Vec::new();
+                                let mut site_fields = Vec::new();
+                                for argument in ctor_args.unwrap_or_default() {
+                                    let Some(name) = argument.name else {
+                                        continue;
+                                    };
+                                    if !seen.insert(name.sym) {
+                                        duplicate_spans.push(name.span);
+                                    }
+                                    let Ok(spelling) = symbols.resolve(name.sym) else {
+                                        continue;
+                                    };
+                                    let normalized_field = sai_syntax::normalize_identifier(
+                                        spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                                    );
+                                    if let Some((_, leaf)) = fields
+                                        .iter()
+                                        .find(|(field_name, _)| *field_name == normalized_field)
+                                    {
+                                        initialized.insert(normalized_field);
+                                        site_fields.push((name.sym, *leaf));
+                                    } else {
+                                        unknown_spans.push(name.span);
+                                    }
+                                }
+                                for span in duplicate_spans {
+                                    if let Ok(diagnostic) = const_literal_diagnostic(
+                                        owner.id,
+                                        inputs,
+                                        snapshot,
+                                        span,
+                                        sai_diagnostics::Code::DuplicateField,
+                                        "field is initialized more than once".to_string(),
+                                        "duplicate field",
+                                    ) {
+                                        driver_diagnostics.push(diagnostic);
+                                    }
+                                }
+                                for span in unknown_spans {
+                                    if let Ok(diagnostic) = const_literal_diagnostic(
+                                        owner.id,
+                                        inputs,
+                                        snapshot,
+                                        span,
+                                        sai_diagnostics::Code::UnknownField,
+                                        "unknown record field".to_string(),
+                                        "unknown field",
+                                    ) {
+                                        driver_diagnostics.push(diagnostic);
+                                    }
+                                }
+                                record_site_fields = Some(site_fields);
+                            }
                             enum_variant_counts.insert(def, order.len());
                             enum_pattern_sites.insert(
                                 site_hir_id,
@@ -15488,6 +15567,7 @@ fn check_function_body_primitive_local_block(
                                     def,
                                     variant: variant_index,
                                     payload: tuple_payload.unwrap_or_default(),
+                                    record: record_site_fields.clone(),
                                 },
                             );
                         }
@@ -15582,6 +15662,7 @@ fn check_function_body_primitive_local_block(
                             def,
                             variant: variant_index,
                             payload: tuple_payload.unwrap_or_default(),
+                            record: None,
                         },
                     );
                 };
