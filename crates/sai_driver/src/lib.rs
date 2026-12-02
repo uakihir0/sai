@@ -17629,6 +17629,32 @@ fn primitive_match_scrutinee_shape_is_supported(
     }
 }
 
+// One element of a composite call argument: a scalar literal, a
+// preceding-binding path, or a nested composite of the same. These are
+// exactly the leaf shapes the kernel's composite initializer walk
+// checks leaf-wise.
+fn composite_call_argument_element_shape_is_supported(
+    expression: &HirExpr<'_>,
+    preceding_bindings: &HashSet<sai_hir::BindingId>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    match expression.kind {
+        ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
+        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
+            .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
+            composite_call_argument_element_shape_is_supported(
+                element,
+                preceding_bindings,
+                locals,
+                inputs,
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn is_supported_direct_call_argument_shape(
     expression: &HirExpr<'_>,
     preceding_bindings: &HashSet<sai_hir::BindingId>,
@@ -17664,6 +17690,20 @@ fn is_supported_direct_call_argument_shape(
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        // Composite literal arguments — `first((1, true))` /
+        // `sum([1, 2, 3])` — admit when every leaf is a scalar literal
+        // or a preceding binding, the shapes the kernel's leaf-wise
+        // composite walk already checks. Positions whose parameter is
+        // not composite still gate inside the kernel — the same
+        // conservative outcome they have today.
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
+            composite_call_argument_element_shape_is_supported(
+                element,
+                preceding_bindings,
+                locals,
+                inputs,
+            )
+        }),
         // A `{ ...; e }` argument admits like an inner block: `bump({ 1 })`
         // behaves as `bump(1)`, statements included.
         ExprKind::Block(inner) => primitive_inner_block_shape_is_supported(
@@ -22796,6 +22836,20 @@ fn is_supported_direct_call_leaf_argument_shape(
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        // Composite literal arguments — `first((1, true))` /
+        // `sum([1, 2, 3])` — admit when every leaf is a scalar literal
+        // or a preceding binding, the shapes the kernel's leaf-wise
+        // composite walk already checks. Positions whose parameter is
+        // not composite still gate inside the kernel — the same
+        // conservative outcome they have today.
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
+            composite_call_argument_element_shape_is_supported(
+                element,
+                preceding_bindings,
+                locals,
+                inputs,
+            )
+        }),
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&expression.hir_id))
         }
@@ -24235,6 +24289,12 @@ struct PrimitiveFunctionCallSignature {
     owner: OwnerId,
     parameters: Vec<FunctionDirectType>,
     output: FunctionDirectType,
+    /// Positions whose parameter type is a tuple or array, keyed by
+    /// parameter index. The positional vec holds
+    /// `FunctionDirectType::Unit` there — unambiguous because unit-typed
+    /// parameters never sign — and every consumer resolves the composite
+    /// shape through this map first.
+    composite_parameters: HashMap<usize, sai_ty::typeck::body::CompositeBindingShape>,
 }
 
 /// Resolve a parameter type into the kernel's composite binding shape:
@@ -24909,17 +24969,28 @@ fn direct_primitive_call_site(
                 parameters: signature
                     .parameters
                     .iter()
-                    .map(|parameter| match parameter {
-                        FunctionDirectType::Primitive(primitive) => Some(
-                            sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
-                        ),
-                        FunctionDirectType::Str => {
-                            Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
+                    .enumerate()
+                    .map(|(param_index, parameter)| {
+                        // Composite positions hold a `Unit` placeholder in
+                        // the positional vec — the sidecar carries the
+                        // shape the kernel checks leaf-wise.
+                        if let Some(shape) = signature.composite_parameters.get(&param_index) {
+                            return Some(sai_ty::typeck::body::PrimitiveCallParameter::Composite(
+                                shape.clone(),
+                            ));
                         }
-                        FunctionDirectType::Record(def) => {
-                            Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
+                        match parameter {
+                            FunctionDirectType::Primitive(primitive) => Some(
+                                sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
+                            ),
+                            FunctionDirectType::Str => {
+                                Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
+                            }
+                            FunctionDirectType::Record(def) => {
+                                Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
+                            }
+                            FunctionDirectType::Unit => None,
                         }
-                        FunctionDirectType::Unit => None,
                     })
                     .collect::<Option<Vec<_>>>()?,
                 output,
@@ -28697,6 +28768,10 @@ fn str_expr_family(
                         // A `Str` parameter takes `Str`-family arguments
                         // with no primitive expectation to forward.
                         sai_ty::typeck::body::PrimitiveCallParameter::Str => Some(("`Str`", None)),
+                        // Composite parameters are unrepresentable in the
+                        // `Str`-validation family mirror — the call falls
+                        // back to the ordinary walk.
+                        sai_ty::typeck::body::PrimitiveCallParameter::Composite(_) => None,
                         // Record parameters are unrepresentable in the
                         // family mirror: the mirror cannot compare
                         // nominal identity (the kernel does that in
@@ -34248,6 +34323,7 @@ fn str_pure_init_family(
                             sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => {
                                 Some("`Record`")
                             }
+                            sai_ty::typeck::body::PrimitiveCallParameter::Composite(_) => None,
                         })
                         .collect::<Option<Vec<_>>>()?,
                     match signature.output {
@@ -48897,40 +48973,66 @@ impl RootDatabase {
                 Some(source_graph_packages),
             )
             .with_const_aliases(Arc::clone(const_type_aliases));
-            let Some(parameters) = sig
-                .params
-                .iter()
-                .map(|parameter| {
-                    if parameter.is_self || parameter.mutable {
-                        return None;
+            let mut composite_parameters = HashMap::new();
+            let mut parameters = Vec::with_capacity(sig.params.len());
+            let mut params_resolve = true;
+            for (param_index, parameter) in sig.params.iter().enumerate() {
+                if parameter.is_self || parameter.mutable {
+                    params_resolve = false;
+                    break;
+                }
+                let resolved = match resolve_function_direct_type(
+                    *parameter.ty,
+                    Some(&type_paths),
+                    &self.symbols,
+                    &inputs,
+                ) {
+                    Some(FunctionDirectType::Primitive(primitive))
+                        if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
+                    {
+                        Some(FunctionDirectType::Primitive(primitive))
                     }
-                    match resolve_function_direct_type(
+                    // `s: Str` parameters project `Str` — `take_str(s)`
+                    // / `take_str("a")` bind like a `Str` annotation.
+                    Some(FunctionDirectType::Str) => Some(FunctionDirectType::Str),
+                    Some(FunctionDirectType::Unit | FunctionDirectType::Primitive(_)) => None,
+                    Some(record @ FunctionDirectType::Record(_)) => Some(record),
+                    // Record-typed parameters carry their nominal
+                    // identity so calls check arguments against the
+                    // same record type.
+                    None => resolve_record_type_def(*parameter.ty, Some(&type_paths))
+                        .map(FunctionDirectType::Record),
+                };
+                let Some(resolved) = resolved else {
+                    // Tuple and array parameters sign through the
+                    // composite sidecar — calls check their arguments
+                    // leaf-wise against the shape.
+                    let Some(shape) = resolve_composite_binding_shape(
                         *parameter.ty,
                         Some(&type_paths),
                         &self.symbols,
                         &inputs,
+                        &collection.target_cfg,
+                    ) else {
+                        params_resolve = false;
+                        break;
+                    };
+                    if matches!(
+                        shape,
+                        sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
                     ) {
-                        Some(FunctionDirectType::Primitive(primitive))
-                            if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
-                        {
-                            Some(FunctionDirectType::Primitive(primitive))
-                        }
-                        // `s: Str` parameters project `Str` — `take_str(s)`
-                        // / `take_str("a")` bind like a `Str` annotation.
-                        Some(FunctionDirectType::Str) => Some(FunctionDirectType::Str),
-                        Some(FunctionDirectType::Unit | FunctionDirectType::Primitive(_)) => None,
-                        Some(record @ FunctionDirectType::Record(_)) => Some(record),
-                        // Record-typed parameters carry their nominal
-                        // identity so calls check arguments against the
-                        // same record type.
-                        None => resolve_record_type_def(*parameter.ty, Some(&type_paths))
-                            .map(FunctionDirectType::Record),
+                        params_resolve = false;
+                        break;
                     }
-                })
-                .collect::<Option<Vec<_>>>()
-            else {
+                    composite_parameters.insert(param_index, shape);
+                    parameters.push(FunctionDirectType::Unit);
+                    continue;
+                };
+                parameters.push(resolved);
+            }
+            if !params_resolve {
                 continue;
-            };
+            }
             // No return annotation is the unit output — `pub fn take(x:
             // I32) { .. }` seeds a signature so statement-position calls
             // check their arguments. An explicit `-> ()` resolves to the
@@ -48964,6 +49066,7 @@ impl RootDatabase {
                 owner: descriptor.owner,
                 parameters,
                 output,
+                composite_parameters,
             };
             if ambiguous_definitions.contains(&def_id) {
                 continue;

@@ -32609,3 +32609,76 @@ fn composite_return_path_elements_unify_leafwise() {
         }
     }
 }
+
+#[test]
+fn composite_call_arguments_check_leaf_wise() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `first((x, true))` — a tuple literal argument against a tuple
+        // parameter checks leaf-wise like a composite initializer.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn use_it(x: I32) -> I32 {\n    first((x, true))\n}\n",
+            &[],
+        ),
+        // Array literal arguments against `Array<I32, 3>` parameters.
+        (
+            "pub fn sum3(a: Array<I32, 3>) -> I32 {\n    a[0]\n}\npub fn use_it() -> I32 {\n    sum3([1, 2, 3])\n}\n",
+            &[],
+        ),
+        // A composite binding copy passes leaf-wise.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn copy_arg(t: (I32, Bool)) -> I32 {\n    first(t)\n}\n",
+            &[],
+        ),
+        // Nested composite arguments check their nested leaves.
+        (
+            "pub fn deep(p: ((I32, Bool), I64)) -> I32 {\n    p.0.0\n}\npub fn use_deep(x: I32) -> I32 {\n    deep(((x, true), 1))\n}\n",
+            &[],
+        ),
+        // A wrong leaf type diagnoses inside the argument.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn bad_leaf(x: I64) -> I32 {\n    first((x, true))\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // An arity-mismatched tuple argument diagnoses instead of gating.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn bad_arity(x: I32) -> I32 {\n    first((x, true, 1))\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // A copy argument whose leaf types mismatch diagnoses leaf-wise.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn bad_copy(t: (I64, Bool)) -> I32 {\n    first(t)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // An arity-mismatched copy diagnoses too.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn arity_copy(t: (I32, Bool, I32)) -> I32 {\n    first(t)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        // An out-of-range literal leaf ranges against the leaf type.
+        (
+            "pub fn first(t: (I32, Bool)) -> I32 {\n    t.0\n}\npub fn lit_range() -> I32 {\n    first((300000000000, true))\n}\n",
+            &[("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "composite call arguments should be checked, not gated:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
