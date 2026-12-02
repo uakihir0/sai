@@ -30069,6 +30069,58 @@ fn record_variant_patterns_check_in_function_bodies() {
 }
 
 #[test]
+fn pattern_payload_bindings_project_nominal_fields() {
+    // Payload bindings out of constructor patterns carry the field's
+    // nominal type (spec 6.21.3) — `Shape.Circle(c) => c.x` projects
+    // like a copy binding does, in match arms and past let-else.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub type Point { x: I32, y: I32 }\npub enum Shape { Circle(Point), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(c) => c.x,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub type Point { x: I32, y: I32 }\npub enum Shape { Circle(center: Point), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(center: c) => c.x + c.y,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub type Point { x: I32, y: I32 }\npub enum Shape { Circle(Point), Dot }\npub fn f(s: Shape) -> I32 {\n    let Shape.Circle(c) = s else {\n        return 0\n    }\n    return c.x\n}\n",
+            &[],
+        ),
+        (
+            "pub type Point { x: I32, y: I32 }\npub enum Shape { Circle(Point), Dot }\npub fn f(s: Shape) -> Bool {\n    match s {\n        Shape.Circle(c) => c.x,\n        Shape.Dot => false,\n    }\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub type Point { x: I32, y: I32 }\npub enum Shape { Circle(Point), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(c) => c.z,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("UNKNOWN_FIELD", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+        if code_counts.is_empty() {
+            assert!(
+                !stdout.contains("\"code\":"),
+                "valid projection should diagnose nothing:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn enum_tuple_variants_construct_with_nominal_payloads() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `Shape.Circle(Color.Red)` — a nominal enum payload constructs
