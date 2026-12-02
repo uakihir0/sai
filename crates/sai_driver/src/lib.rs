@@ -14318,6 +14318,24 @@ fn check_function_body_primitive_local_block(
         String,
         HashMap<String, Vec<sai_ty::typeck::body::ConstructorFieldType>>,
     > = HashMap::new();
+    // Record-shaped variants: normalized enum name → variant name →
+    // fields in declaration order, each leaf typed like tuple payload
+    // leaves. Field order keys the missing-field diagnostic and the
+    // positional metadata.
+    let mut enum_record_variants: HashMap<
+        String,
+        HashMap<
+            String,
+            Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
+        >,
+    > = HashMap::new();
+    let mut enum_record_variant_sites: HashMap<
+        HirId,
+        (
+            sai_hir::DefId,
+            Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
+        ),
+    > = HashMap::new();
     let mut enum_variant_sites: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     let mut enum_pattern_sites: HashMap<HirId, sai_ty::typeck::body::EnumPatternSite> =
         HashMap::new();
@@ -14375,6 +14393,10 @@ fn check_function_body_primitive_local_block(
                         let mut tuple_variants: HashMap<
                             String,
                             Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                        > = HashMap::new();
+                        let mut record_variants: HashMap<
+                            String,
+                            Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
                         > = HashMap::new();
                         let mut variant_order: Vec<String> = Vec::new();
                         if let Some(variants) = enumeration.variants() {
@@ -14442,7 +14464,56 @@ fn check_function_body_primitive_local_block(
                                     }
                                     continue;
                                 }
-                                if variant.record_shape().is_some() {
+                                if let Some(record_shape) = variant.record_shape() {
+                                    use sai_syntax::ast::AstNode as _;
+                                    // Record-variant fields resolve their
+                                    // leaves exactly like tuple payload
+                                    // positions; an unresolvable leaf
+                                    // excludes the variant.
+                                    let fields: Option<
+                                        Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
+                                    > = record_shape
+                                        .fields()
+                                        .map(|field| {
+                                            let name = field.name()?.token()?.text().to_owned();
+                                            let ty = field.ty()?;
+                                            let range = ty.syntax().text_range();
+                                            let text = inputs.source.text().get(
+                                                range.start().to_usize()..range.end().to_usize(),
+                                            )?;
+                                            let trimmed: String = text
+                                                .chars()
+                                                .filter(|c| !c.is_whitespace())
+                                                .collect();
+                                            let leaf = primitive_method_field_type(&trimmed)
+                                                .map(sai_ty::typeck::body::ConstructorFieldType::Primitive)
+                                                .or_else(|| {
+                                                    let normalized =
+                                                        sai_syntax::normalize_identifier(
+                                                            trimmed
+                                                                .strip_prefix("r#")
+                                                                .unwrap_or(&trimmed),
+                                                        );
+                                                    inputs
+                                                        .record_type_defs
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .and_then(|defs| {
+                                                            defs.get(normalized.as_str()).copied()
+                                                        })
+                                                        .map(sai_ty::typeck::body::ConstructorFieldType::Record)
+                                                })?;
+                                            Some((
+                                                sai_syntax::normalize_identifier(
+                                                    name.strip_prefix("r#").unwrap_or(&name),
+                                                ),
+                                                leaf,
+                                            ))
+                                        })
+                                        .collect();
+                                    if let Some(fields) = fields {
+                                        record_variants.insert(normalized_variant, fields);
+                                    }
                                     continue;
                                 }
                                 unit_variants.insert(normalized_variant);
@@ -14451,7 +14522,10 @@ fn check_function_body_primitive_local_block(
                         enum_variant_order.insert(normalized_enum.clone(), variant_order);
                         enum_unit_variants.insert(normalized_enum.clone(), unit_variants);
                         if !tuple_variants.is_empty() {
-                            enum_tuple_variants.insert(normalized_enum, tuple_variants);
+                            enum_tuple_variants.insert(normalized_enum.clone(), tuple_variants);
+                        }
+                        if !record_variants.is_empty() {
+                            enum_record_variants.insert(normalized_enum, record_variants);
                         }
                     }
                 }
@@ -14953,7 +15027,7 @@ fn check_function_body_primitive_local_block(
             // Unit variant constructions: `Color.Red` — a field expression
             // whose base is a plain single-segment path naming a scanned enum
             // and whose member names one of its unit variants.
-            if !enum_unit_variants.is_empty() || !enum_tuple_variants.is_empty() {
+            if !enum_unit_variants.is_empty() || !enum_tuple_variants.is_empty() || !enum_record_variants.is_empty() {
                 // A field path in callee position — the `E.count` inside
                 // `E.count(..)` — is not a variant construction when the
                 // call signed as an inherent associated function: the
@@ -15039,9 +15113,12 @@ fn check_function_body_primitive_local_block(
                     // variant scans: resolve it through the def map to
                     // the declared enum name so construction type-checks
                     // exactly like the direct form.
-                    let scan_type = if enum_unit_variants.contains_key(&normalized_type)
-                        || enum_tuple_variants.contains_key(&normalized_type)
-                    {
+                    let has_variants_keyed = |name: &str| {
+                        enum_unit_variants.contains_key(name)
+                            || enum_tuple_variants.contains_key(name)
+                            || enum_record_variants.contains_key(name)
+                    };
+                    let scan_type = if has_variants_keyed(&normalized_type) {
                         normalized_type.clone()
                     } else {
                         let defs = inputs.record_type_defs.borrow();
@@ -15050,9 +15127,7 @@ fn check_function_body_primitive_local_block(
                             return;
                         };
                         let Some(declared) = defs.iter().find_map(|(name, def)| {
-                            (*def == alias_def
-                                && (enum_unit_variants.contains_key(name.as_str())
-                                    || enum_tuple_variants.contains_key(name.as_str())))
+                            (*def == alias_def && has_variants_keyed(name.as_str()))
                             .then(|| name.clone())
                         }) else {
                             return;
@@ -15072,6 +15147,14 @@ fn check_function_body_primitive_local_block(
                     } else {
                         None
                     };
+                    let record_fields = if matches!(expression.kind, ExprKind::Call { .. }) {
+                        enum_record_variants
+                            .get(normalized_type)
+                            .and_then(|variants| variants.get(&normalized_variant))
+                            .cloned()
+                    } else {
+                        None
+                    };
                     let Some(def) = inputs
                         .record_type_defs
                         .borrow()
@@ -15080,7 +15163,7 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
-                    if !is_unit && tuple_payload.is_none() {
+                    if !is_unit && tuple_payload.is_none() && record_fields.is_none() {
                         // `Color.Blue` — the base names a scanned enum but
                         // the member names none of its declared variants.
                         // That is `UNKNOWN_VARIANT` rather than an
@@ -15111,6 +15194,133 @@ fn check_function_body_primitive_local_block(
                     }
                     if let Some(payload) = tuple_payload {
                         enum_tuple_variant_sites.insert(site_hir_id, (def, payload));
+                    } else if let Some(fields) = record_fields {
+                        // Record-variant construction validates like a
+                        // record constructor: duplicates, unknown names,
+                        // missing fields, and unnamed non-punning
+                        // arguments diagnose; the site still enters the
+                        // kernel map so initializers check.
+                        let ExprKind::Call { args, .. } = expression.kind else {
+                            return;
+                        };
+                        let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+                        let mut initialized: HashSet<String> = HashSet::new();
+                        let mut duplicate_spans = Vec::new();
+                        let mut unknown_spans = Vec::new();
+                        let mut unnamed_spans = Vec::new();
+                        let mut site_fields: Vec<(
+                            sai_hir::Symbol,
+                            sai_ty::typeck::body::ConstructorFieldType,
+                        )> = Vec::new();
+                        for argument in args {
+                            let is_punned_field = |sym: sai_hir::Symbol| {
+                                symbols.resolve(sym).ok().is_some_and(|spelling| {
+                                    let normalized = sai_syntax::normalize_identifier(
+                                        spelling
+                                            .strip_prefix("r#")
+                                            .unwrap_or(spelling.as_ref()),
+                                    );
+                                    fields.iter().any(|(name, _)| *name == normalized)
+                                })
+                            };
+                            let (field_sym, field_span) = if let Some(name) = argument.name {
+                                (Some(name.sym), name.span)
+                            } else if let ExprKind::Path(path) = argument.expr.kind {
+                                if path.root == PathRoot::Plain
+                                    && path.segments.len() == 1
+                                    && path.segments[0].args.is_none()
+                                    && is_punned_field(path.segments[0].name.sym)
+                                {
+                                    (Some(path.segments[0].name.sym), path.segments[0].name.span)
+                                } else {
+                                    (None, argument.expr.span)
+                                }
+                            } else {
+                                (None, argument.expr.span)
+                            };
+                            let Some(field_sym) = field_sym else {
+                                unnamed_spans.push(argument.expr.span);
+                                continue;
+                            };
+                            if !seen.insert(field_sym) {
+                                duplicate_spans.push(field_span);
+                            }
+                            let Ok(spelling) = symbols.resolve(field_sym) else {
+                                continue;
+                            };
+                            let normalized_field = sai_syntax::normalize_identifier(
+                                spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                            );
+                            if let Some((_, leaf)) = fields
+                                .iter()
+                                .find(|(field_name, _)| *field_name == normalized_field)
+                            {
+                                initialized.insert(normalized_field);
+                                site_fields.push((field_sym, *leaf));
+                            } else {
+                                unknown_spans.push(field_span);
+                            }
+                        }
+                        let missing: Vec<String> = fields
+                            .iter()
+                            .filter(|(field_name, _)| !initialized.contains(field_name))
+                            .map(|(field_name, _)| field_name.clone())
+                            .collect();
+                        for span in duplicate_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::DuplicateField,
+                                "field is initialized more than once".to_string(),
+                                "duplicate field",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        for span in unknown_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::UnknownField,
+                                "unknown record field".to_string(),
+                                "unknown field",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        for span in unnamed_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::RecordFieldNeedsName,
+                                "record constructor arguments must name a field".to_string(),
+                                "record field needs a name",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        if !missing.is_empty() {
+                            let names: Vec<String> =
+                                missing.iter().map(|name| format!("`{name}`")).collect();
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                expression.span,
+                                sai_diagnostics::Code::MissingField,
+                                format!("missing fields {}", names.join(", ")),
+                                "missing record field",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        enum_record_variant_sites.insert(site_hir_id, (def, site_fields));
                     } else {
                         enum_variant_sites.insert(site_hir_id, def);
                     }
@@ -15868,6 +16078,11 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(enum_tuple_variant_sites.clone())
     };
+    *inputs.enum_record_variant_sites.borrow_mut() = if enum_record_variant_sites.is_empty() {
+        None
+    } else {
+        Some(enum_record_variant_sites.clone())
+    };
     *inputs.enum_pattern_sites.borrow_mut() = if enum_pattern_sites.is_empty() {
         None
     } else {
@@ -16028,7 +16243,13 @@ fn check_function_body_primitive_local_block(
             .borrow()
             .as_ref()
             .is_some_and(|sites| sites.contains_key(&tail.hir_id));
-        ((constructor_site || tuple_variant_site) && matches!(tail.kind, ExprKind::Call { .. }))
+        let record_variant_site = inputs
+            .enum_record_variant_sites
+            .borrow()
+            .as_ref()
+            .is_some_and(|sites| sites.contains_key(&tail.hir_id));
+        ((constructor_site || tuple_variant_site || record_variant_site)
+            && matches!(tail.kind, ExprKind::Call { .. }))
             || (matches!(tail.kind, ExprKind::Call { base: None, .. })
                 && direct_call_signatures
                     .is_some_and(|signatures| signatures.contains_key(&tail.hir_id)))
@@ -16409,6 +16630,16 @@ fn check_function_body_primitive_local_block(
                     .enum_tuple_variant_sites
                     .borrow()
                     .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+                || inputs
+                    .enum_record_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id));
+                || inputs
+                    .enum_record_variant_sites
+                    .borrow()
+                    .as_ref()
                     .is_some_and(|sites| sites.contains_key(&tail.hir_id));
             if constructor_tail {
                 // Nothing to mirror — the kernel owns the check.
@@ -16535,6 +16766,7 @@ fn check_function_body_primitive_local_block(
             record_constructor_sites: Some(&constructor_sites),
             enum_unit_variant_sites: Some(&enum_variant_sites),
             enum_tuple_variant_sites: Some(&enum_tuple_variant_sites),
+            enum_record_variant_sites: Some(&enum_record_variant_sites),
             enum_pattern_sites: Some(&enum_pattern_sites),
             enum_variant_counts: Some(&enum_variant_counts),
             nominal_field_projections: Some(&merged_nominal_fields),
@@ -16972,6 +17204,11 @@ fn primitive_match_scrutinee_shape_is_supported(
                     .enum_tuple_variant_sites
                     .borrow()
                     .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
+                || inputs
+                    .enum_record_variant_sites
+                    .borrow()
+                    .as_ref()
                     .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id)) =>
         {
             // Constructor scrutinees — `match E.A(5) { .. }` — type
@@ -17153,6 +17390,11 @@ fn is_supported_direct_call_argument_shape(
                 .is_some_and(|sites| sites.contains_key(&expression.hir_id))
                 || inputs
                     .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || inputs
+                    .enum_record_variant_sites
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&expression.hir_id)) =>
@@ -18140,6 +18382,11 @@ fn primitive_value_expression_shape_is_supported(
                 .is_some_and(|sites| sites.contains_key(&init.hir_id))
                 || inputs
                     .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&init.hir_id))
+                || inputs
+                    .enum_record_variant_sites
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&init.hir_id)) => {}
@@ -20614,6 +20861,11 @@ fn primitive_nested_block_tail_shape_is_supported(
                     .enum_tuple_variant_sites
                     .borrow()
                     .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+                || inputs
+                    .enum_record_variant_sites
+                    .borrow()
+                    .as_ref()
                     .is_some_and(|sites| sites.contains_key(&tail.hir_id));
             constructor_site
                 || (base.is_none()
@@ -20799,6 +21051,11 @@ fn primitive_if_branch_tail_shape_is_supported(
                 .is_some_and(|sites| sites.contains_key(&tail.hir_id))
                 || inputs
                     .enum_tuple_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+                || inputs
+                    .enum_record_variant_sites
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&tail.hir_id));
@@ -40139,6 +40396,20 @@ struct CurrentOwnerInputs {
             >,
         >,
     >,
+    enum_record_variant_sites: std::cell::RefCell<
+        Option<
+            HashMap<
+                HirId,
+                (
+                    sai_hir::DefId,
+                    Vec<(
+                        sai_hir::Symbol,
+                        sai_ty::typeck::body::ConstructorFieldType,
+                    )>,
+                ),
+            >,
+        >,
+    >,
     enum_pattern_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
@@ -47542,6 +47813,7 @@ impl RootDatabase {
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
+        enum_record_variant_sites: std::cell::RefCell::new(None),
             enum_pattern_sites: std::cell::RefCell::new(None),
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
