@@ -9689,7 +9689,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                         // already recorded — skip the
                                         // out-of-range binding instead of
                                         // discarding them.
-                                        let Some(payload_type) = site.payload.get(index).copied()
+                                        let Some(payload_type) =
+                                            Self::pattern_payload_leaf(site, index, arg)
                                         else {
                                             continue;
                                         };
@@ -11695,6 +11696,34 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // so value positions stay gated with the unit-type slice.
             PrimitiveCallOutput::Unit => Err(()),
         }
+    }
+
+    /// Resolves the payload leaf type for a constructor-pattern
+    /// argument: record-shaped variants key by the field name — the
+    /// argument's own name for `field: pattern`, or the binding's name
+    /// for a punned `field` — while tuple variants key positionally.
+    fn pattern_payload_leaf(
+        site: &EnumPatternSite,
+        index: usize,
+        arg: &sai_hir::patterns::PatArg<'hir>,
+    ) -> Option<ConstructorFieldType> {
+        if let Some(record) = &site.record {
+            let sym = arg
+                .name
+                .map(|name| name.sym)
+                .or_else(|| match arg.pat.kind {
+                    PatKind::Binding {
+                        name, sub: None, ..
+                    } => Some(name.sym),
+                    _ => None,
+                });
+            let sym = sym?;
+            return record
+                .iter()
+                .find(|(field, _)| *field == sym)
+                .map(|(_, leaf)| *leaf);
+        }
+        site.payload.get(index).copied()
     }
 
     /// Checks the arguments of a record-shaped variant construction:

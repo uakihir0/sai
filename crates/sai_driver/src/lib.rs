@@ -15410,7 +15410,7 @@ fn check_function_body_primitive_local_block(
                                 };
                                 let Some(declared) = defs.iter().find_map(|(name, def)| {
                                     (*def == alias_def && pattern_has_variants(name.as_str()))
-                                    .then(|| name.clone())
+                                        .then(|| name.clone())
                                 }) else {
                                     continue;
                                 };
