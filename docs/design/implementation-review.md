@@ -67,6 +67,24 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1331: Composite tuple and array call arguments check leaf-wise
+
+Functions with tuple or array parameters — `fn first(t: (I32, Bool))` /
+`fn sum3(a: Array<I32, 3>)` — now sign for direct calls, and their
+arguments check leaf-wise against the parameter's shape exactly like
+composite annotated initializers do: `first((x, true))` checks each
+literal or path leaf against the shape's leaf, copy arguments unify
+leaf-wise (`first(t)` accepts an identical shape, diagnoses a leaf
+mismatch or arity difference as `TYPE_MISMATCH`), and out-of-range
+literal leaves range against the leaf type. Nested composite parameters
+and arguments recurse. The scan-side signature carries composite
+parameter positions in a sidecar map (the positional vec holds a `Unit`
+placeholder, unambiguous because unit-typed parameters never sign), and
+the kernel's `PrimitiveCallParameter` gained a `Composite` variant.
+Wrong-kind mismatches — a scalar where a composite is expected or the
+converse — and composite `if`/`match`/block arguments stay gated: the
+mismatch diagnostic cannot display composite types yet (the same
+frontier the composite type display slices track).
 ## IR-1326 — nominal type mismatches diagnose with declared type names
 
 - **Slice:** a nominal expectation (an annotated `var p: Point = ..`

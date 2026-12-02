@@ -17629,6 +17629,32 @@ fn primitive_match_scrutinee_shape_is_supported(
     }
 }
 
+// One element of a composite call argument: a scalar literal, a
+// preceding-binding path, or a nested composite of the same. These are
+// exactly the leaf shapes the kernel's composite initializer walk
+// checks leaf-wise.
+fn composite_call_argument_element_shape_is_supported(
+    expression: &HirExpr<'_>,
+    preceding_bindings: &HashSet<sai_hir::BindingId>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    match expression.kind {
+        ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
+        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
+            .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
+            composite_call_argument_element_shape_is_supported(
+                element,
+                preceding_bindings,
+                locals,
+                inputs,
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn is_supported_direct_call_argument_shape(
     expression: &HirExpr<'_>,
     preceding_bindings: &HashSet<sai_hir::BindingId>,
@@ -17664,6 +17690,20 @@ fn is_supported_direct_call_argument_shape(
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        // Composite literal arguments — `first((1, true))` /
+        // `sum([1, 2, 3])` — admit when every leaf is a scalar literal
+        // or a preceding binding, the shapes the kernel's leaf-wise
+        // composite walk already checks. Positions whose parameter is
+        // not composite still gate inside the kernel — the same
+        // conservative outcome they have today.
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
+            composite_call_argument_element_shape_is_supported(
+                element,
+                preceding_bindings,
+                locals,
+                inputs,
+            )
+        }),
         // A `{ ...; e }` argument admits like an inner block: `bump({ 1 })`
         // behaves as `bump(1)`, statements included.
         ExprKind::Block(inner) => primitive_inner_block_shape_is_supported(
@@ -22796,6 +22836,20 @@ fn is_supported_direct_call_leaf_argument_shape(
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        // Composite literal arguments — `first((1, true))` /
+        // `sum([1, 2, 3])` — admit when every leaf is a scalar literal
+        // or a preceding binding, the shapes the kernel's leaf-wise
+        // composite walk already checks. Positions whose parameter is
+        // not composite still gate inside the kernel — the same
+        // conservative outcome they have today.
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
+            composite_call_argument_element_shape_is_supported(
+                element,
+                preceding_bindings,
+                locals,
+                inputs,
+            )
+        }),
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&expression.hir_id))
         }
@@ -24921,23 +24975,21 @@ fn direct_primitive_call_site(
                         // the positional vec — the sidecar carries the
                         // shape the kernel checks leaf-wise.
                         if let Some(shape) = signature.composite_parameters.get(&param_index) {
-                            return Some(
-                                sai_ty::typeck::body::PrimitiveCallParameter::Composite(
-                                    shape.clone(),
-                                ),
-                            );
+                            return Some(sai_ty::typeck::body::PrimitiveCallParameter::Composite(
+                                shape.clone(),
+                            ));
                         }
                         match parameter {
-                        FunctionDirectType::Primitive(primitive) => Some(
-                            sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
-                        ),
-                        FunctionDirectType::Str => {
-                            Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
-                        }
-                        FunctionDirectType::Record(def) => {
-                            Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
-                        }
-                        FunctionDirectType::Unit => None,
+                            FunctionDirectType::Primitive(primitive) => Some(
+                                sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
+                            ),
+                            FunctionDirectType::Str => {
+                                Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
+                            }
+                            FunctionDirectType::Record(def) => {
+                                Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
+                            }
+                            FunctionDirectType::Unit => None,
                         }
                     })
                     .collect::<Option<Vec<_>>>()?,

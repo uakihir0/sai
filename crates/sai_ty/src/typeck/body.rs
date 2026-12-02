@@ -5250,7 +5250,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             // A literal never types as a record — the mismatch gates
             // like other nominal mismatches.
-            PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
+            PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => {
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -12101,7 +12103,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     ExprKind::Lit(Lit::Byte(_)) => PrimTy::Byte,
                                     _ => return Err(()),
                                 },
-                                PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
+                                PrimitiveCallParameter::Record(_)
+                                | PrimitiveCallParameter::Composite(_) => return Err(()),
                             };
                             self.check_direct_call_bitwise_not_literal(operand, expected)?
                         }
@@ -12155,7 +12158,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         PrimitiveCallParameter::Str => {
                             self.check_str_annotated_initializer(argument.expr)?;
                         }
-                        PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
+                        PrimitiveCallParameter::Record(_)
+                        | PrimitiveCallParameter::Composite(_) => return Err(()),
                     }
                 }
                 // A `{ ...; e }` argument checks its inner statements and
@@ -12178,7 +12182,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         PrimitiveCallParameter::Str => {
                             self.check_str_annotated_initializer(argument.expr)?;
                         }
-                        PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
+                        PrimitiveCallParameter::Record(_)
+                        | PrimitiveCallParameter::Composite(_) => return Err(()),
                     }
                 }
                 // A composite literal argument — `first((1, true))` /
