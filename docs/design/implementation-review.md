@@ -67,6 +67,18 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1332: Nominal call argument mismatches diagnose with declared type names
+
+A wrong-type argument against a record or enum parameter — `f(x)` with
+`x: I32` against `p: Point`, a bare literal `f(1)`, a string literal,
+or a different nominal type — now diagnoses as `TYPE_MISMATCH` with the
+declared type names (`expected `Point`, found `I32``) instead of gating
+the whole body. The kernel's `check_call_parameter` and
+`check_call_parameter_literal` emit the same `NominalTypeMismatch` the
+nominal tail-position slice (IR-1326) introduced: nothing nominal is a
+literal, and a concrete scalar, `Str`, or a different nominal type
+never coerces. Only composite arguments against nominal parameters stay
+gated — the composite type display frontier.
 ## IR-1331: Composite tuple and array call arguments check leaf-wise
 
 Functions with tuple or array parameters — `fn first(t: (I32, Bool))` /
