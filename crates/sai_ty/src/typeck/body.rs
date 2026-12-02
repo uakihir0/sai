@@ -8777,7 +8777,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // on the path where execution continues.
         if let Some(args) = args {
             for (index, arg) in args.iter().enumerate() {
-                let Some(payload_type) = site.payload.get(index).copied() else {
+                let Some(payload_type) = Self::pattern_payload_leaf(&site, index, arg) else {
                     break;
                 };
                 let PatKind::Binding {
@@ -9650,17 +9650,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         let unknown = site.variant == usize::MAX;
                         let payload_len = site.payload.len();
                         let arg_count = args.map(|args| args.len()).unwrap_or(0);
-                        let arity_wrong = if has_rest {
-                            arg_count > payload_len
-                        } else {
-                            arg_count != payload_len
-                        };
+                        let arity_wrong = site.record.is_none()
+                            && if has_rest {
+                                arg_count > payload_len
+                            } else {
+                                arg_count != payload_len
+                            };
                         // `E.V()` on a unit variant is an arity error per
                         // spec; unknown variants skip arity reasoning
                         // entirely — there is no declared payload to
                         // compare against.
-                        let unit_with_parens =
-                            !unknown && payload_len == 0 && args.is_some() && !has_rest;
+                        let unit_with_parens = !unknown
+                            && site.record.is_none()
+                            && payload_len == 0
+                            && args.is_some()
+                            && !has_rest;
                         if !unknown && (arity_wrong || unit_with_parens) {
                             self.errors.push(PrimitiveBodyError {
                                 node: alternative.hir_id,
