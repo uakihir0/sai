@@ -120,7 +120,7 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
 /// A composite parameter or binding shape projected by the owner-aware
 /// driver for tuple and array type positions. Primitive leaves keep the
 /// direct primitive fragment; composites recurse.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompositeBindingShape {
     Primitive(PrimTy),
     Tuple(Vec<CompositeBindingShape>),
@@ -239,11 +239,15 @@ pub enum PrimitiveCallOutput {
 /// family or `Str`. A `Str` parameter takes `Str` arguments —
 /// `take_str(s)` / `take_str("a")` — and rejects primitives the same
 /// way a `Str` annotation does.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PrimitiveCallParameter {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+    /// A tuple or array parameter — arguments check leaf-wise against
+    /// the interned shape exactly like composite annotated
+    /// initializers do (spec 6.5.1).
+    Composite(CompositeBindingShape),
 }
 
 /// The declared type of a const reference the driver resolved: a
@@ -5158,6 +5162,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     _ => Err(()),
                 };
             }
+            // A composite parameter takes a composite argument whose
+            // leaves unify with the shape's — copies of composite
+            // bindings pass leaf-wise exactly like composite annotated
+            // initializers do. Wrong-kind mismatches gate: the mismatch
+            // diagnostic cannot display the composite type yet.
+            PrimitiveCallParameter::Composite(shape) => {
+                let interned = intern_composite_shape(&shape, &mut self.composite_types);
+                return match source_type {
+                    LocalType::Composite(_) | LocalType::Error(_) => {
+                        self.unify_composite_element(source_type, interned, node)
+                    }
+                    _ => Err(()),
+                };
+            }
             PrimitiveCallParameter::Str => {}
         }
         match source_type {
@@ -5232,7 +5250,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             // A literal never types as a record — the mismatch gates
             // like other nominal mismatches.
-            PrimitiveCallParameter::Record(_) => return Err(()),
+            PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
         }
         Ok(())
     }
@@ -11887,7 +11905,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     },
                 });
             }
-            let Some(expected) = signature.parameters.get(index).copied() else {
+            let Some(expected) = signature.parameters.get(index).cloned() else {
                 continue;
             };
             // Tainted argument trees (`bump(self.missing + 1)`) recover like
@@ -12083,7 +12101,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     ExprKind::Lit(Lit::Byte(_)) => PrimTy::Byte,
                                     _ => return Err(()),
                                 },
-                                PrimitiveCallParameter::Record(_) => return Err(()),
+                                PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
                             };
                             self.check_direct_call_bitwise_not_literal(operand, expected)?
                         }
@@ -12137,7 +12155,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         PrimitiveCallParameter::Str => {
                             self.check_str_annotated_initializer(argument.expr)?;
                         }
-                        PrimitiveCallParameter::Record(_) => return Err(()),
+                        PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
                     }
                 }
                 // A `{ ...; e }` argument checks its inner statements and
@@ -12160,8 +12178,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         PrimitiveCallParameter::Str => {
                             self.check_str_annotated_initializer(argument.expr)?;
                         }
-                        PrimitiveCallParameter::Record(_) => return Err(()),
+                        PrimitiveCallParameter::Record(_) | PrimitiveCallParameter::Composite(_) => return Err(()),
                     }
+                }
+                // A composite literal argument — `first((1, true))` /
+                // `sum([1, 2, 3])` — checks leaf-wise against the
+                // parameter's shape exactly like a composite annotated
+                // initializer does (spec 6.5.1).
+                ExprKind::Tuple(_) | ExprKind::Array(_) => {
+                    let PrimitiveCallParameter::Composite(shape) = &expected else {
+                        return Err(());
+                    };
+                    let interned = intern_composite_shape(shape, &mut self.composite_types);
+                    self.check_composite_expr_expected(argument.expr, interned)?;
                 }
                 _ => return Err(()),
             }
