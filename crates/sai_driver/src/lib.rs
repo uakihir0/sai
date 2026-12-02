@@ -81143,6 +81143,7 @@ property "shared"() {}
                 nominal_inferred_inits: None,
                 enum_unit_variant_sites: None,
                 enum_tuple_variant_sites: None,
+                enum_record_variant_sites: None,
                 enum_pattern_sites: None,
                 enum_variant_counts: None,
                 nominal_field_projections: None,
