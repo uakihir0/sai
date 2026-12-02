@@ -14324,10 +14324,7 @@ fn check_function_body_primitive_local_block(
     // positional metadata.
     let mut enum_record_variants: HashMap<
         String,
-        HashMap<
-            String,
-            Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
-        >,
+        HashMap<String, Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>>,
     > = HashMap::new();
     let mut enum_record_variant_sites: HashMap<
         HirId,
@@ -15027,7 +15024,10 @@ fn check_function_body_primitive_local_block(
             // Unit variant constructions: `Color.Red` — a field expression
             // whose base is a plain single-segment path naming a scanned enum
             // and whose member names one of its unit variants.
-            if !enum_unit_variants.is_empty() || !enum_tuple_variants.is_empty() || !enum_record_variants.is_empty() {
+            if !enum_unit_variants.is_empty()
+                || !enum_tuple_variants.is_empty()
+                || !enum_record_variants.is_empty()
+            {
                 // A field path in callee position — the `E.count` inside
                 // `E.count(..)` — is not a variant construction when the
                 // call signed as an inherent associated function: the
@@ -15128,7 +15128,7 @@ fn check_function_body_primitive_local_block(
                         };
                         let Some(declared) = defs.iter().find_map(|(name, def)| {
                             (*def == alias_def && has_variants_keyed(name.as_str()))
-                            .then(|| name.clone())
+                                .then(|| name.clone())
                         }) else {
                             return;
                         };
@@ -15216,9 +15216,7 @@ fn check_function_body_primitive_local_block(
                             let is_punned_field = |sym: sai_hir::Symbol| {
                                 symbols.resolve(sym).ok().is_some_and(|spelling| {
                                     let normalized = sai_syntax::normalize_identifier(
-                                        spelling
-                                            .strip_prefix("r#")
-                                            .unwrap_or(spelling.as_ref()),
+                                        spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
                                     );
                                     fields.iter().any(|(name, _)| *name == normalized)
                                 })
@@ -16636,11 +16634,13 @@ fn check_function_body_primitive_local_block(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&tail.hir_id));
-                || inputs
+            || {
+                inputs
                     .enum_record_variant_sites
                     .borrow()
                     .as_ref()
-                    .is_some_and(|sites| sites.contains_key(&tail.hir_id));
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+            };
             if constructor_tail {
                 // Nothing to mirror — the kernel owns the check.
             } else {
@@ -40402,10 +40402,7 @@ struct CurrentOwnerInputs {
                 HirId,
                 (
                     sai_hir::DefId,
-                    Vec<(
-                        sai_hir::Symbol,
-                        sai_ty::typeck::body::ConstructorFieldType,
-                    )>,
+                    Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
                 ),
             >,
         >,
@@ -47813,7 +47810,7 @@ impl RootDatabase {
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
-        enum_record_variant_sites: std::cell::RefCell::new(None),
+            enum_record_variant_sites: std::cell::RefCell::new(None),
             enum_pattern_sites: std::cell::RefCell::new(None),
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),

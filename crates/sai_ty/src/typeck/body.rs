@@ -88,9 +88,8 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_unit_variant_sites: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     pub enum_tuple_variant_sites:
         Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<ConstructorFieldType>)>>,
-    pub enum_record_variant_sites: Option<
-        &'a HashMap<HirId, (sai_hir::DefId, Vec<(sai_hir::Symbol, ConstructorFieldType)>)>,
-    >,
+    pub enum_record_variant_sites:
+        Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<(sai_hir::Symbol, ConstructorFieldType)>)>>,
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,

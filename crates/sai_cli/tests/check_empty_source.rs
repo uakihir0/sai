@@ -29865,6 +29865,103 @@ fn nominal_type_mismatches_display_type_names() {
 }
 
 #[test]
+fn record_variants_construct_in_function_bodies() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() {\n    var s = Shape.Circle(radius: 1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() -> Shape {\n    Shape.Circle(radius: 1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() -> Shape {\n    var s = Shape.Circle(radius: 1)\n    s\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\nfn take(s: Shape) {\n}\npub fn f() {\n    take(Shape.Circle(radius: 1))\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() {\n    Shape.Circle(radius: 1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() -> I32 {\n    var s: Shape = Shape.Circle(radius: 1)\n    1\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Rect(width: I32, height: I64), Dot }\npub fn f(w: I32) -> Shape {\n    Shape.Rect(width: w, height: 2)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(radius: I32) -> Shape {\n    Shape.Circle(radius)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() {\n    var s = Shape.Circle(radius: true)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I8), Dot }\npub fn f() {\n    var s = Shape.Circle(radius: 300)\n}\n",
+            &[("LITERAL_OUT_OF_RANGE", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() {\n    var s = Shape.Circle(radiu: 1)\n}\n",
+            &[("UNKNOWN_FIELD", 1), ("MISSING_FIELD", 1)],
+        ),
+        (
+            "pub enum Shape { Rect(width: I32, height: I32), Dot }\npub fn f() {\n    var s = Shape.Rect(width: 1)\n}\n",
+            &[("MISSING_FIELD", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() {\n    var s = Shape.Circle(radius: 1, radius: 2)\n}\n",
+            &[("DUPLICATE_FIELD", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f() {\n    var s = Shape.Circle(1)\n}\n",
+            &[("RECORD_FIELD_NEEDS_NAME", 1), ("MISSING_FIELD", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(radius: I32, fill: Color), Dot }\npub fn f() {\n    var s = Shape.Circle(radius: 1, fill: Color.Red)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\ntype S = Shape\npub fn f() {\n    var s = S.Circle(radius: 1)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("FEATURE_NOT_IMPLEMENTED", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+        if code_counts.is_empty() {
+            assert!(
+                !stdout.contains("\"code\":"),
+                "valid construction should diagnose nothing:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn enum_tuple_variants_construct_with_nominal_payloads() {
     let cases: &[(&str, &[(&str, usize)])] = &[
         // `Shape.Circle(Color.Red)` — a nominal enum payload constructs

@@ -4,7 +4,24 @@
 
 ## Open for review
 
-### IR-1326 — nominal type mismatches diagnose with declared type names
+### IR-1327 — Record variant construction checks in function bodies
+
+Record-shaped enum variants — `Shape.Circle(radius: 1)` — scan their
+fields leaf-wise like tuple payload positions (primitives plus
+single-segment nominal leaves), validate structure like record
+constructors (`DUPLICATE_FIELD`, `UNKNOWN_FIELD`, `MISSING_FIELD`,
+`RECORD_FIELD_NEEDS_NAME`), and check field initializers through the
+kernel in every construction position: inferred and annotated
+initializers, tail returns, pass-through copies, call arguments, and
+statement positions. Construction through transparent aliases keys the
+scan by the declared enum name like tuple variants do; nominal payload
+fields construct nested enum and record values.
+
+Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
+stay gated for a follow-up slice; `..base` update syntax on variants
+is unsupported (record-only per spec 6.18.1).
+
+## IR-1326 — nominal type mismatches diagnose with declared type names
 
 - **Slice:** a nominal expectation (an annotated `var p: Point = ..`
   or a nominal return type) met by something the kernel types exactly
