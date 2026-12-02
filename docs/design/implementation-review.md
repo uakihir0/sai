@@ -4,6 +4,35 @@
 
 ## Open for review
 
+### IR-1325 — enum tuple variants construct and match with nominal payloads
+
+- **Slice:** tuple variant payloads whose leaves are nominal types —
+  `Shape.Circle(Color)` constructing from `Color.Red`, a copy binding,
+  or a nested construction, and `Shape.Circle(Point)` from
+  `Point(x: 1, y: 2)` — check leaf-wise in every position primitive
+  payloads already did, and pattern bindings (`Shape.Circle(c)`,
+  let-else, or-patterns) install the payload leaf's type: primitives
+  as concrete literal families, nominals as their `DefId` identity, so
+  a bound nominal payload copies, matches and passes through like any
+  other nominal binding.
+- **Decision:** the payload channel (`enum_tuple_variant_sites` and
+  `EnumPatternSite.payload`) types its leaves as
+  `ConstructorFieldType` — the same leaf enum record constructors
+  already use — instead of bare `PrimTy`, and the per-leaf check
+  funnel (`check_constructor_leaf`) is shared between record
+  constructor fields and variant payload arguments. Leaves that are
+  neither primitive nor a single-segment nominal type in scope
+  (composites, `Str`, qualified paths) exclude the variant from the
+  scan: it gates exactly like before rather than type-checking
+  partially.
+- **Boundary:** literal payload patterns at nominal positions gate —
+  the mismatch diagnostic needs nominal type display, the same slice
+  the record-constructor leaves already defer to. Payload type
+  mismatches (`Shape.Circle(1)` for `Circle(Color)`) gate for the same
+  reason rather than diagnosing. A `pub` enum whose tuple payload
+  names a package-private type gates at declaration level — that is
+  the pre-existing declaration pipeline's frontier, not this slice.
+
 ### IR-1315 — unreachable enum arm payload literals validate
 
 - **Slice:** constructor patterns in unreachable enum match arms
