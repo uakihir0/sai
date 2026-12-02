@@ -15340,10 +15340,21 @@ fn check_function_body_primitive_local_block(
                         // tuple variants have positional fields only.
                         // Collected per constructor so record variants
                         // (whose named arguments are correct) stay clean.
-                        let mut ctor_sites: Vec<(sai_hir::HirId, _, Vec<sai_hir::Span>, _)> =
-                            Vec::new();
+                        let mut ctor_sites: Vec<(
+                            sai_hir::HirId,
+                            _,
+                            Vec<sai_hir::Span>,
+                            _,
+                            bool,
+                            sai_hir::Span,
+                        )> = Vec::new();
                         match arm.pat.kind {
-                            sai_hir::patterns::PatKind::Ctor { path, args, .. } => {
+                            sai_hir::patterns::PatKind::Ctor {
+                                path,
+                                args,
+                                has_rest,
+                                ..
+                            } => {
                                 let spans = args
                                     .map(|args| {
                                         args.iter()
@@ -15351,12 +15362,23 @@ fn check_function_body_primitive_local_block(
                                             .collect::<Vec<_>>()
                                     })
                                     .unwrap_or_default();
-                                ctor_sites.push((arm.pat.hir_id, path, spans, args));
+                                ctor_sites.push((
+                                    arm.pat.hir_id,
+                                    path,
+                                    spans,
+                                    args,
+                                    has_rest,
+                                    arm.pat.span,
+                                ));
                             }
                             sai_hir::patterns::PatKind::Or(alternatives) => {
                                 for alternative in alternatives {
-                                    let sai_hir::patterns::PatKind::Ctor { path, args, .. } =
-                                        alternative.kind
+                                    let sai_hir::patterns::PatKind::Ctor {
+                                        path,
+                                        args,
+                                        has_rest,
+                                        ..
+                                    } = alternative.kind
                                     else {
                                         continue;
                                     };
@@ -15367,12 +15389,27 @@ fn check_function_body_primitive_local_block(
                                                 .collect::<Vec<_>>()
                                         })
                                         .unwrap_or_default();
-                                    ctor_sites.push((alternative.hir_id, path, spans, args));
+                                    ctor_sites.push((
+                                        alternative.hir_id,
+                                        path,
+                                        spans,
+                                        args,
+                                        has_rest,
+                                        alternative.span,
+                                    ));
                                 }
                             }
                             _ => continue,
                         }
-                        for (site_hir_id, path, arg_name_spans, ctor_args) in ctor_sites {
+                        for (
+                            site_hir_id,
+                            path,
+                            arg_name_spans,
+                            ctor_args,
+                            ctor_has_rest,
+                            ctor_span,
+                        ) in ctor_sites
+                        {
                             if path.root != PathRoot::Plain || path.segments.len() != 2 {
                                 continue;
                             }
@@ -15487,15 +15524,6 @@ fn check_function_body_primitive_local_block(
                                     }
                                 }
                             }
-                            if record_payload.is_some() {
-                                // Record-variant patterns gate for now:
-                                // the kernel keys payload bindings
-                                // positionally, and name-keyed binding
-                                // (including punned args, which lower as
-                                // positional bindings) is a follow-up
-                                // slice — see the frontier notes.
-                                continue;
-                            }
                             // Record-variant patterns validate like
                             // record constructions (spec 6.21.3): each
                             // field at most once, unknown names, and
@@ -15508,15 +15536,34 @@ fn check_function_body_primitive_local_block(
                                 let mut initialized: HashSet<String> = HashSet::new();
                                 let mut duplicate_spans = Vec::new();
                                 let mut unknown_spans = Vec::new();
+                                let mut unnamed_spans = Vec::new();
                                 let mut site_fields = Vec::new();
                                 for argument in ctor_args.unwrap_or_default() {
-                                    let Some(name) = argument.name else {
+                                    // Named arguments key by their field
+                                    // name; punned bindings (`radius`,
+                                    // spec 6.21.3) key by the binding's
+                                    // own name — the same interned sym the
+                                    // kernel resolves. Anything else
+                                    // positional needs a name.
+                                    let (field_sym, field_span) = if let Some(name) = argument.name
+                                    {
+                                        (Some(name.sym), name.span)
+                                    } else if let sai_hir::patterns::PatKind::Binding {
+                                        name, ..
+                                    } = argument.pat.kind
+                                    {
+                                        (Some(name.sym), name.span)
+                                    } else {
+                                        (None, argument.pat.span)
+                                    };
+                                    let Some(field_sym) = field_sym else {
+                                        unnamed_spans.push(field_span);
                                         continue;
                                     };
-                                    if !seen.insert(name.sym) {
-                                        duplicate_spans.push(name.span);
+                                    if !seen.insert(field_sym) {
+                                        duplicate_spans.push(field_span);
                                     }
-                                    let Ok(spelling) = symbols.resolve(name.sym) else {
+                                    let Ok(spelling) = symbols.resolve(field_sym) else {
                                         continue;
                                     };
                                     let normalized_field = sai_syntax::normalize_identifier(
@@ -15527,9 +15574,50 @@ fn check_function_body_primitive_local_block(
                                         .find(|(field_name, _)| *field_name == normalized_field)
                                     {
                                         initialized.insert(normalized_field);
-                                        site_fields.push((name.sym, *leaf));
+                                        site_fields.push((field_sym, *leaf));
                                     } else {
-                                        unknown_spans.push(name.span);
+                                        unknown_spans.push(field_span);
+                                    }
+                                }
+                                // A pattern that leaves fields unnamed needs
+                                // the `..` rest marker (spec 6.21.3) —
+                                // unlike construction, partial patterns are
+                                // fine with `..`.
+                                if !ctor_has_rest {
+                                    let missing: Vec<String> = fields
+                                        .iter()
+                                        .filter(|(field_name, _)| !initialized.contains(field_name))
+                                        .map(|(field_name, _)| field_name.clone())
+                                        .collect();
+                                    if !missing.is_empty() {
+                                        let names: Vec<String> = missing
+                                            .iter()
+                                            .map(|name| format!("`{name}`"))
+                                            .collect();
+                                        if let Ok(diagnostic) = const_literal_diagnostic(
+                                            owner.id,
+                                            inputs,
+                                            snapshot,
+                                            ctor_span,
+                                            sai_diagnostics::Code::MissingField,
+                                            format!("missing fields {}", names.join(", ")),
+                                            "missing record field",
+                                        ) {
+                                            driver_diagnostics.push(diagnostic);
+                                        }
+                                    }
+                                }
+                                for span in unnamed_spans {
+                                    if let Ok(diagnostic) = const_literal_diagnostic(
+                                        owner.id,
+                                        inputs,
+                                        snapshot,
+                                        span,
+                                        sai_diagnostics::Code::RecordFieldNeedsName,
+                                        "record pattern arguments must name a field".to_string(),
+                                        "record field needs a name",
+                                    ) {
+                                        driver_diagnostics.push(diagnostic);
                                     }
                                 }
                                 for span in duplicate_spans {
@@ -15617,6 +15705,10 @@ fn check_function_body_primitive_local_block(
                         .get(&normalized_type)
                         .and_then(|variants| variants.get(&normalized_variant))
                         .cloned();
+                    let record_payload = enum_record_variants
+                        .get(&normalized_type)
+                        .and_then(|variants| variants.get(&normalized_variant))
+                        .cloned();
                     let Some(def) = inputs
                         .record_type_defs
                         .borrow()
@@ -15633,7 +15725,7 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
-                    if !is_unit && tuple_payload.is_none() {
+                    if !is_unit && tuple_payload.is_none() && record_payload.is_none() {
                         return;
                     }
                     // Named constructor arguments in a tuple-variant
@@ -15655,6 +15747,117 @@ fn check_function_body_primitive_local_block(
                             }
                         }
                     }
+                    // Record-variant patterns validate exactly like
+                    // match-arm patterns (spec 6.21.3).
+                    let mut record_site_fields: Option<
+                        Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
+                    > = None;
+                    if let Some(fields) = record_payload {
+                        let sai_hir::patterns::PatKind::Ctor { has_rest, .. } = pat.kind else {
+                            return;
+                        };
+                        let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+                        let mut initialized: HashSet<String> = HashSet::new();
+                        let mut duplicate_spans = Vec::new();
+                        let mut unknown_spans = Vec::new();
+                        let mut unnamed_spans = Vec::new();
+                        let mut site_fields = Vec::new();
+                        for argument in args.unwrap_or_default() {
+                            let (field_sym, field_span) = if let Some(name) = argument.name {
+                                (Some(name.sym), name.span)
+                            } else if let sai_hir::patterns::PatKind::Binding { name, .. } =
+                                argument.pat.kind
+                            {
+                                (Some(name.sym), name.span)
+                            } else {
+                                (None, argument.pat.span)
+                            };
+                            let Some(field_sym) = field_sym else {
+                                unnamed_spans.push(field_span);
+                                continue;
+                            };
+                            if !seen.insert(field_sym) {
+                                duplicate_spans.push(field_span);
+                            }
+                            let Ok(spelling) = symbols.resolve(field_sym) else {
+                                continue;
+                            };
+                            let normalized_field = sai_syntax::normalize_identifier(
+                                spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                            );
+                            if let Some((_, leaf)) = fields
+                                .iter()
+                                .find(|(field_name, _)| *field_name == normalized_field)
+                            {
+                                initialized.insert(normalized_field);
+                                site_fields.push((field_sym, *leaf));
+                            } else {
+                                unknown_spans.push(field_span);
+                            }
+                        }
+                        if !has_rest {
+                            let missing: Vec<String> = fields
+                                .iter()
+                                .filter(|(field_name, _)| !initialized.contains(field_name))
+                                .map(|(field_name, _)| field_name.clone())
+                                .collect();
+                            if !missing.is_empty() {
+                                let names: Vec<String> =
+                                    missing.iter().map(|name| format!("`{name}`")).collect();
+                                if let Ok(diagnostic) = const_literal_diagnostic(
+                                    owner.id,
+                                    inputs,
+                                    snapshot,
+                                    pat.span,
+                                    sai_diagnostics::Code::MissingField,
+                                    format!("missing fields {}", names.join(", ")),
+                                    "missing record field",
+                                ) {
+                                    driver_diagnostics.push(diagnostic);
+                                }
+                            }
+                        }
+                        for span in unnamed_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::RecordFieldNeedsName,
+                                "record pattern arguments must name a field".to_string(),
+                                "record field needs a name",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        for span in duplicate_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::DuplicateField,
+                                "field is initialized more than once".to_string(),
+                                "duplicate field",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        for span in unknown_spans {
+                            if let Ok(diagnostic) = const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                span,
+                                sai_diagnostics::Code::UnknownField,
+                                "unknown record field".to_string(),
+                                "unknown field",
+                            ) {
+                                driver_diagnostics.push(diagnostic);
+                            }
+                        }
+                        record_site_fields = Some(site_fields);
+                    }
                     enum_variant_counts.insert(def, order.len());
                     enum_pattern_sites.insert(
                         pat.hir_id,
@@ -15662,7 +15865,7 @@ fn check_function_body_primitive_local_block(
                             def,
                             variant: variant_index,
                             payload: tuple_payload.unwrap_or_default(),
-                            record: None,
+                            record: record_site_fields.clone(),
                         },
                     );
                 };
@@ -16715,13 +16918,6 @@ fn check_function_body_primitive_local_block(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&tail.hir_id));
-            || {
-                inputs
-                    .enum_record_variant_sites
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
-            };
             if constructor_tail {
                 // Nothing to mirror — the kernel owns the check.
             } else {
