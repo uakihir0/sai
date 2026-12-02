@@ -165,6 +165,10 @@ pub struct EnumPatternSite {
     pub def: sai_hir::DefId,
     pub variant: usize,
     pub payload: Vec<ConstructorFieldType>,
+    /// Record-shaped variant fields keyed by the pattern argument's own
+    /// symbol — the same trick construction sites use, since interning
+    /// is global. `None` for unit and tuple variants.
+    pub record: Option<Vec<(sai_hir::Symbol, ConstructorFieldType)>>,
 }
 
 /// Body-checking mode for enum match arms: primitive-return tails check
@@ -8584,9 +8588,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
         }
         // Arity matches the match-arm rule; mismatches diagnose here
-        // like they do there.
+        // like they do there. Record-shaped patterns key fields by
+        // name — arity does not apply; the scan validates the fields.
         let arg_count = args.map(|args| args.len()).unwrap_or(0);
-        if arg_count != site.payload.len() {
+        if site.record.is_none() && arg_count != site.payload.len() {
             self.errors.push(PrimitiveBodyError {
                 node: pat.hir_id,
                 kind: PrimitiveBodyErrorKind::PatternArityMismatch {
@@ -8773,8 +8778,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // on the path where execution continues.
         if let Some(args) = args {
             for (index, arg) in args.iter().enumerate() {
-                let Some(payload_type) = site.payload.get(index).copied() else {
-                    break;
+                let Some(payload_type) = Self::pattern_payload_leaf(&site, index, arg) else {
+                    // Record-site args whose field name is unknown were
+                    // diagnosed by the scan — install the binding as
+                    // error so the continuing body checks cleanly.
+                    if site.record.is_some() {
+                        if let PatKind::Binding {
+                            mode: BindingMode::Value,
+                            binding,
+                            sub: None,
+                            ..
+                        } = arg.pat.kind
+                        {
+                            self.binding_nodes.insert(binding, arg.pat.hir_id);
+                            self.known_bindings.insert(binding, LocalType::Error(None));
+                        }
+                    }
+                    continue;
                 };
                 let PatKind::Binding {
                     mode: BindingMode::Value,
@@ -9646,17 +9666,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         let unknown = site.variant == usize::MAX;
                         let payload_len = site.payload.len();
                         let arg_count = args.map(|args| args.len()).unwrap_or(0);
-                        let arity_wrong = if has_rest {
-                            arg_count > payload_len
-                        } else {
-                            arg_count != payload_len
-                        };
+                        let arity_wrong = site.record.is_none()
+                            && if has_rest {
+                                arg_count > payload_len
+                            } else {
+                                arg_count != payload_len
+                            };
                         // `E.V()` on a unit variant is an arity error per
                         // spec; unknown variants skip arity reasoning
                         // entirely — there is no declared payload to
                         // compare against.
-                        let unit_with_parens =
-                            !unknown && payload_len == 0 && args.is_some() && !has_rest;
+                        let unit_with_parens = !unknown
+                            && site.record.is_none()
+                            && payload_len == 0
+                            && args.is_some()
+                            && !has_rest;
                         if !unknown && (arity_wrong || unit_with_parens) {
                             self.errors.push(PrimitiveBodyError {
                                 node: alternative.hir_id,
@@ -9685,7 +9709,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                         // already recorded — skip the
                                         // out-of-range binding instead of
                                         // discarding them.
-                                        let Some(payload_type) = site.payload.get(index).copied()
+                                        let Some(payload_type) =
+                                            Self::pattern_payload_leaf(site, index, arg)
                                         else {
                                             continue;
                                         };
@@ -9895,13 +9920,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     // A rest marker `..` fills the missing trailing
                     // fields with `_` (spec 6.21.3): `n <= k` instead of
                     // `n = k` — `n > k` stays an arity error either way.
-                    let arity_wrong = if has_rest {
-                        arg_count > payload.len()
-                    } else {
-                        arg_count != payload.len()
-                    };
+                    // Record-shaped patterns key fields by name, not
+                    // position — arity does not apply; the scan validates
+                    // missing/unknown/duplicate fields instead.
+                    let arity_wrong = site.record.is_none()
+                        && if has_rest {
+                            arg_count > payload.len()
+                        } else {
+                            arg_count != payload.len()
+                        };
                     // `E.V()` on a unit variant is an arity error per spec.
-                    let unit_with_parens = payload.is_empty() && args.is_some() && !has_rest;
+                    let unit_with_parens =
+                        payload.is_empty() && site.record.is_none() && args.is_some() && !has_rest;
                     if arity_wrong || unit_with_parens {
                         self.errors.push(PrimitiveBodyError {
                             node: arm.pat.hir_id,
@@ -9916,8 +9946,28 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         let mut literal_positions = 0usize;
                         let mut lit_checks: Vec<(usize, Lit<'_>)> = Vec::new();
                         for (index, arg) in args.iter().enumerate() {
-                            let Some(payload_type) = payload.get(index).copied() else {
-                                break;
+                            let Some(payload_type) = Self::pattern_payload_leaf(site, index, arg)
+                            else {
+                                // Record-site args whose field name is
+                                // unknown were diagnosed by the scan —
+                                // install the binding as error so the arm
+                                // body still checks without cascading.
+                                if site.record.is_some() {
+                                    if let PatKind::Binding {
+                                        mode: BindingMode::Value,
+                                        binding,
+                                        sub: None,
+                                        ..
+                                    } = arg.pat.kind
+                                    {
+                                        installed.push((
+                                            binding,
+                                            self.known_bindings
+                                                .insert(binding, LocalType::Error(None)),
+                                        ));
+                                    }
+                                }
+                                continue;
                             };
                             // A wildcard payload (`E.A(_)`) matches any
                             // payload value without binding it — nothing
@@ -9926,6 +9976,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 continue;
                             }
                             if let PatKind::Lit(literal) = arg.pat.kind {
+                                // Literal payload patterns in record-shaped
+                                // constructors would need name-keyed bool
+                                // coverage recovery — gate rather than risk
+                                // a wrong exhaustiveness verdict.
+                                if site.record.is_some() {
+                                    return Err(());
+                                }
                                 // A literal payload pattern constrains the
                                 // payload value in place: the literal
                                 // checks against the payload type exactly
@@ -9975,6 +10032,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 match sub.kind {
                                     PatKind::Wild => {}
                                     PatKind::Lit(literal) => {
+                                        if site.record.is_some() {
+                                            return Err(());
+                                        }
                                         literal_positions += 1;
                                         if literal_positions > 1 {
                                             return Err(());
@@ -9995,6 +10055,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 .iter()
                                                 .all(|s| matches!(s.kind, PatKind::Lit(_))) =>
                                     {
+                                        if site.record.is_some() {
+                                            return Err(());
+                                        }
                                         literal_positions += 1;
                                         if literal_positions > 1 {
                                             return Err(());
@@ -10227,12 +10290,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let arg_count = args.map(|args| args.len()).unwrap_or(0);
         // Arity mismatches are spec-mandated diagnostics regardless of
         // reachability — mirror the reachable path exactly.
-        let arity_wrong = if has_rest {
-            arg_count > payload.len()
-        } else {
-            arg_count != payload.len()
-        };
-        let unit_with_parens = payload.is_empty() && args.is_some() && !has_rest;
+        // Record-shaped patterns key fields by name — arity does not
+        // apply; the scan validates the fields instead.
+        let arity_wrong = site.record.is_none()
+            && if has_rest {
+                arg_count > payload.len()
+            } else {
+                arg_count != payload.len()
+            };
+        let unit_with_parens =
+            payload.is_empty() && site.record.is_none() && args.is_some() && !has_rest;
         if arity_wrong || unit_with_parens {
             self.errors.push(PrimitiveBodyError {
                 node: pattern.hir_id,
@@ -10246,8 +10313,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let mut unsupported = false;
         if let Some(args) = args {
             for (index, arg) in args.iter().enumerate() {
-                let Some(payload_type) = payload.get(index).copied() else {
-                    break;
+                let Some(payload_type) = Self::pattern_payload_leaf(site, index, arg) else {
+                    continue;
                 };
                 match arg.pat.kind {
                     PatKind::Wild => {}
@@ -11691,6 +11758,34 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // so value positions stay gated with the unit-type slice.
             PrimitiveCallOutput::Unit => Err(()),
         }
+    }
+
+    /// Resolves the payload leaf type for a constructor-pattern
+    /// argument: record-shaped variants key by the field name — the
+    /// argument's own name for `field: pattern`, or the binding's name
+    /// for a punned `field` — while tuple variants key positionally.
+    fn pattern_payload_leaf(
+        site: &EnumPatternSite,
+        index: usize,
+        arg: &sai_hir::patterns::PatArg<'hir>,
+    ) -> Option<ConstructorFieldType> {
+        if let Some(record) = &site.record {
+            let sym = arg
+                .name
+                .map(|name| name.sym)
+                .or_else(|| match arg.pat.kind {
+                    PatKind::Binding {
+                        name, sub: None, ..
+                    } => Some(name.sym),
+                    _ => None,
+                });
+            let sym = sym?;
+            return record
+                .iter()
+                .find(|(field, _)| *field == sym)
+                .map(|(_, leaf)| *leaf);
+        }
+        site.payload.get(index).copied()
     }
 
     /// Checks the arguments of a record-shaped variant construction:

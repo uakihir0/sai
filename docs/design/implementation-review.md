@@ -4,6 +4,31 @@
 
 ## Open for review
 
+### IR-1328 — Record variant patterns check in match arms and let-else
+
+Record-shaped variant patterns — `Shape.Circle(radius: r)` — check in
+the kernel in match arms (plain and or-pattern alternatives) and in
+`let .. else` patterns: payload bindings install leaf-wise and use in
+arm bodies, punned args (`Shape.Circle(radius)`) bind the field by the
+binding's own name, wildcards skip, and `..` rest covers partial
+patterns. The scan validates structure like record construction does
+(`DUPLICATE_FIELD`, `UNKNOWN_FIELD`, `RECORD_FIELD_NEEDS_NAME`), with
+`MISSING_FIELD` reported only when the pattern omits the `..` rest
+marker — unlike construction, partial patterns are fine with `..`
+(spec 6.21.3). Arity checks skip record-shaped patterns entirely —
+fields key by name, not position. Unknown-field args still install
+their bindings as error so arm bodies check without cascading, and
+exhaustiveness/reachability analysis is unchanged since coverage keys
+on the variant index. Nested nominal payload fields type as their
+nominal identity, so a bound `fill: Color` matches nestedly. Patterns
+through transparent aliases (`S.Circle(radius: r)` for
+`type S = Shape`) resolve like tuple variants do.
+
+Boundary: literal payload patterns inside record-shaped constructors
+(`Shape.Circle(radius: 1)`) stay gated — cross-arm bool coverage
+recovery is positional and would need name keying; `var`-mode puns
+gate like they do in tuple patterns.
+
 ### IR-1327 — Record variant construction checks in function bodies
 
 Record-shaped enum variants — `Shape.Circle(radius: 1)` — scan their

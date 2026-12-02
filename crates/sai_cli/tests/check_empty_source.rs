@@ -29931,10 +29931,6 @@ fn record_variants_construct_in_function_bodies() {
             "pub enum Shape { Circle(radius: I32), Dot }\ntype S = Shape\npub fn f() {\n    var s = S.Circle(radius: 1)\n}\n",
             &[],
         ),
-        (
-            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
-            &[("FEATURE_NOT_IMPLEMENTED", 1)],
-        ),
     ];
     for (source, code_counts) in cases {
         let output = run_check(source, "", &[], &[]);
@@ -29959,6 +29955,117 @@ fn record_variants_construct_in_function_bodies() {
             );
         }
     }
+}
+
+#[test]
+fn record_variant_patterns_check_in_function_bodies() {
+    // Record-shaped variant patterns `Shape.Circle(radius: r)` —
+    // match arms, or-patterns, and let-else — check in the kernel
+    // (spec 6.21.3): payload bindings type leaf-wise and use in arm
+    // bodies, `..` covers partial patterns, structural errors diagnose
+    // like construction.
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius) => radius,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32, fill: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r, ..) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Disc(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) | Shape.Disc(radius: r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    let Shape.Circle(radius: r) = s else {\n        return 0\n    }\n    return r\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32, fill: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    let Shape.Circle(radius, ..) = s else {\n        return 0\n    }\n    return radius\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\ntype S = Shape\npub fn f(s: Shape) -> I32 {\n    match s {\n        S.Circle(radius: r) => r,\n        S.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(radius: I32, fill: Color), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r, fill: f) => match f {\n            Color.Red => r,\n            Color.Green => r + 1,\n        },\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: _) => 7,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> Bool {\n    match s {\n        Shape.Circle(radius: r) => r,\n        Shape.Dot => false,\n    }\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32, fill: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("MISSING_FIELD", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radiuss: r) => r,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("UNKNOWN_FIELD", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: a, radius: b) => a + b,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("DUPLICATE_FIELD", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(1) => 5,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[("RECORD_FIELD_NEEDS_NAME", 1)],
+        ),
+        (
+            "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => r,\n    }\n}\n",
+            &[("NON_EXHAUSTIVE_MATCH", 1)],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+        if code_counts.is_empty() {
+            assert!(
+                !stdout.contains("\"code\":"),
+                "valid pattern should diagnose nothing:\n{stdout}"
+            );
+        }
+    }
+    // Duplicate coverage of a record variant is `UNREACHABLE_PATTERN`
+    // (spec 6.22.4) — a warning, so the check still succeeds.
+    let output = run_check(
+        "pub enum Shape { Circle(radius: I32), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(radius: r) => r,\n        Shape.Circle(radius: q) => q,\n        Shape.Dot => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|record| record.contains("\"code\":\"UNREACHABLE_PATTERN\""))
+            .count(),
+        1,
+        "{stdout}"
+    );
 }
 
 #[test]
