@@ -1882,6 +1882,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .check_enum_match_arms(scrutinee, arms, enum_def, EnumMatchMode::Unit)
                 .map(|_| ());
         }
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
+        {
+            return self
+                .check_tuple_match_arms(scrutinee, arms, composite, EnumMatchMode::Unit)
+                .map(|_| ());
+        }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call
             // walk: nominal outputs take the enum arm checking,
@@ -6094,7 +6101,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if matches!(scrutinee.kind, ExprKind::Path(_))
             && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
         {
-            return self.check_tuple_match_arms(scrutinee, arms, composite, EnumMatchMode::Unit);
+            return self
+                .check_tuple_match_arms(scrutinee, arms, composite, EnumMatchMode::Unit)
+                .map(|_| ());
         }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call
@@ -10676,7 +10685,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         composite: usize,
         mode: EnumMatchMode,
-    ) -> Result<(), ()> {
+    ) -> Result<Option<LocalType>, ()> {
         let expected = match mode {
             EnumMatchMode::Expected(expected) => expected,
             _ => LocalType::Error(None),
@@ -10751,7 +10760,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 kind: PrimitiveBodyErrorKind::NonExhaustiveMatch,
             });
         }
-        Ok(())
+        Ok(joined)
     }
 
     fn check_match_arm_body_expected(
@@ -11210,6 +11219,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .is_ok_and(|local_type| matches!(local_type, LocalType::Str))
         {
             return self.check_str_literal_join_match(scrutinee, arms);
+        }
+        // A tuple scrutinee joins the arm bodies through the same
+        // literal-site machinery — the join never depends on the
+        // scrutinee's type, only the pattern checking does.
+        if matches!(scrutinee.kind, ExprKind::Path(_))
+            && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
+        {
+            return self
+                .check_tuple_match_arms(scrutinee, arms, composite, EnumMatchMode::LiteralJoin)
+                .map(|joined| joined.unwrap_or(LocalType::Error(None)));
         }
         let scrutinee_type = if matches!(scrutinee.kind, ExprKind::Call { .. }) {
             // A signed direct call scrutinee types through the call walk —

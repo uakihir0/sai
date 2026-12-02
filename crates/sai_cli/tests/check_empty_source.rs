@@ -32819,3 +32819,40 @@ fn tuple_match_patterns_destructure_leaf_wise() {
         "guarded-only coverage should diagnose non-exhaustive:\n{stdout}"
     );
 }
+
+#[test]
+fn tuple_match_initializer_position_joins_literal_arms() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `var y = match t { (a, b) => 1 }` — the initializer position
+        // joins literal arms like enum matches do.
+        (
+            "pub fn lit_init(x: I32) -> I32 {\n    var t = (x, 1)\n    var y = match t {\n        (a, b) => 1,\n    }\n    y\n}\n",
+            &[],
+        ),
+        // Leaf bindings drive the arm body — `a` joins as a path site.
+        (
+            "pub fn leaf_init(x: I32) -> I32 {\n    var t = (x, 1)\n    var y = match t {\n        (a, b) => a,\n    }\n    y\n}\n",
+            &[],
+        ),
+        // Guarded arms with a catch-all fallback join too.
+        (
+            "pub fn guard_init(x: I32) -> I32 {\n    var t = (x, 1)\n    var y = match t {\n        (a, b) if a > 0 => a,\n        (c, d) => 0,\n    }\n    y\n}\n",
+            &[],
+        ),
+        // Statement-position block bodies use the leaf bindings in
+        // operators.
+        (
+            "pub fn stmt_block(x: I32) -> I32 {\n    var t = (x, 1)\n    match t {\n        (a, b) => {\n            var z = a + b\n        },\n    }\n    t.0\n}\n",
+            &[],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "tuple match initializers should be checked, not gated:\n{stdout}"
+        );
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+    }
+}

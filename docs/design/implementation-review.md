@@ -67,6 +67,17 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1334: Tuple matches join literal arms in initializer position
+
+`var y = match t { (a, b) => 1 }` over a tuple-typed binding now
+type-checks in initializer position: the arms join through the same
+literal-site machinery enum matches use — literal tails join as sites of
+the binding's inference variable, leaf-binding path bodies join as path
+sites, and guards check with the arm's bindings visible. The coverage
+and reachability rules are the tail position's. Operator bodies in
+initializer matches stay gated exactly like they do for enum scrutinees
+(a shared literal-join frontier, not tuple-specific), and unit-tail
+matches over tuples gate like unit-tail matches over enums.
 ## IR-1333: Tuple match patterns destructure composite scrutinees leaf-wise
 
 `match t { (a, b) => a + b }` over a tuple-typed binding now type-checks
