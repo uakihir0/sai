@@ -15658,6 +15658,70 @@ fn check_function_body_primitive_local_block(
                                     record: record_site_fields.clone(),
                                 },
                             );
+                            // Nominal payload bindings seed the record-name
+                            // map exactly like copy bindings do — a binding
+                            // `c` out of `Shape.Circle(center: c)` for a
+                            // `center: Point` field projects `c.x` through
+                            // the same walk (spec 6.21.3 types the binding
+                            // with the field's type).
+                            if let Some(site) = enum_pattern_sites.get(&site_hir_id) {
+                                for (index, argument) in
+                                    ctor_args.unwrap_or_default().iter().enumerate()
+                                {
+                                    let leaf = if let Some(record) = &site.record {
+                                        let sym =
+                                            argument.name.map(|name| name.sym).or_else(|| {
+                                                match argument.pat.kind {
+                                                    sai_hir::patterns::PatKind::Binding {
+                                                        name,
+                                                        ..
+                                                    } => Some(name.sym),
+                                                    _ => None,
+                                                }
+                                            });
+                                        sym.and_then(|sym| {
+                                            record
+                                                .iter()
+                                                .find(|(field, _)| *field == sym)
+                                                .map(|(_, leaf)| *leaf)
+                                        })
+                                    } else {
+                                        site.payload.get(index).copied()
+                                    };
+                                    let Some(sai_ty::typeck::body::ConstructorFieldType::Record(
+                                        leaf_def,
+                                    )) = leaf
+                                    else {
+                                        continue;
+                                    };
+                                    let sai_hir::patterns::PatKind::Binding {
+                                        mode: sai_hir::patterns::BindingMode::Value,
+                                        binding,
+                                        ..
+                                    } = argument.pat.kind
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(record_name) =
+                                        inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                            defs.iter()
+                                                .find_map(|(name, record_def)| {
+                                                    (*record_def == leaf_def
+                                                        && records.contains_key(name.as_str()))
+                                                    .then(|| name.clone())
+                                                })
+                                                .or_else(|| {
+                                                    defs.iter().find_map(|(name, record_def)| {
+                                                        (*record_def == leaf_def)
+                                                            .then(|| name.clone())
+                                                    })
+                                                })
+                                        })
+                                    {
+                                        nominal_binding_record_names.insert(binding, record_name);
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -15868,6 +15932,62 @@ fn check_function_body_primitive_local_block(
                             record: record_site_fields.clone(),
                         },
                     );
+                    // Nominal payload bindings seed the record-name map
+                    // exactly like match-arm patterns do — the binding
+                    // stays in scope past the let-else, so
+                    // `let Shape.Circle(c) = s else ..; c.x` projects.
+                    if let Some(site) = enum_pattern_sites.get(&pat.hir_id) {
+                        for (index, argument) in args.unwrap_or_default().iter().enumerate() {
+                            let leaf = if let Some(record) = &site.record {
+                                let sym = argument.name.map(|name| name.sym).or_else(|| {
+                                    match argument.pat.kind {
+                                        sai_hir::patterns::PatKind::Binding { name, .. } => {
+                                            Some(name.sym)
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                                sym.and_then(|sym| {
+                                    record
+                                        .iter()
+                                        .find(|(field, _)| *field == sym)
+                                        .map(|(_, leaf)| *leaf)
+                                })
+                            } else {
+                                site.payload.get(index).copied()
+                            };
+                            let Some(sai_ty::typeck::body::ConstructorFieldType::Record(leaf_def)) =
+                                leaf
+                            else {
+                                continue;
+                            };
+                            let sai_hir::patterns::PatKind::Binding {
+                                mode: sai_hir::patterns::BindingMode::Value,
+                                binding,
+                                ..
+                            } = argument.pat.kind
+                            else {
+                                continue;
+                            };
+                            if let Some(record_name) =
+                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                    defs.iter()
+                                        .find_map(|(name, record_def)| {
+                                            (*record_def == leaf_def
+                                                && records.contains_key(name.as_str()))
+                                            .then(|| name.clone())
+                                        })
+                                        .or_else(|| {
+                                            defs.iter().find_map(|(name, record_def)| {
+                                                (*record_def == leaf_def).then(|| name.clone())
+                                            })
+                                        })
+                                })
+                            {
+                                nominal_binding_record_names.insert(binding, record_name);
+                            }
+                        }
+                    }
                 };
                 for stmt in body_block.stmts {
                     if let StmtKind::Let {

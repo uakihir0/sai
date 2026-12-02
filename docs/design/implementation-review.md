@@ -4,6 +4,17 @@
 
 ## Open for review
 
+### IR-1329 — Nominal pattern payload bindings project fields
+
+Payload bindings out of constructor patterns carry the field's nominal
+type (spec 6.21.3): `Shape.Circle(c) => c.x` for a `Circle(Point)`
+variant projects the bound record's fields exactly like a copy binding
+does, in match arms (tuple and record variants, plain and or-pattern
+alternatives) and past `let .. else` — the scan seeds the record-name
+map from the pattern's binding ids keyed leaf-wise like the kernel
+does, so mismatched projections diagnose `UNKNOWN_FIELD` and scalar
+uses diagnose `TYPE_MISMATCH` through the usual paths.
+
 ### IR-1328 — Record variant patterns check in match arms and let-else
 
 Record-shaped variant patterns — `Shape.Circle(radius: r)` — check in
