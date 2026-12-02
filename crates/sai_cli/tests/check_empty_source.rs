@@ -29809,6 +29809,24 @@ fn nominal_type_mismatches_display_type_names() {
             "type Point { x: I32, y: I32 }\npub fn f() -> Point {\n    5\n}\n",
             &[("TYPE_MISMATCH", 1)],
         ),
+        // Constructor and payload leaves diagnose the same way — and
+        // sibling leaves keep checking after the mismatch.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var s = Shape.Circle(1)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Other { Alpha }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var s = Shape.Circle(Other.Alpha)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub type Point { x: I32, y: I32 }\npub fn f() {\n    var p = Point(x: 1, y: 2)\n    var b = Badge(color: p, level: 1)\n}\n",
+            &[("TYPE_MISMATCH", 1)],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub type Badge { color: Color, level: U8 }\npub fn f() {\n    var b = Badge(color: 5, level: 999)\n}\n",
+            &[("TYPE_MISMATCH", 1), ("LITERAL_OUT_OF_RANGE", 1)],
+        ),
         // Valid nominal initializers and returns are unaffected.
         (
             "type Point { x: I32, y: I32 }\npub fn f() {\n    var p: Point = Point(x: 1, y: 2)\n}\n",

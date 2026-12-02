@@ -21,10 +21,16 @@
   through the shared scope-name def map. This is the first nominal
   display — the infrastructure the record-constructor and variant
   payload leaves deferred to.
+- Constructor and payload *leaves* diagnose the same way:
+  `Shape.Circle(1)` for `Circle(Color)`, a wrong-record field
+  initializer, or a wrong-typed unit variant leaf emit
+  `NominalTypeMismatch` and recovery continues — sibling leaves still
+  check (`Badge(color: 5, level: 999)` reports both the mismatch and
+  the out-of-range literal).
 - **Boundary:** composite initializers (`var p: Point = (1, 2)`),
   literal-inference bindings (`var x = 5` — blame needs the
-  inference resolution), and constructor/payload leaf mismatches
-  still gate; each is a follow-up on the same infrastructure.
+  inference resolution), and composite leaf positions still gate;
+  each is a follow-up on the same infrastructure.
 
 ### IR-1325 — enum tuple variants construct and match with nominal payloads
 

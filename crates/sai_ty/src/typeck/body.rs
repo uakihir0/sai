@@ -11350,6 +11350,37 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 Ok(())
             }
             ConstructorFieldType::Record(def) => {
+                let mismatch = |this: &mut Self, operand: NominalMismatchOperand| {
+                    this.errors.push(PrimitiveBodyError {
+                        node: expr.hir_id,
+                        kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                            expected: def,
+                            found: operand,
+                        },
+                    });
+                };
+                // A literal leaf never has a nominal type — certain
+                // mismatch, diagnosed like the annotated-let positions.
+                if let ExprKind::Lit(literal) = expr.kind {
+                    let operand = match literal {
+                        Lit::Int { .. } => {
+                            NominalMismatchOperand::Literal(PrimitiveLiteralKind::Integer)
+                        }
+                        Lit::Float { .. } => {
+                            NominalMismatchOperand::Literal(PrimitiveLiteralKind::FloatingPoint)
+                        }
+                        Lit::Bool(_) => NominalMismatchOperand::Literal(PrimitiveLiteralKind::Bool),
+                        Lit::Byte(_) => NominalMismatchOperand::Literal(PrimitiveLiteralKind::Byte),
+                        Lit::Char(_) => {
+                            NominalMismatchOperand::Literal(PrimitiveLiteralKind::Character)
+                        }
+                        Lit::Str(_) | Lit::ByteStr(_) => {
+                            NominalMismatchOperand::Scalar(ScalarType::Str)
+                        }
+                    };
+                    mismatch(self, operand);
+                    return Ok(());
+                }
                 let found = match expr.kind {
                     ExprKind::Call { .. } => self.check_direct_call(expr)?,
                     ExprKind::Path(_) => self.check_local_path(expr)?,
@@ -11366,9 +11397,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     },
                     _ => return Err(()),
                 };
-                if found != LocalType::Nominal(def) {
-                    return Err(());
+                if found == LocalType::Nominal(def) {
+                    return Ok(());
                 }
+                // The leaf typed exactly as something else — a certain
+                // mismatch. Inference variables and composites fall out
+                // of the conversion and keep gating.
+                let operand = match found {
+                    LocalType::Nominal(other) => NominalMismatchOperand::Nominal(other),
+                    LocalType::Concrete(primitive) => {
+                        NominalMismatchOperand::Scalar(ScalarType::Primitive(primitive))
+                    }
+                    LocalType::Str => NominalMismatchOperand::Scalar(ScalarType::Str),
+                    _ => return Err(()),
+                };
+                mismatch(self, operand);
                 Ok(())
             }
         }
