@@ -86,7 +86,8 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// Unit enum variant constructions (`Color.Red`): the field
     /// expression's hir id keys the enum's nominal identity.
     pub enum_unit_variant_sites: Option<&'a HashMap<HirId, sai_hir::DefId>>,
-    pub enum_tuple_variant_sites: Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<PrimTy>)>>,
+    pub enum_tuple_variant_sites:
+        Option<&'a HashMap<HirId, (sai_hir::DefId, Vec<ConstructorFieldType>)>>,
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
@@ -161,7 +162,7 @@ fn intern_composite_shape(
 pub struct EnumPatternSite {
     pub def: sai_hir::DefId,
     pub variant: usize,
-    pub payload: Vec<PrimTy>,
+    pub payload: Vec<ConstructorFieldType>,
 }
 
 /// Body-checking mode for enum match arms: primitive-return tails check
@@ -188,6 +189,26 @@ pub enum ConstructorFieldType {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+}
+
+/// The `LocalType` a constructor leaf type installs for a binding:
+/// primitives are concrete literal families, `Str` and nominal leaves
+/// carry their identities.
+fn local_type_of_leaf(leaf: ConstructorFieldType) -> LocalType {
+    match leaf {
+        ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
+        ConstructorFieldType::Str => LocalType::Str,
+        ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+    }
+}
+
+/// The primitive family of a leaf, when it is one — literal payload
+/// patterns only check against primitive positions; other leaves gate.
+fn primitive_of_leaf(leaf: ConstructorFieldType) -> Option<PrimTy> {
+    match leaf {
+        ConstructorFieldType::Primitive(primitive) => Some(primitive),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1048,7 +1069,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if argument.name.is_some() {
                         return Err(());
                     }
-                    self.check_expr_expected(argument.expr, *primitive)?;
+                    self.check_constructor_leaf(argument.expr, *primitive)?;
                 }
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 return Ok(());
@@ -8607,9 +8628,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 else {
                     return Err(());
                 };
+                let local_type = match payload_type {
+                    ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
+                    ConstructorFieldType::Str => LocalType::Str,
+                    ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
-                self.known_bindings
-                    .insert(binding, LocalType::Concrete(payload_type));
+                self.known_bindings.insert(binding, local_type);
             }
         }
         Ok(())
@@ -9331,7 +9356,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     };
                     let mut first_error = None;
                     let mut binding_map: Option<
-                        std::collections::HashMap<sai_hir::BindingId, PrimTy>,
+                        std::collections::HashMap<sai_hir::BindingId, ConstructorFieldType>,
                     > = None;
                     let mut consistent = true;
                     for alternative in alternatives {
@@ -9341,8 +9366,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             &mut installed,
                         ) {
                             Ok(bindings) => {
-                                let alt_map: std::collections::HashMap<sai_hir::BindingId, PrimTy> =
-                                    bindings.iter().copied().collect();
+                                let alt_map: std::collections::HashMap<
+                                    sai_hir::BindingId,
+                                    ConstructorFieldType,
+                                > = bindings.iter().copied().collect();
                                 match &binding_map {
                                     None => binding_map = Some(alt_map),
                                     Some(expected_map) if *expected_map == alt_map => {}
@@ -9434,7 +9461,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     let mut arm_variants: std::collections::HashSet<usize> =
                         std::collections::HashSet::new();
                     let mut or_binding_map: Option<
-                        std::collections::HashMap<sai_hir::BindingId, PrimTy>,
+                        std::collections::HashMap<sai_hir::BindingId, ConstructorFieldType>,
                     > = None;
                     // Once a disagreement is diagnosed the bindings are
                     // meaningless, but coverage must keep aggregating —
@@ -9484,8 +9511,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         }
                         let mut alternative_constrains = false;
                         if let Some(args) = args {
-                            let mut alternative_bindings: Vec<(sai_hir::BindingId, PrimTy)> =
-                                Vec::new();
+                            let mut alternative_bindings: Vec<(
+                                sai_hir::BindingId,
+                                ConstructorFieldType,
+                            )> = Vec::new();
                             for (index, arg) in args.iter().enumerate() {
                                 match arg.pat.kind {
                                     PatKind::Wild => {}
@@ -9515,10 +9544,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 PatKind::Wild => {}
                                                 PatKind::Lit(literal) => {
                                                     alternative_constrains = true;
+                                                    let Some(primitive) =
+                                                        primitive_of_leaf(payload_type)
+                                                    else {
+                                                        return Err(());
+                                                    };
                                                     self.check_match_literal_pattern(
-                                                        literal,
-                                                        sub.hir_id,
-                                                        payload_type,
+                                                        literal, sub.hir_id, primitive,
                                                     )?;
                                                 }
                                                 PatKind::Or(subs)
@@ -9532,10 +9564,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                         let PatKind::Lit(literal) = s.kind else {
                                                             return Err(());
                                                         };
+                                                        let Some(primitive) =
+                                                            primitive_of_leaf(payload_type)
+                                                        else {
+                                                            return Err(());
+                                                        };
                                                         self.check_match_literal_pattern(
-                                                            literal,
-                                                            s.hir_id,
-                                                            payload_type,
+                                                            literal, s.hir_id, primitive,
                                                         )?;
                                                     }
                                                 }
@@ -9551,8 +9586,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             // with the same payload types — the lowering
                             // already diagnoses the syntactic mismatch
                             // cases; a type disagreement gates here.
-                            let alt_map: std::collections::HashMap<sai_hir::BindingId, PrimTy> =
-                                alternative_bindings.iter().copied().collect();
+                            let alt_map: std::collections::HashMap<
+                                sai_hir::BindingId,
+                                ConstructorFieldType,
+                            > = alternative_bindings.iter().copied().collect();
                             if !bindings_inconsistent {
                                 match &or_binding_map {
                                     None => {
@@ -9561,7 +9598,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 *binding,
                                                 self.known_bindings.insert(
                                                     *binding,
-                                                    LocalType::Concrete(*payload_type),
+                                                    local_type_of_leaf(*payload_type),
                                                 ),
                                             ));
                                         }
@@ -9750,10 +9787,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     return Err(());
                                 }
                                 arm_covers = false;
+                                let Some(primitive) = primitive_of_leaf(payload_type) else {
+                                    return Err(());
+                                };
                                 self.check_match_literal_pattern(
                                     literal,
                                     arg.pat.hir_id,
-                                    payload_type,
+                                    primitive,
                                 )?;
                                 lit_checks.push((index, literal));
                                 continue;
@@ -9783,10 +9823,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                             return Err(());
                                         }
                                         arm_covers = false;
+                                        let Some(primitive) = primitive_of_leaf(payload_type)
+                                        else {
+                                            return Err(());
+                                        };
                                         self.check_match_literal_pattern(
-                                            literal,
-                                            sub.hir_id,
-                                            payload_type,
+                                            literal, sub.hir_id, primitive,
                                         )?;
                                         lit_checks.push((index, literal));
                                     }
@@ -9805,10 +9847,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                             let PatKind::Lit(literal) = s.kind else {
                                                 return Err(());
                                             };
+                                            let Some(primitive) = primitive_of_leaf(payload_type)
+                                            else {
+                                                return Err(());
+                                            };
                                             self.check_match_literal_pattern(
-                                                literal,
-                                                s.hir_id,
-                                                payload_type,
+                                                literal, s.hir_id, primitive,
                                             )?;
                                         }
                                     }
@@ -9818,7 +9862,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             installed.push((
                                 binding,
                                 self.known_bindings
-                                    .insert(binding, LocalType::Concrete(payload_type)),
+                                    .insert(binding, local_type_of_leaf(payload_type)),
                             ));
                         }
                         if arm.guard.is_none() && lit_checks.len() == 1 {
@@ -9844,7 +9888,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     )
                             });
                             if others_cover
-                                && payload.get(lit_index).is_some_and(|ty| *ty == PrimTy::Bool)
+                                && payload.get(lit_index).is_some_and(|ty| {
+                                    *ty == ConstructorFieldType::Primitive(PrimTy::Bool)
+                                })
                             {
                                 let marks =
                                     bool_lit_marks.entry((site.variant, lit_index)).or_default();
@@ -10004,7 +10050,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         pattern: &sai_hir::patterns::Pat<'hir>,
         enum_def: sai_hir::DefId,
         installed: &mut Vec<(BindingId, Option<LocalType>)>,
-    ) -> Result<Vec<(BindingId, PrimTy)>, ()> {
+    ) -> Result<Vec<(BindingId, ConstructorFieldType)>, ()> {
         let PatKind::Ctor { args, has_rest, .. } = pattern.kind else {
             return Err(());
         };
@@ -10051,9 +10097,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     PatKind::Lit(literal) => {
                         // Best-effort: one unsupported or erroring literal
                         // must not stop the remaining payload positions
-                        // from validating.
-                        let _ =
-                            self.check_match_literal_pattern(literal, arg.pat.hir_id, payload_type);
+                        // from validating. Literal positions are primitive
+                        // only — a literal at a nominal position gates
+                        // with the nominal-display slice.
+                        if let Some(primitive) = primitive_of_leaf(payload_type) {
+                            let _ = self.check_match_literal_pattern(
+                                literal,
+                                arg.pat.hir_id,
+                                primitive,
+                            );
+                        }
                     }
                     PatKind::Binding {
                         mode: BindingMode::Value,
@@ -10068,11 +10121,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // literals; deeper sub-patterns skip soft.
                         if let Some(sub) = sub {
                             if let PatKind::Lit(literal) = sub.kind {
-                                let _ = self.check_match_literal_pattern(
-                                    literal,
-                                    sub.hir_id,
-                                    payload_type,
-                                );
+                                if let Some(primitive) = primitive_of_leaf(payload_type) {
+                                    let _ = self.check_match_literal_pattern(
+                                        literal, sub.hir_id, primitive,
+                                    );
+                                }
                             } else {
                                 unsupported = true;
                             }
@@ -10080,7 +10133,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         installed.push((
                             binding,
                             self.known_bindings
-                                .insert(binding, LocalType::Concrete(payload_type)),
+                                .insert(binding, local_type_of_leaf(payload_type)),
                         ));
                         bindings.push((binding, payload_type));
                     }
@@ -11141,6 +11194,50 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // Structural errors — duplicate, unknown, missing, or unnamed
     // fields — are diagnosed driver-side, so unknown names simply skip
     // their check here and punning resolves the field from the path.
+    /// One constructor argument checked against its leaf type:
+    /// primitives coerce, `Str` follows the string initializer rules,
+    /// and nominal leaves initialize with a nested construction, a
+    /// same-type path, or a unit variant of the same enum — the nested
+    /// call carries its own constructor or variant site, so the funnel
+    /// checks its fields recursively. Mismatches gate rather than
+    /// misdiagnose: their diagnostic needs nominal type display, a
+    /// later slice.
+    fn check_constructor_leaf(
+        &mut self,
+        expr: &Expr<'hir>,
+        expected: ConstructorFieldType,
+    ) -> Result<(), ()> {
+        match expected {
+            ConstructorFieldType::Primitive(primitive) => self.check_expr_expected(expr, primitive),
+            ConstructorFieldType::Str => {
+                self.check_str_annotated_initializer(expr)?;
+                Ok(())
+            }
+            ConstructorFieldType::Record(def) => {
+                let found = match expr.kind {
+                    ExprKind::Call { .. } => self.check_direct_call(expr)?,
+                    ExprKind::Path(_) => self.check_local_path(expr)?,
+                    // `Badge(color: Color.Red, ..)` — a unit variant
+                    // construction types as its enum's nominal
+                    // identity like any other field expression.
+                    ExprKind::Field { .. } => match self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&expr.hir_id))
+                    {
+                        Some(variant_def) => LocalType::Nominal(*variant_def),
+                        None => return Err(()),
+                    },
+                    _ => return Err(()),
+                };
+                if found != LocalType::Nominal(def) {
+                    return Err(());
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn check_record_constructor_call(
         &mut self,
         args: &[sai_hir::expressions::Arg<'hir>],
@@ -11189,39 +11286,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             else {
                 continue;
             };
-            match expected {
-                ConstructorFieldType::Primitive(primitive) => {
-                    self.check_expr_expected(argument.expr, primitive)?;
-                }
-                ConstructorFieldType::Str => {
-                    self.check_str_annotated_initializer(argument.expr)?;
-                }
-                // A record-typed field initializes with a nested
-                // construction or a same-record path; the nested call
-                // carries its own constructor site, so the funnel
-                // checks its fields recursively.
-                ConstructorFieldType::Record(def) => {
-                    let found = match argument.expr.kind {
-                        ExprKind::Call { .. } => self.check_direct_call(argument.expr)?,
-                        ExprKind::Path(_) => self.check_local_path(argument.expr)?,
-                        // `Badge(color: Color.Red, ..)` — a unit variant
-                        // construction types as its enum's nominal
-                        // identity like any other field expression.
-                        ExprKind::Field { .. } => match self
-                            .input
-                            .enum_unit_variant_sites
-                            .and_then(|sites| sites.get(&argument.expr.hir_id))
-                        {
-                            Some(variant_def) => LocalType::Nominal(*variant_def),
-                            None => return Err(()),
-                        },
-                        _ => return Err(()),
-                    };
-                    if found != LocalType::Nominal(def) {
-                        return Err(());
-                    }
-                }
-            }
+            self.check_constructor_leaf(argument.expr, expected)?;
         }
         Ok(LocalType::Nominal(site.def))
     }
@@ -11381,7 +11446,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 if argument.name.is_some() {
                     return Err(());
                 }
-                self.check_expr_expected(argument.expr, *expected)?;
+                self.check_constructor_leaf(argument.expr, *expected)?;
             }
             return Ok(LocalType::Nominal(def));
         }

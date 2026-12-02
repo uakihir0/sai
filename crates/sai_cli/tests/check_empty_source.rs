@@ -29761,6 +29761,99 @@ fn enum_tuple_variants_construct_with_checked_payloads() {
 }
 
 #[test]
+fn enum_tuple_variants_construct_with_nominal_payloads() {
+    let cases: &[(&str, &[(&str, usize)])] = &[
+        // `Shape.Circle(Color.Red)` — a nominal enum payload constructs
+        // from a unit variant, a copy binding, or a nested construction,
+        // exactly like a primitive payload.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var s = Shape.Circle(Color.Red)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var c = Color.Red\n    var s = Shape.Circle(c)\n}\n",
+            &[],
+        ),
+        (
+            "pub type Point { x: I32, y: I32 }\npub enum Shape { Circle(Point), Dot }\npub fn f() {\n    var s = Shape.Circle(Point(x: 1, y: 2))\n}\n",
+            &[],
+        ),
+        // Nested tuple variant payloads recurse.
+        (
+            "pub enum Inner { One(I32), None }\npub enum Outer { Wrap(Inner), Empty }\npub fn f() {\n    var o = Outer.Wrap(Inner.One(1))\n}\n",
+            &[],
+        ),
+        // Mixed primitive and nominal leaves check per position.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Pair(I32, Color), Dot }\npub fn f() {\n    var s = Shape.Pair(1, Color.Red)\n}\n",
+            &[],
+        ),
+        // Tail returns, pass-throughs and call arguments type as the
+        // enum identity.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() -> Shape {\n    Shape.Circle(Color.Red)\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() -> Shape {\n    var s = Shape.Circle(Color.Red)\n    s\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\nfn take(s: Shape) {\n}\npub fn f() {\n    take(Shape.Circle(Color.Red))\n}\n",
+            &[],
+        ),
+        // Arity mismatches diagnose like primitive payloads.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f() {\n    var s = Shape.Circle(Color.Red, Color.Green)\n}\n",
+            &[("WRONG_ARGUMENT_COUNT", 1)],
+        ),
+        // Payload bindings type as their nominal identity — copies,
+        // nested matches and wildcard positions all work.
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(c) => 1,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(_) => 1,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Circle(c) => match c {\n            Color.Red => 1,\n            Color.Green => 2,\n        },\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Circle(Color), Dot }\npub fn f(s: Shape) -> I32 {\n    let Shape.Circle(c) = s else {\n        return 0\n    }\n    1\n}\n",
+            &[],
+        ),
+        (
+            "pub enum Color { Red, Green }\npub enum Shape { Pair(I32, Color), Dot }\npub fn f(s: Shape) -> I32 {\n    match s {\n        Shape.Pair(n, c) => n,\n        Shape.Dot => 0,\n    }\n}\n",
+            &[],
+        ),
+    ];
+    for (source, code_counts) in cases {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "nominal payload construction should check, not gate:\n{stdout}"
+        );
+        let expected_exit = if code_counts.is_empty() {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(output.status.code(), expected_exit, "{stdout}");
+        for (code, count) in code_counts.iter() {
+            let actual = stdout
+                .lines()
+                .filter(|record| record.contains(&format!("\"code\":\"{code}\"")))
+                .count();
+            assert_eq!(actual, *count, "{code} count mismatch:\n{stdout}");
+        }
+    }
+}
+
+#[test]
 fn associated_function_calls_check_through_type_paths() {
     // `Type.method(..)` — a selfless inherent method called
     // type-path-style — signs like a direct call: primitive outputs in

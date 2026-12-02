@@ -14316,7 +14316,7 @@ fn check_function_body_primitive_local_block(
     // non-primitive payloads stay outside this slice.
     let mut enum_tuple_variants: HashMap<
         String,
-        HashMap<String, Vec<sai_resolve::prelude::PrimTy>>,
+        HashMap<String, Vec<sai_ty::typeck::body::ConstructorFieldType>>,
     > = HashMap::new();
     let mut enum_variant_sites: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     let mut enum_pattern_sites: HashMap<HirId, sai_ty::typeck::body::EnumPatternSite> =
@@ -14324,7 +14324,10 @@ fn check_function_body_primitive_local_block(
     let mut enum_variant_counts: HashMap<sai_hir::DefId, usize> = HashMap::new();
     let mut enum_tuple_variant_sites: HashMap<
         HirId,
-        (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>),
+        (
+            sai_hir::DefId,
+            Vec<sai_ty::typeck::body::ConstructorFieldType>,
+        ),
     > = HashMap::new();
     // The record scan serves both nominal-parameter projections and
     // construction sites, so it runs for every block body — the walks
@@ -14369,8 +14372,10 @@ fn check_function_body_primitive_local_block(
                             enum_name.strip_prefix("r#").unwrap_or(&enum_name),
                         );
                         let mut unit_variants = HashSet::new();
-                        let mut tuple_variants: HashMap<String, Vec<sai_resolve::prelude::PrimTy>> =
-                            HashMap::new();
+                        let mut tuple_variants: HashMap<
+                            String,
+                            Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                        > = HashMap::new();
                         let mut variant_order: Vec<String> = Vec::new();
                         if let Some(variants) = enumeration.variants() {
                             for variant in variants.variants() {
@@ -14387,7 +14392,19 @@ fn check_function_body_primitive_local_block(
                                 variant_order.push(normalized_variant.clone());
                                 if let Some(shape) = variant.tuple_shape() {
                                     use sai_syntax::ast::AstNode as _;
-                                    let payload: Option<Vec<sai_resolve::prelude::PrimTy>> = shape
+                                    // Payload leaves are primitive or
+                                    // nominal: a single-segment type
+                                    // name resolving through the def
+                                    // map keys the leaf by the type's
+                                    // identity, so record and enum
+                                    // payloads construct like primitive
+                                    // ones. Composite, `Str` and
+                                    // unresolvable leaves exclude the
+                                    // variant — it gates rather than
+                                    // type-checking partially.
+                                    let payload: Option<
+                                        Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                                    > = shape
                                         .types()
                                         .map(|ty| {
                                             let range = ty.syntax().text_range();
@@ -14399,6 +14416,23 @@ fn check_function_body_primitive_local_block(
                                                 .filter(|c| !c.is_whitespace())
                                                 .collect();
                                             primitive_method_field_type(&trimmed)
+                                                .map(sai_ty::typeck::body::ConstructorFieldType::Primitive)
+                                                .or_else(|| {
+                                                    let normalized =
+                                                        sai_syntax::normalize_identifier(
+                                                            trimmed
+                                                                .strip_prefix("r#")
+                                                                .unwrap_or(&trimmed),
+                                                        );
+                                                    inputs
+                                                        .record_type_defs
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .and_then(|defs| {
+                                                            defs.get(normalized.as_str()).copied()
+                                                        })
+                                                        .map(sai_ty::typeck::body::ConstructorFieldType::Record)
+                                                })
                                         })
                                         .collect();
                                     if let Some(payload) = payload {
@@ -16589,7 +16623,13 @@ fn leaf_nominal_def(
     record_defs: Option<&HashMap<String, sai_hir::DefId>>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
-    tuple_variant_sites: &HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>,
+    tuple_variant_sites: &HashMap<
+        HirId,
+        (
+            sai_hir::DefId,
+            Vec<sai_ty::typeck::body::ConstructorFieldType>,
+        ),
+    >,
 ) -> Option<sai_hir::DefId> {
     match expression.kind {
         ExprKind::Call { .. } => {
@@ -16637,7 +16677,13 @@ fn structural_init_nominal_def(
     record_defs: Option<&HashMap<String, sai_hir::DefId>>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
-    tuple_variant_sites: &HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>,
+    tuple_variant_sites: &HashMap<
+        HirId,
+        (
+            sai_hir::DefId,
+            Vec<sai_ty::typeck::body::ConstructorFieldType>,
+        ),
+    >,
 ) -> Option<sai_hir::DefId> {
     match expression.kind {
         ExprKind::Block(block) => block.tail.and_then(|tail| {
@@ -40033,7 +40079,15 @@ struct CurrentOwnerInputs {
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
-        Option<HashMap<HirId, (sai_hir::DefId, Vec<sai_resolve::prelude::PrimTy>)>>,
+        Option<
+            HashMap<
+                HirId,
+                (
+                    sai_hir::DefId,
+                    Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                ),
+            >,
+        >,
     >,
     enum_pattern_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
