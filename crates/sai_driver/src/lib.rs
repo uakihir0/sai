@@ -121056,6 +121056,66 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_diagnoses_scalar_arguments_at_composite_parameters() {
+        let root = concat!(
+            "pub fn take_tuple(t: (I32, I32)) { }\n",
+            "pub fn take_array(a: Array<I32, 2>) { }\n",
+            "pub fn scalar_path_arg(x: I32) {\n    take_tuple(x)\n}\n",
+            "pub fn int_literal_arg() {\n    take_tuple(1)\n}\n",
+            "pub fn bool_literal_arg() {\n    take_tuple(true)\n}\n",
+            "pub fn str_literal_arg() {\n    take_tuple(\"a\")\n}\n",
+            "pub fn array_scalar_arg(x: I32) {\n    take_array(x)\n}\n",
+            "pub fn composite_literal_arg(x: I32) {\n    take_tuple((x, 1))\n}\n",
+            "pub fn composite_copy_arg(t: (I32, I32)) {\n    take_tuple(t)\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite parameter scalar argument functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 9);
+        // Scalar, literal, and `Str` arguments at composite parameters
+        // are certain mismatches naming the composite shape — not
+        // gates.
+        for (index, expected_message) in [
+            (2, "expected `(I32, I32)`, found `I32`"),
+            (3, "expected `(I32, I32)`, found an integer literal"),
+            (4, "expected `(I32, I32)`, found a Bool literal"),
+            (5, "expected `(I32, I32)`, found a string literal"),
+            (6, "expected `Array<I32, 2>`, found `I32`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite parameter scalar mismatch remains in the supported slice")
+            else {
+                panic!("composite parameter scalar mismatch remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // Composite literals and copies still check leaf-wise.
+        for owner in &owners[7..9] {
+            assert!(matches!(
+                owner
+                    .body_type_check()
+                    .expect("composite argument body check succeeds"),
+                FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+            ));
+        }
+    }
+
+    #[test]
     fn function_body_type_check_diagnoses_scalar_tails_at_composite_returns() {
         let root = concat!(
             "pub fn scalar_path_tail(x: I32) -> (I32, I32) { x }\n",
