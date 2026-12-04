@@ -6176,6 +6176,54 @@ fn probe_nominal_debug() {
 }
 
 #[test]
+fn array_destructuring_binds_prefix_and_suffix_elements() {
+    // `let [a, b] = arr` (spec 6.21.2): the elements bind the array's
+    // element type; a bare rest marker absorbs the middle.
+    let passing = [
+        "pub fn f() { let [a, b] = [1, 2]\n    let n = a + b\n}\n",
+        "pub fn f(arr: Array<I32, 3>) { let [a, b, c] = arr\n}\n",
+        "pub fn f(arr: Array<I32, 3>) { let [first, ..] = arr\n}\n",
+        "pub fn f(arr: Array<I32, 3>) { let [first, .., last] = arr\n}\n",
+        "pub fn f() { let [a, _] = [1, 2]\n}\n",
+    ];
+    for source in passing {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "array destructuring checks: {source:?}"
+        );
+    }
+    // Arity mismatches diagnose — without rest the pattern is exact,
+    // with rest the prefix and suffix must fit inside the array.
+    for source in [
+        "pub fn f() { let [a, b] = [1, 2, 3]\n}\n",
+        "pub fn f() { let [a, b, c] = [1, 2]\n}\n",
+        "pub fn f(arr: Array<I32, 2>) { let [a, b, c, d] = arr\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains("PATTERN_ARITY_MISMATCH"),
+            "arity mismatch is diagnosed: {stdout}"
+        );
+    }
+    // Bound elements carry the element type into downstream checking.
+    let output = run_check(
+        "pub fn f(arr: Array<I32, 2>) { let [a, b] = arr\n    let n: Bool = a\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `Bool`, found `I32`"),
+        "element binding carries the element type: {stdout}"
+    );
+}
+
+#[test]
 fn annotated_tuple_destructuring_checks_against_the_shape() {
     // `let (a, b): (I32, I64) = init` (spec 6.21.2): the initializer
     // checks against the interned shape leaf-wise and the pattern
