@@ -18734,11 +18734,39 @@ fn primitive_direct_call_operand_shape_is_supported(
     primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
 ) -> bool {
     let ExprKind::Call {
-        args, base: None, ..
+        callee,
+        args,
+        base: None,
     } = operand.kind
     else {
         return false;
     };
+    // A primitive inherent method call — `x.is_positive()` — carries no
+    // scan-produced signature: the kernel's builtin method table owns
+    // the receiver, name, and arity checks, so the operand admits the
+    // method shape shallowly with its argument leaves admitted the same
+    // way — exactly the value-position treatment.
+    if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
+        if matches!(base.kind, ExprKind::Path(path)
+            if resolved_plain_local_path_binding(path, locals, inputs)
+                .is_some_and(|binding| preceding_bindings.contains(&binding))))
+    {
+        return args.iter().all(|argument| {
+            argument.name.is_none()
+                && is_supported_direct_call_argument_shape(
+                    argument.expr,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                    self_field_projections,
+                    unknown_self_fields,
+                    direct_call_signatures,
+                    primitive_types,
+                )
+        });
+    }
     direct_call_signatures
         .and_then(|signatures| signatures.get(&operand.hir_id))
         .is_some_and(|signature| {

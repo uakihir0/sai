@@ -6283,6 +6283,12 @@ fn integer_inherent_methods_check_in_admitted_positions() {
         "pub fn f(x: I32) -> I32 { x.abs()\n}\n",
         "pub fn f(x: I32) -> U32 { x.count_ones()\n}\n",
         "pub fn f(x: I32) -> Bool { x.is_positive()\n}\n",
+        // Operand positions admit the same calls (IR-1366): `if` and
+        // `not` conditions, comparisons, and match scrutinees.
+        "pub fn f(x: I32) -> I32 { if x.is_positive() { 1 } else { 2\n}\n}\n",
+        "pub fn f(x: I32) -> I32 { if not x.is_positive() { 1 } else { 2\n}\n}\n",
+        "pub fn f(x: I32) -> I32 { if x.wrapping_add(1) == 2 { 1 } else { 2\n}\n}\n",
+        "pub fn f(x: I32) -> I32 { match x.is_positive() { true => 1, false => 2\n}\n}\n",
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
