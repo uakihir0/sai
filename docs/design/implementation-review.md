@@ -130,6 +130,39 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1361: `match` での slice パターンが配列 scrutinee を分解
+
+**状況**: `match arr { [a, b] => a + b }` — 配列 scrutinee に対する slice
+パターンは `check_tuple_match_arms` が "Arrays match through slice patterns —
+a later slice" と明示していた計画済みの拡張ポイントでゲートされていた。
+
+**実装**: カーネルは `check_tuple_match_arms` に slice アームを追加 — arity は
+`check_slice_let` と同じ規則（rest なしは厳密一致、rest ありは以内）で
+`PATTERN_ARITY_MISMATCH` を発行し、prefix/suffix 要素を `bind_tuple_pattern`
+で再帰束縛する。tuple 腕の要素型ルックアップを腕の内側に移し、配列複合は
+slice 腕が自身で解決する構造に再編した。exhaustiveness は tuple 腕と同じ
+bounded 規則 — 固定長配列では arity の合う unguarded slice 腕は irrefutable
+なので catch-all として扱う。ドライバはアーム admission に `PatKind::Slice`
+腕を追加し、`tuple_pattern_leaf_bindings` にネスト slice の再帰を加えた。
+
+**検証**:
+- `match arr { [a, b] => a + b }` — 受理（arity 厳密一致）
+- `match arr { [first, ..] => first }` — 受理（rest パターン）
+- `match arr { [a, .., z] => a + z }` — 受理（prefix + suffix + rest）
+- `match arr { [[a, b]] => a + b }` — ネスト受理
+- `match arr { [a, b, c] => a }` — arity 2 に対し 3 で `PATTERN_ARITY_MISMATCH`
+  を診断（文言は upstream 統一の "tuple pattern" — 既知の境界）
+
+**境界**: tuple scrutinee への slice パターン（逆も同様）の cross-kind 診断は
+引き続きゲート — `PatternTypeMismatch` を match アームに拡張する別スライス。
+名前付き rest（`rest @ ..`）は `let` と同じく後のスライス。
+
+**Files**:
+- `crates/sai_ty/src/typeck/body.rs` — slice アーム + tuple 腕ルックアップ再編
+- `crates/sai_driver/src/lib.rs` — アーム admission + 葉束縛の再帰
+- `crates/sai_cli/tests/check_empty_source.rs` — `slice_patterns_in_match_destructure_array_scrutinees`
+
+
 ## IR-1360: wrong-kind composite annotations at destructuring report the mismatch
 
 **Date**: 2026-12-04 (UTC)
