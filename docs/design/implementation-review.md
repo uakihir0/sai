@@ -67,6 +67,19 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1351: Wildcard `let` statements check their initializer
+
+`let _ = init` (spec 6.12.1) — the explicit discard — gated in both the
+driver mirror (the plain-let path required a binding pattern) and the
+kernel (`check_stmt` destructured `PatKind::Binding` only). Both layers
+now accept the wildcard: the initializer follows ordinary value
+admission, checks in inference position like an unannotated binding,
+and registers no local. Errors inside the initializer still surface —
+the wildcard discards the value, not the checking.
+
+Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
+annotation positions are binding-oriented and the combination is rare.
+
 ## IR-1350: Nominal values at composite return tails diagnose with both sides displayed
 
 `p` for `p: P` at a `-> (I32, I32)` tail — a nominal value at a composite

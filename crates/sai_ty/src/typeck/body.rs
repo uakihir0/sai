@@ -2392,6 +2392,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if let PatKind::Tuple(patterns) = pat.kind {
             return self.check_tuple_let(pat, patterns, ty.is_some(), init);
         }
+        if let PatKind::Wild = pat.kind {
+            // `let _ = init` (spec 6.12.1): the initializer checks in
+            // inference position and nothing binds — the wildcard
+            // neither moves nor names the value. An annotated
+            // wildcard (`let _: T = ..`) gates with the annotated
+            // slice; the annotation positions are binding-oriented.
+            if ty.is_some() {
+                return Err(());
+            }
+            self.check_initializer_value(init, None)?;
+            return Ok(());
+        }
         let PatKind::Binding {
             mode: mode @ (BindingMode::Value | BindingMode::Var),
             binding,
