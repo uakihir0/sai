@@ -67,6 +67,35 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1346: Composite loop break values check against the shape
+
+`loop { break (1, 2) }` at a composite expectation — a composite
+break value — now fixes `β` to the interned composite shape and
+checks leaf-wise instead of gating behind
+`FEATURE_NOT_IMPLEMENTED`. `LoopBreakState` gains a `Composite`
+variant carrying the interned arena index; a `loop` tail at a
+composite expectation seeds `β` with the shape itself (§6.16.1: `β =
+X` under a known expected type), so every `break v` checks `v`
+through the shared composite machinery — correct literal and path
+breaks pass clean at tails, assignments, and inferred bindings, while
+composite breaks at scalar expectations (`expected `I32`, found
+`(I32, I32)``), scalar breaks at composite expectations (`expected
+`(I32, I32)`, found `I32``), and leaf mismatches (`expected `I32`,
+found `Bool``) all diagnose. A composite value reaching an already
+scalar-fixed `β` — the exotic nested-labeled-break re-read — reports
+the certain mismatch rather than gating, and a bare `break` after a
+composite value is `INVALID_BREAK_VALUE` like the scalar rule. No
+driver mirror change was needed: break value admission already routed
+through the shared value shapes.
+
+**Boundary:** tuple-literal breaks at scalar expectations stay gated
+(their unresolved literal leaves cannot render in the found tree),
+unannotated `let t = loop { .. }` inference of composite bindings
+stays with the composite-inference slice, the exotic composite
+re-read in `record_break_value_type` gates with the nominal floor,
+and `-> Str` loop breaks plus nominal syntheses stay with their own
+slices.
+
 ## IR-1345: Projections chain through composite call outputs
 
 `produce().0` / `produce()[0]` — a projection whose base is a direct

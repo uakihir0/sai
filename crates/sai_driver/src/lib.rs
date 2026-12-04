@@ -121176,6 +121176,65 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_checks_composite_loop_breaks() {
+        let root = concat!(
+            "pub fn correct_literal_break() -> (I32, I32) { loop { break (1, 2) } }\n",
+            "pub fn correct_path_break(t: (I32, I32)) -> (I32, I32) { loop { break t } }\n",
+            "pub fn composite_break_at_scalar(t: (I32, I32)) -> I32 { loop { break t } }\n",
+            "pub fn scalar_break_at_composite(x: I32) -> (I32, I32) { loop { break x } }\n",
+            "pub fn leaf_mismatch_break(t: (I32, Bool)) -> (I32, I32) { loop { break t } }\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite break functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 5);
+        // Correct composite breaks pass clean — `β` seeds the return
+        // shape and every break checks leaf-wise.
+        for index in [0, 1] {
+            assert!(
+                matches!(
+                    owners[index]
+                        .body_type_check()
+                        .expect("correct composite break body check succeeds"),
+                    FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+                ),
+                "index {index}: correct composite loop break passes clean"
+            );
+        }
+        // Mismatches diagnose through the shared composite machinery.
+        for (index, expected_message) in [
+            (2, "expected `I32`, found `(I32, I32)`"),
+            (3, "expected `(I32, I32)`, found `I32`"),
+            (4, "expected `I32`, found `Bool`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("mismatched break body remains in the supported slice")
+            else {
+                panic!("index {index}: mismatched break body remains in the supported slice");
+            };
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code
+                    == sai_diagnostics::Code::TypeMismatch
+                    && diagnostic.message == expected_message),
+                "index {index}: expected {expected_message}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn function_body_type_check_flows_composite_call_outputs() {
         let root = concat!(
             "fn produce() -> (I32, I32) { (1, 2) }\n",
