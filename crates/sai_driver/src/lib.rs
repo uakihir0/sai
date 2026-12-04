@@ -17611,6 +17611,20 @@ fn tuple_pattern_leaf_bindings(
                     return false;
                 }
             }
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+            } => {
+                if matches!(rest, Some(Some(_))) {
+                    return false;
+                }
+                if !tuple_pattern_leaf_bindings(before, bindings)
+                    || !tuple_pattern_leaf_bindings(after, bindings)
+                {
+                    return false;
+                }
+            }
             _ => return false,
         }
     }
@@ -22166,6 +22180,28 @@ fn primitive_match_tail_shape_is_supported(
             PatKind::Tuple(patterns) => {
                 let mut extended = preceding_bindings.clone();
                 if !tuple_pattern_leaf_bindings(patterns, &mut extended) {
+                    return false;
+                }
+                catch_all = arm.guard.is_none();
+                arm_bindings = Some(extended);
+            }
+            // Slice patterns over array scrutinees — `[a, b]` /
+            // `[first, ..]` — admit when every leaf follows the tuple
+            // destructuring shapes: fixed array lengths make an
+            // unguarded slice arm irrefutable, so it catches all like
+            // the tuple arm does.
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+            } => {
+                if matches!(rest, Some(Some(_))) {
+                    return false;
+                }
+                let mut extended = preceding_bindings.clone();
+                if !tuple_pattern_leaf_bindings(before, &mut extended)
+                    || !tuple_pattern_leaf_bindings(after, &mut extended)
+                {
                     return false;
                 }
                 catch_all = arm.guard.is_none();

@@ -11464,14 +11464,51 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     kind: PrimitiveBodyErrorKind::UnreachablePattern,
                 });
             }
-            let Some(CompositeType::Tuple(element_types)) =
-                self.composite_types.get(composite).cloned()
-            else {
-                // Arrays match through slice patterns — a later slice.
-                return Err(());
-            };
+            let composite_type = self.composite_types.get(composite).cloned();
             match arm.pat.kind {
+                // Slice patterns against array scrutinees destructure
+                // like the `let` slice checker (spec 6.21.2): the arity
+                // tests the array's fixed length — exact without a
+                // rest marker, fitting inside with one — and the
+                // prefix/suffix elements bind the element type. Fixed
+                // lengths make an unguarded slice arm irrefutable, so
+                // it catches all like the tuple arm does.
+                PatKind::Slice {
+                    before,
+                    rest,
+                    after,
+                } => {
+                    if matches!(rest, Some(Some(_))) {
+                        return Err(());
+                    }
+                    let Some(CompositeType::Array { elem, len }) =
+                        self.composite_types.get(composite).cloned()
+                    else {
+                        return Err(());
+                    };
+                    let exact = before.len() + after.len();
+                    let mismatched = if rest.is_some() {
+                        exact > len
+                    } else {
+                        exact != len
+                    };
+                    if mismatched {
+                        self.errors.push(PrimitiveBodyError {
+                            node: arm.pat.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: len,
+                                found: exact,
+                            },
+                        });
+                    }
+                    for pattern in before.iter().chain(after.iter()) {
+                        self.bind_tuple_pattern(std::slice::from_ref(pattern), &[elem])?;
+                    }
+                }
                 PatKind::Tuple(patterns) => {
+                    let Some(CompositeType::Tuple(element_types)) = composite_type.clone() else {
+                        return Err(());
+                    };
                     if patterns.len() != element_types.len() {
                         self.errors.push(PrimitiveBodyError {
                             node: arm.pat.hir_id,
