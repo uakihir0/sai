@@ -4,6 +4,26 @@
 
 ## Open for review
 
+## IR-1370: Composite fields and nominal payloads in foreign scans
+
+**Decision.** Foreign records with record-typed fields and foreign
+enums with nominal payload leaves construct through the same scan
+merge: the foreign scan records composite field type texts exactly like
+the same-file scan, and tuple/record-variant payload leaves resolve
+through the owner's scope (`record_type_defs`) at scan time into
+`ConstructorFieldType::Record` — the leaf type must be visible in the
+importing module's scope, matching the same-file scan's resolution.
+Nested construction (`Outer(inner: Inner(n: 1), m: 2)`), construction
+through bindings, nested projection (`o.inner.n`), and nominal enum
+payloads (`Wrap.Box(i)`) all check.
+
+**Boundary.** A leaf type that is not visible in the owner's scope
+(e.g. not imported) leaves the variant/field unresolvable — the
+construction gates even when the value arrives already typed from a
+function call. Resolving leaves through the declaring module's own
+scope instead is a small follow-up that would cover the
+ value-without-import shape.
+
 ## IR-1368: Cross-module enum variants in expressions and patterns
 
 **Decision.** Enums imported from a sibling module
