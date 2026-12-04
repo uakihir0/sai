@@ -464,6 +464,15 @@ pub enum PrimitiveBodyErrorKind {
         expected: CompositeBindingShape,
         found: CompositeMismatchOperand,
     },
+    /// `expected <primitive>, found <composite type>` — a primitive
+    /// expectation met by a composite value: a tuple or array never
+    /// coerces to a primitive scalar. The converse of
+    /// `CompositeTypeMismatch`, carrying the found composite as a
+    /// reconstructed display tree with primitive leaves.
+    CompositeValueTypeMismatch {
+        expected: PrimTy,
+        found: CompositeBindingShape,
+    },
     OperatorNotSupported {
         operator: BinOp,
         operand: PrimitiveOperatorOperand,
@@ -5181,9 +5190,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         node: HirId,
     ) -> Result<(), ()> {
         match source_type {
-            // Composite sources and composite annotations are a later
-            // slice — the primitive coercion positions stay gated.
-            LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+            // A composite value never coerces to a primitive scalar —
+            // a certain mismatch naming the composite type, not a
+            // gate. Shapes whose leaves are not all concrete
+            // primitives cannot render yet and stay gated, as do
+            // nominal sources: the found side cannot display nominal
+            // types yet.
+            LocalType::Composite(_) => {
+                let Some(tree) = self.composite_shape_tree(source_type) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                        expected,
+                        found: tree,
+                    },
+                });
+            }
+            LocalType::Nominal(_) => return Err(()),
             LocalType::Concrete(found) if found != expected => {
                 self.errors.push(PrimitiveBodyError {
                     node,
