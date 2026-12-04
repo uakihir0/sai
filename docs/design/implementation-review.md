@@ -130,6 +130,46 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1365 — Primitive integer inherent methods in `let`/`return`/operand positions
+
+**Slice.** The non-generic inherent methods of the integer types with
+`Self`/`Bool`/`U32` shapes (spec §16.8, stage-0 per the §16.5 prelude:
+`wrapping_*`, `saturating_*`, `div_euclid`/`rem_euclid`, `pow`,
+`abs`/`signum`/`is_negative`/`is_positive` on signed types,
+`count_ones`/`count_zeros`/`leading_zeros`/`trailing_zeros`,
+`rotate_left`/`rotate_right`, `swap_bytes`/`reverse_bits`) type-check
+when the receiver is a local path: `let y = x.wrapping_add(1)`,
+`return x.abs()`, and binary operand positions all pass. Unknown
+methods on integer receivers report `METHOD_NOT_FOUND` (§5.13.5) —
+including signed-only methods on unsigned receivers, which simply do
+not exist there — and argument leaves validate exactly like a signed
+call's (`TYPE_MISMATCH` on the wrong primitive, `WRONG_ARGUMENT_COUNT`
+on arity).
+
+**Design.** Unlike `Str.len`/`is_empty` — which the driver keys through
+scan-produced `PrimitiveCallSignature` entries because `Str` is not a
+`PrimTy` — integer receivers are fully typed kernel-side, so the
+builtin method table lives in the kernel itself:
+`check_integer_method_call` resolves the receiver through the shared
+path walk, keys the table by `(PrimTy, name)`, enforces signedness by
+table absence, and checks argument leaves through
+`check_expr_expected`. No driver scan or signature entry is involved;
+admission merely whitelists the method-call shape (a field callee
+with a local-path receiver) in value and tail positions, exactly as
+shallow as the binary-operator admissions.
+
+**Boundary.** Bare method-call tails in scalar bodies
+(`-> I32 { x.abs() }`) still gate: the scalar-tail validation path
+intercepts call-shaped tails ahead of `check_expr_value` and needs
+its own method-shape arm — the next slice. `Option`-returning checked
+forms (`checked_add` and friends) wait on the generic-`Option` slice,
+tuple-returning `overflowing_*` forms on composite method outputs, and
+`max`/`min`/`clamp` are `Ord` trait methods rather than inherent
+items, so they gate with the trait-method slice (stage 2). Non-path
+receivers (`f().abs()`, `(x + 1).abs()`) stay gated with the receiver
+generalization slice; float, `Bool`/`Byte`/`Char` (§16.9.1), and
+`Str.is_empty`-family extensions mirror this table mechanically.
+
 ## IR-1364: enum constructors in plain `let` — single-variant destructuring and REFUTABLE_PATTERN_IN_LET
 
 **状況**: `let E.A(x) = e` — enum コンストラクタパターンの plain-let は

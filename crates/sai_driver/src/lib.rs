@@ -16980,6 +16980,12 @@ fn check_function_body_primitive_local_block(
             || (matches!(tail.kind, ExprKind::Call { base: None, .. })
                 && direct_call_signatures
                     .is_some_and(|signatures| signatures.contains_key(&tail.hir_id)))
+            // A primitive inherent method call — `x.wrapping_add(1)`
+            // (spec §16.8): the kernel's builtin method table validates
+            // the receiver type, the method name, and the arguments.
+            || (matches!(tail.kind, ExprKind::Call { callee, base: None, .. }
+                if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
+                    if matches!(base.kind, ExprKind::Path(_)))))
     });
     let is_supported_binary_tail = matches!(tail_kind, Some(ExprKind::Binary(..)));
     let is_supported_literal_tail = matches!(tail_kind, Some(ExprKind::Lit(_)));
@@ -19260,6 +19266,31 @@ fn primitive_value_expression_shape_is_supported(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&init.hir_id)) => {}
+        // A primitive inherent method call — `x.wrapping_add(1)`
+        // (spec §16.8): the receiver is a preceding local path and the
+        // kernel's builtin method table validates the receiver type,
+        // the method name, and the argument leaves. Arguments admit
+        // through the shared direct-call argument shapes.
+        ExprKind::Call {
+            callee,
+            args,
+            base: None,
+        } if matches!(callee.kind, ExprKind::Field { base, .. } if matches!(base.kind, ExprKind::Path(path) if resolved_plain_local_path_binding(path, locals, inputs).is_some_and(|binding| preceding_bindings.contains(&binding))))
+            && args.iter().all(|argument| {
+                argument.name.is_none()
+                    && is_supported_direct_call_argument_shape(
+                        argument.expr,
+                        &preceding_bindings,
+                        locals,
+                        inputs,
+                        symbols,
+                        type_paths,
+                        self_field_projections,
+                        unknown_self_fields,
+                        direct_call_signatures,
+                        primitive_types,
+                    )
+            }) => {}
         ExprKind::Call {
             args, base: None, ..
         } if direct_call_signatures
@@ -23739,6 +23770,15 @@ fn primitive_body_errors_to_diagnostics(
                 sai_diagnostics::Code::RefutablePatternInLet,
                 "refutable pattern in let".to_owned(),
                 "refutable pattern",
+            )?,
+            PrimitiveBodyErrorKind::MethodNotFound => const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::MethodNotFound,
+                "method not found".to_owned(),
+                "no method of that name for the receiver type",
             )?,
             PrimitiveBodyErrorKind::LetElseNotDiverging => const_literal_diagnostic(
                 owner.id,

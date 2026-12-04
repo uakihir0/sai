@@ -6263,6 +6263,82 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn integer_inherent_methods_check_in_admitted_positions() {
+    for source in [
+        // `let` initializers (IR-1365): receiver-only and parameterized
+        // arithmetic/bit methods type as their spec shapes (§16.8).
+        "pub fn f(x: I32) -> I32 { let y = x.wrapping_add(1)\n    y\n}\n",
+        "pub fn f(x: I32) -> I32 { let y = x.abs()\n    y\n}\n",
+        "pub fn f(x: I32) -> Bool { let y = x.is_negative()\n    y\n}\n",
+        "pub fn f(x: I32) -> U32 { let y = x.count_ones()\n    y\n}\n",
+        "pub fn f(x: U64) -> U64 { let y = x.wrapping_shl(2)\n    y\n}\n",
+        "pub fn f(x: I32) -> I32 { let y = x.div_euclid(2)\n    y\n}\n",
+        // `return` positions and binary operands admit the same calls.
+        "pub fn f(x: I32) -> I32 { return x.wrapping_add(1)\n}\n",
+        "pub fn f(x: I32) -> I32 { x.wrapping_add(1) + 2\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            output.status.success(),
+            "integer method call must pass: {source}\n{stdout}"
+        );
+    }
+    // Unknown methods on integer receivers report METHOD_NOT_FOUND —
+    // the receiver type is fully known, so the method is what is
+    // missing (§5.13.5).
+    let output = run_check(
+        "pub fn f(x: I32) -> I32 { let y = x.frobnicate()\n    y\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("METHOD_NOT_FOUND"),
+        "unknown method must diagnose: {stdout}"
+    );
+    // A signed-only method on an unsigned receiver is equally absent —
+    // `abs` does not exist on `U32` (§16.8).
+    let output = run_check(
+        "pub fn f(x: U32) -> U32 { let y = x.abs()\n    y\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("METHOD_NOT_FOUND"),
+        "signed-only method on unsigned must diagnose: {stdout}"
+    );
+    // Argument leaves check exactly like a signed call's: a `Bool`
+    // argument against the `Self` parameter is a scalar mismatch, and
+    // arity errors report their own diagnostic.
+    let output = run_check(
+        "pub fn f(x: I32) -> I32 { let y = x.wrapping_add(true)\n    y\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "mismatched argument must diagnose: {stdout}"
+    );
+    let output = run_check(
+        "pub fn f(x: I32) -> I32 { let y = x.wrapping_add(1, 2)\n    y\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("WRONG_ARGUMENT_COUNT"),
+        "arity mismatch must diagnose: {stdout}"
+    );
+}
+
+#[test]
 fn enum_constructors_in_let_destructure_single_variant_and_diagnose_refutable() {
     let output = run_check(
         concat!(

@@ -418,6 +418,9 @@ pub enum PrimitiveBodyErrorKind {
     /// A refutable constructor pattern in plain `let` — spec 6.12.1
     /// requires irrefutable patterns there.
     RefutablePatternInLet,
+    /// A method name missing on a receiver whose type the kernel
+    /// resolves fully — `x.frobnicate()` at an integer receiver.
+    MethodNotFound,
     /// A `let`-`else` whose else block does not diverge — its type is
     /// not `Never` (spec 6.12.2).
     LetElseNotDiverging,
@@ -12887,6 +12890,141 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
+    /// The non-generic inherent methods of the integer types that
+    /// stage 0 admits (spec 16.5 prelude, §16.8): arithmetic and bit
+    /// operations with `Self`/`Bool`/`U32` shapes. `Option`-returning
+    /// checked forms and tuple-returning overflowing forms stay gated
+    /// with the generic-`Option` and composite-output slices; `max`,
+    /// `min` and `clamp` are `Ord` trait methods, not inherent, and
+    /// gate with the trait-method slice. Returns `(parameters,
+    /// output)` — a unit-length parameter vec means a receiver-only
+    /// call. Signed-only methods return `None` for unsigned receivers.
+    fn integer_method_signature(prim: PrimTy, name: &str) -> Option<(Vec<PrimTy>, PrimTy)> {
+        let integer = matches!(
+            prim,
+            PrimTy::I8
+                | PrimTy::I16
+                | PrimTy::I32
+                | PrimTy::I64
+                | PrimTy::U8
+                | PrimTy::U16
+                | PrimTy::U32
+                | PrimTy::U64
+                | PrimTy::ISize
+                | PrimTy::USize
+        );
+        if !integer {
+            return None;
+        }
+        let signed = matches!(
+            prim,
+            PrimTy::I8 | PrimTy::I16 | PrimTy::I32 | PrimTy::I64 | PrimTy::ISize
+        );
+        let self_arity_one = |inner: &str| {
+            matches!(
+                inner,
+                "wrapping_add"
+                    | "wrapping_sub"
+                    | "wrapping_mul"
+                    | "wrapping_div"
+                    | "wrapping_rem"
+                    | "saturating_add"
+                    | "saturating_sub"
+                    | "saturating_mul"
+                    | "div_euclid"
+                    | "rem_euclid"
+            )
+        };
+        let u32_arity_one = |inner: &str| {
+            matches!(
+                inner,
+                "wrapping_shl" | "wrapping_shr" | "pow" | "rotate_left" | "rotate_right"
+            )
+        };
+        if self_arity_one(name) {
+            return Some((vec![prim], prim));
+        }
+        if u32_arity_one(name) {
+            return Some((vec![PrimTy::U32], prim));
+        }
+        match name {
+            "wrapping_neg" | "swap_bytes" | "reverse_bits" => Some((vec![], prim)),
+            "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
+                Some((vec![], PrimTy::U32))
+            }
+            "abs" | "signum" if signed => Some((vec![], prim)),
+            "is_negative" | "is_positive" if signed => Some((vec![], PrimTy::Bool)),
+            _ => None,
+        }
+    }
+
+    /// A primitive integer inherent method call — `x.wrapping_add(1)`
+    /// (spec §16.8): the receiver types through the shared path walk
+    /// and must be a concrete integer primitive, the builtin table keys
+    /// the method, and the arguments check leaf-wise like a signed
+    /// call's. Unknown methods on integer receivers report
+    /// `METHOD_NOT_FOUND` — the receiver being a known integer means
+    /// the method itself is what is missing.
+    fn check_integer_method_call(
+        &mut self,
+        expression: &Expr<'hir>,
+        callee: &Expr<'hir>,
+        receiver: &'hir Expr<'hir>,
+        name: sai_hir::types::Name,
+        args: &'hir [sai_hir::expressions::Arg<'hir>],
+    ) -> Result<LocalType, ()> {
+        if !matches!(receiver.kind, ExprKind::Path(_)) {
+            return Err(());
+        }
+        let receiver_type = self.check_local_path(receiver)?;
+        let LocalType::Concrete(prim) = receiver_type else {
+            return Err(());
+        };
+        let Some(method_name) = self.input.symbols.resolve(name.sym).ok() else {
+            return Err(());
+        };
+        let is_integer = matches!(
+            prim,
+            PrimTy::I8
+                | PrimTy::I16
+                | PrimTy::I32
+                | PrimTy::I64
+                | PrimTy::U8
+                | PrimTy::U16
+                | PrimTy::U32
+                | PrimTy::U64
+                | PrimTy::ISize
+                | PrimTy::USize
+        );
+        let Some((parameters, output)) = Self::integer_method_signature(prim, &method_name) else {
+            if is_integer {
+                self.errors.push(PrimitiveBodyError {
+                    node: callee.hir_id,
+                    kind: PrimitiveBodyErrorKind::MethodNotFound,
+                });
+                return Ok(LocalType::Error(None));
+            }
+            return Err(());
+        };
+        if args.len() != parameters.len() {
+            self.errors.push(PrimitiveBodyError {
+                node: expression.hir_id,
+                kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                    expected: parameters.len(),
+                    found: args.len(),
+                },
+            });
+        }
+        for (argument, expected) in args.iter().zip(parameters.iter()) {
+            if argument.name.is_some() {
+                return Err(());
+            }
+            self.check_expr_expected(argument.expr, *expected)?;
+        }
+        self.record_expression_type(expression.hir_id, LocalType::Concrete(output));
+        Ok(LocalType::Concrete(output))
+    }
+
     fn check_direct_call(&mut self, expression: &Expr<'hir>) -> Result<LocalType, ()> {
         let ExprKind::Call { callee, args, base } = expression.kind else {
             return Err(());
@@ -12949,6 +13087,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             self.check_record_variant_args(args, &fields)?;
             return Ok(LocalType::Nominal(def));
+        }
+        // A method call — `x.wrapping_add(1)` — keys its callee as a
+        // field expression: primitive integer receivers resolve through
+        // the builtin inherent-method table. Non-integer receivers and
+        // unsupported receiver shapes gate with their own slices.
+        if let ExprKind::Field {
+            base: receiver,
+            name,
+            args: None,
+        } = callee.kind
+        {
+            return self.check_integer_method_call(expression, callee, receiver, name, args);
         }
         // A non-construction call never carries an update base.
         if base.is_some() {
