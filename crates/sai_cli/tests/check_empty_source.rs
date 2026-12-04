@@ -6215,6 +6215,34 @@ fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
 }
 
 #[test]
+fn destructuring_patterns_against_wrong_types_report_type_mismatch() {
+    for (source, expected) in [
+        (
+            "pub fn f(x: I32) { let (a, b) = x }\n",
+            "expected a tuple, found `I32`",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) { let [a, b] = p }\n",
+            "expected an array, found `P`",
+        ),
+        (
+            "pub fn f(arr: Array<I32, 2>) { let (a, b) = arr }\n",
+            "expected a tuple, found",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn array_destructuring_binds_prefix_and_suffix_elements() {
     // `let [a, b] = arr` (spec 6.21.2): the elements bind the array's
     // element type; a bare rest marker absorbs the middle.
