@@ -67,6 +67,36 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1348: Nominal values at scalar expectations diagnose with nominal type display
+
+`p` for `p: P` at an `I32` tail — a nominal value at a scalar
+expectation — now diagnoses `TYPE_MISMATCH` rendering both sides
+(`expected `I32`, found `P``) instead of gating the whole body behind
+`FEATURE_NOT_IMPLEMENTED`. Nothing nominal ever coerces to a scalar,
+so the mismatch is certain. The display infrastructure needed nothing
+new: `NominalTypeMismatch`'s `nominal_name` reverse lookup through
+`record_type_defs` already rendered def names, so the slice adds the
+mirror-direction `NominalValueTypeMismatch { expected: ScalarType,
+found: DefId }` variant — exactly parallel to
+`CompositeValueTypeMismatch` — and emits it at the three shared
+positions: `check_expr_expected` (scalar tails), `check_annotated_path`
+(annotated bindings and primitive call arguments), and
+`check_if_condition` (`if`/`while` conditions). Correct nominal
+pass-through tails, same-type bindings, call outputs, and field
+projections stay clean.
+
+Nominal-typed call outputs flow through the same positions:
+`g() -> P` pass-through tails, same-type bindings, and output
+projections stay clean, while outputs at scalar tails, bindings, and
+conditions diagnose `found `P`` — the `Record` output variant already
+synthesized nominal types, so no output-side work was needed.
+
+**Boundary:** nominal values at composite expectations and composite
+values at nominal expectations (the crossing needs composite operands
+in the nominal direction and nominal leaves in composite trees), enum
+type display (`record_type_defs` covers records), and `-> Str`
+positions stay with their own slices.
+
 ## IR-1347: Composite break literals synthesize in inference positions
 
 `let t = loop { break (1, 2) }` — a composite break literal in an

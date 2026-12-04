@@ -6097,6 +6097,146 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn probe_nominal_output_debug() {
+    for (source, label) in [
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g() }\n",
+            "output-at-scalar-tail",
+        ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { let n: I32 = g() }\n",
+            "output-at-scalar-binding",
+        ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { if g() { }\n}\n",
+            "output-in-condition",
+        ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> P { g() }\n",
+            "output-passthrough",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let gate = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATED"
+        } else {
+            "free"
+        };
+        println!("=== {} => code {:?} {}", label, output.status.code(), gate);
+    }
+}
+
+#[test]
+fn probe_nominal_debug() {
+    for (source, label) in [
+        (
+            "type P { x: I32 }\npub fn f(p: P) -> I32 { p.x }\n",
+            "field-proj",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) -> P { p }\n",
+            "nominal-passthrough",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) { let q: P = p }\n",
+            "nominal-binding",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) -> I32 { p }\n",
+            "nominal-at-scalar",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let gate = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATED"
+        } else {
+            "free"
+        };
+        let message = stdout
+            .lines()
+            .filter_map(|line| {
+                if !line.contains("\"primary\"") || line.contains("\"primary\":null") {
+                    return None;
+                }
+                let start = line.find("\"message\"")?;
+                Some(&line[start..(start + 90).min(line.len())])
+            })
+            .next()
+            .unwrap_or("");
+        println!(
+            "=== {} => code {:?} {} {}",
+            label,
+            output.status.code(),
+            gate,
+            message
+        );
+    }
+}
+
+#[test]
+fn nominal_values_at_scalar_expectations_report_type_diagnostics() {
+    // A nominal value never coerces to a scalar — tails, annotated
+    // bindings, primitive arguments, and conditions diagnose the
+    // certain mismatch naming the record type.
+    for (source, expected) in [
+        (
+            "type P { x: I32 }\npub fn f(p: P) -> I32 { p }\n",
+            "expected `I32`, found `P`",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) { let n: I32 = p }\n",
+            "expected `I32`, found `P`",
+        ),
+        (
+            "type P { x: I32 }\nfn h(n: I32) { }\npub fn f(p: P) { h(p) }\n",
+            "expected `I32`, found `P`",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) { if p { }\n}\n",
+            "expected `Bool`, found `P`",
+        ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g() }\n",
+            "expected `I32`, found `P`",
+        ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { if g() { }\n}\n",
+            "expected `Bool`, found `P`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{source:?}:\n{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+    // Correct nominal uses stay clean — pass-through tails, same-type
+    // bindings, and field projections.
+    for source in [
+        "type P { x: I32 }\npub fn f(p: P) -> P { p }\n",
+        "type P { x: I32 }\npub fn f(p: P) { let q: P = p }\n",
+        "type P { x: I32 }\npub fn f(p: P) -> I32 { p.x }\n",
+        "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> P { g() }\n",
+        "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { let q: P = g() }\n",
+        "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g().x }\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{source:?}: correct nominal use passes clean:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_break_literals_infer_in_unannotated_positions() {
     // Composite break literals synthesize their shape element-wise
     // like unannotated `let` initializers — inference positions no
