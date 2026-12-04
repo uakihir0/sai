@@ -4,6 +4,29 @@
 
 ## Open for review
 
+## IR-1371: `Str` projection return frontier — probe map (not yet implemented)
+
+Probe findings for a future slice, recorded so the investigation does
+not need repeating. Local records with `Str` fields: construction with
+string literals passes, string literals return from `-> Str` functions,
+and method calls on projections pass (`n.first.is_empty()`). What gates
+is **returning projection-sourced `Str` values** at any indirection:
+
+- `pub fn f(n: Name) -> Str { n.first }` — bare tail GATED
+- `return n.first` — GATED
+- `let x = n.first` then `0` — passes (the projection scans and seeds
+  `merged_str_fields` correctly — verified by instrumentation)
+- `let x = n.first` then tail `x` — GATED
+
+The scan seeds the `Str` projection into the shared table; the gap is
+downstream in how `-> Str` returns validate non-literal values — likely
+the tail-mirror/kernel path that types return positions, which handles
+literals directly but not scan-seeded projection or binding types. The
+driver tail admission for bare `Field` tails also lacks a
+`str_self_field_projections` arm (tried and reverted: insufficient
+alone — the gate is deeper). Implication for sizing: this is the same
+vein as general `Str` value flow in returns, not a record-scan issue.
+
 ## IR-1370: Composite fields and nominal payloads in foreign scans
 
 **Decision.** Foreign records with record-typed fields and foreign
