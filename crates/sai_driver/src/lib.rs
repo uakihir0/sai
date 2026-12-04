@@ -17673,6 +17673,36 @@ fn primitive_match_scrutinee_shape_is_supported(
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
         }
+        // Tuple field projections and built-in indexing read composite
+        // locals like any value position — `match t.0 { .. }` drives
+        // pattern checking with the projected leaf type.
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
+        ExprKind::Index(base, index) => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_value_expression_shape_is_supported(
+                index,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            )
+        }
         // A signed direct call scrutinee — `match make() { .. }` —
         // admits like a call operand: the scan's fixpoint typed the
         // call's output (primitive or nominal), and each argument must

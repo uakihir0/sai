@@ -6390,8 +6390,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<PrimTy, ()> {
         // Operator expressions synthesize through the operand funnel like
         // `if` conditions (spec 6.27): `match x > 5 { .. }` types the
-        // comparison and drives pattern checking with `Bool`.
-        if matches!(scrutinee.kind, ExprKind::Binary(..) | ExprKind::Unary(..)) {
+        // comparison and drives pattern checking with `Bool`. Tuple
+        // field projections and built-in indexing synthesize through the
+        // same funnel — `match t.0 { .. }` drives pattern checking with
+        // the projected leaf type; composite-yielding projections stay
+        // gated below (`concrete_local_type` has no composite display).
+        if matches!(
+            scrutinee.kind,
+            ExprKind::Binary(..)
+                | ExprKind::Unary(..)
+                | ExprKind::TupleField { .. }
+                | ExprKind::Index(..)
+        ) {
             let local_type = self.check_operand_local_type(scrutinee)?;
             // A resolved literal variable is concrete for pattern
             // checking: `match 1 + x` at `x: I32` resolves the addition

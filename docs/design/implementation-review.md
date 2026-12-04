@@ -67,6 +67,23 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1352: Match projection scrutinees drive pattern checking
+
+`match t.0 { .. }` and `match a[0] { .. }` gated in both layers: the
+driver mirror's scrutinee admission had no projection arms, and the
+kernel's primitive scrutinee synthesis accepted only operator
+expressions, paths, and field projections. Tuple field projections and
+built-in indexing now synthesize through the shared operand funnel —
+the projected leaf type drives pattern checking exactly like a path
+scrutinee's type does, so Bool coverage, literal patterns, and
+catch-all reachability all work unchanged.
+
+Boundary: projections into inferred composite locals whose leaves are
+still unfixed literal variables stay gated — the scrutinee type must be
+concrete for pattern checking, and defaulting early would fire before
+downstream constraints the way the reverted first scrutinee-inference
+iteration did.
+
 ## IR-1351: Wildcard `let` statements check their initializer
 
 `let _ = init` (spec 6.12.1) — the explicit discard — gated in both the
