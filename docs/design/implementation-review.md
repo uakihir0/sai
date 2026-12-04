@@ -67,6 +67,26 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1337: Composite tails at primitive return types diagnose with composite type display
+
+`pub fn f(t: (I32, I32)) -> I32 { t }` — a composite tail where the
+function signs a primitive return — now diagnoses `TYPE_MISMATCH`
+rendering both sides (`expected `I32`, found `(I32, I32)``) instead of
+gating the whole body behind `FEATURE_NOT_IMPLEMENTED`. The last
+position of the IR-1336 converse frontier: `check_expr_expected` —
+shared by return tails, `return` statement values, and `if`/`match`
+branch bodies at primitive expectations — reclassifies exactly typed
+composite syntheses through the IR-1334 `composite_shape_tree` walk and
+emits the IR-1336 `CompositeValueTypeMismatch` kind, so every primitive
+expectation position in the kernel now names composite values. The
+driver mirror needed no change: path tails were already admissible
+shapes.
+
+**Boundary:** composite shapes with non-concrete leaves (no display
+tree) and nominal syntheses at primitive expectations stay gated — the
+nominal display frontier — as do composite syntheses at `Str`
+expectations and composite-typed operands inside operator trees.
+
 ## IR-1336: Composite values at primitive expectations diagnose with composite type display
 
 `let x: I32 = t` or `g(t)` with `t: (I32, I32)` — a composite value

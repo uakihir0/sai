@@ -121071,6 +121071,60 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_diagnoses_composite_tails_at_primitive_returns() {
+        let root = concat!(
+            "pub fn tuple_tail(t: (I32, I32)) -> I32 {\n    t\n}\n",
+            "pub fn array_tail(a: Array<I32, 2>) -> I32 {\n    a\n}\n",
+            "pub fn return_statement(t: (I32, I32)) -> I32 {\n    return t\n}\n",
+            "pub fn if_tail(t: (I32, I32), c: Bool) -> I32 {\n    if c { t } else { t }\n}\n",
+            "pub fn correct_tail(x: I32) -> I32 {\n    x\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite tail at primitive return functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 5);
+        // Composite tails at primitive returns are certain mismatches
+        // naming the composite type — not gates.
+        for (index, expected_message, count) in [
+            (0, "expected `I32`, found `(I32, I32)`", 1),
+            (1, "expected `I32`, found `Array<I32, 2>`", 1),
+            (2, "expected `I32`, found `(I32, I32)`", 1),
+            (3, "expected `I32`, found `(I32, I32)`", 2),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite tail mismatch remains in the supported slice")
+            else {
+                panic!("composite tail mismatch remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), count, "index {index}: {diagnostics:?}");
+            for diagnostic in diagnostics {
+                assert_eq!(diagnostic.code, sai_diagnostics::Code::TypeMismatch);
+                assert_eq!(diagnostic.message, expected_message, "index {index}");
+            }
+        }
+        // A correct scalar tail still passes.
+        assert!(matches!(
+            owners[4]
+                .body_type_check()
+                .expect("correct tail body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
+    }
+
+    #[test]
     fn function_body_type_check_diagnoses_composite_values_at_primitive_expectations() {
         let root = concat!(
             "pub fn take_scalar(v: I32) { }\n",
