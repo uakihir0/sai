@@ -121176,6 +121176,57 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_infers_composite_break_literals() {
+        let root = concat!(
+            "pub fn inferred_tuple() { let t = loop { break (1, 2) } }\n",
+            "pub fn inferred_projection() { let t = loop { break (1, 2) }\n    let n: I32 = t.0\n}\n",
+            "pub fn leaf_mismatch() { let t = loop { break (1, 2) }\n    let n: Bool = t.0\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite inference functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 3);
+        // Composite break literals synthesize element-wise without the
+        // function return type — inference positions infer the shape.
+        for index in [0, 1] {
+            assert!(
+                matches!(
+                    owners[index]
+                        .body_type_check()
+                        .expect("inferred composite break body check succeeds"),
+                    FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+                ),
+                "index {index}: inferred composite break binding passes clean"
+            );
+        }
+        // The inferred shape constrains downstream uses leaf-wise.
+        let FunctionBodyTypeCheck::Supported { diagnostics } = owners[2]
+            .body_type_check()
+            .expect("leaf mismatch body remains in the supported slice")
+        else {
+            panic!("leaf mismatch body remains in the supported slice");
+        };
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic.code
+                == sai_diagnostics::Code::TypeMismatch
+                && diagnostic.message == "expected `Bool`, found an integer literal"),
+            "leaf mismatch diagnoses through the inferred shape: {diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn function_body_type_check_checks_composite_loop_breaks() {
         let root = concat!(
             "pub fn correct_literal_break() -> (I32, I32) { loop { break (1, 2) } }\n",

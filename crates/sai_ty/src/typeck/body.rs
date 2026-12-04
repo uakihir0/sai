@@ -6195,6 +6195,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             _ => {}
         }
+        // Composite break values synthesize without the function
+        // return type: tuple/array literals build their shape
+        // element-wise exactly like unannotated `let` initializers,
+        // so `let t = loop { break (1, 2) }` infers the composite
+        // binding. Scalar values keep the return-type path — their
+        // literal joining depends on it.
+        if matches!(value.kind, ExprKind::Tuple(_) | ExprKind::Array(_)) {
+            return self
+                .check_initializer_value(value, None)
+                .map(|check| check.local_type);
+        }
         let Some(return_type) = self.input.return_type else {
             return Err(());
         };
@@ -14387,7 +14398,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // later `break 2` can still merge into it. The loop's own frame is
         // popped before its floor defaults, so each `β` lands exactly at
         // its loop's end.
-        let loop_break_variables: HashSet<usize> = self
+        // Composite `β` carries its literal leaves inside the interned
+        // shape — `break (1, 2)` must keep both leaf variables
+        // unresolved past the loop boundary so `let t = loop { .. }`
+        // can resolve `t.0` at its use sites exactly like a scalar
+        // `break 1` does. Collect them alongside the scalar `β`
+        // variables.
+        let mut loop_break_variables: HashSet<usize> = self
             .loop_stack
             .iter()
             .filter_map(|frame| match frame.break_state {
@@ -14395,6 +14412,36 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 _ => None,
             })
             .collect();
+        for frame in &self.loop_stack {
+            if let LoopBreakState::Composite(composite) = frame.break_state {
+                let mut stack = vec![composite];
+                while let Some(index) = stack.pop() {
+                    match self.composite_types.get(index) {
+                        Some(CompositeType::Tuple(elements)) => {
+                            for element in elements {
+                                match element {
+                                    LocalType::LiteralVariable(id)
+                                    | LocalType::ErrorLiteralVariable(id) => {
+                                        loop_break_variables.insert(*id);
+                                    }
+                                    LocalType::Composite(inner) => stack.push(*inner),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(CompositeType::Array { elem, .. }) => match elem {
+                            LocalType::LiteralVariable(id)
+                            | LocalType::ErrorLiteralVariable(id) => {
+                                loop_break_variables.insert(*id);
+                            }
+                            LocalType::Composite(inner) => stack.push(*inner),
+                            _ => {}
+                        },
+                        None => {}
+                    }
+                }
+            }
+        }
         for index in literal_floor..variable_count {
             // Merge children are handled through their group's root — the
             // root may come after a child (the right operand of `x + y`

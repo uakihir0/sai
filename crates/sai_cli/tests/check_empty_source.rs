@@ -6097,6 +6097,37 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_break_literals_infer_in_unannotated_positions() {
+    // Composite break literals synthesize their shape element-wise
+    // like unannotated `let` initializers — inference positions no
+    // longer need the function return type, and the literal leaves
+    // outlive the loop exactly like scalar `β` does.
+    for source in [
+        "pub fn f() { let t = loop { break (1, 2) } }\n",
+        "pub fn f() { let a = loop { break [1, 2] } }\n",
+        "pub fn f() { let t = loop { break (1, 2) }\n    let n: I32 = t.0\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{source:?}: inferred composite break binding passes clean:\n{stdout}"
+        );
+    }
+    // The inferred shape still constrains downstream uses leaf-wise.
+    let source = "pub fn f() { let t = loop { break (1, 2) }\n    let n: Bool = t.0\n}\n";
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{source:?}:\n{stdout}");
+    assert!(
+        stdout.contains("expected `Bool`, found an integer literal")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "{source:?}: leaf mismatch diagnoses through the inferred shape:\n{stdout}"
+    );
+}
+
+#[test]
 fn composite_loop_breaks_report_type_diagnostics() {
     // `break` values fix `β` to the composite shape — correct loops
     // pass clean at composite tails, assignments, and inferred
