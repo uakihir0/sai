@@ -5442,7 +5442,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         match source_type {
             LocalType::Str | LocalType::Error(_) => {}
-            LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+            // A composite argument never coerces to `Str` — a certain
+            // mismatch naming the composite type, not a gate. Nominal
+            // arguments stay gated: the found side cannot display
+            // nominal types yet.
+            LocalType::Nominal(_) => return Err(()),
+            found_type @ LocalType::Composite(_) => {
+                let Some(tree) = self.composite_shape_tree(found_type) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                        expected: ScalarType::Str,
+                        found: tree,
+                    },
+                });
+            }
             LocalType::Concrete(found) => {
                 self.errors.push(PrimitiveBodyError {
                     node,

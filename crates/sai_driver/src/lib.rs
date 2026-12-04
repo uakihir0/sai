@@ -121099,6 +121099,55 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_diagnoses_composite_arguments_at_str_parameters() {
+        let root = concat!(
+            "pub fn take_str(s: Str) { }\n",
+            "pub fn tuple_argument(t: (I32, I32)) {\n    take_str(t)\n}\n",
+            "pub fn array_argument(a: Array<I32, 2>) {\n    take_str(a)\n}\n",
+            "pub fn correct_argument() {\n    take_str(\"a\")\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite at Str parameter functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 4);
+        // A composite argument at a `Str` parameter is a certain
+        // mismatch naming the composite type — not a gate.
+        for (index, expected_message) in [
+            (1, "expected `Str`, found `(I32, I32)`"),
+            (2, "expected `Str`, found `Array<I32, 2>`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite at Str parameter remains in the supported slice")
+            else {
+                panic!("composite at Str parameter remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // A correct `Str` argument still passes.
+        assert!(matches!(
+            owners[3]
+                .body_type_check()
+                .expect("correct argument body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
+    }
+
+    #[test]
     fn function_body_type_check_diagnoses_composite_values_at_str_expectations() {
         let root = concat!(
             "pub fn tuple_at_str(t: (I32, I32)) {\n    let s: Str = t\n}\n",
