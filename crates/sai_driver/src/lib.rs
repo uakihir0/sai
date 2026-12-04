@@ -18131,6 +18131,35 @@ fn is_supported_direct_call_argument_shape(
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        // A nested primitive inherent method call — `x.wrapping_add(y.abs())`
+        // — types through the same builtin kernel table the outer call
+        // uses: the admission mirrors the operand-position method shape,
+        // recursing into the nested arguments leaf-wise.
+        ExprKind::Call {
+            callee,
+            args,
+            base: None,
+        } if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
+            if matches!(base.kind, ExprKind::Path(path)
+                if resolved_plain_local_path_binding(path, locals, inputs)
+                    .is_some_and(|binding| preceding_bindings.contains(&binding)))) =>
+        {
+            args.iter().all(|argument| {
+                argument.name.is_none()
+                    && is_supported_direct_call_argument_shape(
+                        argument.expr,
+                        preceding_bindings,
+                        locals,
+                        inputs,
+                        symbols,
+                        type_paths,
+                        self_field_projections,
+                        unknown_self_fields,
+                        direct_call_signatures,
+                        primitive_types,
+                    )
+            })
+        }
         // Composite literal arguments — `first((1, true))` /
         // `sum([1, 2, 3])` — admit when every leaf is a scalar literal
         // or a preceding binding, the shapes the kernel's leaf-wise

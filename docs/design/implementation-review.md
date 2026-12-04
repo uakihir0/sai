@@ -144,12 +144,17 @@ all, since `check_if_condition` already routes calls to
 `check_direct_call` unconditionally and the other positions sit behind
 the same shared operand machinery.
 
-**Boundary.** Nested call arguments (`x.wrapping_add(x.abs())`) stay
-gated with the nested-call frontier generally — even scan-signed calls
-do not nest in arguments yet — as do non-path receivers
-(`(x + 1).abs()`, `f().abs()`) and chained calls
-(`x.abs().signum()`), whose receiver typing needs the method output
-propagated through the receiver walk.
+Nested method-call arguments (`x.wrapping_add(x.abs())`) type through
+the same table: the argument-shape admission gained a method-shape arm
+recursing leaf-wise, and the kernel's shared call checking already
+nests without further changes.
+
+**Boundary.** Scan-signed function calls still do not nest in arguments
+(`add(add(1, 2), 3)`) — their admission arm keys on signature presence
+and is a separate small extension — and non-path receivers
+(`(x + 1).abs()`, `f().abs()`) plus chained calls (`x.abs().signum()`)
+gate with the receiver-generalization slice, whose receiver typing
+needs the method output propagated through the receiver walk.
 
 ## IR-1365 — Primitive integer inherent methods in `let`/`return`/operand positions
 
