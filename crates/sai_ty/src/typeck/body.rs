@@ -2338,7 +2338,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             && self
                 .input
                 .call_signatures
-                .is_some_and(|signatures| signatures.contains_key(&tail.hir_id));
+                .is_some_and(|signatures| signatures.contains_key(&tail.hir_id))
+            || matches!(tail.kind, ExprKind::Call { callee, base: None, .. }
+                if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
+                    if matches!(base.kind, ExprKind::Path(_))));
         let is_supported_unary_tail = match tail.kind {
             ExprKind::Unary(operator, operand)
                 if matches!(operator, UnOp::Neg | UnOp::BitNot | UnOp::Not) =>
@@ -13090,13 +13093,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         // A method call — `x.wrapping_add(1)` — keys its callee as a
         // field expression: primitive integer receivers resolve through
-        // the builtin inherent-method table. Non-integer receivers and
-        // unsupported receiver shapes gate with their own slices.
+        // the builtin inherent-method table. Other receivers fall
+        // through to the signature-driven paths below — `Str` method
+        // calls are keyed scan-side, and intercepting them here would
+        // gate what the signatures already support.
         if let ExprKind::Field {
             base: receiver,
             name,
             args: None,
         } = callee.kind
+            && matches!(receiver.kind, ExprKind::Path(_))
+            && matches!(
+                self.check_local_path(receiver),
+                Ok(LocalType::Concrete(
+                    PrimTy::I8
+                        | PrimTy::I16
+                        | PrimTy::I32
+                        | PrimTy::I64
+                        | PrimTy::U8
+                        | PrimTy::U16
+                        | PrimTy::U32
+                        | PrimTy::U64
+                        | PrimTy::ISize
+                        | PrimTy::USize
+                ))
+            )
         {
             return self.check_integer_method_call(expression, callee, receiver, name, args);
         }

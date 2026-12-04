@@ -6276,6 +6276,13 @@ fn integer_inherent_methods_check_in_admitted_positions() {
         // `return` positions and binary operands admit the same calls.
         "pub fn f(x: I32) -> I32 { return x.wrapping_add(1)\n}\n",
         "pub fn f(x: I32) -> I32 { x.wrapping_add(1) + 2\n}\n",
+        // Bare scalar tails type the method call through the same
+        // builtin table — the kernel owns the receiver, name, and
+        // arity checks while admission mirrors only argument shapes.
+        "pub fn f(x: I32) -> I32 { x.wrapping_add(1)\n}\n",
+        "pub fn f(x: I32) -> I32 { x.abs()\n}\n",
+        "pub fn f(x: I32) -> U32 { x.count_ones()\n}\n",
+        "pub fn f(x: I32) -> Bool { x.is_positive()\n}\n",
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");

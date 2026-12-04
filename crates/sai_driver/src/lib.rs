@@ -17381,30 +17381,58 @@ fn check_function_body_primitive_local_block(
             if constructor_tail {
                 // Nothing to mirror — the kernel owns the check.
             } else {
-                let Some(signature) =
-                    direct_call_signatures.and_then(|signatures| signatures.get(&tail.hir_id))
-                else {
-                    return Ok(None);
-                };
-                if !args
-                    .iter()
-                    .take(signature.parameters.len())
-                    .all(|argument| {
-                        is_supported_direct_call_argument_shape(
-                            argument.expr,
-                            &preceding_bindings,
-                            locals,
-                            inputs,
-                            symbols,
-                            type_paths,
-                            self_field_projections,
-                            unknown_self_fields,
-                            direct_call_signatures,
-                            &mut primitive_types,
-                        )
-                    })
-                {
-                    return Ok(None);
+                // A primitive inherent method tail — `x.wrapping_add(1)`
+                // — carries no scan-produced signature: the kernel's
+                // builtin method table owns the receiver, name, and
+                // arity checks, so the mirror only admits the argument
+                // shapes like the constructor tails above.
+                let method_tail = matches!(tail.kind, ExprKind::Call { callee, base: None, .. }
+                    if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
+                        if matches!(base.kind, ExprKind::Path(_))));
+                if method_tail {
+                    if !args.iter().all(|argument| {
+                        argument.name.is_none()
+                            && is_supported_direct_call_argument_shape(
+                                argument.expr,
+                                &preceding_bindings,
+                                locals,
+                                inputs,
+                                symbols,
+                                type_paths,
+                                self_field_projections,
+                                unknown_self_fields,
+                                direct_call_signatures,
+                                &mut primitive_types,
+                            )
+                    }) {
+                        return Ok(None);
+                    }
+                } else {
+                    let Some(signature) =
+                        direct_call_signatures.and_then(|signatures| signatures.get(&tail.hir_id))
+                    else {
+                        return Ok(None);
+                    };
+                    if !args
+                        .iter()
+                        .take(signature.parameters.len())
+                        .all(|argument| {
+                            is_supported_direct_call_argument_shape(
+                                argument.expr,
+                                &preceding_bindings,
+                                locals,
+                                inputs,
+                                symbols,
+                                type_paths,
+                                self_field_projections,
+                                unknown_self_fields,
+                                direct_call_signatures,
+                                &mut primitive_types,
+                            )
+                        })
+                    {
+                        return Ok(None);
+                    }
                 }
             }
         }

@@ -158,10 +158,18 @@ admission merely whitelists the method-call shape (a field callee
 with a local-path receiver) in value and tail positions, exactly as
 shallow as the binary-operator admissions.
 
-**Boundary.** Bare method-call tails in scalar bodies
-(`-> I32 { x.abs() }`) still gate: the scalar-tail validation path
-intercepts call-shaped tails ahead of `check_expr_value` and needs
-its own method-shape arm — the next slice. `Option`-returning checked
+**Tail positions.** Bare method-call tails in scalar bodies type
+through the same table: the kernel's scalar-tail whitelist and the
+driver's tail mirror both required scan-produced signatures for
+call-shaped tails, so each grew a method-shape arm that admits the
+shape shallowly while the kernel owns the semantic check. A
+regression caught by CI: the detection arm in `check_direct_call`
+initially intercepted every field callee — including `Str.len()`
+receivers, which the scan-produced signatures already support — so
+the arm now keys on a concrete integer receiver type and lets every
+other receiver fall through to the signature-driven paths.
+
+**Boundary.** `Option`-returning checked
 forms (`checked_add` and friends) wait on the generic-`Option` slice,
 tuple-returning `overflowing_*` forms on composite method outputs, and
 `max`/`min`/`clamp` are `Ord` trait methods rather than inherent
