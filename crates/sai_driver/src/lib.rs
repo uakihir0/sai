@@ -9573,6 +9573,30 @@ fn direct_composite_type_display(
     Some(local_enum_variant_type_name(literal_type).to_string())
 }
 
+// Renders a kernel-projected composite shape like the source spelling —
+// `(I32, Bool)` (1-tuples keep their trailing comma), `Array<I32, 3>` —
+// mirroring `direct_composite_type_display` for the `Ty` representation.
+fn composite_binding_shape_display(shape: &sai_ty::typeck::body::CompositeBindingShape) -> String {
+    use sai_ty::typeck::body::CompositeBindingShape;
+    match shape {
+        CompositeBindingShape::Primitive(primitive) => const_primitive_name(*primitive).to_string(),
+        CompositeBindingShape::Tuple(elements) => {
+            let rendered = elements
+                .iter()
+                .map(composite_binding_shape_display)
+                .collect::<Vec<_>>();
+            if rendered.len() == 1 {
+                format!("({},)", rendered[0])
+            } else {
+                format!("({})", rendered.join(", "))
+            }
+        }
+        CompositeBindingShape::Array { elem, len } => {
+            format!("Array<{}, {}>", composite_binding_shape_display(elem), len)
+        }
+    }
+}
+
 // Literal operator expressions in function bodies reuse the const scalar
 // evaluator for type and range checks, but overflow, division by zero, and
 // shift overflow are runtime panics (spec 6.8 / D-TYPE-06), not compile
@@ -23284,6 +23308,30 @@ fn primitive_body_errors_to_diagnostics(
                         "expected `{}`, found {}",
                         scalar_name(expected),
                         scalar_literal_name(found)
+                    ),
+                    "type mismatch",
+                )?
+            }
+            PrimitiveBodyErrorKind::CompositeTypeMismatch { expected, found } => {
+                use sai_ty::typeck::body::CompositeMismatchOperand;
+                let found_name = match found {
+                    CompositeMismatchOperand::Literal(kind) => {
+                        scalar_literal_name(kind).to_string()
+                    }
+                    CompositeMismatchOperand::Scalar(scalar) => {
+                        format!("`{}`", scalar_name(scalar))
+                    }
+                };
+                const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected `{}`, found {}",
+                        composite_binding_shape_display(&expected),
+                        found_name
                     ),
                     "type mismatch",
                 )?
@@ -81733,7 +81781,7 @@ property "shared"() {}
         assert_eq!(
             diagnostic_order_errors
                 .iter()
-                .map(|error| error.kind)
+                .map(|error| error.kind.clone())
                 .collect::<Vec<_>>(),
             [
                 sai_ty::typeck::body::PrimitiveBodyErrorKind::DeferredOperatorTraitNotSupported {
@@ -121004,6 +121052,65 @@ property "shared"() {}
                 matches!(check, FunctionBodyTypeCheck::Unsupported),
                 "owner {index} exceeds the nested-tail slice: {check:#?}"
             );
+        }
+    }
+
+    #[test]
+    fn function_body_type_check_diagnoses_scalar_tails_at_composite_returns() {
+        let root = concat!(
+            "pub fn scalar_path_tail(x: I32) -> (I32, I32) { x }\n",
+            "pub fn int_literal_tail() -> (I32, I32) { 5 }\n",
+            "pub fn bool_literal_tail() -> Array<I32, 2> { true }\n",
+            "pub fn str_literal_tail() -> (I32, I32) { \"a\" }\n",
+            "pub fn nested_scalar_tail(x: I32) -> ((I32, I32), Bool) { x }\n",
+            "pub fn composite_literal_tail(x: I32) -> (I32, I32) { (x, 1) }\n",
+            "pub fn composite_path_tail(x: (I32, I32)) -> (I32, I32) { x }\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite scalar tail functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 7);
+        // Exactly typed scalar, literal, and `Str` tails at composite
+        // returns are certain mismatches naming the composite shape —
+        // not gates.
+        for (index, expected_message) in [
+            (0, "expected `(I32, I32)`, found `I32`"),
+            (1, "expected `(I32, I32)`, found an integer literal"),
+            (2, "expected `Array<I32, 2>`, found `Bool`"),
+            (3, "expected `(I32, I32)`, found `Str`"),
+            (4, "expected `((I32, I32), Bool)`, found `I32`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite scalar tail mismatch remains in the supported slice")
+            else {
+                panic!("composite scalar tail mismatch remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // Composite literal and composite path tails still check
+        // leaf-wise — no regression from the scalar mismatch path.
+        for owner in &owners[5..7] {
+            assert!(matches!(
+                owner
+                    .body_type_check()
+                    .expect("composite tail body check succeeds"),
+                FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+            ));
         }
     }
 
