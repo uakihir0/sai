@@ -6097,6 +6097,37 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_return_bare_returns_report_type_diagnostics() {
+    // A bare `return` in a composite-returning body is unit-typed — a
+    // certain mismatch rendering the composite shape.
+    let output = run_check(
+        "pub fn f(x: I32) -> (I32, I32) {\n    if x == 1 {\n        return\n    }\n    (x, 1)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `(I32, I32)`, found `()`")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "expected a supported type mismatch for the bare return:\n{stdout}"
+    );
+    // A `return` with a composite value still passes.
+    assert_success_result(
+        run_check(
+            "pub fn f(x: I32) -> (I32, I32) {\n    return (x, 1)\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "wasm32-core",
+        "dev",
+    );
+}
+
+#[test]
 fn composite_return_missing_tails_report_type_diagnostics() {
     for (source, expected) in [
         (

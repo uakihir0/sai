@@ -67,6 +67,25 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1339: Bare returns at composite return types diagnose with composite type display
+
+`return` with no value in a body signing a tuple or array return —
+the early-return shape `if x == 1 { return }` inside a body with a
+proper composite tail — now diagnoses `TYPE_MISMATCH` rendering the
+composite shape (`expected `(I32, I32)`, found `()``, mirroring the
+primitive missing-return-value diagnostic) instead of gating the whole
+body behind `FEATURE_NOT_IMPLEMENTED`. A bare `return` is unit-typed
+and unit never coerces to a composite, so the mismatch is certain; the
+new `MissingCompositeReturnValue` kind parallels the primitive
+`MissingReturnValue` and shares the missing-tail rendering. No driver
+mirror change was needed: bare returns were already admissible
+statement shapes.
+
+**Boundary:** statement-only composite bodies whose only diverging
+statement is a bare `return` (`{ return }`) hit a driver body-shape
+admission gap and stay gated for their own slice, as do composite
+operands in operator trees and composite values at `Str` expectations.
+
 ## IR-1338: Missing tails at composite return types diagnose with composite type display
 
 `pub fn f(x: I32) -> (I32, I32) { let n = x }` — a statement-only body
