@@ -406,6 +406,9 @@ pub enum PrimitiveBodyErrorKind {
         pattern_tuple: bool,
         found: CompositeMismatchOperand,
     },
+    /// A nested slice pattern whose element is not an array —
+    /// mirroring `TuplePatternOnNonTuple` for nested tuples.
+    SlicePatternOnNonArray,
     /// Or-pattern alternatives bind the same name at different payload
     /// types — `OR_PATTERN_BINDING_MISMATCH` (spec 3.14).
     OrPatternBindingTypeMismatch,
@@ -3296,6 +3299,67 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         continue;
                     }
                     self.bind_tuple_pattern(nested, &nested_types)?;
+                }
+                // Nested slice patterns destructure array elements the
+                // same way the top-level slice checker does: the
+                // element must be an array, the arity checks against
+                // its length, and prefix/suffix elements bind the
+                // element type. A bare rest marker absorbs the middle;
+                // named rests stay gated with the length arithmetic.
+                PatKind::Slice {
+                    before,
+                    rest,
+                    after,
+                } => {
+                    if matches!(rest, Some(Some(_))) {
+                        return Err(());
+                    }
+                    if matches!(
+                        element_type,
+                        LocalType::Error(_) | LocalType::ErrorLiteralVariable(_)
+                    ) {
+                        for nested in before.iter().chain(after.iter()) {
+                            self.bind_error_pattern_elements(std::slice::from_ref(nested));
+                        }
+                        continue;
+                    }
+                    let array_element = match element_type {
+                        LocalType::Composite(composite) => {
+                            match self.composite_types.get(composite).cloned() {
+                                Some(CompositeType::Array { elem, len }) => Some((elem, len)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some((elem, len)) = array_element else {
+                        self.errors.push(PrimitiveBodyError {
+                            node: pattern.hir_id,
+                            kind: PrimitiveBodyErrorKind::SlicePatternOnNonArray,
+                        });
+                        for nested in before.iter().chain(after.iter()) {
+                            self.bind_error_pattern_elements(std::slice::from_ref(nested));
+                        }
+                        continue;
+                    };
+                    let exact = before.len() + after.len();
+                    let mismatched = if rest.is_some() {
+                        exact > len
+                    } else {
+                        exact != len
+                    };
+                    if mismatched {
+                        self.errors.push(PrimitiveBodyError {
+                            node: pattern.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: len,
+                                found: exact,
+                            },
+                        });
+                    }
+                    for nested in before.iter().chain(after.iter()) {
+                        self.bind_tuple_pattern(std::slice::from_ref(nested), &[elem])?;
+                    }
                 }
                 _ => return Err(()),
             }
