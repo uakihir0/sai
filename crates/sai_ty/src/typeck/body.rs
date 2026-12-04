@@ -332,7 +332,7 @@ impl PrimitiveBodyTypeResults {
 }
 
 /// One semantic error found in a supported body shape.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrimitiveBodyError {
     pub node: HirId,
     pub kind: PrimitiveBodyErrorKind,
@@ -347,8 +347,19 @@ pub enum NominalMismatchOperand {
     Nominal(sai_hir::DefId),
 }
 
-/// The semantic error kind, without snapshot-bound diagnostics or source spans.
+/// The non-composite side of a composite/scalar mismatch: a literal
+/// names its literal kind (never a type), and an exactly typed scalar
+/// names its type. Composite and nominal operands stay outside this
+/// slice — composites unify leaf-wise and nominals need their own
+/// declared-name display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositeMismatchOperand {
+    Literal(ScalarLiteralKind),
+    Scalar(ScalarType),
+}
+
+/// The semantic error kind, without snapshot-bound diagnostics or source spans.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PrimitiveBodyErrorKind {
     LiteralTypeMismatch {
         expected: PrimTy,
@@ -441,6 +452,17 @@ pub enum PrimitiveBodyErrorKind {
     NominalTypeMismatch {
         expected: sai_hir::DefId,
         found: NominalMismatchOperand,
+    },
+    /// `expected <composite type>, found <type-or-literal>` — a
+    /// composite expectation met by something the kernel types exactly
+    /// that is not a composite: a literal, a concrete scalar, or `Str`
+    /// never coerces to a tuple or array shape. The expected tree
+    /// carries primitive leaves only, mirroring the driver-projected
+    /// shapes, and renders like the source spelling (`(I32, Bool)`,
+    /// `Array<I32, 3>`).
+    CompositeTypeMismatch {
+        expected: CompositeBindingShape,
+        found: CompositeMismatchOperand,
     },
     OperatorNotSupported {
         operator: BinOp,
@@ -1420,12 +1442,36 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             _ => {
                 // A non-literal composite expression (a binding path or a
                 // projection yielding a composite) synthesizes first,
-                // then unifies with the shape leaf-wise.
+                // then unifies with the shape leaf-wise. A synthesis
+                // that types exactly as a scalar or literal never
+                // coerces to the composite expectation — that is a
+                // certain mismatch, not a gate.
                 let synthesized = self.check_initializer_value(expression, None)?.local_type;
-                if !matches!(synthesized, LocalType::Composite(_) | LocalType::Error(_)) {
-                    return Err(());
+                if matches!(synthesized, LocalType::Composite(_) | LocalType::Error(_)) {
+                    return self.unify_composite_element(synthesized, expected, expression.hir_id);
                 }
-                self.unify_composite_element(synthesized, expected, expression.hir_id)
+                // A literal names its literal kind — `true` is a Bool
+                // literal, not the `Bool` type — matching how literals
+                // report against primitive and nominal expectations.
+                let operand = if let ExprKind::Lit(literal) = expression.kind {
+                    CompositeMismatchOperand::Literal(scalar_literal_kind(literal))
+                } else {
+                    let Some(operand) = self.composite_mismatch_operand(synthesized) else {
+                        return Err(());
+                    };
+                    operand
+                };
+                let Some(tree) = self.composite_shape_tree(expected) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::CompositeTypeMismatch {
+                        expected: tree,
+                        found: operand,
+                    },
+                });
+                Ok(())
             }
         }
     }
@@ -1599,6 +1645,58 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
             }
             _ => Err(()),
+        }
+    }
+
+    /// Rebuilds the driver-facing tree of an interned composite shape
+    /// for diagnostic display. Leaves must be concrete primitives —
+    /// driver-projected shapes always are; anything else (a literal
+    /// variable inside a body-constructed composite) has no certain
+    /// display and stays gated.
+    fn composite_shape_tree(&self, local_type: LocalType) -> Option<CompositeBindingShape> {
+        match local_type {
+            LocalType::Concrete(primitive) => Some(CompositeBindingShape::Primitive(primitive)),
+            LocalType::Composite(index) => match self.composite_types.get(index)? {
+                CompositeType::Tuple(elements) => elements
+                    .iter()
+                    .map(|element| self.composite_shape_tree(*element))
+                    .collect::<Option<Vec<_>>>()
+                    .map(CompositeBindingShape::Tuple),
+                CompositeType::Array { elem, len } => Some(CompositeBindingShape::Array {
+                    elem: Box::new(self.composite_shape_tree(*elem)?),
+                    len: *len,
+                }),
+            },
+            _ => None,
+        }
+    }
+
+    /// Classifies an exactly typed non-composite synthesis into the
+    /// operand a composite mismatch names: literals name their kind
+    /// (unresolved variables fall back to the literal family, matching
+    /// the scalar mismatch paths), concrete scalars and `Str` name
+    /// their type.
+    fn composite_mismatch_operand(
+        &self,
+        local_type: LocalType,
+    ) -> Option<CompositeMismatchOperand> {
+        match local_type {
+            LocalType::Concrete(primitive) => Some(CompositeMismatchOperand::Scalar(
+                ScalarType::Primitive(primitive),
+            )),
+            LocalType::Str => Some(CompositeMismatchOperand::Scalar(ScalarType::Str)),
+            LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                let variable = self.literal_variables.get(id)?;
+                Some(match variable.resolved {
+                    Some(primitive) => {
+                        CompositeMismatchOperand::Scalar(ScalarType::Primitive(primitive))
+                    }
+                    None => CompositeMismatchOperand::Literal(ScalarLiteralKind::Primitive(
+                        variable.kind,
+                    )),
+                })
+            }
+            _ => None,
         }
     }
 

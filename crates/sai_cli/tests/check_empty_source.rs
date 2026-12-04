@@ -6097,6 +6097,57 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_return_scalar_tail_mismatches_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn f(x: I32) -> (I32, I32) { x }\n",
+            "expected `(I32, I32)`, found `I32`",
+        ),
+        (
+            "pub fn f() -> (I32, I32) { 5 }\n",
+            "expected `(I32, I32)`, found an integer literal",
+        ),
+        (
+            "pub fn f() -> Array<I32, 2> { true }\n",
+            "expected `Array<I32, 2>`, found a Bool literal",
+        ),
+        (
+            "pub fn f() -> (I32, I32) { \"a\" }\n",
+            "expected `(I32, I32)`, found a string literal",
+        ),
+        (
+            "pub fn f(x: I32) -> ((I32, I32), Bool) { x }\n",
+            "expected `((I32, I32), Bool)`, found `I32`",
+        ),
+        (
+            "pub fn f(x: I32) -> (I32, I32) { let n = 1\n    x }\n",
+            "expected `(I32, I32)`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: composite scalar tail mismatch should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+    // Composite tails and composite path tails still check leaf-wise.
+    for source in [
+        "pub fn f(x: I32) -> (I32, I32) { (x, 1) }\n",
+        "pub fn f(x: (I32, I32)) -> (I32, I32) { x }\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+}
+
+#[test]
 fn public_function_with_annotated_primitive_locals_emits_check_result() {
     for source in [
         "pub fn answer() -> I32 {\n    let first: U8 = 7\n    let value: I32 = 42\n    value\n}\n",

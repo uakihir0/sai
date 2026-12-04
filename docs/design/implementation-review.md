@@ -67,6 +67,39 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1334: Scalar values at composite return tails diagnose with composite type display
+
+`pub fn f(x: I32) -> (I32, I32) { x }` — a tail whose synthesis types
+exactly as a non-composite — now diagnoses `TYPE_MISMATCH` rendering the
+composite shape instead of gating the whole body: concrete scalars name
+their type (`expected `(I32, I32)`, found `I32``), `Str` names `Str`,
+and unresolved literal variables name their literal kind
+(`expected `(I32, I32)`, found an integer literal``), mirroring the
+operand split `NominalTypeMismatch` established in IR-1326. The shape
+renders like the source spelling — `(I32, I32)`, `((I32, I32), Bool)`
+nested, `Array<I32, 2>` — through a `CompositeBindingShape` tree the
+kernel rebuilds from its interned arena and carries on the new
+`CompositeTypeMismatch` error kind; driver-projected shapes always
+carry concrete primitive leaves, so the reconstruction is total for
+every admitted expectation.
+
+**Implementation notes.** `PrimitiveBodyErrorKind` (and
+`PrimitiveBodyError` with it) drops `Copy`: a tree-carrying error kind
+cannot be `Copy`, and no consumer relied on copy semantics — both
+crates compile unchanged. The display helper
+`composite_binding_shape_display` mirrors the existing
+`direct_composite_type_display` spelling (1-tuples keep their trailing
+comma) for the kernel's tree representation.
+
+**Boundary:** the mismatch only engages where the synthesis types
+exactly — operator trees, `if`/`match`/`block` scalar tails, nominal
+values, and composite/expectation crossings outside the return-tail
+synthesis path stay gated, as do call-parameter and annotated-binding
+composite expectations (their own slices); missing-tail bodies keep
+the IR-1230 boundary. The downstream slices the display frontier
+blocked (scalar-base projections, wrong-kind call arguments) can now
+widen on top of this error kind.
+
 ## IR-1333: Tuple match patterns destructure composite scrutinees leaf-wise
 
 `match t { (a, b) => a + b }` over a tuple-typed binding now type-checks
