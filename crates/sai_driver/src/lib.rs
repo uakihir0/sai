@@ -16576,7 +16576,31 @@ fn check_function_body_primitive_local_block(
                             block.tail.map(|tail| tail.kind),
                             Some(ExprKind::Tuple(_) | ExprKind::Array(_))
                         );
-                        if block.stmts.is_empty() && literal_tail {
+                        // Literal tails whose elements include
+                        // projections (`(p.x, 2)`, `(t.0, 2)`) exceed
+                        // the driver-side validators' shapes — the
+                        // kernel checks their leaves through the same
+                        // machinery composite annotated bindings use,
+                        // so they admit there instead of gating.
+                        let projection_element = block.tail.is_some_and(|tail| {
+                            let elements: &[_] = match tail.kind {
+                                ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements,
+                                _ => &[],
+                            };
+                            fn has_projection(elements: &[HirExpr<'_>]) -> bool {
+                                elements.iter().any(|element| match element.kind {
+                                    ExprKind::TupleField { .. }
+                                    | ExprKind::Index(..)
+                                    | ExprKind::Field { .. } => true,
+                                    ExprKind::Tuple(inner) | ExprKind::Array(inner) => {
+                                        has_projection(inner)
+                                    }
+                                    _ => false,
+                                })
+                            }
+                            has_projection(elements)
+                        });
+                        if block.stmts.is_empty() && literal_tail && !projection_element {
                             return Ok(None);
                         }
                     }
