@@ -12452,6 +12452,151 @@ fn primitive_method_field_type(ty: &str) -> Option<sai_resolve::prelude::PrimTy>
     })
 }
 
+// Scan every module of the package for record declarations whose
+// fields are all primitive or `Str` (IR-1367). Keyed by the record's
+// `DefId` resolved through the declaring module's phase-1 scope, so
+// the constructor scan can merge a foreign record under whatever name
+// the owner's scope binds it to. Records with composite or
+// unresolvable fields, generics, attributes, or `where` clauses are
+// skipped — construction sites using them gate exactly as before.
+fn scan_foreign_record_fields(
+    collection: &Phase1PackageScopesCollection,
+    snapshot: &WorkspaceSnapshot,
+    symbols: &Interner,
+) -> HashMap<DefId, ForeignRecordScan> {
+    let mut scans = HashMap::new();
+    if collection.scopes.modules.len() != collection.module_tree.modules.len() {
+        return scans;
+    }
+    for (module_scope, module) in collection
+        .scopes
+        .modules
+        .iter()
+        .zip(collection.module_tree.modules.iter())
+    {
+        // Records this module declares, keyed by normalized name.
+        let mut declared_records: HashMap<String, DefId> = HashMap::new();
+        for (sym, binding) in module_scope.declared.iter() {
+            let Res::Def(DefKind::Struct, def) = binding.res else {
+                continue;
+            };
+            let Ok(name) = symbols.resolve(*sym) else {
+                continue;
+            };
+            declared_records.insert(
+                sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref())),
+                def,
+            );
+        }
+        if declared_records.is_empty() {
+            continue;
+        }
+        let Some(foreign_text) = snapshot
+            .file(module.file)
+            .map(|file| file.source().text().to_owned())
+        else {
+            continue;
+        };
+        let Ok(parse) = sai_syntax::parse(snapshot, module.file) else {
+            continue;
+        };
+        let Some(source_file) = ast::SourceFile::cast(parse.root) else {
+            continue;
+        };
+        for item in source_file.items() {
+            let ast::Item::Type(type_decl) = item else {
+                continue;
+            };
+            let Some(type_name_node) = type_decl.name() else {
+                continue;
+            };
+            let Some(type_name_token) = type_name_node.token() else {
+                continue;
+            };
+            let type_name = type_name_token.text().to_owned();
+            let normalized_type = sai_syntax::normalize_identifier(
+                type_name.strip_prefix("r#").unwrap_or(&type_name),
+            );
+            let Some(def) = declared_records.get(normalized_type.as_str()).copied() else {
+                continue;
+            };
+            let Some(struct_def) = type_decl.struct_def() else {
+                continue;
+            };
+            if type_decl.attrs().next().is_some()
+                || type_decl
+                    .syntax()
+                    .children()
+                    .any(|child| ast::GenericParamList::can_cast(child.kind()))
+                || struct_def.where_clause().is_some()
+            {
+                continue;
+            }
+            let type_name_span =
+                sai_diagnostics::Span::new(module.file, type_name_node.syntax().text_range());
+            let mut fields: HashMap<String, sai_resolve::prelude::PrimTy> = HashMap::new();
+            let mut all_fields: HashSet<String> = HashSet::new();
+            let mut str_fields: HashSet<String> = HashSet::new();
+            let mut candidates: Vec<String> = Vec::new();
+            let mut admissible = true;
+            if let Some(field_list) = struct_def.fields() {
+                for field in field_list.fields() {
+                    if field.attrs().next().is_some() {
+                        admissible = false;
+                        break;
+                    }
+                    let Some(field_name) = field.name().and_then(|name| name.token()) else {
+                        admissible = false;
+                        break;
+                    };
+                    let Some(ty) = field.ty() else {
+                        admissible = false;
+                        break;
+                    };
+                    let spelling = field_name.text().to_owned();
+                    let normalized_field = sai_syntax::normalize_identifier(
+                        spelling.strip_prefix("r#").unwrap_or(&spelling),
+                    );
+                    let range = ty.syntax().text_range();
+                    let Some(ty_source) =
+                        foreign_text.get(range.start().to_usize()..range.end().to_usize())
+                    else {
+                        admissible = false;
+                        break;
+                    };
+                    let ty_text: String =
+                        ty_source.chars().filter(|c| !c.is_whitespace()).collect();
+                    all_fields.insert(normalized_field.clone());
+                    candidates.push(spelling.strip_prefix("r#").unwrap_or(&spelling).to_owned());
+                    if let Some(primitive) = primitive_method_field_type(&ty_text) {
+                        fields.insert(normalized_field, primitive);
+                    } else if ty_text == "Str" {
+                        str_fields.insert(normalized_field);
+                    } else {
+                        // Composite and unresolvable fields stay outside
+                        // this slice — the whole record gates.
+                        admissible = false;
+                        break;
+                    }
+                }
+            }
+            if admissible {
+                scans.insert(
+                    def,
+                    ForeignRecordScan {
+                        type_name_span,
+                        fields,
+                        candidates,
+                        all_fields,
+                        str_fields,
+                    },
+                );
+            }
+        }
+    }
+    scans
+}
+
 fn is_direct_self_value_expression(expression: &HirExpr<'_>) -> bool {
     matches!(
         expression.kind,
@@ -14787,6 +14932,35 @@ fn check_function_body_primitive_local_block(
             // initializer. Slice one needs every field primitive and
             // no `..base` — anything else stays outside the site map
             // and gates.
+            // Foreign record declarations (IR-1367): a record declared
+            // in a sibling module joins the scan tables under the name
+            // this owner's scope binds it to, so imported-type
+            // construction resolves through the same machinery local
+            // records use. Local declarations win name collisions —
+            // scope resolution would diagnose the ambiguity anyway.
+            if let Some(foreign) = inputs.foreign_record_scans.borrow().as_ref() {
+                let defs = inputs.record_type_defs.borrow();
+                if let Some(defs) = defs.as_ref() {
+                    for (name, def) in defs.iter() {
+                        if records.contains_key(name.as_str()) {
+                            continue;
+                        }
+                        let Some(scan) = foreign.get(def) else {
+                            continue;
+                        };
+                        records.insert(name.clone(), scan.fields.clone());
+                        record_meta.insert(
+                            name.clone(),
+                            (
+                                scan.type_name_span,
+                                scan.candidates.clone(),
+                                scan.all_fields.clone(),
+                                scan.str_fields.clone(),
+                            ),
+                        );
+                    }
+                }
+            }
             if !records.is_empty() {
                 visit_block_expressions(body_block, &mut |expression| {
                     let ExprKind::Call { callee, args, base } = expression.kind else {
@@ -41811,6 +41985,23 @@ struct CurrentOwnerInputs {
             >,
         >,
     >,
+    // Foreign record declarations (IR-1367): field scans keyed by the
+    // record's `DefId` for records declared in sibling modules of the
+    // package. The constructor scan merges them into its scan tables
+    // under the scope-visible name when the owner's scope binds one.
+    foreign_record_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignRecordScan>>>,
+}
+
+// Field scan of a record declared in a sibling module — the same data
+// the same-file scan keys by normalized name, keyed here by the
+// record's `DefId` so scope resolution picks the right declaration.
+#[derive(Clone, Debug)]
+struct ForeignRecordScan {
+    type_name_span: sai_diagnostics::Span,
+    fields: HashMap<String, sai_resolve::prelude::PrimTy>,
+    candidates: Vec<String>,
+    all_fields: HashSet<String>,
+    str_fields: HashSet<String>,
 }
 
 fn index_top_level_owner_descriptors(
@@ -49206,6 +49397,7 @@ impl RootDatabase {
             record_type_defs: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
+            foreign_record_scans: std::cell::RefCell::new(None),
         })
     }
 
@@ -51425,6 +51617,12 @@ impl RootDatabase {
                                         ),
                                         Err(_) => None,
                                     };
+                                    *inputs.foreign_record_scans.borrow_mut() =
+                                        Some(scan_foreign_record_fields(
+                                            collection,
+                                            snapshot,
+                                            &self.symbols,
+                                        ));
                                     body_type_check = Some(check_function_body_type(
                                         &hir_owner,
                                         body,

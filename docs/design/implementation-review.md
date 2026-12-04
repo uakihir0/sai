@@ -4,6 +4,51 @@
 
 ## Open for review
 
+## IR-1367: Cross-module record construction — frontier map correction and foreign-scan infrastructure
+
+**Status: infrastructure landed (branch `devin/ir-1367-foreign-records`), the feature remains gated upstream.**
+
+Probe-based frontier correction (supersedes the optimistic map recorded
+in the previous turn's notes): a type declaration (`type` record or
+`enum`) in a **non-root module** gates the whole compilation with the
+wholesale `stage 0 feature `sai check` is not implemented` diagnostic —
+regardless of visibility, imports, or whether any body references it.
+Measured shapes:
+
+- `src/util.sai` holding only `type Point { x: I32, y: I32 }` (even
+  non-`pub`) + an empty root module — GATED.
+- The same with a `pub enum` — GATED.
+- `src/util.sai` holding only consts or functions — compiles fine
+  (root function bodies check, foreign function bodies do not block).
+- Const-position imports (`use acme:empty/middle.{CAP}` in const
+  initializers) pass — the passing multi-module tests in the suite are
+  all const- or interface-position shapes.
+
+So the correct frontier ordering is: (1) admit type declarations in
+non-root modules at the pipeline level — the wholesale gate fires before
+any body machinery runs, and its exact emission point was not yet
+located; (2) body admission for constructor expressions resolving
+through module scopes; (3) the scan-side support, which this branch
+implements:
+
+- `scan_foreign_record_fields` walks every module of the package,
+  parses each file, and extracts record declarations whose fields are
+  all primitive or `Str`, keyed by the record's `DefId` resolved
+  through the declaring module's phase-1 scope. Composite fields,
+  generics, attributes, and `where` clauses skip the record — such
+  constructions gate exactly as before.
+- The constructor scan merges a foreign record into its scan tables
+  under the name the owner's scope binds it to (`record_type_defs` is
+  already scope-aware, so imported names resolve to the correct DefId);
+  local declarations win collisions.
+- Driver suite: 809 tests pass, no regressions — the scan is additive
+  and unreachable in single-module packages.
+
+The infrastructure is unreachable today because the upstream wholesale
+gate fires first; it is committed so the pipeline-level unblock (when
+scoped) lands on top of working scan machinery rather than rediscovering
+it.
+
 ### IR-1330 — Nested array elements unify leaf-wise
 
 Composite array elements — `[[1, 2], [3, 4]]`, `[(1, 2), (3, 4)]` —
