@@ -20086,6 +20086,27 @@ fn primitive_let_statement_shape_is_supported(
         }
         return true;
     }
+    if let PatKind::Wild = pat.kind {
+        // `let _ = init` (spec 6.12.1): the initializer follows value
+        // admission and nothing registers — the wildcard binds no
+        // local. Annotated wildcards stay gated with the kernel's
+        // binding-oriented annotation positions.
+        if ty.is_some() {
+            return false;
+        }
+        return primitive_value_expression_shape_is_supported(
+            init,
+            preceding_bindings,
+            locals,
+            inputs,
+            symbols,
+            type_paths,
+            self_field_projections,
+            unknown_self_fields,
+            direct_call_signatures,
+            primitive_types,
+        );
+    }
     let PatKind::Binding {
         mode,
         name,

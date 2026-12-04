@@ -6215,6 +6215,39 @@ fn probe_destructuring_frontier() {
 }
 
 #[test]
+fn wildcard_let_statements_check_their_initializer() {
+    // `let _ = init` (spec 6.12.1): the initializer checks in
+    // inference position and nothing binds. Scalar, composite, path,
+    // and call initializers all admit.
+    let passing = [
+        "pub fn f() { let _ = 1\n}\n",
+        "pub fn f() { let _ = (1, 2)\n}\n",
+        "pub fn f(x: I32) { let _ = x\n}\n",
+        "fn produce() -> I32 { 1\n}\npub fn f() { let _ = produce()\n}\n",
+        "pub fn f() { let _ = true\n}\n",
+    ];
+    for source in passing {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "wildcard let checks its initializer: {source:?}"
+        );
+    }
+    // Errors inside the initializer still surface: the wildcard
+    // discards the value, not the checking.
+    // Array elements unify with each other, so the U8 anchor
+    // range-checks the literal; tuple elements are heterogeneous and
+    // would not.
+    let output = run_check("pub fn f(x: U8) { let _ = [x, 300]\n}\n", "", &[], &[]);
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("out of range") || stdout.contains("expected"),
+        "initializer errors surface through the wildcard: {stdout}"
+    );
+}
+
+#[test]
 fn nominal_values_at_composite_tails_report_type_diagnostics() {
     // A nominal value at a composite return tail is a certain mismatch:
     // nothing nominal ever coerces to a tuple or array shape.
