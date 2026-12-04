@@ -67,6 +67,24 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1340: Composite values at Str expectations diagnose with composite type display
+
+`let s: Str = t` with `t: (I32, I32)` — a composite value where `Str`
+is expected — now diagnoses `TYPE_MISMATCH` rendering both sides
+(`expected `Str`, found `(I32, I32)``) instead of gating the whole
+body behind `FEATURE_NOT_IMPLEMENTED`. The `CompositeValueTypeMismatch`
+kind generalizes its expectation from `PrimTy` to `ScalarType` — the
+primitive positions wrap in `ScalarType::Primitive`, one rendering arm
+simplifies — so the `Str`-annotated initializer's path and call arms
+classify exactly typed composite syntheses through the same
+`composite_shape_tree` reconstruction. No driver mirror change was
+needed.
+
+**Boundary:** composite syntheses at `Str` in branch tails, operator
+operands, and call arguments at `Str` parameters route through their
+own checkers and stay gated, as do nominal syntheses everywhere and
+composite operands in operator trees.
+
 ## IR-1339: Bare returns at composite return types diagnose with composite type display
 
 `return` with no value in a body signing a tuple or array return —
