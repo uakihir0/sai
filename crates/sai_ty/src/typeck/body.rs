@@ -464,6 +464,15 @@ pub enum PrimitiveBodyErrorKind {
         expected: CompositeBindingShape,
         found: CompositeMismatchOperand,
     },
+    /// `expected <primitive>, found <composite type>` — a primitive
+    /// expectation met by a composite value: a tuple or array never
+    /// coerces to a primitive scalar. The converse of
+    /// `CompositeTypeMismatch`, carrying the found composite as a
+    /// reconstructed display tree with primitive leaves.
+    CompositeValueTypeMismatch {
+        expected: PrimTy,
+        found: CompositeBindingShape,
+    },
     OperatorNotSupported {
         operator: BinOp,
         operand: PrimitiveOperatorOperand,
@@ -5181,9 +5190,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         node: HirId,
     ) -> Result<(), ()> {
         match source_type {
-            // Composite sources and composite annotations are a later
-            // slice — the primitive coercion positions stay gated.
-            LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+            // A composite value never coerces to a primitive scalar —
+            // a certain mismatch naming the composite type, not a
+            // gate. Shapes whose leaves are not all concrete
+            // primitives cannot render yet and stay gated, as do
+            // nominal sources: the found side cannot display nominal
+            // types yet.
+            LocalType::Composite(_) => {
+                let Some(tree) = self.composite_shape_tree(source_type) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                        expected,
+                        found: tree,
+                    },
+                });
+            }
+            LocalType::Nominal(_) => return Err(()),
             LocalType::Concrete(found) if found != expected => {
                 self.errors.push(PrimitiveBodyError {
                     node,
@@ -5314,15 +5339,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A composite parameter takes a composite argument whose
             // leaves unify with the shape's — copies of composite
             // bindings pass leaf-wise exactly like composite annotated
-            // initializers do. Wrong-kind mismatches gate: the mismatch
-            // diagnostic cannot display the composite type yet.
+            // initializers do. A scalar, `Str`, or literal argument
+            // never coerces to the shape — a certain mismatch naming
+            // the composite type, not a gate. Nominal arguments stay
+            // gated: the found side cannot display nominal types yet.
             PrimitiveCallParameter::Composite(shape) => {
                 let interned = intern_composite_shape(&shape, &mut self.composite_types);
                 return match source_type {
                     LocalType::Composite(_) | LocalType::Error(_) => {
                         self.unify_composite_element(source_type, interned, node)
                     }
-                    _ => Err(()),
+                    LocalType::Nominal(_) => Err(()),
+                    _ => {
+                        let Some(operand) = self.composite_mismatch_operand(source_type) else {
+                            return Err(());
+                        };
+                        self.errors.push(PrimitiveBodyError {
+                            node,
+                            kind: PrimitiveBodyErrorKind::CompositeTypeMismatch {
+                                expected: shape,
+                                found: operand,
+                            },
+                        });
+                        Ok(())
+                    }
                 };
             }
             PrimitiveCallParameter::Str => {}
@@ -5416,8 +5456,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     },
                 });
             }
-            PrimitiveCallParameter::Composite(_) => {
-                return Err(());
+            // A literal never types as a tuple or array — the mismatch
+            // is certain, so it diagnoses with the literal's kind.
+            PrimitiveCallParameter::Composite(shape) => {
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::CompositeTypeMismatch {
+                        expected: shape,
+                        found: CompositeMismatchOperand::Literal(scalar_literal_kind(literal)),
+                    },
+                });
             }
         }
         Ok(())
