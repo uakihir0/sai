@@ -6097,6 +6097,49 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_output_projections_report_type_diagnostics() {
+    // `produce().0` / `produce()[0]` — projections chain through a
+    // signed call's composite output; correct uses pass clean.
+    for source in [
+        "fn g() -> (I32, I32) { (1, 2) }\npub fn f() -> I32 { g().0 }\n",
+        "fn g() -> (I32, I32) { (1, 2) }\npub fn f() { let n: I32 = g().0 }\n",
+        "fn g() -> Array<I32, 2> { [1, 2] }\npub fn f() -> I32 { g()[0] }\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{source:?}: correct output projection passes clean:\n{stdout}"
+        );
+    }
+    // The projected leaf checks like any path of its type: scalar
+    // mismatches name both sides, out-of-range indices diagnose.
+    for (source, expected) in [
+        (
+            "fn g() -> (I32, I32) { (1, 2) }\npub fn f() { let n: Bool = g().0 }\n",
+            "expected `Bool`, found `I32`",
+        ),
+        (
+            "fn g() -> (I32, I32) { (1, 2) }\npub fn f() -> Bool { g().0 }\n",
+            "expected `Bool`, found `I32`",
+        ),
+        (
+            "fn g() -> (I32, I32) { (1, 2) }\npub fn f() -> I32 { g().5 }\n",
+            "tuple index out of range",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{source:?}:\n{stdout}");
+        assert!(
+            stdout.contains(expected) && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported diagnostic containing {expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_call_outputs_flow_through_positions() {
     // Every consuming position accepts a composite call output through
     // the shared machinery — correct uses stay clean and gate-free.
