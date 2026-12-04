@@ -6097,6 +6097,34 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_arguments_at_str_parameters_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn g(s: Str) { }\npub fn f(t: (I32, I32)) {\n    g(t)\n}\n",
+            "expected `Str`, found `(I32, I32)`",
+        ),
+        (
+            "pub fn g(s: Str) { }\npub fn f(a: Array<I32, 2>) {\n    g(a)\n}\n",
+            "expected `Str`, found `Array<I32, 2>`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: composite argument at a Str parameter should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_values_at_str_expectations_report_type_diagnostics() {
     for (source, expected) in [
         (

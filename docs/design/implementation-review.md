@@ -67,6 +67,24 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1341: Composite arguments at Str call parameters diagnose with composite type display
+
+`g(t)` with `t: (I32, I32)` against `g(s: Str)` — a composite argument
+where the callee signs a `Str` parameter — now diagnoses
+`TYPE_MISMATCH` rendering both sides (`expected `Str`, found
+`(I32, I32)``) instead of gating the whole body behind
+`FEATURE_NOT_IMPLEMENTED`. The `Str` fallthrough of
+`check_call_parameter` classifies exactly typed composite syntheses
+through the IR-1334 `composite_shape_tree` reconstruction and emits
+the IR-1340-generalized `CompositeValueTypeMismatch` — one kernel arm,
+no driver mirror change. Composite assignments to `Str` places already
+diagnose through the IR-1340 initializer walk the assignment shares.
+
+**Boundary:** composite syntheses at `Str` in branch tails and `Str`
+return tails route through the `Str` branch checkers and stay gated,
+as do nominal syntheses everywhere and composite operands in operator
+trees.
+
 ## IR-1340: Composite values at Str expectations diagnose with composite type display
 
 `let s: Str = t` with `t: (I32, I32)` — a composite value where `Str`
