@@ -11481,46 +11481,87 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if matches!(rest, Some(Some(_))) {
                         return Err(());
                     }
-                    let Some(CompositeType::Array { elem, len }) =
-                        self.composite_types.get(composite).cloned()
-                    else {
-                        return Err(());
-                    };
-                    let exact = before.len() + after.len();
-                    let mismatched = if rest.is_some() {
-                        exact > len
-                    } else {
-                        exact != len
-                    };
-                    if mismatched {
-                        self.errors.push(PrimitiveBodyError {
-                            node: arm.pat.hir_id,
-                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
-                                expected: len,
-                                found: exact,
-                            },
-                        });
-                    }
-                    for pattern in before.iter().chain(after.iter()) {
-                        self.bind_tuple_pattern(std::slice::from_ref(pattern), &[elem])?;
+                    match self.composite_types.get(composite).cloned() {
+                        Some(CompositeType::Array { elem, len }) => {
+                            let exact = before.len() + after.len();
+                            let mismatched = if rest.is_some() {
+                                exact > len
+                            } else {
+                                exact != len
+                            };
+                            if mismatched {
+                                self.errors.push(PrimitiveBodyError {
+                                    node: arm.pat.hir_id,
+                                    kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                        expected: len,
+                                        found: exact,
+                                    },
+                                });
+                            }
+                            for pattern in before.iter().chain(after.iter()) {
+                                self.bind_tuple_pattern(std::slice::from_ref(pattern), &[elem])?;
+                            }
+                        }
+                        // A slice pattern over a non-array composite —
+                        // `match t { [a, b] => .. }` at a tuple — is a
+                        // type mismatch, not a gate (spec 6.21.3): the
+                        // pattern elements bind as errors so the arm
+                        // body still checks without cascading.
+                        Some(_) => {
+                            let Some(found) =
+                                self.pattern_mismatch_operand(LocalType::Composite(composite))
+                            else {
+                                return Err(());
+                            };
+                            self.errors.push(PrimitiveBodyError {
+                                node: arm.pat.hir_id,
+                                kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                                    pattern_tuple: false,
+                                    found,
+                                },
+                            });
+                            self.bind_error_pattern_elements(before);
+                            self.bind_error_pattern_elements(after);
+                        }
+                        None => return Err(()),
                     }
                 }
                 PatKind::Tuple(patterns) => {
-                    let Some(CompositeType::Tuple(element_types)) = composite_type.clone() else {
-                        return Err(());
-                    };
-                    if patterns.len() != element_types.len() {
-                        self.errors.push(PrimitiveBodyError {
-                            node: arm.pat.hir_id,
-                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
-                                expected: element_types.len(),
-                                found: patterns.len(),
-                            },
-                        });
-                    }
-                    self.bind_tuple_pattern(patterns, &element_types)?;
-                    if patterns.len() > element_types.len() {
-                        self.bind_error_pattern_elements(&patterns[element_types.len()..]);
+                    match composite_type.clone() {
+                        Some(CompositeType::Tuple(element_types)) => {
+                            if patterns.len() != element_types.len() {
+                                self.errors.push(PrimitiveBodyError {
+                                    node: arm.pat.hir_id,
+                                    kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                        expected: element_types.len(),
+                                        found: patterns.len(),
+                                    },
+                                });
+                            }
+                            self.bind_tuple_pattern(patterns, &element_types)?;
+                            if patterns.len() > element_types.len() {
+                                self.bind_error_pattern_elements(&patterns[element_types.len()..]);
+                            }
+                        }
+                        // A tuple pattern over a non-tuple composite —
+                        // `match arr { (a, b) => .. }` at an array —
+                        // diagnoses like the slice cross-kind arm.
+                        Some(_) => {
+                            let Some(found) =
+                                self.pattern_mismatch_operand(LocalType::Composite(composite))
+                            else {
+                                return Err(());
+                            };
+                            self.errors.push(PrimitiveBodyError {
+                                node: arm.pat.hir_id,
+                                kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                                    pattern_tuple: true,
+                                    found,
+                                },
+                            });
+                            self.bind_error_pattern_elements(patterns);
+                        }
+                        None => return Err(()),
                     }
                 }
                 PatKind::Wild => {}

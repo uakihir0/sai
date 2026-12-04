@@ -6263,6 +6263,57 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn cross_kind_match_patterns_report_type_mismatch() {
+    let output = run_check(
+        concat!(
+            "pub fn f(t: (I32, I32)) -> I32 {\n",
+            "    match t { [a, b] => a + b\n}\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "slice at tuple is not a passing program"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "slice at tuple reports TYPE_MISMATCH, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("expected an array"),
+        "slice at tuple expects an array, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "cross-kind mismatch diagnoses without gating, got: {stdout}"
+    );
+
+    let output = run_check(
+        concat!(
+            "pub fn f(arr: Array<I32, 2>) -> I32 {\n",
+            "    match arr { (a, b) => a + b\n}\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "tuple at array is not a passing program"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected a tuple"),
+        "tuple at array expects a tuple, got: {stdout}"
+    );
+}
+
+#[test]
 fn slice_patterns_in_match_destructure_array_scrutinees() {
     let output = run_check(
         concat!(

@@ -130,6 +130,30 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1362: cross-kind composite patterns in match report TYPE_MISMATCH
+
+**状況**: `match t { [a, b] => .. }`（tuple scrutinee への slice パターン）と
+`match arr { (a, b) => .. }`（配列 scrutinee への tuple パターン）は IR-1361
+後も `_ => return Err(())` でゲートされていた。
+
+**実装**: `check_tuple_match_arms` の tuple/slice 両アームを let-else から
+composite 種別の match に再編し、cross-kind ケースで IR-1356 の
+`PatternTypeMismatch` を発行 — パターン要素はエラー束縛してアーム本体の
+チェックを継続する（diagnose-and-continue、arity 不一致の先例に一致）。
+アドミッション変更不要 — ドライバは構造的に両パターンを既に admit 済み。
+
+**検証**:
+- `match t { [a, b] => a + b }` — `TYPE_MISMATCH: expected an array, found `(I32, I32)``
+- `match arr { (a, b) => a + b }` — `TYPE_MISMATCH: expected a tuple, found `Array<I32, 2>``
+- 正しい slice アームのベースラインは引き続き受理
+
+**境界**: nominal 葉を含む複合の形状木は表示不可で従来どおりゲート
+（IR-1356/1357 と同じ制限）。match での名前付き rest は後のスライス。
+
+**Files**:
+- `crates/sai_ty/src/typeck/body.rs` — cross-kind 診断 + アーム再編
+- `crates/sai_cli/tests/check_empty_source.rs` — `cross_kind_match_patterns_report_type_mismatch`
+
 ## IR-1361: `match` での slice パターンが配列 scrutinee を分解
 
 **状況**: `match arr { [a, b] => a + b }` — 配列 scrutinee に対する slice
