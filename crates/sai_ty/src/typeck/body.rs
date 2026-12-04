@@ -1792,10 +1792,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// like the composite-expectation operand, plus composite values
     /// of the opposite kind (arrays at tuple patterns, tuples at slice
     /// patterns) display through their reconstructed shape tree.
-    fn pattern_mismatch_operand(
-        &self,
-        local_type: LocalType,
-    ) -> Option<CompositeMismatchOperand> {
+    fn pattern_mismatch_operand(&self, local_type: LocalType) -> Option<CompositeMismatchOperand> {
         if let Some(tree) = self.composite_shape_tree(local_type) {
             return Some(CompositeMismatchOperand::Composite(tree));
         }
@@ -2986,8 +2983,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         let local_type = self.check_initializer_value(init, None)?.local_type;
         let tuple_elements = match local_type {
-            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned()
-            {
+            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned() {
                 Some(CompositeType::Tuple(element_types)) => Some(element_types),
                 _ => None,
             },
@@ -3060,8 +3056,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         let local_type = self.check_initializer_value(init, None)?.local_type;
         let array_shape = match local_type {
-            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned()
-            {
+            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned() {
                 Some(CompositeType::Array { elem, len }) => Some((elem, len)),
                 _ => None,
             },
