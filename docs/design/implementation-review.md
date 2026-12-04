@@ -67,6 +67,29 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1344: Composite call outputs sign and flow through the checker
+
+`produce()` for `fn produce() -> (I32, I32)` — a direct call yielding
+a composite — now signs its output and checks at every consuming
+position instead of gating the caller behind
+`FEATURE_NOT_IMPLEMENTED`. A new `PrimitiveCallOutput::Composite`
+variant carries the driver-projected shape (interned into the
+composite arena exactly like composite parameter shapes); the scan
+falls back to composite shape resolution when the return type
+resolves to neither primitive, `Str`, unit, nor record. The kernel's
+call output mapping interns the shape, so `produce()` at a scalar
+tail diagnoses `expected `I32`, found `(I32, I32)``, correct
+composite tails, bindings, and arguments pass clean, and scalar
+bindings mismatch — all through the machinery the earlier composite
+slices built, with no per-position kernel work. The two `Str`-mirror
+family projections gate composite outputs since composites are not
+`Str` families.
+
+**Boundary:** projections on composite call outputs (`produce().0`),
+composite outputs in method-call signatures (the string-family layer
+cannot represent them), composite loop break values, and nominal
+syntheses everywhere stay gated for their own slices.
+
 ## IR-1343: Composite conditions diagnose with composite type display
 
 `if t` / `while t` with `t: (I32, I32)` — a composite value in

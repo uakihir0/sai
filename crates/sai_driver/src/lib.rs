@@ -24448,6 +24448,7 @@ struct PrimitiveFunctionCallSignature {
     /// parameters never sign — and every consumer resolves the composite
     /// shape through this map first.
     composite_parameters: HashMap<usize, sai_ty::typeck::body::CompositeBindingShape>,
+    composite_output: Option<sai_ty::typeck::body::CompositeBindingShape>,
 }
 
 /// Resolve a parameter type into the kernel's composite binding shape:
@@ -25116,6 +25117,14 @@ fn direct_primitive_call_site(
                 FunctionDirectType::Record(def) => {
                     sai_ty::typeck::body::PrimitiveCallOutput::Record(def)
                 }
+            };
+            // Composite outputs signed through the sidecar — the
+            // positional output holds a `Unit` placeholder.
+            let output = match (&output, &signature.composite_output) {
+                (sai_ty::typeck::body::PrimitiveCallOutput::Unit, Some(shape)) => {
+                    sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape.clone())
+                }
+                _ => output,
             };
             Some(sai_ty::typeck::body::PrimitiveCallSignature {
                 callee: callee.hir_id,
@@ -28952,6 +28961,9 @@ fn str_expr_family(
                     // Unit-output calls yield no value to mirror — the
                     // kernel owns their statement-position checking.
                     sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
+                    // Composite outputs are not `Str` families — calls
+                    // yielding them gate in the `-> Str` mirror.
+                    sai_ty::typeck::body::PrimitiveCallOutput::Composite(_) => None,
                 }) else {
                     return Ok(None);
                 };
@@ -34487,6 +34499,8 @@ fn str_pure_init_family(
                         sai_ty::typeck::body::PrimitiveCallOutput::Record(_) => "`Record`",
                         // Unit-output calls yield no value to mirror.
                         sai_ty::typeck::body::PrimitiveCallOutput::Unit => return None,
+                        // Composite outputs are not `Str` families.
+                        sai_ty::typeck::body::PrimitiveCallOutput::Composite(_) => return None,
                     },
                 )
             } else if let Some(signature) = str_self_method_call(init, inputs) {
@@ -49190,6 +49204,7 @@ impl RootDatabase {
             // I32) { .. }` seeds a signature so statement-position calls
             // check their arguments. An explicit `-> ()` resolves to the
             // same kind.
+            let mut composite_output = None;
             let output = match sig.ret {
                 None => FunctionDirectType::Unit,
                 Some(return_ty) => match resolve_function_direct_type(
@@ -49209,7 +49224,24 @@ impl RootDatabase {
                     Some(FunctionDirectType::Unit) => FunctionDirectType::Unit,
                     None => match resolve_record_type_def(*return_ty, Some(&type_paths)) {
                         Some(def) => FunctionDirectType::Record(def),
-                        None => continue,
+                        None => match resolve_composite_binding_shape(
+                            *return_ty,
+                            Some(&type_paths),
+                            &self.symbols,
+                            &inputs,
+                            &collection.target_cfg,
+                        ) {
+                            Some(
+                                shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Array {
+                                    ..
+                                }),
+                            ) => {
+                                composite_output = Some(shape);
+                                FunctionDirectType::Unit
+                            }
+                            _ => continue,
+                        },
                     },
                     _ => continue,
                 },
@@ -49220,6 +49252,7 @@ impl RootDatabase {
                 parameters,
                 output,
                 composite_parameters,
+                composite_output,
             };
             if ambiguous_definitions.contains(&def_id) {
                 continue;
@@ -121095,6 +121128,63 @@ property "shared"() {}
                 matches!(check, FunctionBodyTypeCheck::Unsupported),
                 "owner {index} exceeds the nested-tail slice: {check:#?}"
             );
+        }
+    }
+
+    #[test]
+    fn function_body_type_check_flows_composite_call_outputs() {
+        let root = concat!(
+            "fn produce() -> (I32, I32) { (1, 2) }\n",
+            "fn consume(p: (I32, I32)) { }\n",
+            "pub fn output_at_scalar_tail() -> I32 { produce() }\n",
+            "pub fn output_at_composite_tail() -> (I32, I32) { produce() }\n",
+            "pub fn output_at_scalar_binding() { let n: I32 = produce() }\n",
+            "pub fn output_at_composite_binding() { let t: (I32, I32) = produce() }\n",
+            "pub fn output_as_argument() { consume(produce()) }\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite output functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 7);
+        // Composite outputs sign through the sidecar and intern like
+        // composite parameter shapes — every consuming position checks
+        // against the interned composite.
+        for (index, expected_message) in [
+            (2, Some("expected `I32`, found `(I32, I32)`")),
+            (3, None),
+            (4, Some("expected `I32`, found `(I32, I32)`")),
+            (5, None),
+            (6, None),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite output body remains in the supported slice")
+            else {
+                panic!("index {index}: composite output body remains in the supported slice");
+            };
+            match expected_message {
+                Some(message) => {
+                    assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+                    assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+                    assert_eq!(diagnostics[0].message, message, "index {index}");
+                }
+                None => assert!(
+                    diagnostics.is_empty(),
+                    "index {index}: correct composite output use passes clean: {diagnostics:?}"
+                ),
+            }
         }
     }
 

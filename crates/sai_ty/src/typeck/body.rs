@@ -224,14 +224,16 @@ pub struct PrimitiveCallSignature {
     pub output: PrimitiveCallOutput,
 }
 
-/// What a direct call yields: a primitive literal family or `Str`.
-/// `Str` is not a `PrimTy`, so `-> Str` callees need their own output
-/// kind.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What a direct call yields: a primitive literal family, `Str`, a
+/// record, a composite, or unit. `Str` is not a `PrimTy`, so `-> Str`
+/// callees need their own output kind; composite outputs carry the
+/// driver-projected shape like composite parameters do.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PrimitiveCallOutput {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+    Composite(CompositeBindingShape),
     Unit,
 }
 
@@ -12255,6 +12257,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             PrimitiveCallOutput::Primitive(output) => Ok(LocalType::Concrete(output)),
             PrimitiveCallOutput::Str => Ok(LocalType::Str),
             PrimitiveCallOutput::Record(def) => Ok(LocalType::Nominal(def)),
+            PrimitiveCallOutput::Composite(shape) => {
+                Ok(intern_composite_shape(&shape, &mut self.composite_types))
+            }
             // Unit-output calls have no representable value type —
             // statement positions intercept them before this conversion,
             // so value positions stay gated with the unit-type slice.
