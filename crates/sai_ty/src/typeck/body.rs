@@ -11893,6 +11893,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 });
                 Ok(())
             }
+            // A composite condition can never hold — sai has no
+            // truthiness coercion — so `if t` on a tuple or array is a
+            // type error naming the composite type, not a gate.
+            // Nominal conditions stay gated with the nominal display
+            // frontier.
+            LocalType::Composite(_) => {
+                let Some(tree) = self.composite_shape_tree(local_type) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: condition.hir_id,
+                    kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                        expected: ScalarType::Primitive(PrimTy::Bool),
+                        found: tree,
+                    },
+                });
+                Ok(())
+            }
             _ => Err(()),
         }
     }

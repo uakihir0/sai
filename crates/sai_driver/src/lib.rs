@@ -121099,6 +121099,57 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_diagnoses_composite_conditions() {
+        let root = concat!(
+            "pub fn tuple_if_condition(t: (I32, I32)) {\n    if t { }\n}\n",
+            "pub fn array_if_condition(a: Array<I32, 2>) {\n    if a { }\n}\n",
+            "pub fn tuple_while_condition(t: (I32, I32)) {\n    while t { }\n}\n",
+            "pub fn correct_condition(c: Bool) {\n    if c { }\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite condition functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 4);
+        // A composite condition can never hold — sai has no truthiness
+        // coercion — so it is a certain mismatch naming the composite
+        // type, not a gate.
+        for (index, expected_message) in [
+            (0, "expected `Bool`, found `(I32, I32)`"),
+            (1, "expected `Bool`, found `Array<I32, 2>`"),
+            (2, "expected `Bool`, found `(I32, I32)`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite condition remains in the supported slice")
+            else {
+                panic!("composite condition remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // A correct `Bool` condition still passes.
+        assert!(matches!(
+            owners[3]
+                .body_type_check()
+                .expect("correct condition body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
+    }
+
+    #[test]
     fn function_body_type_check_diagnoses_composite_branch_tails_at_str_expectations() {
         let root = concat!(
             "pub fn composite_branch(t: (I32, I32), c: Bool) {\n",
