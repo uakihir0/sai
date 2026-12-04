@@ -121099,6 +121099,57 @@ property "shared"() {}
     }
 
     #[test]
+    fn function_body_type_check_diagnoses_composite_branch_tails_at_str_expectations() {
+        let root = concat!(
+            "pub fn composite_branch(t: (I32, I32), c: Bool) {\n",
+            "    let s: Str = if c { t } else { \"a\" }\n}\n",
+            "pub fn composite_array_branch(a: Array<I32, 2>, c: Bool) {\n",
+            "    let s: Str = if c { a } else { \"b\" }\n}\n",
+            "pub fn correct_branches(c: Bool) {\n",
+            "    let s: Str = if c { \"a\" } else { \"b\" }\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite branch at Str functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 3);
+        // A composite branch tail at a `Str` expectation is a certain
+        // mismatch naming the composite type — not a gate.
+        for (index, expected_message) in [
+            (0, "expected `Str`, found `(I32, I32)`"),
+            (1, "expected `Str`, found `Array<I32, 2>`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite branch at Str remains in the supported slice")
+            else {
+                panic!("composite branch at Str remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // Correct `Str` branches still pass.
+        assert!(matches!(
+            owners[2]
+                .body_type_check()
+                .expect("correct branches body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
+    }
+
+    #[test]
     fn function_body_type_check_diagnoses_composite_arguments_at_str_parameters() {
         let root = concat!(
             "pub fn take_str(s: Str) { }\n",

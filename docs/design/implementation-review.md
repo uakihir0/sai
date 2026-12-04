@@ -67,6 +67,24 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1342: Composite branch tails at Str expectations diagnose with composite type display
+
+`let s: Str = if c { t } else { "a" }` with `t: (I32, I32)` — a
+composite branch tail where `Str` is expected — now diagnoses
+`TYPE_MISMATCH` rendering both sides (`expected `Str`, found
+`(I32, I32)``) instead of gating the whole body behind
+`FEATURE_NOT_IMPLEMENTED`. The shared `check_str_branch_tail` path
+checker — reached through `Str` annotated initializers, their
+assignments, and every branch position the `Str` branch machinery
+admits — classifies exactly typed composite syntheses through the
+`composite_shape_tree` reconstruction and emits the generalized
+`CompositeValueTypeMismatch`. One kernel arm, no driver mirror change.
+
+**Boundary:** `-> Str` tails — plain and composite alike, whether
+direct or branch-wise — are a separate unimplemented admission area
+(the correct-branches shape gates too), as are nominal syntheses
+everywhere and composite operands in operator trees.
+
 ## IR-1341: Composite arguments at Str call parameters diagnose with composite type display
 
 `g(t)` with `t: (I32, I32)` against `g(s: Str)` — a composite argument
