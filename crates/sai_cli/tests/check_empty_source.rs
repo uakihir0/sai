@@ -6097,6 +6097,53 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_tails_at_primitive_returns_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn f(t: (I32, I32)) -> I32 {\n    t\n}\n",
+            "expected `I32`, found `(I32, I32)`",
+        ),
+        (
+            "pub fn f(a: Array<I32, 2>) -> I32 {\n    a\n}\n",
+            "expected `I32`, found `Array<I32, 2>`",
+        ),
+        (
+            "pub fn f(t: (I32, I32)) -> I32 {\n    return t\n}\n",
+            "expected `I32`, found `(I32, I32)`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: composite tail at a primitive return should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+    // Both branches of an `if` tail at a primitive return report their
+    // own composite mismatch.
+    let output = run_check(
+        "pub fn f(t: (I32, I32), c: Bool) -> I32 {\n    if c { t } else { t }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        stdout.matches("expected `I32`, found `(I32, I32)`").count(),
+        2,
+        "each branch reports its own mismatch:\n{stdout}"
+    );
+}
+
+#[test]
 fn composite_values_at_primitive_expectations_report_type_diagnostics() {
     for (source, expected) in [
         (

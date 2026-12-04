@@ -6925,9 +6925,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         self.validate_projection_bases_in(expression)?;
         let local_type = self.check_expr_value(expression, expected)?;
         match local_type {
-            // Composite tails against primitive expectations are a later
-            // slice — composite return types need their own rendering.
-            LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+            // A composite value never coerces to a primitive scalar — a
+            // certain mismatch naming the composite type, not a gate.
+            // Shapes whose leaves are not all concrete primitives cannot
+            // render yet and stay gated, as do nominal tails: the found
+            // side cannot display nominal types yet.
+            LocalType::Composite(_) => {
+                let Some(tree) = self.composite_shape_tree(local_type) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                        expected,
+                        found: tree,
+                    },
+                });
+            }
+            LocalType::Nominal(_) => return Err(()),
             LocalType::Error(found) => {
                 if let Some(found) = found {
                     self.check_concrete_tail_type(found, expected, expression.hir_id);
