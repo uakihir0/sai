@@ -12463,6 +12463,7 @@ fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
     symbols: &Interner,
+    record_type_defs: Option<&HashMap<String, DefId>>,
 ) -> (
     HashMap<DefId, ForeignRecordScan>,
     HashMap<DefId, ForeignEnumScan>,
@@ -12566,9 +12567,22 @@ fn scan_foreign_record_fields(
                                         )?;
                                         let trimmed: String =
                                             text.chars().filter(|c| !c.is_whitespace()).collect();
-                                        primitive_method_field_type(&trimmed).map(
-                                            sai_ty::typeck::body::ConstructorFieldType::Primitive,
-                                        )
+                                        primitive_method_field_type(&trimmed)
+                                            .map(
+                                                sai_ty::typeck::body::ConstructorFieldType::Primitive,
+                                            )
+                                            .or_else(|| {
+                                                let normalized = sai_syntax::normalize_identifier(
+                                                    trimmed.strip_prefix("r#").unwrap_or(&trimmed),
+                                                );
+                                                record_type_defs
+                                                    .and_then(|defs| {
+                                                        defs.get(normalized.as_str()).copied()
+                                                    })
+                                                    .map(
+                                                        sai_ty::typeck::body::ConstructorFieldType::Record,
+                                                    )
+                                            })
                                     })
                                     .collect();
                             if let Some(payload) = payload {
@@ -12594,7 +12608,17 @@ fn scan_foreign_record_fields(
                                         text.chars().filter(|c| !c.is_whitespace()).collect();
                                     let leaf = primitive_method_field_type(&trimmed).map(
                                         sai_ty::typeck::body::ConstructorFieldType::Primitive,
-                                    )?;
+                                    )
+                                        .or_else(|| {
+                                            let normalized = sai_syntax::normalize_identifier(
+                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
+                                            );
+                                            record_type_defs
+                                                .and_then(|defs| defs.get(normalized.as_str()).copied())
+                                                .map(
+                                                    sai_ty::typeck::body::ConstructorFieldType::Record,
+                                                )
+                                        })?;
                                     Some((
                                         sai_syntax::normalize_identifier(
                                             name.strip_prefix("r#").unwrap_or(&name),
@@ -12656,6 +12680,7 @@ fn scan_foreign_record_fields(
             let mut all_fields: HashSet<String> = HashSet::new();
             let mut str_fields: HashSet<String> = HashSet::new();
             let mut candidates: Vec<String> = Vec::new();
+            let mut composite_type_texts: HashMap<String, String> = HashMap::new();
             let mut admissible = true;
             if let Some(field_list) = struct_def.fields() {
                 for field in field_list.fields() {
@@ -12691,10 +12716,16 @@ fn scan_foreign_record_fields(
                     } else if ty_text == "Str" {
                         str_fields.insert(normalized_field);
                     } else {
-                        // Composite and unresolvable fields stay outside
-                        // this slice — the whole record gates.
-                        admissible = false;
-                        break;
+                        // Composite fields mirror the same-file scan: the
+                        // normalized type text resolves against the
+                        // owner's scope at construction time, so nested
+                        // records construct when both types are visible.
+                        composite_type_texts.insert(
+                            normalized_field,
+                            sai_syntax::normalize_identifier(
+                                ty_text.strip_prefix("r#").unwrap_or(ty_text.as_str()),
+                            ),
+                        );
                     }
                 }
             }
@@ -12707,6 +12738,7 @@ fn scan_foreign_record_fields(
                         candidates,
                         all_fields,
                         str_fields,
+                        composite_type_texts,
                     },
                 );
             }
@@ -15076,6 +15108,10 @@ fn check_function_body_primitive_local_block(
                                 scan.str_fields.clone(),
                             ),
                         );
+                        if !scan.composite_type_texts.is_empty() {
+                            record_composite_fields
+                                .insert(name.clone(), scan.composite_type_texts.clone());
+                        }
                     }
                 }
             }
@@ -42147,6 +42183,7 @@ struct ForeignRecordScan {
     candidates: Vec<String>,
     all_fields: HashSet<String>,
     str_fields: HashSet<String>,
+    composite_type_texts: HashMap<String, String>,
 }
 
 // Variant scan of an enum declared in a sibling module — the same data
@@ -51779,6 +51816,7 @@ impl RootDatabase {
                                             collection,
                                             snapshot,
                                             &self.symbols,
+                                            inputs.record_type_defs.borrow().as_ref(),
                                         );
                                     *inputs.foreign_record_scans.borrow_mut() =
                                         Some(foreign_records);

@@ -6263,6 +6263,31 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn imported_composite_construction_checks() {
+    // Foreign records with record-typed fields and foreign enums with
+    // nominal payload leaves construct when both types are visible in
+    // the owner's scope (IR-1370): leaf resolution mirrors the
+    // same-file scan, keyed through `record_type_defs` at scan time.
+    let util = concat!(
+        "pub type Inner { n: I32 }\n",
+        "pub type Outer { inner: Inner, m: I32 }\n",
+        "pub enum Wrap { Box(Inner), Empty }\n",
+    );
+    for source in [
+        "use acme:empty/util.{Inner, Outer}\npub fn f() -> I32 { let i = Inner(n: 1)\nlet o = Outer(inner: i, m: 2)\no.m\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Inner, Outer}\npub fn f() -> I32 { let o = Outer(inner: Inner(n: 1), m: 2)\no.m\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Inner, Outer}\npub fn f() -> I32 { let i = Inner(n: 1)\nlet o = Outer(inner: i, m: 2)\no.inner.n\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Inner, Wrap}\npub fn f() -> I32 { let i = Inner(n: 1)\nlet w = Wrap.Box(i)\n0\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+}
+
+#[test]
 fn imported_enum_variants_check_in_bodies_and_patterns() {
     // Enums imported from a sibling module construct and match with the
     // same checking local enums get (IR-1368): unit variants in
