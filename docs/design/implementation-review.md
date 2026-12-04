@@ -4,6 +4,28 @@
 
 ## Open for review
 
+## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
+
+Probe findings recorded for the next large slice. Although the stage-0
+availability line (spec §16.5 item 1) lists `Option`, `Some`, `None`,
+`Result`, `Ok`, `Err` as available types and variants, none of it is
+implemented in the check slice today:
+
+- `pub fn f(x: I32) -> Option<I32> { Some(x) }` — GATED
+- `-> Option<I32> { None }` — GATED
+- matching `Some(x) => x, None => 0` — GATED
+- `x.checked_add(1)` — produces a `METHOD_NOT_FOUND`-class diagnostic
+  rather than a gate (correct: the integer table deliberately omits
+  `checked_*` because their `Option` outputs are not representable)
+
+No builtin-`Option` machinery exists in the kernel (`sai_ty`); the
+`Option` mentions there are Rust's own type in input struct fields.
+Implementing the availability line therefore requires the generic-enum
+instantiation machinery first — the same prerequisite as the integer
+`checked_*` family, `to_ascii_char`/`to_ascii_byte`, `Bool.then`, and
+float `trunc_to`/`checked_trunc_to`. Until then the primitive method
+tables are at their natural stage-0 maximum.
+
 ## IR-1371: `Str` projection return frontier — probe map (not yet implemented)
 
 Probe findings for a future slice, recorded so the investigation does
