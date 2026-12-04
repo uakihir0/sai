@@ -108657,6 +108657,17 @@ property "shared"() {}
                 ));
                 continue;
             }
+            if index == 12 {
+                // `let (first, second): (I32, I32) = (1, 2)` destructures
+                // the annotated tuple and returns the first leaf.
+                assert!(matches!(
+                    owner
+                        .body_type_check()
+                        .expect("annotated destructuring is checked"),
+                    FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+                ));
+                continue;
+            }
             if index == 13 {
                 // `let value: Number = 42` annotates through the transparent
                 // alias and returns the copy.
