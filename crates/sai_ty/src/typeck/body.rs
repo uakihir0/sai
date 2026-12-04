@@ -479,6 +479,12 @@ pub enum PrimitiveBodyErrorKind {
     MissingCompositeBlockTail {
         expected: CompositeBindingShape,
     },
+    /// `expected <composite type>, found `()`` — a bare `return` in a
+    /// body signing a composite return: the unit value never coerces
+    /// to the tuple or array shape.
+    MissingCompositeReturnValue {
+        expected: CompositeBindingShape,
+    },
     OperatorNotSupported {
         operator: BinOp,
         operand: PrimitiveOperatorOperand,
@@ -6095,11 +6101,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     fn check_return(&mut self, hir_id: HirId, value: Option<&'hir Expr<'hir>>) -> Result<(), ()> {
         if let Some(composite) = self.composite_return_type {
             // A composite `return` value checks against the return shape
-            // like a composite tail; a bare `return` is unit-typed and
-            // stays gated for its own slice.
+            // like a composite tail; a bare `return` is unit-typed — a
+            // certain mismatch mirroring the primitive missing-return
+            // diagnostic.
             return match value {
                 Some(value) => self.check_composite_expr_expected(value, composite),
-                None => Err(()),
+                None => {
+                    let Some(tree) = self.composite_shape_tree(composite) else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node: hir_id,
+                        kind: PrimitiveBodyErrorKind::MissingCompositeReturnValue {
+                            expected: tree,
+                        },
+                    });
+                    Ok(())
+                }
             };
         }
         // `return N(v: 0)` in a record-returning body checks the

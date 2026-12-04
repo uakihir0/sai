@@ -23365,6 +23365,20 @@ fn primitive_body_errors_to_diagnostics(
                     "type mismatch",
                 )?
             }
+            PrimitiveBodyErrorKind::MissingCompositeReturnValue { expected } => {
+                const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected `{}`, found `()`",
+                        composite_binding_shape_display(&expected)
+                    ),
+                    "type mismatch",
+                )?
+            }
             PrimitiveBodyErrorKind::CompositeLiteralAgainstPrimitive { expected, tuple } => {
                 const_literal_diagnostic(
                     owner.id,
@@ -121082,6 +121096,56 @@ property "shared"() {}
                 "owner {index} exceeds the nested-tail slice: {check:#?}"
             );
         }
+    }
+
+    #[test]
+    fn function_body_type_check_diagnoses_bare_returns_at_composite_returns() {
+        let root = concat!(
+            "pub fn early_bare_return(x: I32) -> (I32, I32) {\n",
+            "    if x == 1 {\n        return\n    }\n    (x, 1)\n}\n",
+            "pub fn early_bare_return_array(x: I32) -> Array<I32, 2> {\n",
+            "    if x == 1 {\n        return\n    }\n    [x, 1]\n}\n",
+            "pub fn valued_return(x: I32) -> (I32, I32) {\n    return (x, 1)\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("bare return at composite functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 3);
+        // A bare `return` in a composite-returning body is unit-typed —
+        // a certain mismatch rendering the composite shape.
+        for (index, expected_message) in [
+            (0, "expected `(I32, I32)`, found `()`"),
+            (1, "expected `Array<I32, 2>`, found `()`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("bare return at composite remains in the supported slice")
+            else {
+                panic!("bare return at composite remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // A `return` with a composite value still passes.
+        assert!(matches!(
+            owners[2]
+                .body_type_check()
+                .expect("valued return body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
     }
 
     #[test]
