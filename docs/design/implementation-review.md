@@ -67,6 +67,27 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1338: Missing tails at composite return types diagnose with composite type display
+
+`pub fn f(x: I32) -> (I32, I32) { let n = x }` — a statement-only body
+where the function signs a tuple or array return — now diagnoses
+`TYPE_MISMATCH` rendering the composite shape
+(`expected `(I32, I32)`, found `()``, mirroring the primitive
+missing-tail diagnostic) instead of gating the whole body behind
+`FEATURE_NOT_IMPLEMENTED`. The composite missing-tail path in
+`check_block_composite_expected` now mirrors the primitive divergence
+analysis exactly: direct `return` statements and verifiably-diverging
+`if`/`match`/`loop` expressions make the block `Never` (which
+coerces), possibly-diverging shapes stay gated unless the statements
+errored on their own, and certainly-falling-through bodies emit the
+new `MissingCompositeBlockTail` kind with the shape reconstructed
+through `composite_shape_tree`. No driver mirror change was needed.
+
+**Boundary:** possibly-diverging statement-only bodies (their own
+analysis slice, shared with the primitive frontier), bare `return`
+with no value at composite returns, composite operands in operator
+trees, and composite values at `Str` expectations stay gated.
+
 ## IR-1337: Composite tails at primitive return types diagnose with composite type display
 
 `pub fn f(t: (I32, I32)) -> I32 { t }` — a composite tail where the

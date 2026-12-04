@@ -6097,6 +6097,47 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_return_missing_tails_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn f(x: I32) -> (I32, I32) {\n    let n = x\n}\n",
+            "expected `(I32, I32)`, found `()`",
+        ),
+        (
+            "pub fn f(x: I32) -> Array<I32, 2> {\n    let n = x\n}\n",
+            "expected `Array<I32, 2>`, found `()`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: missing composite tail should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+    // A diverging `return` statement makes the block `Never`, which
+    // coerces — no missing-tail diagnostic.
+    let output = run_check(
+        "pub fn f(x: I32) -> (I32, I32) {\n    return (x, 1)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "diverging return coerces to the composite return"
+    );
+}
+
+#[test]
 fn composite_tails_at_primitive_returns_report_type_diagnostics() {
     for (source, expected) in [
         (

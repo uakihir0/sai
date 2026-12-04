@@ -473,6 +473,12 @@ pub enum PrimitiveBodyErrorKind {
         expected: PrimTy,
         found: CompositeBindingShape,
     },
+    /// `expected <composite type>, found `()`` — a statement-only
+    /// block where a composite value is expected: the missing tail is
+    /// a certain mismatch once divergence analysis rules out `Never`.
+    MissingCompositeBlockTail {
+        expected: CompositeBindingShape,
+    },
     OperatorNotSupported {
         operator: BinOp,
         operand: PrimitiveOperatorOperand,
@@ -1383,25 +1389,60 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         let literal_floor = self.literal_variables.len();
         let Some(tail) = block.tail else {
-            // A statement-only composite body mirrors the primitive one:
-            // a direct `return` statement diverges, so the block is
-            // `Never` and coerces to the composite expectation. Other
-            // missing-tail shapes are certain mismatches, but their
-            // diagnostic needs composite type display — they stay gated
+            // A statement-only composite body mirrors the primitive one
+            // exactly: a diverging statement makes the block `Never`,
+            // which coerces; a certainly-falling-through block is
+            // missing its value tail — a certain mismatch rendering the
+            // composite shape. Possibly-diverging shapes stay gated
             // unless the statements produced errors of their own, which
             // must surface instead of hiding behind the gate.
             let mut diverges = false;
+            let mut maybe_diverges = false;
             let error_floor = self.errors.len();
             for stmt in block.stmts {
                 self.check_stmt(stmt)?;
                 if let StmtKind::Expr(expression) = stmt.kind {
-                    if let ExprKind::Return(_) = expression.kind {
-                        diverges = true;
+                    match expression.kind {
+                        ExprKind::Return(_) => diverges = true,
+                        ExprKind::If { els: Some(_), .. } | ExprKind::Match { .. } => {
+                            if expr_diverges(expression) {
+                                diverges = true;
+                            } else {
+                                maybe_diverges = true;
+                            }
+                        }
+                        ExprKind::Loop {
+                            source: LoopSource::Loop,
+                            ..
+                        } => {
+                            if expr_diverges(expression) {
+                                diverges = true;
+                            } else {
+                                maybe_diverges = true;
+                            }
+                        }
+                        ExprKind::Break { .. } | ExprKind::Continue { .. } => maybe_diverges = true,
+                        _ => {}
                     }
                 }
             }
-            if !diverges && !self.has_hard_errors_since(error_floor) {
-                return Err(());
+            if !diverges {
+                if maybe_diverges && !self.has_hard_errors_since(error_floor) {
+                    return Err(());
+                }
+                if !maybe_diverges {
+                    let Some(tree) = self.composite_shape_tree(expected) else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node: block
+                            .stmts
+                            .last()
+                            .map(|stmt| stmt.hir_id)
+                            .unwrap_or(block.hir_id),
+                        kind: PrimitiveBodyErrorKind::MissingCompositeBlockTail { expected: tree },
+                    });
+                }
             }
             self.default_unresolved_literals(literal_floor);
             return Ok(());
