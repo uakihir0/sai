@@ -130,6 +130,52 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1358: annotated array destructuring checks against the shape
+
+**Date**: 2026-12-04 (UTC)
+
+### Summary
+
+Annotated slice destructuring — `let [a, b]: Array<I32, 2> = arr` —
+now checks the initializer against the interned array shape leaf-wise
+and binds the pattern elements from the shape's element type, exactly
+like the annotated tuple destructuring of IR-1353.
+
+### Root cause
+
+Both layers gated annotations on slice patterns outright: the kernel
+rejected `ty.is_some()` before looking at the shape, and the driver
+mirrored that gate in admission — a leftover from before the array
+shape machinery existed, never revisited when the unannotated path
+landed.
+
+### Fix
+
+- `crates/sai_ty/src/typeck/body.rs` — `check_slice_let` restructures
+  into an annotated arm (intern the array annotation, check the
+  initializer leaf-wise through `check_composite_expr_expected`, read
+  the element type back from the interned shape) and the existing
+  unannotated synthesis arm; arity checking and element binding are
+  shared. Non-array annotations stay gated, mirroring the tuple path's
+  wrong-kind boundary.
+- `crates/sai_driver/src/lib.rs` — admission accepts composite
+  annotations on slice patterns through the same plausibility check
+  the tuple path uses.
+
+### Boundary
+
+Tuple annotations at slice patterns (and array annotations at tuple
+patterns) gate rather than diagnose — the wrong-kind annotation
+mismatch is its own diagnostic slice for both destructuring forms.
+Named rest bindings stay gated with the length-arithmetic work.
+
+### Validation
+
+- `cargo test -p sai_cli --test check_empty_source
+  annotated_array_destructuring_checks_against_the_shape` — annotated
+  destructuring of parameters and literals passes with elements typed
+  for arithmetic; arity mismatches report TYPE_MISMATCH.
+
 ## IR-1357: destructuring mismatch trees display literal leaves at their defaults
 
 **Date**: 2026-12-04 (UTC)

@@ -3082,41 +3082,75 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<(), ()> {
         // Named rest bindings (`[first, rest @ ..]`) bind a sub-array
         // whose length arithmetic the composite arena cannot express
-        // yet; annotations on slice patterns gate with them.
-        if ty.is_some() || matches!(rest, Some(Some(_))) {
+        // yet.
+        if matches!(rest, Some(Some(_))) {
             return Err(());
         }
-        let local_type = self.check_initializer_value(init, None)?.local_type;
-        let array_shape = match local_type {
-            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned() {
-                Some(CompositeType::Array { elem, len }) => Some((elem, len)),
+        let (elem, len) = if let Some(ty) = ty {
+            // An annotated slice destructuring — `let [a, b]:
+            // Array<I32, 2> = init` — checks the initializer against
+            // the interned array shape leaf-wise like the annotated
+            // composite bindings do, then binds the pattern elements
+            // from the shape's element type. Non-array annotations
+            // gate — slice patterns only destructure arrays.
+            let Some(shape) = self
+                .input
+                .composite_annotations
+                .and_then(|annotations| annotations.get(&ty.hir_id))
+            else {
+                return Err(());
+            };
+            if !matches!(shape, CompositeBindingShape::Array { .. }) {
+                return Err(());
+            }
+            let local_type = intern_composite_shape(shape, &mut self.composite_types);
+            self.check_composite_expr_expected(init, local_type)?;
+            self.record_expression_type(init.hir_id, local_type);
+            let LocalType::Composite(composite) = local_type else {
+                return Err(());
+            };
+            let Some(CompositeType::Array { elem, len }) =
+                self.composite_types.get(composite).cloned()
+            else {
+                return Err(());
+            };
+            (elem, len)
+        } else {
+            let local_type = self.check_initializer_value(init, None)?.local_type;
+            let array_shape = match local_type {
+                LocalType::Composite(composite) => {
+                    match self.composite_types.get(composite).cloned() {
+                        Some(CompositeType::Array { elem, len }) => Some((elem, len)),
+                        _ => None,
+                    }
+                }
                 _ => None,
-            },
-            _ => None,
-        };
-        let Some((elem, len)) = array_shape else {
-            // A slice pattern only tests arrays — anything else,
-            // including tuples, is a certain `TYPE_MISMATCH` (spec
-            // N-C-36: even `Vec<U>` mismatches). Error-typed
-            // initializers bind error elements without cascading.
-            if matches!(local_type, LocalType::Error(_)) {
+            };
+            let Some((elem, len)) = array_shape else {
+                // A slice pattern only tests arrays — anything else,
+                // including tuples, is a certain `TYPE_MISMATCH` (spec
+                // N-C-36: even `Vec<U>` mismatches). Error-typed
+                // initializers bind error elements without cascading.
+                if matches!(local_type, LocalType::Error(_)) {
+                    self.bind_error_pattern_elements(before);
+                    self.bind_error_pattern_elements(after);
+                    return Ok(());
+                }
+                let Some(operand) = self.pattern_mismatch_operand(local_type) else {
+                    return Err(());
+                };
+                self.errors.push(PrimitiveBodyError {
+                    node: pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                        pattern_tuple: false,
+                        found: operand,
+                    },
+                });
                 self.bind_error_pattern_elements(before);
                 self.bind_error_pattern_elements(after);
                 return Ok(());
-            }
-            let Some(operand) = self.pattern_mismatch_operand(local_type) else {
-                return Err(());
             };
-            self.errors.push(PrimitiveBodyError {
-                node: pat.hir_id,
-                kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
-                    pattern_tuple: false,
-                    found: operand,
-                },
-            });
-            self.bind_error_pattern_elements(before);
-            self.bind_error_pattern_elements(after);
-            return Ok(());
+            (elem, len)
         };
         // Without a rest marker the pattern is exact: anything else is
         // an arity mismatch. With one, the prefix and suffix must fit
