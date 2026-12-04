@@ -1640,13 +1640,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
-    /// A synthesized composite element type unified against its shape
-    /// type leaf-wise (spec 6.3.1): leaves go through the annotated-path
-    /// coercion so literal variables resolve and concrete mismatches
-    /// report, composite structure recurses with arity/length/shape
-    /// diagnostics, and error-typed elements are accepted without a
-    /// cascade. Scalar elements where the shape expects a composite
-    /// stay gated for their own slice.
     /// Rebuilds the driver-facing tree of an interned composite shape
     /// for diagnostic display. Leaves must be concrete primitives —
     /// driver-projected shapes always are; anything else (a literal
@@ -1699,6 +1692,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
+    /// A synthesized composite element type unified against its shape
+    /// type leaf-wise (spec 6.3.1): leaves go through the annotated-path
+    /// coercion so literal variables resolve and concrete mismatches
+    /// report, composite structure recurses with arity/length/shape
+    /// diagnostics, and error-typed elements are accepted without a
+    /// cascade. Scalar elements where the shape expects a composite
+    /// stay gated for their own slice.
     fn unify_composite_element(
         &mut self,
         synthesized: LocalType,
