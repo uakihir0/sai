@@ -130,6 +130,37 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1364: enum constructors in plain `let` — single-variant destructuring and REFUTABLE_PATTERN_IN_LET
+
+**状況**: `let E.A(x) = e` — enum コンストラクタパターンの plain-let は
+ゲートされていた。spec 6.12.1 は `let` に irrefutable パターンを要求する
+ため、multi-variant enum では `REFUTABLE_PATTERN_IN_LET` が正しい診断で
+あり、single-variant enum は irrefutable として正当に分割できる。
+
+**実装**: スキャンは既存の let-else コンストラクタ解決クロージャを plain-let
+位置にも適用するだけで済んだ — クロージャは位置非依存であり、サイトは
+hir_id キーなので他消費者と衝突しない。カーネルは `check_record_let` を
+拡張: enum サイト（`variant != usize::MAX`）について `enum_variant_counts`
+を引き、1 なら共有のペイロード束縛ループで分割、それ以外なら
+`RefutablePatternInLet` を発行して束縛をエラーインストールしリカバリする。
+新カーネルバリアント + ドライバレンダリング（コードは既存の
+`REFUTABLE_PATTERN_IN_LET`）。
+
+**検証**:
+- `let E.A(x) = e`（E は `A(I32)` のみ）— 受理、x は I32 として使用可
+- レコード形状ペイロード `A(x: I32)` の single-variant — 受理
+- call 初期化子 `let E.A(x) = make()` — 受理
+- `let E.A(x) = e`（`A(I32), B`）— `REFUTABLE_PATTERN_IN_LET` 診断、
+  束縛はエラーでリカバリし後続はカスケードなし
+
+**境界**: or-pattern・ネストパターンのペイロードは従来どおりゲート。
+witness 列挙と fix 提示（spec 6.12.1 の診断要件）は後のスライス。
+
+**Files**:
+- `crates/sai_driver/src/lib.rs` — plain-let スキャン共有 + admission 拡張 + レンダリング
+- `crates/sai_ty/src/typeck/body.rs` — `RefutablePatternInLet` + single-variant 分割
+- `crates/sai_cli/tests/check_empty_source.rs` — `enum_constructors_in_let_destructure_single_variant_and_diagnose_refutable`
+
 ## IR-1363: record destructuring in plain `let` binds fields
 
 **状況**: `let P(x: a) = p` — レコード型のコンストラクタパターンによる分割は

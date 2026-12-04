@@ -415,6 +415,9 @@ pub enum PrimitiveBodyErrorKind {
     /// A `let`-`else` whose pattern cannot fail to match — the `else`
     /// clause is dead (spec 6.12.2).
     LetElseIrrefutable,
+    /// A refutable constructor pattern in plain `let` — spec 6.12.1
+    /// requires irrefutable patterns there.
+    RefutablePatternInLet,
     /// A `let`-`else` whose else block does not diverge — its type is
     /// not `Never` (spec 6.12.2).
     LetElseNotDiverging,
@@ -2990,11 +2993,43 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         else {
             return Err(());
         };
-        // Only record constructors — the scan marks them with the
-        // `usize::MAX` variant index — destructure here; enum
-        // constructors are refutable and stay gated in plain `let`.
+        // Enum constructors in plain `let`: single-variant enums are
+        // irrefutable and destructure like records do, while
+        // multi-variant constructors are refutable — `let` requires
+        // irrefutable patterns (spec 6.12.1), so they diagnose
+        // `REFUTABLE_PATTERN_IN_LET` and the payload bindings install
+        // as errors for recovery.
         if site.variant != usize::MAX {
-            return Err(());
+            let variant_count = self
+                .input
+                .enum_variant_counts
+                .and_then(|counts| counts.get(&site.def))
+                .copied();
+            match variant_count {
+                Some(1) => {}
+                Some(_) => {
+                    self.errors.push(PrimitiveBodyError {
+                        node: pat.hir_id,
+                        kind: PrimitiveBodyErrorKind::RefutablePatternInLet,
+                    });
+                    if let Some(args) = args {
+                        for arg in args {
+                            if let PatKind::Binding {
+                                mode: BindingMode::Value,
+                                binding,
+                                sub: None,
+                                ..
+                            } = arg.pat.kind
+                            {
+                                self.binding_nodes.insert(binding, arg.pat.hir_id);
+                                self.known_bindings.insert(binding, LocalType::Error(None));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                None => return Err(()),
+            }
         }
         // An annotation must name the same record — the nominal
         // annotation machinery annotated bindings already use.

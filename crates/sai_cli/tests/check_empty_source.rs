@@ -6263,6 +6263,53 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn enum_constructors_in_let_destructure_single_variant_and_diagnose_refutable() {
+    let output = run_check(
+        concat!(
+            "enum E { A(I32) }\n",
+            "pub fn f(e: E) -> I32 {\n",
+            "    let E.A(x) = e\n",
+            "    x + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "single-variant enum destructuring passes, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let output = run_check(
+        concat!(
+            "enum E { A(I32), B }\n",
+            "pub fn f(e: E) -> I32 {\n",
+            "    let E.A(x) = e\n",
+            "    x + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "refutable constructor is not a passing program"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("REFUTABLE_PATTERN_IN_LET"),
+        "multi-variant constructor reports REFUTABLE_PATTERN_IN_LET, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "refutable constructor diagnoses without gating, got: {stdout}"
+    );
+}
+
+#[test]
 fn record_destructuring_in_let_binds_fields() {
     let output = run_check(
         concat!(
