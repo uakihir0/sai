@@ -130,6 +130,35 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1366 — Integer method calls in operand positions
+
+**Slice.** The builtin integer methods of IR-1365 now type in every
+operand position the driver admits through
+`primitive_direct_call_operand_shape_is_supported`: `if x.is_positive()`
+conditions, `not` operands, comparison operands
+(`x.wrapping_add(1) == 2`), and `match` scrutinees. One shallow
+admission arm — the method shape with a preceding local-path receiver,
+arguments admitted leaf-wise — covers all four positions because they
+share the operand admission function; the kernel needed no changes at
+all, since `check_if_condition` already routes calls to
+`check_direct_call` unconditionally and the other positions sit behind
+the same shared operand machinery.
+
+Nested method-call arguments (`x.wrapping_add(x.abs())`) type through
+the same table: the argument-shape admission gained a method-shape arm
+recursing leaf-wise, and the kernel's shared call checking already
+nests without further changes.
+
+Scan-signed function calls nest the same way (`add(add(1, 2), x)`,
+`add(x.abs(), x)`): the argument admission's call arm keys on either
+the method shape or scan-signature presence, and the kernel's shared
+`check_direct_call` recursion types both without further changes.
+
+**Boundary.** Non-path receivers (`(x + 1).abs()`, `f().abs()`) and
+chained calls (`x.abs().signum()`) gate with the receiver-generalization
+slice, whose receiver typing needs the method output propagated through
+the receiver walk.
+
 ## IR-1365 — Primitive integer inherent methods in `let`/`return`/operand positions
 
 **Slice.** The non-generic inherent methods of the integer types with
