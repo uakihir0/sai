@@ -67,6 +67,21 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1353: Annotated tuple destructuring checks against the shape
+
+`let (a, b): (I32, I64) = init` gated in both layers — the kernel's
+`check_tuple_let` rejected annotations outright and the driver mirror
+refused annotated patterns. The annotation now resolves through the
+same `composite_annotations` side table plain composite bindings use
+(the scan was already pattern-agnostic): the initializer checks against
+the interned shape leaf-wise, pattern elements bind the shape types,
+and arity mismatches measure the pattern against the type's arity per
+spec 6.21.2. Nested tuple shapes recurse through the existing binding
+walk.
+
+Boundary: non-composite and array annotations on tuple patterns stay
+gated — tuple patterns only destructure tuple types.
+
 ## IR-1352: Match projection scrutinees drive pattern checking
 
 `match t.0 { .. }` and `match a[0] { .. }` gated in both layers: the

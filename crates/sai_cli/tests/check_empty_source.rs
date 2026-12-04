@@ -6176,42 +6176,64 @@ fn probe_nominal_debug() {
 }
 
 #[test]
-fn probe_destructuring_frontier() {
-    for (source, label) in [
-        (
-            "pub fn f() { let (a, b) = (1, 2) }\n",
-            "A: tuple destructure literal",
-        ),
-        (
-            "pub fn f(t: (I32, I32)) { let (a, b) = t }\n",
-            "B: tuple destructure path",
-        ),
-        (
-            "pub fn f() { let (a, b) = (1, 2)\n    let n: I32 = a\n}\n",
-            "C: destructured binding use",
-        ),
-        (
-            "pub fn f() { let [a, b] = [1, 2] }\n",
-            "D: array destructure",
-        ),
-        (
-            "pub fn f(t: (I32, I32)) { let (a, b): (I32, I32) = t }\n",
-            "E: annotated destructure",
-        ),
-        (
-            "type P { x: I32 }\npub fn f(p: P) { let P(x) = p }\n",
-            "F: record destructure",
-        ),
-    ] {
+fn annotated_tuple_destructuring_checks_against_the_shape() {
+    // `let (a, b): (I32, I64) = init` (spec 6.21.2): the initializer
+    // checks against the interned shape leaf-wise and the pattern
+    // elements bind the shape types.
+    let passing = [
+        "pub fn f() { let (a, b): (I32, I32) = (1, 2)\n}\n",
+        "pub fn f() { let ((a, b), c): ((I32, I32), Bool) = ((1, 2), true)\n}\n",
+        "pub fn f(t: (I32, I32)) { let (a, b): (I32, I32) = t\n}\n",
+        "pub fn f() { let (a, _): (I32, Bool) = (1, true)\n}\n",
+    ];
+    for source in passing {
         let output = run_check(source, "", &[], &[]);
-        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-        let gate = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATED"
-        } else {
-            "free"
-        };
-        println!("=== {} => code {:?} {}", label, output.status.code(), gate);
+        assert!(
+            output.status.success(),
+            "annotated destructuring checks: {source:?}"
+        );
     }
+    // A leaf mismatch inside the initializer diagnoses against the
+    // shape leaf.
+    let output = run_check(
+        "pub fn f() { let (a, b): (I32, I32) = (1, true)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `I32`, found `Bool`"),
+        "leaf mismatch is diagnosed: {stdout}"
+    );
+    // The pattern arity checks against the type's arity, not the
+    // initializer's.
+    let output = run_check(
+        "pub fn f() { let (a, b, c): (I32, I32) = (1, 2)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("PATTERN_ARITY_MISMATCH"),
+        "arity mismatch is diagnosed: {stdout}"
+    );
+    // Bound elements carry the shape types into downstream checking.
+    let output = run_check(
+        "pub fn f() { let (a, b): (I32, Bool) = (1, true)\n    let n: Bool = a\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `Bool`, found `I32`"),
+        "element binding carries the shape type: {stdout}"
+    );
 }
 
 #[test]
