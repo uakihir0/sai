@@ -864,6 +864,10 @@ enum LoopBreakState {
     Unfixed,
     Bare,
     Concrete(PrimTy),
+    /// `β` is a composite shape — interned in the composite arena like
+    /// parameter and output shapes. Break values check leaf-wise
+    /// against it exactly like composite return tails do.
+    Composite(usize),
     LiteralVariable(usize),
     /// `β` joined `Str` — only `Str` break values fit; a concrete or
     /// literal value reports the `Str` mismatch.
@@ -1497,6 +1501,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // mismatch whose diagnostic needs composite type display —
             // it stays gated with that slice.
             ExprKind::Return(Some(value)) => self.check_composite_expr_expected(value, expected),
+            // A `loop` tail at a composite expectation seeds `β` with
+            // the shape itself (§6.16.1: `β = X` under a known expected
+            // type): every `break v` checks `v` against the shape
+            // leaf-wise, and the loop's result type is the shape by
+            // construction.
+            ExprKind::Loop {
+                body,
+                label,
+                source,
+            } => {
+                if source != LoopSource::Loop {
+                    return Err(());
+                }
+                let LocalType::Composite(composite) = expected else {
+                    return Err(());
+                };
+                self.check_loop_value(
+                    expression.hir_id,
+                    body,
+                    label,
+                    LoopBreakState::Composite(composite),
+                )?;
+                Ok(())
+            }
             _ => {
                 // A non-literal composite expression (a binding path or a
                 // projection yielding a composite) synthesizes first,
@@ -5816,6 +5844,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 LoopBreakState::Concrete(expected) => {
                     self.check_expr_expected(value, expected)?;
                 }
+                // `β` is composite: the value checks against the shape
+                // leaf-wise like a composite return value — matching
+                // composites pass, leaf mismatches and scalar values
+                // diagnose through the shared composite machinery.
+                LoopBreakState::Composite(composite) => {
+                    self.check_composite_expr_expected(value, LocalType::Composite(composite))?;
+                }
                 // `β` is `Str`: the value validates like a `Str`
                 // branch tail (mismatches report, unknowns gate).
                 LoopBreakState::Str => {
@@ -5844,6 +5879,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             LoopBreakState::Bare => {}
             LoopBreakState::Concrete(_)
+            | LoopBreakState::Composite(_)
             | LoopBreakState::LiteralVariable(_)
             | LoopBreakState::Str => {
                 self.errors.push(PrimitiveBodyError {
@@ -5890,7 +5926,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match self.loop_stack[index].break_state {
             LoopBreakState::Unfixed => {
                 self.loop_stack[index].break_state = match local_type {
-                    LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+                    LocalType::Nominal(_) => return Err(()),
+                    // A composite break value fixes `β` to the interned
+                    // shape — later breaks check leaf-wise.
+                    LocalType::Composite(composite) => LoopBreakState::Composite(composite),
                     LocalType::Concrete(found) => LoopBreakState::Concrete(found),
                     LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
                         // A break value may carry an already-resolved
@@ -5912,8 +5951,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 node: value.hir_id,
                 kind: PrimitiveBodyErrorKind::InvalidBreakValue,
             }),
+            // The state can only re-read as composite when the value
+            // itself contained a nested `loop` whose labeled `break`
+            // fixed `β` mid-check — an exotic shape whose sound
+            // re-check needs the value re-walked; gate it with the
+            // nominal floor.
+            LoopBreakState::Composite(_) => return Err(()),
             LoopBreakState::Concrete(expected) => match local_type {
-                LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+                // A composite value can never fit a scalar `β` — a
+                // certain mismatch naming both sides, mirroring the
+                // scalar return tail rule.
+                LocalType::Composite(composite) => {
+                    let Some(tree) = self.composite_shape_tree(LocalType::Composite(composite))
+                    else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node: value.hir_id,
+                        kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                            expected: ScalarType::Primitive(expected),
+                            found: tree,
+                        },
+                    });
+                }
+                LocalType::Nominal(_) => return Err(()),
                 LocalType::Concrete(found) => {
                     if found != expected {
                         self.errors.push(PrimitiveBodyError {
@@ -6115,6 +6176,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     LoopBreakState::Unfixed,
                 )? {
                     LoopBreakState::Concrete(found) => Ok(LocalType::Concrete(found)),
+                    LoopBreakState::Composite(composite) => Ok(LocalType::Composite(composite)),
                     LoopBreakState::LiteralVariable(id) => {
                         match self.literal_variable_group_type(id) {
                             Some(found) => Ok(LocalType::Concrete(found)),
@@ -9548,6 +9610,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 LoopBreakState::Unfixed,
                             )? {
                                 LoopBreakState::Concrete(found) => LocalType::Concrete(found),
+                                LoopBreakState::Composite(composite) => {
+                                    LocalType::Composite(composite)
+                                }
                                 LoopBreakState::LiteralVariable(id) => {
                                     match self.literal_variable_group_type(id) {
                                         Some(found) => LocalType::Concrete(found),

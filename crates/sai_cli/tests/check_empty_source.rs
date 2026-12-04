@@ -6097,6 +6097,54 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_loop_breaks_report_type_diagnostics() {
+    // `break` values fix `β` to the composite shape — correct loops
+    // pass clean at composite tails, assignments, and inferred
+    // bindings.
+    for source in [
+        "pub fn f() -> (I32, I32) { loop { break (1, 2) } }\n",
+        "pub fn f(t: (I32, I32)) -> (I32, I32) { loop { break t } }\n",
+        "pub fn f() { var t: (I32, I32) = (0, 0)\n    t = loop { break (1, 2) }\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{source:?}: correct composite loop break passes clean:\n{stdout}"
+        );
+    }
+    // Mismatches diagnose through the shared composite machinery:
+    // composite breaks at scalar expectations name the shape, scalar
+    // breaks at composite expectations name the scalar, and leaf
+    // mismatches report leaf-wise.
+    for (source, expected) in [
+        (
+            "pub fn f(t: (I32, I32)) -> I32 { loop { break t } }\n",
+            "expected `I32`, found `(I32, I32)`",
+        ),
+        (
+            "pub fn f(x: I32) -> (I32, I32) { loop { break x } }\n",
+            "expected `(I32, I32)`, found `I32`",
+        ),
+        (
+            "pub fn f(t: (I32, Bool)) -> (I32, I32) { loop { break t } }\n",
+            "expected `I32`, found `Bool`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{source:?}:\n{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_output_projections_report_type_diagnostics() {
     // `produce().0` / `produce()[0]` — projections chain through a
     // signed call's composite output; correct uses pass clean.
