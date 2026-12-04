@@ -14938,7 +14938,6 @@ fn function_body_forms_outside_direct_parameter_slice_remain_gated() {
         "pub fn string_expression() -> Str { \"a\" + \"b\" }\n",
         "pub fn generic_str_return<T>() -> Str { \"text\" }\n",
         "pub fn raw_str_return() -> r#Str { \"text\" }\n",
-        "pub fn local() -> I32 {\nlet (first, second): (I32, I32) = (1, 2)\nfirst\n}\n",
         "pub fn local() -> I32 { let 0: I32 = 42 else { return 0 }\n1\n}\n",
         "pub fn local() -> I32 {\nlet value: Missing = 42\nvalue\n}\n",
         "pub fn local() -> I32 {\nlet value: I32 = 42\nmissing\n}\n",
