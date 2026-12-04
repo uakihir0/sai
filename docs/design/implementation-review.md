@@ -82,16 +82,20 @@ found: DefId }` variant — exactly parallel to
 positions: `check_expr_expected` (scalar tails), `check_annotated_path`
 (annotated bindings and primitive call arguments), and
 `check_if_condition` (`if`/`while` conditions). Correct nominal
-pass-through tails, same-type bindings, and field projections stay
-clean.
+pass-through tails, same-type bindings, call outputs, and field
+projections stay clean.
+
+Nominal-typed call outputs flow through the same positions:
+`g() -> P` pass-through tails, same-type bindings, and output
+projections stay clean, while outputs at scalar tails, bindings, and
+conditions diagnose `found `P`` — the `Record` output variant already
+synthesized nominal types, so no output-side work was needed.
 
 **Boundary:** nominal values at composite expectations and composite
 values at nominal expectations (the crossing needs composite operands
-in the nominal direction and nominal leaves in composite trees),
-nominal-typed call outputs in value positions (`g() -> P` does not
-synthesize outside constructors yet — even correct pass-throughs
-gate), enum type display (`record_type_defs` covers records), and
-`-> Str` positions stay with their own slices.
+in the nominal direction and nominal leaves in composite trees), enum
+type display (`record_type_defs` covers records), and `-> Str`
+positions stay with their own slices.
 
 ## IR-1347: Composite break literals synthesize in inference positions
 

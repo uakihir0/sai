@@ -6100,19 +6100,19 @@ fn composite_call_argument_mismatches_report_type_errors() {
 fn probe_nominal_output_debug() {
     for (source, label) in [
         (
-            "type P { x: I32 }\nfn g() -> P { P { x: 1 } }\npub fn f() -> I32 { g() }\n",
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g() }\n",
             "output-at-scalar-tail",
         ),
         (
-            "type P { x: I32 }\nfn g() -> P { P { x: 1 } }\npub fn f() { let n: I32 = g() }\n",
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { let n: I32 = g() }\n",
             "output-at-scalar-binding",
         ),
         (
-            "type P { x: I32 }\nfn g() -> P { P { x: 1 } }\npub fn f() { if g() { }\n}\n",
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { if g() { }\n}\n",
             "output-in-condition",
         ),
         (
-            "type P { x: I32 }\nfn g() -> P { P { x: 1 } }\npub fn f() -> P { g() }\n",
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> P { g() }\n",
             "output-passthrough",
         ),
     ] {
@@ -6197,6 +6197,14 @@ fn nominal_values_at_scalar_expectations_report_type_diagnostics() {
             "type P { x: I32 }\npub fn f(p: P) { if p { }\n}\n",
             "expected `Bool`, found `P`",
         ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g() }\n",
+            "expected `I32`, found `P`",
+        ),
+        (
+            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { if g() { }\n}\n",
+            "expected `Bool`, found `P`",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
@@ -6214,6 +6222,9 @@ fn nominal_values_at_scalar_expectations_report_type_diagnostics() {
         "type P { x: I32 }\npub fn f(p: P) -> P { p }\n",
         "type P { x: I32 }\npub fn f(p: P) { let q: P = p }\n",
         "type P { x: I32 }\npub fn f(p: P) -> I32 { p.x }\n",
+        "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> P { g() }\n",
+        "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { let q: P = g() }\n",
+        "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g().x }\n",
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
