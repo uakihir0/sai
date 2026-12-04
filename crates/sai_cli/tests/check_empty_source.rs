@@ -6097,6 +6097,69 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_call_parameter_scalar_mismatches_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn g(t: (I32, I32)) { }\npub fn f(x: I32) {\n    g(x)\n}\n",
+            "expected `(I32, I32)`, found `I32`",
+        ),
+        (
+            "pub fn g(t: (I32, I32)) { }\npub fn f() {\n    g(1)\n}\n",
+            "expected `(I32, I32)`, found an integer literal",
+        ),
+        (
+            "pub fn g(t: (I32, I32)) { }\npub fn f() {\n    g(true)\n}\n",
+            "expected `(I32, I32)`, found a Bool literal",
+        ),
+        (
+            "pub fn g(t: (I32, I32)) { }\npub fn f() {\n    g(\"a\")\n}\n",
+            "expected `(I32, I32)`, found a string literal",
+        ),
+        (
+            "pub fn g(a: Array<I32, 2>) { }\npub fn f(x: I32) {\n    g(x)\n}\n",
+            "expected `Array<I32, 2>`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: composite parameter scalar mismatch should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+    // Composite literals, copies, and leaf mismatches keep their
+    // existing behavior.
+    for (source, code) in [
+        (
+            "pub fn g(t: (I32, I32)) { }\npub fn f(x: I32) {\n    g((x, 1))\n}\n",
+            0,
+        ),
+        (
+            "pub fn g(t: (I32, I32)) { }\npub fn f(t: (I32, I32)) {\n    g(t)\n}\n",
+            0,
+        ),
+        (
+            "pub fn g(t: (I32, Bool)) { }\npub fn f(t2: (I32, I32)) {\n    g(t2)\n}\n",
+            1,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{source:?}: unexpected exit code"
+        );
+    }
+}
+
+#[test]
 fn composite_return_scalar_tail_mismatches_report_type_diagnostics() {
     for (source, expected) in [
         (

@@ -67,6 +67,32 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1335: Scalar arguments at composite call parameters diagnose with composite type display
+
+`g(x)` with `x: I32` against `g(t: (I32, I32))` — a scalar, `Str`, or
+literal argument where the callee signs a tuple or array parameter —
+now diagnoses `TYPE_MISMATCH` rendering the composite shape
+(`expected `(I32, I32)`, found `I32``; literals name their kind)
+instead of gating the whole body behind `FEATURE_NOT_IMPLEMENTED`.
+The slice rides the IR-1334 `CompositeTypeMismatch` kind: call
+parameters carry the driver-projected `CompositeBindingShape` directly
+in `PrimitiveCallParameter::Composite`, so neither the interned-arena
+reconstruction nor any new display machinery is needed — the
+`check_call_parameter` composite arm classifies exactly typed
+non-composite syntheses through the shared `composite_mismatch_operand`,
+and `check_call_parameter_literal` reports literals with their kinds,
+matching the record-parameter precedent (IR-1332). The driver mirror
+needed no change: scalar literals and preceding-binding paths were
+already admissible argument shapes, and the parameter-type-aware gate
+lived entirely in the kernel.
+
+**Boundary:** the converse wrong-kind — a composite argument at a
+primitive parameter beyond the existing composite-literal coverage —
+needs a found-side composite display and stays gated, as do nominal
+arguments at composite parameters (the nominal display frontier),
+operator-tree and `if`/`match`/block scalar arguments, and composite
+assignment/match-arm positions (their own slices).
+
 ## IR-1334: Scalar values at composite return tails diagnose with composite type display
 
 `pub fn f(x: I32) -> (I32, I32) { x }` — a tail whose synthesis types
