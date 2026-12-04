@@ -20038,11 +20038,13 @@ fn primitive_let_statement_shape_is_supported(
         return false;
     };
     if let PatKind::Tuple(patterns) = pat.kind {
-        // Tuple destructuring (spec 6.21.2): no annotation in this slice,
-        // subpatterns are bindings/wildcards or nested tuples, and the
-        // initializer follows value admission. Every element binding is
-        // visible after the statement.
-        if ty.is_some() {
+        // Tuple destructuring (spec 6.21.2): subpatterns are
+        // bindings/wildcards or nested tuples, and the initializer
+        // follows value admission. Every element binding is visible
+        // after the statement. A composite tuple annotation admits
+        // syntactically — the kernel checks the initializer against the
+        // interned shape like an annotated composite binding.
+        if ty.is_some_and(|ty| !composite_annotation_shape_is_plausible(ty, type_paths)) {
             return false;
         }
         fn destructuring_pattern_shape_is_supported(
@@ -108651,6 +108653,17 @@ property "shared"() {}
                     owner
                         .body_type_check()
                         .expect("Str literal local is checked"),
+                    FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+                ));
+                continue;
+            }
+            if index == 12 {
+                // `let (first, second): (I32, I32) = (1, 2)` destructures
+                // the annotated tuple and returns the first leaf.
+                assert!(matches!(
+                    owner
+                        .body_type_check()
+                        .expect("annotated destructuring is checked"),
                     FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
                 ));
                 continue;

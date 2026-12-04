@@ -2390,7 +2390,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         };
 
         if let PatKind::Tuple(patterns) = pat.kind {
-            return self.check_tuple_let(pat, patterns, ty.is_some(), init);
+            return self.check_tuple_let(pat, patterns, ty, init);
         }
         if let PatKind::Wild = pat.kind {
             // `let _ = init` (spec 6.12.1): the initializer checks in
@@ -2900,11 +2900,53 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         &mut self,
         pat: &Pat<'hir>,
         patterns: &'hir [Pat<'hir>],
-        annotated: bool,
+        ty: Option<&'hir Ty<'hir>>,
         init: &'hir Expr<'hir>,
     ) -> Result<(), ()> {
-        if annotated {
-            return Err(());
+        if let Some(ty) = ty {
+            // An annotated tuple destructuring — `let (a, b): (I32, I64)
+            // = init` — checks the initializer against the interned
+            // shape leaf-wise like an annotated composite binding, then
+            // binds the pattern elements from the shape types (spec
+            // 6.21.2: the pattern matches at the type, so its arity is
+            // the shape's). Non-composite and array annotations gate —
+            // tuple patterns only destructure tuple types.
+            let Some(shape) = self
+                .input
+                .composite_annotations
+                .and_then(|annotations| annotations.get(&ty.hir_id))
+            else {
+                return Err(());
+            };
+            if !matches!(shape, CompositeBindingShape::Tuple(_)) {
+                return Err(());
+            }
+            let local_type = intern_composite_shape(shape, &mut self.composite_types);
+            self.check_composite_expr_expected(init, local_type)?;
+            self.record_expression_type(init.hir_id, local_type);
+            let LocalType::Composite(composite) = local_type else {
+                return Err(());
+            };
+            let Some(CompositeType::Tuple(element_types)) =
+                self.composite_types.get(composite).cloned()
+            else {
+                return Err(());
+            };
+            if element_types.len() != patterns.len() {
+                self.errors.push(PrimitiveBodyError {
+                    node: pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                        expected: element_types.len(),
+                        found: patterns.len(),
+                    },
+                });
+                self.bind_tuple_pattern(patterns, &element_types)?;
+                if patterns.len() > element_types.len() {
+                    self.bind_error_pattern_elements(&patterns[element_types.len()..]);
+                }
+                return Ok(());
+            }
+            return self.bind_tuple_pattern(patterns, &element_types);
         }
         let local_type = self.check_initializer_value(init, None)?.local_type;
         let LocalType::Composite(composite) = local_type else {
