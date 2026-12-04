@@ -130,6 +130,50 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1355: nominal arguments at composite and `Str` parameters name the declared type
+
+**Date**: 2026-12-04 (UTC)
+
+### Summary
+
+A nominal argument at a composite or `Str` parameter now reports the
+mismatch naming both sides — ``expected `(I32, I32)`, found `P` `` and
+``expected `Str`, found `P` `` — instead of gating the whole owner.
+
+### Root cause
+
+The primitive call-parameter checker still carried the pre-IR-1348
+gate comments: nominal arguments returned `Err(())` because "the found
+side cannot display nominal types yet". IR-1348 generalized
+`NominalValueTypeMismatch` over `ScalarType` expectations and IR-1350
+added `CompositeMismatchOperand::Nominal`, so both positions have had
+working rendering machinery for several slices — the gates were simply
+never revisited.
+
+### Fix
+
+- `crates/sai_ty/src/typeck/body.rs` — the composite-parameter arm
+  drops its nominal special case so nominal operands flow through
+  `composite_mismatch_operand` (which produces the `Nominal` operand);
+  the `Str` parameter arm emits `NominalValueTypeMismatch` with the
+  `Str` scalar expectation for nominal arguments.
+
+### Boundary
+
+Nominal arguments at nominal parameters (constructor-style calls) use
+the nominal-mismatch machinery already; tuple and array shapes inside
+nominal variants remain the nominal family`'s own representation work.
+
+### Validation
+
+- `cargo check -p sai_ty` — clean
+- `cargo test -p sai_cli --test check_empty_source
+  nominal_arguments_at_non_nominal_parameters_report_the_declared_name`
+  — passes: composite parameter reports ``expected `(I32, I32)`,
+  found `P` `` and `Str` parameter reports ``expected `Str`, found
+  `P` ``; scalar, literal, correct, and call-output arguments keep
+  their existing behavior.
+
 ## IR-1350: Nominal values at composite return tails diagnose with both sides displayed
 
 `p` for `p: P` at a `-> (I32, I32)` tail — a nominal value at a composite

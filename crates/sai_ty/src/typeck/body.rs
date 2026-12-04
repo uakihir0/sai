@@ -5603,17 +5603,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A composite parameter takes a composite argument whose
             // leaves unify with the shape's — copies of composite
             // bindings pass leaf-wise exactly like composite annotated
-            // initializers do. A scalar, `Str`, or literal argument
-            // never coerces to the shape — a certain mismatch naming
-            // the composite type, not a gate. Nominal arguments stay
-            // gated: the found side cannot display nominal types yet.
+            // initializers do. A scalar, `Str`, literal, or nominal
+            // argument never coerces to the shape — a certain mismatch
+            // naming the composite type, not a gate; the nominal
+            // operand displays through the same def-name rendering the
+            // other nominal diagnostics use.
             PrimitiveCallParameter::Composite(shape) => {
                 let interned = intern_composite_shape(&shape, &mut self.composite_types);
                 return match source_type {
                     LocalType::Composite(_) | LocalType::Error(_) => {
                         self.unify_composite_element(source_type, interned, node)
                     }
-                    LocalType::Nominal(_) => Err(()),
                     _ => {
                         let Some(operand) = self.composite_mismatch_operand(source_type) else {
                             return Err(());
@@ -5634,10 +5634,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match source_type {
             LocalType::Str | LocalType::Error(_) => {}
             // A composite argument never coerces to `Str` — a certain
-            // mismatch naming the composite type, not a gate. Nominal
-            // arguments stay gated: the found side cannot display
-            // nominal types yet.
-            LocalType::Nominal(_) => return Err(()),
+            // mismatch naming the composite type, not a gate. A nominal
+            // argument never coerces either — it reports the declared
+            // name through the same rendering nominal-at-scalar
+            // positions use.
+            LocalType::Nominal(def) => {
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::NominalValueTypeMismatch {
+                        expected: ScalarType::Str,
+                        found: def,
+                    },
+                });
+            }
             found_type @ LocalType::Composite(_) => {
                 let Some(tree) = self.composite_shape_tree(found_type) else {
                     return Err(());
