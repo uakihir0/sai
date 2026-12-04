@@ -6263,6 +6263,122 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn primitive_float_inherent_methods_check() {
+    for source in [
+        "pub fn f(x: F64) -> F64 { x.abs()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: F64) -> F64 { let y = x.floor()
+let z = x.sqrt()
+return x.max(y)
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: F32) -> Bool { x.is_nan()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: F64) -> F64 { x.clamp(0.0, 1.0)
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: F32) -> U32 { x.to_bits()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: F32) -> F64 { x.to_f64()
+}
+pub const K: I32 = 1
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "float inherent methods must check, got {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn primitive_float_method_unknown_method_diagnoses() {
+    // §16.8.4 (N-J-17) has no transcendental functions — `sin` is not a
+    // float method, and a float receiver is typed precisely enough for
+    // the kernel to say so instead of gating.
+    let output = run_check(
+        "pub fn f(x: F64) -> F64 { x.sin()
+}
+pub const K: I32 = 1
+",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("stdout");
+    assert!(
+        stdout.contains("METHOD_NOT_FOUND"),
+        "unknown float method must report METHOD_NOT_FOUND, got {stdout}"
+    );
+}
+
+#[test]
+fn primitive_byte_char_inherent_methods_check() {
+    for source in [
+        "pub fn f(c: Char) -> Bool { c.is_ascii_alphabetic()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(b: Byte) -> Byte { let y = b.to_ascii_uppercase()
+return y
+}
+pub const K: I32 = 1
+",
+        "pub fn f(c: Char) -> USize { c.len_utf8()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(c: Char) -> Bool { c.is_whitespace()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(b: Byte) -> Bool { b.is_ascii_digit()
+}
+pub const K: I32 = 1
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "byte/char inherent methods must check, got {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn primitive_byte_char_method_scope_diagnoses() {
+    // `is_whitespace` is a `Char` method only (spec §16.9.1) — a `Byte`
+    // receiver reports the method as missing.
+    let output = run_check(
+        "pub fn f(b: Byte) -> Bool { b.is_whitespace()
+}
+pub const K: I32 = 1
+",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("stdout");
+    assert!(
+        stdout.contains("METHOD_NOT_FOUND"),
+        "Byte receiver must report METHOD_NOT_FOUND for a Char-only method, got {stdout}"
+    );
+}
+
+#[test]
 fn imported_composite_construction_checks() {
     // Foreign records with record-typed fields and foreign enums with
     // nominal payload leaves construct when both types are visible in

@@ -12961,6 +12961,106 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
+    /// The non-generic inherent methods of the float types (spec
+    /// §16.8.4), keyed like the integer table. `min`/`max`/`clamp` are
+    /// inherent here — unlike the integer types, whose ordering methods
+    /// are `Ord` trait methods — because floats have no `Ord`. Generic
+    /// conversions (`trunc_to`, `checked_trunc_to`), `total_cmp`'s
+    /// `Ordering` output, and the `parse`/`from_bits` assoc functions
+    /// stay outside the table.
+    fn float_method_signature(prim: PrimTy, name: &str) -> Option<(Vec<PrimTy>, PrimTy)> {
+        if !matches!(prim, PrimTy::F32 | PrimTy::F64) {
+            return None;
+        }
+        if matches!(
+            name,
+            "abs"
+                | "signum"
+                | "floor"
+                | "ceil"
+                | "trunc"
+                | "round"
+                | "round_ties_even"
+                | "fract"
+                | "sqrt"
+        ) {
+            return Some((vec![], prim));
+        }
+        if matches!(name, "copysign" | "min" | "max" | "rem") {
+            return Some((vec![prim], prim));
+        }
+        if name == "clamp" {
+            return Some((vec![prim, prim], prim));
+        }
+        if matches!(
+            name,
+            "is_nan"
+                | "is_infinite"
+                | "is_finite"
+                | "is_normal"
+                | "is_subnormal"
+                | "is_sign_negative"
+                | "is_sign_positive"
+        ) {
+            return Some((vec![], PrimTy::Bool));
+        }
+        if name == "to_bits" {
+            return Some((
+                vec![],
+                match prim {
+                    PrimTy::F32 => PrimTy::U32,
+                    _ => PrimTy::U64,
+                },
+            ));
+        }
+        match (prim, name) {
+            (PrimTy::F64, "to_f32") => Some((vec![], PrimTy::F32)),
+            (PrimTy::F32, "to_f64") => Some((vec![], PrimTy::F64)),
+            _ => None,
+        }
+    }
+
+    /// The non-generic inherent methods of `Byte` and `Char` (spec
+    /// §16.9.1) with primitive inputs and outputs — the ASCII
+    /// classification and case-mapping families plus `Char.len_utf8`
+    /// and `Char.is_whitespace`. `Option`-returning conversions,
+    /// generic `Bool.then`/`then_some`, `encode_utf8`'s borrow
+    /// semantics, and the `parse` assoc function stay outside.
+    fn byte_char_method_signature(prim: PrimTy, name: &str) -> Option<(Vec<PrimTy>, PrimTy)> {
+        if !matches!(prim, PrimTy::Byte | PrimTy::Char) {
+            return None;
+        }
+        if matches!(
+            name,
+            "is_ascii"
+                | "is_ascii_alphabetic"
+                | "is_ascii_uppercase"
+                | "is_ascii_lowercase"
+                | "is_ascii_digit"
+                | "is_ascii_hexdigit"
+                | "is_ascii_alphanumeric"
+                | "is_ascii_punctuation"
+                | "is_ascii_graphic"
+                | "is_ascii_control"
+                | "is_ascii_whitespace"
+        ) {
+            return Some((vec![], PrimTy::Bool));
+        }
+        if matches!(name, "to_ascii_uppercase" | "to_ascii_lowercase") {
+            return Some((vec![], prim));
+        }
+        if name == "eq_ignore_ascii_case" {
+            return Some((vec![prim], PrimTy::Bool));
+        }
+        if prim == PrimTy::Char && name == "is_whitespace" {
+            return Some((vec![], PrimTy::Bool));
+        }
+        if prim == PrimTy::Char && name == "len_utf8" {
+            return Some((vec![], PrimTy::USize));
+        }
+        None
+    }
+
     /// A primitive integer inherent method call — `x.wrapping_add(1)`
     /// (spec §16.8): the receiver types through the shared path walk
     /// and must be a concrete integer primitive, the builtin table keys
@@ -12999,8 +13099,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 | PrimTy::ISize
                 | PrimTy::USize
         );
-        let Some((parameters, output)) = Self::integer_method_signature(prim, &method_name) else {
-            if is_integer {
+        let is_float = matches!(prim, PrimTy::F32 | PrimTy::F64);
+        let signature = Self::integer_method_signature(prim, &method_name)
+            .or_else(|| Self::float_method_signature(prim, &method_name))
+            .or_else(|| Self::byte_char_method_signature(prim, &method_name));
+        let is_byte_char = matches!(prim, PrimTy::Byte | PrimTy::Char);
+        let Some((parameters, output)) = signature else {
+            if is_integer || is_float || is_byte_char {
                 self.errors.push(PrimitiveBodyError {
                     node: callee.hir_id,
                     kind: PrimitiveBodyErrorKind::MethodNotFound,
@@ -13116,6 +13221,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         | PrimTy::U64
                         | PrimTy::ISize
                         | PrimTy::USize
+                        | PrimTy::F32
+                        | PrimTy::F64
+                        | PrimTy::Byte
+                        | PrimTy::Char
                 ))
             )
         {
