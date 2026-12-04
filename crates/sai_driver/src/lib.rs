@@ -16020,6 +16020,14 @@ fn check_function_body_primitive_local_block(
                     {
                         scan_let_else_pattern(pat);
                     }
+                    // Plain-let constructor patterns scan through the
+                    // same resolution: single-variant constructors
+                    // destructure in the kernel, refutable ones
+                    // diagnose `REFUTABLE_PATTERN_IN_LET` there — both
+                    // need the site either way.
+                    if let StmtKind::Let { pat, els: None, .. } = stmt.kind {
+                        scan_let_else_pattern(pat);
+                    }
                 }
                 visit_block_expressions(body_block, &mut |expression| {
                     let stmts: &[Stmt<'_>] = match expression.kind {
@@ -16033,6 +16041,9 @@ fn check_function_body_primitive_local_block(
                             pat, els: Some(_), ..
                         } = stmt.kind
                         {
+                            scan_let_else_pattern(pat);
+                        }
+                        if let StmtKind::Let { pat, els: None, .. } = stmt.kind {
                             scan_let_else_pattern(pat);
                         }
                     }
@@ -20480,8 +20491,7 @@ fn primitive_let_statement_shape_is_supported(
             .enum_pattern_sites
             .borrow()
             .as_ref()
-            .and_then(|sites| sites.get(&pat.hir_id))
-            .is_some_and(|site| site.variant == usize::MAX);
+            .is_some_and(|sites| sites.contains_key(&pat.hir_id));
         if !site_present {
             return false;
         }
@@ -23720,6 +23730,15 @@ fn primitive_body_errors_to_diagnostics(
                 sai_diagnostics::Code::LetElseIrrefutable,
                 "irrefutable pattern in let-else".to_owned(),
                 "irrefutable let-else pattern",
+            )?,
+            PrimitiveBodyErrorKind::RefutablePatternInLet => const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::RefutablePatternInLet,
+                "refutable pattern in let".to_owned(),
+                "refutable pattern",
             )?,
             PrimitiveBodyErrorKind::LetElseNotDiverging => const_literal_diagnostic(
                 owner.id,
