@@ -130,6 +130,44 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1360: wrong-kind composite annotations at destructuring report the mismatch
+
+**Date**: 2026-12-04 (UTC)
+
+### Summary
+
+A tuple destructuring annotated with an array type — `let (a, b):
+Array<I32, 2> = arr` — and the mirror slice case now report
+`TYPE_MISMATCH` naming both sides (``expected a tuple, found
+`Array<I32, 2>``) instead of gating the owner.
+
+### Root cause
+
+Both annotated destructuring paths treated the wrong-kind annotation
+as unsupported and returned the gate. The IR-1356 operand machinery
+already represents composite found-types, so the emission needed only
+the shape clone — the gate was simply never revisited.
+
+### Fix
+
+- `crates/sai_ty/src/typeck/body.rs` — both annotated destructuring
+  paths emit `PatternTypeMismatch` for the wrong-kind annotation, still
+  check the initializer in inference position so its own errors
+  surface, and recover the pattern bindings as error types.
+
+### Boundary
+
+Scalar annotations at destructuring patterns (`let (a, b): I32 = …`)
+gate upstream in admission — the plausibility check only collects
+composite annotations — which is a separate admission expansion.
+`Str` and nominal annotations share that boundary.
+
+### Validation
+
+- `cargo test -p sai_cli --test check_empty_source
+  wrong_kind_composite_annotations_at_destructuring_report_mismatch` —
+  both directions name both sides of the mismatch.
+
 ## IR-1359: nested slice patterns destructure array elements
 
 **Date**: 2026-12-04 (UTC)

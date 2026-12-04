@@ -6215,6 +6215,37 @@ fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
 }
 
 #[test]
+fn wrong_kind_composite_annotations_at_destructuring_report_mismatch() {
+    let output = run_check(
+        "pub fn f(arr: Array<I32, 2>) { let (a, b): Array<I32, 2> = arr }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("expected a tuple, found `Array<I32, 2>`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an array annotation at a tuple pattern names both sides:\n{stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f(t: (I32, I32)) { let [a, b]: (I32, I32) = t }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("expected an array, found `(I32, I32)`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a tuple annotation at a slice pattern names both sides:\n{stdout}"
+    );
+}
+
+#[test]
 fn nested_array_destructuring_binds_inner_elements() {
     // Nested slice patterns destructure array elements recursively:
     // `let [[a, b], [c, d]] = arr` binds every leaf at the inner
