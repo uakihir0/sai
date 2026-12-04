@@ -16791,23 +16791,32 @@ fn check_function_body_primitive_local_block(
     // the base must chain to a block binding, and the index expression
     // follows value admission like any other operand.
     let is_supported_projection_tail = tail.is_some_and(|tail| match tail.kind {
-        ExprKind::TupleField { base, .. } => {
-            primitive_projection_base_shape_is_supported(base, &block_bindings, locals, inputs)
-        }
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            &block_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         ExprKind::Index(base, index) => {
-            primitive_projection_base_shape_is_supported(base, &block_bindings, locals, inputs)
-                && primitive_value_expression_shape_is_supported(
-                    index,
-                    &block_bindings,
-                    locals,
-                    inputs,
-                    symbols,
-                    type_paths,
-                    self_field_projections,
-                    unknown_self_fields,
-                    direct_call_signatures,
-                    &mut primitive_types,
-                )
+            primitive_projection_base_shape_is_supported(
+                base,
+                &block_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_value_expression_shape_is_supported(
+                index,
+                &block_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                &mut primitive_types,
+            )
         }
         _ => false,
     });
@@ -18508,23 +18517,32 @@ fn primitive_nested_operand_shape_is_supported(
         // Projections and indexing in operand positions read composite
         // locals — the kernel resolves the element type through the same
         // funnel it uses for paths.
-        ExprKind::TupleField { base, .. } => {
-            primitive_projection_base_shape_is_supported(base, preceding_bindings, locals, inputs)
-        }
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         ExprKind::Index(base, index) => {
-            primitive_projection_base_shape_is_supported(base, preceding_bindings, locals, inputs)
-                && primitive_nested_operand_shape_is_supported(
-                    index,
-                    preceding_bindings,
-                    locals,
-                    inputs,
-                    symbols,
-                    type_paths,
-                    self_field_projections,
-                    unknown_self_fields,
-                    direct_call_signatures,
-                    primitive_types,
-                )
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_nested_operand_shape_is_supported(
+                index,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            )
         }
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
@@ -18694,12 +18712,27 @@ fn primitive_projection_base_shape_is_supported(
     preceding_bindings: &HashSet<sai_hir::BindingId>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     match base.kind {
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
         ExprKind::TupleField { base, .. } | ExprKind::Index(base, _) => {
-            primitive_projection_base_shape_is_supported(base, preceding_bindings, locals, inputs)
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            )
+        }
+        // `produce().0` — a projection chains through a signed call's
+        // composite output. The kernel synthesizes the call's output
+        // type and validates the arguments itself, so admission only
+        // needs the signature; shapes the kernel cannot check gate
+        // there exactly like a driver-side gate.
+        ExprKind::Call { base: None, .. } => {
+            direct_call_signatures.is_some_and(|signatures| signatures.contains_key(&base.hir_id))
         }
         _ => false,
     }
@@ -18768,6 +18801,7 @@ fn primitive_value_expression_shape_is_supported(
                 preceding_bindings,
                 locals,
                 inputs,
+                direct_call_signatures,
             );
         }
         ExprKind::Index(base, index) => {
@@ -18776,6 +18810,7 @@ fn primitive_value_expression_shape_is_supported(
                 preceding_bindings,
                 locals,
                 inputs,
+                direct_call_signatures,
             ) && primitive_value_expression_shape_is_supported(
                 index,
                 preceding_bindings,
@@ -21604,23 +21639,32 @@ fn primitive_if_branch_tail_shape_is_supported(
             primitive_types,
         ),
         ExprKind::Binary(..) | ExprKind::Lit(_) => true,
-        ExprKind::TupleField { base, .. } => {
-            primitive_projection_base_shape_is_supported(base, preceding_bindings, locals, inputs)
-        }
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         ExprKind::Index(base, index) => {
-            primitive_projection_base_shape_is_supported(base, preceding_bindings, locals, inputs)
-                && primitive_value_expression_shape_is_supported(
-                    index,
-                    preceding_bindings,
-                    locals,
-                    inputs,
-                    symbols,
-                    type_paths,
-                    self_field_projections,
-                    unknown_self_fields,
-                    direct_call_signatures,
-                    primitive_types,
-                )
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_value_expression_shape_is_supported(
+                index,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            )
         }
         ExprKind::If { .. } => primitive_if_tail_shape_is_supported(
             tail,

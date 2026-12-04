@@ -67,6 +67,28 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1345: Projections chain through composite call outputs
+
+`produce().0` / `produce()[0]` — a projection whose base is a direct
+call yielding a composite — now type-checks instead of gating behind
+`FEATURE_NOT_IMPLEMENTED`. The kernel needed no change at all:
+`check_operand_local_type` already falls back to
+`check_initializer_value` for non-path operands, which synthesizes the
+call's composite output through the IR-1344 signature machinery, and
+`check_projection_base_chain` already validates call bases. The only
+gate was the driver mirror's `primitive_projection_base_shape_is_supported`,
+which accepted only path/projection chains — it now admits signed
+call bases (`base: None` callees in the signature map), threading the
+signature map through its nine call sites. Every downstream position
+works through the existing machinery: correct projections at tails,
+bindings, and indices pass clean, leaf mismatches name both sides
+(`expected `Bool`, found `I32``), and out-of-range indices diagnose.
+
+**Boundary:** projections chained through method calls or unsigned
+callees, `-> Str` body mirrors (the string-family layer), composite
+loop break values, and nominal syntheses everywhere stay gated for
+their own slices.
+
 ## IR-1344: Composite call outputs sign and flow through the checker
 
 `produce()` for `fn produce() -> (I32, I32)` — a direct call yielding
