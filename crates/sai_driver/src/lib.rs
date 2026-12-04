@@ -121088,8 +121088,8 @@ property "shared"() {}
         for (index, expected_message) in [
             (0, "expected `(I32, I32)`, found `I32`"),
             (1, "expected `(I32, I32)`, found an integer literal"),
-            (2, "expected `Array<I32, 2>`, found `Bool`"),
-            (3, "expected `(I32, I32)`, found `Str`"),
+            (2, "expected `Array<I32, 2>`, found a Bool literal"),
+            (3, "expected `(I32, I32)`, found a string literal"),
             (4, "expected `((I32, I32), Bool)`, found `I32`"),
         ] {
             let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]

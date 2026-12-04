@@ -1450,8 +1450,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 if matches!(synthesized, LocalType::Composite(_) | LocalType::Error(_)) {
                     return self.unify_composite_element(synthesized, expected, expression.hir_id);
                 }
-                let Some(operand) = self.composite_mismatch_operand(synthesized) else {
-                    return Err(());
+                // A literal names its literal kind — `true` is a Bool
+                // literal, not the `Bool` type — matching how literals
+                // report against primitive and nominal expectations.
+                let operand = if let ExprKind::Lit(literal) = expression.kind {
+                    CompositeMismatchOperand::Literal(scalar_literal_kind(literal))
+                } else {
+                    let Some(operand) = self.composite_mismatch_operand(synthesized) else {
+                        return Err(());
+                    };
+                    operand
                 };
                 let Some(tree) = self.composite_shape_tree(expected) else {
                     return Err(());

@@ -6109,11 +6109,11 @@ fn composite_return_scalar_tail_mismatches_report_type_diagnostics() {
         ),
         (
             "pub fn f() -> Array<I32, 2> { true }\n",
-            "expected `Array<I32, 2>`, found `Bool`",
+            "expected `Array<I32, 2>`, found a Bool literal",
         ),
         (
             "pub fn f() -> (I32, I32) { \"a\" }\n",
-            "expected `(I32, I32)`, found `Str`",
+            "expected `(I32, I32)`, found a string literal",
         ),
         (
             "pub fn f(x: I32) -> ((I32, I32), Bool) { x }\n",
