@@ -475,6 +475,14 @@ pub enum PrimitiveBodyErrorKind {
         expected: ScalarType,
         found: CompositeBindingShape,
     },
+    /// `expected <scalar>, found <nominal type>` — a primitive or
+    /// `Str` expectation met by a record or enum value: nothing
+    /// nominal ever coerces to a scalar. The driver renders the
+    /// def's declared name, mirroring `CompositeValueTypeMismatch`.
+    NominalValueTypeMismatch {
+        expected: ScalarType,
+        found: sai_hir::DefId,
+    },
     /// `expected <composite type>, found `()`` — a statement-only
     /// block where a composite value is expected: the missing tail is
     /// a certain mismatch once divergence analysis rules out `Never`.
@@ -5296,9 +5304,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A composite value never coerces to a primitive scalar —
             // a certain mismatch naming the composite type, not a
             // gate. Shapes whose leaves are not all concrete
-            // primitives cannot render yet and stay gated, as do
-            // nominal sources: the found side cannot display nominal
-            // types yet.
+            // primitives cannot render yet and stay gated.
             LocalType::Composite(_) => {
                 let Some(tree) = self.composite_shape_tree(source_type) else {
                     return Err(());
@@ -5311,7 +5317,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     },
                 });
             }
-            LocalType::Nominal(_) => return Err(()),
+            // A nominal source never coerces to a primitive scalar —
+            // the same certain mismatch, naming the nominal type.
+            LocalType::Nominal(def) => {
+                self.errors.push(PrimitiveBodyError {
+                    node,
+                    kind: PrimitiveBodyErrorKind::NominalValueTypeMismatch {
+                        expected: ScalarType::Primitive(expected),
+                        found: def,
+                    },
+                });
+            }
             LocalType::Concrete(found) if found != expected => {
                 self.errors.push(PrimitiveBodyError {
                     node,
@@ -7104,8 +7120,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // A composite value never coerces to a primitive scalar — a
             // certain mismatch naming the composite type, not a gate.
             // Shapes whose leaves are not all concrete primitives cannot
-            // render yet and stay gated, as do nominal tails: the found
-            // side cannot display nominal types yet.
+            // render yet and stay gated.
             LocalType::Composite(_) => {
                 let Some(tree) = self.composite_shape_tree(local_type) else {
                     return Err(());
@@ -7118,7 +7133,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     },
                 });
             }
-            LocalType::Nominal(_) => return Err(()),
+            // A nominal value never coerces to a primitive scalar —
+            // the same certain mismatch, naming the nominal type.
+            LocalType::Nominal(def) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalValueTypeMismatch {
+                        expected: ScalarType::Primitive(expected),
+                        found: def,
+                    },
+                });
+            }
             LocalType::Error(found) => {
                 if let Some(found) = found {
                     self.check_concrete_tail_type(found, expected, expression.hir_id);
@@ -11985,6 +12010,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
                         expected: ScalarType::Primitive(PrimTy::Bool),
                         found: tree,
+                    },
+                });
+                Ok(())
+            }
+            // A nominal condition can never hold either — same certain
+            // mismatch naming the record or enum type.
+            LocalType::Nominal(def) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: condition.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalValueTypeMismatch {
+                        expected: ScalarType::Primitive(PrimTy::Bool),
+                        found: def,
                     },
                 });
                 Ok(())

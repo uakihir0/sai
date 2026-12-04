@@ -23395,6 +23395,20 @@ fn primitive_body_errors_to_diagnostics(
                     "type mismatch",
                 )?
             }
+            PrimitiveBodyErrorKind::NominalValueTypeMismatch { expected, found } => {
+                let Some(found_name) = nominal_name(found) else {
+                    return Ok(None);
+                };
+                const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!("expected `{}`, found `{found_name}`", scalar_name(expected)),
+                    "type mismatch",
+                )?
+            }
             PrimitiveBodyErrorKind::MissingCompositeBlockTail { expected } => {
                 const_literal_diagnostic(
                     owner.id,
@@ -121173,6 +121187,67 @@ property "shared"() {}
                 "owner {index} exceeds the nested-tail slice: {check:#?}"
             );
         }
+    }
+
+    #[test]
+    fn function_body_type_check_diagnoses_nominal_values_at_scalar_expectations() {
+        let root = concat!(
+            "type P { x: I32 }\n",
+            "fn take(n: I32) { }\n",
+            "pub fn nominal_at_scalar_tail(p: P) -> I32 { p }\n",
+            "pub fn nominal_at_scalar_binding(p: P) { let n: I32 = p }\n",
+            "pub fn nominal_at_scalar_argument(p: P) { take(p) }\n",
+            "pub fn nominal_in_condition(p: P) { if p { }\n}\n",
+            "pub fn correct_passthrough(p: P) -> P { p }\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("nominal scalar mismatch functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 6);
+        // A nominal value never coerces to a scalar — a certain
+        // mismatch naming the record type, not a gate.
+        // `take` is a function owner too — the checked positions follow
+        // it in source order.
+        for (index, expected_message) in [
+            (1, "expected `I32`, found `P`"),
+            (2, "expected `I32`, found `P`"),
+            (3, "expected `I32`, found `P`"),
+            (4, "expected `Bool`, found `P`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("nominal scalar mismatch body remains in the supported slice")
+            else {
+                panic!(
+                    "index {index}: nominal scalar mismatch body remains in the supported slice"
+                );
+            };
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code
+                    == sai_diagnostics::Code::TypeMismatch
+                    && diagnostic.message == expected_message),
+                "index {index}: expected {expected_message}: {diagnostics:?}"
+            );
+        }
+        // A correct nominal pass-through tail still passes.
+        assert!(matches!(
+            owners[5]
+                .body_type_check()
+                .expect("correct passthrough body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
     }
 
     #[test]
