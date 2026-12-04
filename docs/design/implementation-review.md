@@ -130,6 +130,47 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1363: record destructuring in plain `let` binds fields
+
+**状況**: `let P(x: a) = p` — レコード型のコンストラクタパターンによる分割は
+全ポジションでゲートされていた。enum のレコードバリアントは match で動作
+していたが、裸のレコード型は単一セグメントパス `P` であり、2 セグメント
+`E.V` を前提とする既存のコンストラクタ解決が適用できなかった。
+
+**実装**: レコードは enum ではなく独立した nominal 表現（`records`/
+`record_meta` テーブル）なので、専用のスキャンを新設 — plain-let 位置の
+Ctor パターンについて単一セグメントパスをレコード型名に解決し、フィールド
+検証（`RECORD_FIELD_NEEDS_NAME`/`DUPLICATE_FIELD`/`UNKNOWN_FIELD`/
+`MISSING_FIELD` — construction/record-variant と同じ診断群）を行って
+`enum_pattern_sites` に登録する。`variant: usize::MAX` をレコードコンストラ
+クタのマーカーとし、enum 用テーブル（`enum_variant_counts` 等）には触れない
+ため enum 系の消費者とは干渉しない。カーネルは plain-let のディスパッチに
+Ctor アームを追加 — 初期化子を let-else scrutinee と同じ path/call 形状で
+型付けし、`Nominal(site.def)` と一致すれば `pattern_payload_leaf` 経由で
+フィールド束縛をインストールする（irrefutable なので coverage 推論は不要）。
+ネストしたレコードフィールド（`ConstructorFieldType::Record`）は nominal
+束縛としてインストールされ、projection がそのまま動作する。
+
+**検証**:
+- `let P(x: a) = p; a + 1` — 受理（名前付き）
+- `let P(x) = p` — 受理（punning）
+- `let P(x: a, ..) = p` — 受理（rest で残りをカバー）
+- `let Outer(inner: i) = o; i.x` — ネストレコード受理
+- `let P(x: a) = p`（y 未カバー）— `MISSING_FIELD` 診断
+- `let P(z: a) = p` — `UNKNOWN_FIELD` + `MISSING_FIELD` 両方診断
+
+**境界**: 初期化子は path/call のみ — projection（`o.inner`）やコンストラク
+ションリテラル直接はゲート。異なるレコード型の初期化子は nominal 不一致で
+ゲート（let-else と同じ bounded 挙動 — 診断化は別スライス）。payload の
+ワイルドカード/ネストパターン、enum コンストラクタの plain-let（refutable —
+`REFUTABLE_PATTERN_IN_LET` 診断化は別スライス）、match/if-let 位置の
+レコードコンストラクタはいずれもゲート。
+
+**Files**:
+- `crates/sai_driver/src/lib.rs` — レコードパターンスキャン + plain-let admission
+- `crates/sai_ty/src/typeck/body.rs` — `check_record_let`
+- `crates/sai_cli/tests/check_empty_source.rs` — `record_destructuring_in_let_binds_fields`
+
 ## IR-1362: cross-kind composite patterns in match report TYPE_MISMATCH
 
 **状況**: `match t { [a, b] => .. }`（tuple scrutinee への slice パターン）と

@@ -2460,6 +2460,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_slice_let(pat, before, &rest, after, ty, init);
         }
+        if let PatKind::Ctor { args, .. } = pat.kind {
+            return self.check_record_let(pat, args, ty, init);
+        }
         if let PatKind::Wild = pat.kind {
             // `let _ = init` (spec 6.12.1): the initializer checks in
             // inference position and nothing binds — the wildcard
@@ -2964,6 +2967,96 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// literal `1` a variable until later constraints resolve it.
     /// Annotated destructuring, refutable subpatterns and slice patterns
     /// stay gated for their own slices.
+    /// Record destructuring in plain `let` — `let P(x: a) = p` (spec
+    /// 6.21.3): the scan keys the pattern's constructor site with the
+    /// field types, the initializer must type as the same record
+    /// through the shapes let-else scrutinees use, and each argument's
+    /// binding installs at its field's type. Record constructors are
+    /// irrefutable, so no divergence or coverage reasoning applies.
+    /// Cross-type initializers and non-path/call shapes gate with the
+    /// bounded slice, mirroring the let-else scrutinee admission.
+    fn check_record_let(
+        &mut self,
+        pat: &'hir Pat<'hir>,
+        args: Option<&'hir [sai_hir::patterns::PatArg<'hir>]>,
+        ty: Option<&'hir sai_hir::types::Ty<'hir>>,
+        init: &'hir Expr<'hir>,
+    ) -> Result<(), ()> {
+        let Some(site) = self
+            .input
+            .enum_pattern_sites
+            .and_then(|sites| sites.get(&pat.hir_id))
+            .cloned()
+        else {
+            return Err(());
+        };
+        // Only record constructors — the scan marks them with the
+        // `usize::MAX` variant index — destructure here; enum
+        // constructors are refutable and stay gated in plain `let`.
+        if site.variant != usize::MAX {
+            return Err(());
+        }
+        // An annotation must name the same record — the nominal
+        // annotation machinery annotated bindings already use.
+        if let Some(ty) = ty {
+            let annotated = self
+                .input
+                .nominal_annotations
+                .and_then(|annotations| annotations.get(&ty.hir_id))
+                .copied();
+            if annotated != Some(site.def) {
+                return Err(());
+            }
+        }
+        let init_type = match init.kind {
+            ExprKind::Path(_) => self.check_local_path(init)?,
+            ExprKind::Call { .. } => self.check_direct_call(init)?,
+            _ => return Err(()),
+        };
+        if init_type != LocalType::Nominal(site.def) {
+            return Err(());
+        }
+        self.record_expression_type(init.hir_id, init_type);
+        // Payload bindings install permanently — the record pattern is
+        // irrefutable, so every binding is visible after the statement.
+        if let Some(args) = args {
+            for (index, arg) in args.iter().enumerate() {
+                let Some(payload_type) = Self::pattern_payload_leaf(&site, index, arg) else {
+                    // Unknown fields were diagnosed scan-side — install
+                    // the binding as error so the body checks cleanly.
+                    if let PatKind::Binding {
+                        mode: BindingMode::Value,
+                        binding,
+                        sub: None,
+                        ..
+                    } = arg.pat.kind
+                    {
+                        self.binding_nodes.insert(binding, arg.pat.hir_id);
+                        self.known_bindings.insert(binding, LocalType::Error(None));
+                    }
+                    continue;
+                };
+                let PatKind::Binding {
+                    mode: BindingMode::Value,
+                    binding,
+                    sub: None,
+                    ..
+                } = arg.pat.kind
+                else {
+                    return Err(());
+                };
+                let local_type = match payload_type {
+                    ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
+                    ConstructorFieldType::Str => LocalType::Str,
+                    ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                };
+                self.binding_nodes.insert(binding, arg.pat.hir_id);
+                self.known_bindings.insert(binding, local_type);
+            }
+        }
+        Ok(())
+    }
+
     fn check_tuple_let(
         &mut self,
         pat: &Pat<'hir>,

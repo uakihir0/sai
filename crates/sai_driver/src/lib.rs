@@ -16039,6 +16039,272 @@ fn check_function_body_primitive_local_block(
                 });
             }
 
+            // Record destructuring patterns in plain `let` — `let P(x: a) = p`
+            // (spec 6.21.3): single-segment constructor paths naming a record
+            // type validate their fields exactly like record construction
+            // does, and register a pattern site the kernel's statement walk
+            // binds through. The `usize::MAX` variant index marks the site as
+            // a record constructor — records have no discriminant, so the
+            // enum-only consumers never apply.
+            let mut scan_record_let_pattern = |pat: &sai_hir::patterns::Pat<'_>| {
+                let sai_hir::patterns::PatKind::Ctor {
+                    path,
+                    args,
+                    has_rest,
+                    ..
+                } = pat.kind
+                else {
+                    return;
+                };
+                if path.root != PathRoot::Plain || path.segments.len() != 1 {
+                    return;
+                }
+                let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                    return;
+                };
+                let normalized_type = sai_syntax::normalize_identifier(
+                    type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                );
+                // Enum constructors in plain `let` are refutable and stay
+                // gated — only names keying the record scan admit here.
+                if enum_variant_order.contains_key(normalized_type.as_str()) {
+                    return;
+                }
+                let Some((_, candidates, _, str_fields)) =
+                    record_meta.get(normalized_type.as_str())
+                else {
+                    return;
+                };
+                let Some(def) = inputs
+                    .record_type_defs
+                    .borrow()
+                    .as_ref()
+                    .and_then(|defs| defs.get(normalized_type.as_str()).copied())
+                else {
+                    return;
+                };
+                let primitive_fields = records.get(normalized_type.as_str());
+                let composite_fields = record_composite_fields.get(normalized_type.as_str());
+                let mut site_fields: Vec<(
+                    sai_hir::Symbol,
+                    sai_ty::typeck::body::ConstructorFieldType,
+                )> = Vec::new();
+                let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+                let mut initialized: HashSet<sai_hir::Symbol> = HashSet::new();
+                let mut duplicate_spans = Vec::new();
+                let mut unknown_spans = Vec::new();
+                let mut unnamed_spans = Vec::new();
+                for argument in args.unwrap_or_default() {
+                    let (field_sym, field_span) = if let Some(name) = argument.name {
+                        (Some(name.sym), name.span)
+                    } else if let sai_hir::patterns::PatKind::Binding {
+                        name, sub: None, ..
+                    } = argument.pat.kind
+                    {
+                        (Some(name.sym), name.span)
+                    } else {
+                        (None, argument.pat.span)
+                    };
+                    let Some(field_sym) = field_sym else {
+                        unnamed_spans.push(argument.pat.span);
+                        continue;
+                    };
+                    if !seen.insert(field_sym) {
+                        duplicate_spans.push(field_span);
+                    }
+                    let Ok(spelling) = symbols.resolve(field_sym) else {
+                        continue;
+                    };
+                    let normalized_field = sai_syntax::normalize_identifier(
+                        spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                    );
+                    let field_type = if let Some(primitive) =
+                        primitive_fields.and_then(|fields| fields.get(normalized_field.as_str()))
+                    {
+                        sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                    } else if str_fields.contains(normalized_field.as_str()) {
+                        sai_ty::typeck::body::ConstructorFieldType::Str
+                    } else if let Some(field_def) = composite_fields
+                        .and_then(|composite| composite.get(normalized_field.as_str()))
+                        .filter(|ty| {
+                            records.contains_key(ty.as_str())
+                                || enum_variant_order.contains_key(ty.as_str())
+                        })
+                        .and_then(|ty| {
+                            inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(ty.as_str()).copied())
+                        })
+                    {
+                        sai_ty::typeck::body::ConstructorFieldType::Record(field_def)
+                    } else {
+                        unknown_spans.push(field_span);
+                        continue;
+                    };
+                    initialized.insert(field_sym);
+                    if !site_fields.iter().any(|(sym, _)| *sym == field_sym) {
+                        site_fields.push((field_sym, field_type));
+                    }
+                }
+                // Fields the pattern does not cover must be diagnosed unless
+                // `..` covers them — declaration order follows the record
+                // scan's parse order like construction sites do.
+                if !has_rest {
+                    let mut missing_names = Vec::new();
+                    for spelling in candidates {
+                        let normalized_spelling = sai_syntax::normalize_identifier(
+                            spelling.strip_prefix("r#").unwrap_or(spelling.as_str()),
+                        );
+                        let covered = initialized.iter().any(|sym| {
+                            symbols.resolve(*sym).is_ok_and(|written| {
+                                sai_syntax::normalize_identifier(
+                                    written.strip_prefix("r#").unwrap_or(written.as_ref()),
+                                ) == normalized_spelling
+                            })
+                        });
+                        if !covered {
+                            missing_names.push(format!("`{spelling}`"));
+                        }
+                    }
+                    if !missing_names.is_empty() {
+                        if let Ok(diagnostic) = const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            pat.span,
+                            sai_diagnostics::Code::MissingField,
+                            format!("missing fields {}", missing_names.join(", ")),
+                            "missing record field",
+                        ) {
+                            driver_diagnostics.push(diagnostic);
+                        }
+                    }
+                }
+                for span in unnamed_spans {
+                    if let Ok(diagnostic) = const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        span,
+                        sai_diagnostics::Code::RecordFieldNeedsName,
+                        "record pattern arguments must name a field".to_string(),
+                        "record field needs a name",
+                    ) {
+                        driver_diagnostics.push(diagnostic);
+                    }
+                }
+                for span in duplicate_spans {
+                    if let Ok(diagnostic) = const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        span,
+                        sai_diagnostics::Code::DuplicateField,
+                        "field is initialized more than once".to_string(),
+                        "duplicate field",
+                    ) {
+                        driver_diagnostics.push(diagnostic);
+                    }
+                }
+                for span in unknown_spans {
+                    if let Ok(diagnostic) = const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        span,
+                        sai_diagnostics::Code::UnknownField,
+                        "unknown record field".to_string(),
+                        "unknown field",
+                    ) {
+                        driver_diagnostics.push(diagnostic);
+                    }
+                }
+                enum_pattern_sites.insert(
+                    pat.hir_id,
+                    sai_ty::typeck::body::EnumPatternSite {
+                        def,
+                        variant: usize::MAX,
+                        payload: Vec::new(),
+                        record: Some(site_fields.clone()),
+                    },
+                );
+                // Nominal payload bindings seed the record-name map
+                // exactly like the let-else scan does — the binding
+                // stays in scope past the statement, so
+                // `let Outer(inner: i) = o; i.x` projects.
+                if let Some(site) = enum_pattern_sites.get(&pat.hir_id) {
+                    for (index, argument) in args.unwrap_or_default().iter().enumerate() {
+                        let leaf = if let Some(record) = &site.record {
+                            let sym = argument.name.map(|name| name.sym).or_else(|| match argument
+                                .pat
+                                .kind
+                            {
+                                sai_hir::patterns::PatKind::Binding { name, .. } => Some(name.sym),
+                                _ => None,
+                            });
+                            sym.and_then(|sym| {
+                                record
+                                    .iter()
+                                    .find(|(field, _)| *field == sym)
+                                    .map(|(_, leaf)| *leaf)
+                            })
+                        } else {
+                            site.payload.get(index).copied()
+                        };
+                        let Some(sai_ty::typeck::body::ConstructorFieldType::Record(leaf_def)) =
+                            leaf
+                        else {
+                            continue;
+                        };
+                        let sai_hir::patterns::PatKind::Binding {
+                            mode: sai_hir::patterns::BindingMode::Value,
+                            binding,
+                            ..
+                        } = argument.pat.kind
+                        else {
+                            continue;
+                        };
+                        if let Some(record_name) =
+                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                defs.iter()
+                                    .find_map(|(name, record_def)| {
+                                        (*record_def == leaf_def
+                                            && records.contains_key(name.as_str()))
+                                        .then(|| name.clone())
+                                    })
+                                    .or_else(|| {
+                                        defs.iter().find_map(|(name, record_def)| {
+                                            (*record_def == leaf_def).then(|| name.clone())
+                                        })
+                                    })
+                            })
+                        {
+                            nominal_binding_record_names.insert(binding, record_name);
+                        }
+                    }
+                }
+            };
+            for stmt in body_block.stmts {
+                if let StmtKind::Let { pat, els: None, .. } = stmt.kind {
+                    scan_record_let_pattern(pat);
+                }
+            }
+            visit_block_expressions(body_block, &mut |expression| {
+                let stmts: &[Stmt<'_>] = match expression.kind {
+                    ExprKind::Block(inner) => inner.stmts,
+                    ExprKind::If { then, .. } => then.stmts,
+                    ExprKind::Loop { body, .. } => body.stmts,
+                    _ => &[],
+                };
+                for stmt in stmts {
+                    if let StmtKind::Let { pat, els: None, .. } = stmt.kind {
+                        scan_record_let_pattern(pat);
+                    }
+                }
+            });
+
             let receiver_index_guard = inputs.receiver_method_signatures.borrow();
             let receiver_scan_applies = receiver_index_guard.is_some();
             let scan_record_defs = inputs.record_type_defs.borrow();
@@ -20199,6 +20465,44 @@ fn primitive_let_statement_shape_is_supported(
         }
         if let Some(None) = rest {
             // A bare `..` binds nothing — nothing to register.
+        }
+        return true;
+    }
+    if let PatKind::Ctor { args, .. } = pat.kind {
+        // Record destructuring (spec 6.21.3): the scan registers a
+        // pattern site for single-segment constructor paths naming a
+        // record type — enum constructors are refutable in plain `let`
+        // and stay gated. Payload arguments must be plain value
+        // bindings (wildcards and nested patterns gate with the
+        // kernel's binding-oriented walk), and the initializer follows
+        // the path/call shapes the kernel types as the record.
+        let site_present = inputs
+            .enum_pattern_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&pat.hir_id))
+            .is_some_and(|site| site.variant == usize::MAX);
+        if !site_present {
+            return false;
+        }
+        if !matches!(init.kind, ExprKind::Path(_) | ExprKind::Call { .. }) {
+            return false;
+        }
+        let mut bindings = Vec::new();
+        for arg in args.unwrap_or_default() {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value,
+                binding,
+                sub: None,
+                ..
+            } = arg.pat.kind
+            else {
+                return false;
+            };
+            bindings.push(binding);
+        }
+        for binding in bindings {
+            preceding_bindings.insert(binding);
         }
         return true;
     }
