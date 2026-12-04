@@ -2392,6 +2392,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if let PatKind::Tuple(patterns) = pat.kind {
             return self.check_tuple_let(pat, patterns, ty, init);
         }
+        if let PatKind::Slice {
+            before,
+            rest,
+            after,
+        } = pat.kind
+        {
+            return self.check_slice_let(pat, before, &rest, after, ty, init);
+        }
         if let PatKind::Wild = pat.kind {
             // `let _ = init` (spec 6.12.1): the initializer checks in
             // inference position and nothing binds — the wildcard
@@ -2975,6 +2983,67 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Ok(());
         }
         self.bind_tuple_pattern(patterns, &element_types)
+    }
+
+    /// Array destructuring in `let` position — `let [a, b] = arr`
+    /// (spec 6.21.2): the initializer must synthesize an array, the
+    /// pattern arity checks against its length, and prefix/suffix
+    /// elements bind the element type. A rest marker without a name
+    /// (`[first, ..]`) absorbs the middle; a named rest and slice
+    /// patterns in `match` position stay gated with the exhaustiveness
+    /// machinery they need.
+    fn check_slice_let(
+        &mut self,
+        pat: &Pat<'hir>,
+        before: &'hir [Pat<'hir>],
+        rest: &Option<Option<&'hir Pat<'hir>>>,
+        after: &'hir [Pat<'hir>],
+        ty: Option<&'hir Ty<'hir>>,
+        init: &'hir Expr<'hir>,
+    ) -> Result<(), ()> {
+        // Named rest bindings (`[first, rest @ ..]`) bind a sub-array
+        // whose length arithmetic the composite arena cannot express
+        // yet; annotations on slice patterns gate with them.
+        if ty.is_some() || matches!(rest, Some(Some(_))) {
+            return Err(());
+        }
+        let local_type = self.check_initializer_value(init, None)?.local_type;
+        let LocalType::Composite(composite) = local_type else {
+            return Err(());
+        };
+        let Some(CompositeType::Array { elem, len }) = self.composite_types.get(composite).cloned()
+        else {
+            return Err(());
+        };
+        // Without a rest marker the pattern is exact: anything else is
+        // an arity mismatch. With one, the prefix and suffix must fit
+        // inside the array — too many elements can never match.
+        let exact = before.len() + after.len();
+        let mismatched = if rest.is_some() {
+            exact > len
+        } else {
+            exact != len
+        };
+        if mismatched {
+            self.errors.push(PrimitiveBodyError {
+                node: pat.hir_id,
+                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                    expected: len,
+                    found: exact,
+                },
+            });
+        }
+        // Bind the prefix and suffix elements to the array's element
+        // type — every position carries the same type, so recovery is
+        // simply to bind them all even when the arity mismatched.
+        let element_types: Vec<LocalType> = std::iter::repeat_n(elem, before.len())
+            .chain(std::iter::repeat_n(elem, after.len()))
+            .collect();
+        let ordered: Vec<&Pat<'hir>> = before.iter().chain(after.iter()).collect();
+        for (pattern, element_type) in ordered.iter().zip(element_types.iter().copied()) {
+            self.bind_tuple_pattern(std::slice::from_ref(*pattern), &[element_type])?;
+        }
+        Ok(())
     }
 
     fn bind_error_pattern_elements(&mut self, patterns: &'hir [Pat<'hir>]) {

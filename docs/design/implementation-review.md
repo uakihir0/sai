@@ -67,6 +67,24 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1354: Array destructuring binds prefix and suffix elements
+
+`let [a, b] = arr` gated in both layers — the kernel's statement walk
+destructured only tuple and binding patterns, and the driver mirror
+admitted nothing else. Slice patterns in `let` position now check: the
+initializer must synthesize an array, the pattern arity measures
+against its length (exact without a rest marker, fitting inside it with
+one), and prefix/suffix elements bind the array's element type through
+the shared binding walk — nested tuple subpatterns and wildcards work.
+The driver's destructuring helper functions moved to module scope so
+both pattern families share them.
+
+Boundary: named rest bindings (`[first, rest @ ..]`) gate — the
+sub-array length arithmetic they need has no composite-arena
+expression yet; nested slice subpatterns, annotations on slice
+patterns, slice patterns in `match` position, and the N-C-36
+`TYPE_MISMATCH` for tuple initializers all stay gated for follow-ups.
+
 ## IR-1353: Annotated tuple destructuring checks against the shape
 
 `let (a, b): (I32, I64) = init` gated in both layers — the kernel's

@@ -19676,6 +19676,54 @@ fn primitive_assign_target_shape_is_supported(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn destructuring_pattern_shape_is_supported(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    locals: &LocalResolution,
+) -> bool {
+    match pattern.kind {
+        PatKind::Wild => true,
+        PatKind::Binding {
+            mode,
+            binding,
+            sub: None,
+            ..
+        } => matches!(
+            (locals.bindings.get(&binding).map(|local| local.kind), mode),
+            // Tuple destructuring registers subpattern bindings as
+            // `Pattern { var }` rather than `Let`/`Var` — the
+            // resolver only gives `Let` to direct single bindings.
+            (
+                Some(sai_resolve::owner::BindingKind::Pattern { var: false }),
+                sai_hir::patterns::BindingMode::Value
+            ) | (
+                Some(sai_resolve::owner::BindingKind::Pattern { var: true }),
+                sai_hir::patterns::BindingMode::Var
+            )
+        ),
+        PatKind::Tuple(nested) => nested
+            .iter()
+            .all(|element| destructuring_pattern_shape_is_supported(element, locals)),
+        _ => false,
+    }
+}
+
+fn destructuring_pattern_bindings(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    bindings: &mut HashSet<sai_hir::BindingId>,
+) {
+    match pattern.kind {
+        PatKind::Binding { binding, .. } => {
+            bindings.insert(binding);
+        }
+        PatKind::Tuple(nested) => {
+            for element in nested {
+                destructuring_pattern_bindings(element, bindings);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn primitive_let_statement_shape_is_supported(
     stmt: &Stmt<'_>,
     preceding_bindings: &mut HashSet<sai_hir::BindingId>,
@@ -20047,52 +20095,6 @@ fn primitive_let_statement_shape_is_supported(
         if ty.is_some_and(|ty| !composite_annotation_shape_is_plausible(ty, type_paths)) {
             return false;
         }
-        fn destructuring_pattern_shape_is_supported(
-            pattern: &sai_hir::patterns::Pat<'_>,
-            locals: &LocalResolution,
-        ) -> bool {
-            match pattern.kind {
-                PatKind::Wild => true,
-                PatKind::Binding {
-                    mode,
-                    binding,
-                    sub: None,
-                    ..
-                } => matches!(
-                    (locals.bindings.get(&binding).map(|local| local.kind), mode),
-                    // Tuple destructuring registers subpattern bindings as
-                    // `Pattern { var }` rather than `Let`/`Var` — the
-                    // resolver only gives `Let` to direct single bindings.
-                    (
-                        Some(sai_resolve::owner::BindingKind::Pattern { var: false }),
-                        sai_hir::patterns::BindingMode::Value
-                    ) | (
-                        Some(sai_resolve::owner::BindingKind::Pattern { var: true }),
-                        sai_hir::patterns::BindingMode::Var
-                    )
-                ),
-                PatKind::Tuple(nested) => nested
-                    .iter()
-                    .all(|element| destructuring_pattern_shape_is_supported(element, locals)),
-                _ => false,
-            }
-        }
-        fn destructuring_pattern_bindings(
-            pattern: &sai_hir::patterns::Pat<'_>,
-            bindings: &mut HashSet<sai_hir::BindingId>,
-        ) {
-            match pattern.kind {
-                PatKind::Binding { binding, .. } => {
-                    bindings.insert(binding);
-                }
-                PatKind::Tuple(nested) => {
-                    for element in nested {
-                        destructuring_pattern_bindings(element, bindings);
-                    }
-                }
-                _ => {}
-            }
-        }
         if !patterns
             .iter()
             .all(|pattern| destructuring_pattern_shape_is_supported(pattern, locals))
@@ -20115,6 +20117,49 @@ fn primitive_let_statement_shape_is_supported(
         }
         for pattern in patterns {
             destructuring_pattern_bindings(pattern, preceding_bindings);
+        }
+        return true;
+    }
+    if let PatKind::Slice {
+        before,
+        rest,
+        after,
+    } = pat.kind
+    {
+        // Array destructuring (spec 6.21.2): subpatterns follow the
+        // tuple destructuring shapes (bindings/wildcards or nested
+        // tuples), a rest marker admits only without a name, and the
+        // initializer follows value admission. Every element binding
+        // is visible after the statement.
+        if ty.is_some() || matches!(rest, Some(Some(_))) {
+            return false;
+        }
+        let subpatterns_supported = before
+            .iter()
+            .chain(after.iter())
+            .all(|pattern| destructuring_pattern_shape_is_supported(pattern, locals));
+        if !subpatterns_supported {
+            return false;
+        }
+        if !primitive_value_expression_shape_is_supported(
+            init,
+            preceding_bindings,
+            locals,
+            inputs,
+            symbols,
+            type_paths,
+            self_field_projections,
+            unknown_self_fields,
+            direct_call_signatures,
+            primitive_types,
+        ) {
+            return false;
+        }
+        for pattern in before.iter().chain(after.iter()) {
+            destructuring_pattern_bindings(pattern, preceding_bindings);
+        }
+        if let Some(None) = rest {
+            // A bare `..` binds nothing — nothing to register.
         }
         return true;
     }
