@@ -6263,6 +6263,126 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn record_destructuring_in_let_binds_fields() {
+    let output = run_check(
+        concat!(
+            "type P { x: I32 }\n",
+            "pub fn f(p: P) -> I32 {\n",
+            "    let P(x: a) = p\n",
+            "    a + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "named record destructuring passes, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let output = run_check(
+        concat!(
+            "type P { x: I32 }\n",
+            "pub fn f(p: P) -> I32 {\n",
+            "    let P(x) = p\n",
+            "    x + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "punned record destructuring passes, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let output = run_check(
+        concat!(
+            "type P { x: I32, y: I32 }\n",
+            "pub fn f(p: P) -> I32 {\n",
+            "    let P(x: a, ..) = p\n",
+            "    a + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "rest-covered record destructuring passes, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let output = run_check(
+        concat!(
+            "type Inner { x: I32 }\n",
+            "type Outer { inner: Inner }\n",
+            "pub fn f(o: Outer) -> I32 {\n",
+            "    let Outer(inner: i) = o\n",
+            "    i.x + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "nested record field destructuring passes, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let output = run_check(
+        concat!(
+            "type P { x: I32, y: I32 }\n",
+            "pub fn f(p: P) -> I32 {\n",
+            "    let P(x: a) = p\n",
+            "    a + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing fields are not a passing program"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("MISSING_FIELD"),
+        "uncovered fields report MISSING_FIELD, got: {stdout}"
+    );
+
+    let output = run_check(
+        concat!(
+            "type P { x: I32 }\n",
+            "pub fn f(p: P) -> I32 {\n",
+            "    let P(z: a) = p\n",
+            "    a + 1\n",
+            "}\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "unknown fields are not a passing program"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("UNKNOWN_FIELD"),
+        "unknown fields report UNKNOWN_FIELD, got: {stdout}"
+    );
+}
+
+#[test]
 fn cross_kind_match_patterns_report_type_mismatch() {
     let output = run_check(
         concat!(
