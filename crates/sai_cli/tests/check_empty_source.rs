@@ -6215,6 +6215,54 @@ fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
 }
 
 #[test]
+fn nested_array_destructuring_binds_inner_elements() {
+    // Nested slice patterns destructure array elements recursively:
+    // `let [[a, b], [c, d]] = arr` binds every leaf at the inner
+    // element type.
+    let passing = [
+        "pub fn f() { let [[a, b], [c, d]] = [[1, 2], [3, 4]]\n    let n = a + b + c + d\n}\n",
+        "pub fn f(arr: Array<Array<I32, 2>, 2>) { let [[a, b], [c, d]] = arr\n    let n = a + b + c + d\n}\n",
+        "pub fn f() { let [(a, b), (c, d)] = [(1, 2), (3, 4)]\n    let n = a + b + c + d\n}\n",
+        "pub fn f() { let ([a, b], c) = ([1, 2], 3)\n    let n = a + b + c\n}\n",
+    ];
+    for source in passing {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            output.status.success(),
+            "nested destructuring checks:\n{stdout}"
+        );
+    }
+
+    let output = run_check(
+        "pub fn f(arr: Array<I32, 2>) { let [[a, b], [c, d]] = arr }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("slice pattern requires an array type")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a scalar element is not an array:\n{stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f(arr: Array<Array<I32, 2>, 2>) { let [[a, b, x], [c, d, y]] = arr }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("PATTERN_ARITY_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "the inner arity mismatch reports:\n{stdout}"
+    );
+}
+
+#[test]
 fn annotated_array_destructuring_checks_against_the_shape() {
     // `let [a, b]: Array<I32, 2> = arr` (spec 6.21.2): the initializer
     // checks against the interned array shape leaf-wise and the

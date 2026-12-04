@@ -130,6 +130,54 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1359: nested slice patterns destructure array elements
+
+**Date**: 2026-12-04 (UTC)
+
+### Summary
+
+Nested array destructuring — `let [[a, b], [c, d]] = arr` — now binds
+every leaf at the inner element type, in both tuple and slice parent
+patterns; scalar elements report `slice pattern requires an array
+type` instead of gating.
+
+### Root cause
+
+Nested tuple patterns were already recursive in both layers, but slice
+subpatterns had no representation: the driver's
+`destructuring_pattern_shape_is_supported` fell through to `false`
+and the kernel's `bind_tuple_pattern` hit its catch-all gate.
+
+### Fix
+
+- `crates/sai_ty/src/typeck/body.rs` — `bind_tuple_pattern` gains a
+  `PatKind::Slice` arm mirroring the top-level slice checker: the
+  element must be an array (otherwise `SlicePatternOnNonArray` with
+  error recovery), the arity checks against its length with the same
+  rest-marker rule, and prefix/suffix elements bind the element type
+  recursively.
+- `crates/sai_driver/src/lib.rs` — admission and binding collection
+  recurse into slice subpatterns with the same no-named-rest rule;
+  the new variant renders through the fixed nested-pattern wording.
+  The destructuring error-span lookup also recurses into slice
+  patterns now — without it, kernel diagnostics at nested slice
+  subpatterns could not map back to source spans and the owner fell
+  back to the gate (which is why only the error cases, never the
+  passing ones, still gated after the kernel arm landed).
+
+### Boundary
+
+Named rest bindings stay gated at every nesting level with the
+length-arithmetic work. Heterogeneous array literals (mixed element
+types) are upstream synthesis territory, not destructuring.
+
+### Validation
+
+- `cargo test -p sai_cli --test check_empty_source
+  nested_array_destructuring_binds_inner_elements` — nested arrays in
+  tuples and slices pass with leaves typed for arithmetic; scalar
+  elements report the fixed diagnostic.
+
 ## IR-1358: annotated array destructuring checks against the shape
 
 **Date**: 2026-12-04 (UTC)

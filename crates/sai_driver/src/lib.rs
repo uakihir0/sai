@@ -19703,6 +19703,20 @@ fn destructuring_pattern_shape_is_supported(
         PatKind::Tuple(nested) => nested
             .iter()
             .all(|element| destructuring_pattern_shape_is_supported(element, locals)),
+        // Nested slice patterns admit like the top-level array
+        // destructuring: subpatterns follow the same shapes and a rest
+        // marker admits only without a name.
+        PatKind::Slice {
+            before,
+            rest,
+            after,
+        } => {
+            !matches!(rest, Some(Some(_)))
+                && before
+                    .iter()
+                    .chain(after.iter())
+                    .all(|element| destructuring_pattern_shape_is_supported(element, locals))
+        }
         _ => false,
     }
 }
@@ -19714,6 +19728,11 @@ fn destructuring_pattern_bindings(
     match pattern.kind {
         PatKind::Binding { binding, .. } => {
             bindings.insert(binding);
+        }
+        PatKind::Slice { before, after, .. } => {
+            for element in before.iter().chain(after.iter()) {
+                destructuring_pattern_bindings(element, bindings);
+            }
         }
         PatKind::Tuple(nested) => {
             for element in nested {
@@ -23625,6 +23644,15 @@ fn primitive_body_errors_to_diagnostics(
                     "type mismatch",
                 )?
             }
+            PrimitiveBodyErrorKind::SlicePatternOnNonArray => const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::TypeMismatch,
+                "slice pattern requires an array type".to_string(),
+                "not an array",
+            )?,
             PrimitiveBodyErrorKind::TuplePatternOnNonTuple => const_literal_diagnostic(
                 owner.id,
                 inputs,
@@ -23951,6 +23979,10 @@ fn primitive_destructuring_pattern_error_span(
     match pattern.kind {
         PatKind::Tuple(elements) | PatKind::Or(elements) => elements
             .iter()
+            .find_map(|element| primitive_destructuring_pattern_error_span(element, node)),
+        PatKind::Slice { before, after, .. } => before
+            .iter()
+            .chain(after.iter())
             .find_map(|element| primitive_destructuring_pattern_error_span(element, node)),
         PatKind::Ctor {
             args: Some(args), ..
