@@ -6215,6 +6215,52 @@ fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
 }
 
 #[test]
+fn annotated_array_destructuring_checks_against_the_shape() {
+    // `let [a, b]: Array<I32, 2> = arr` (spec 6.21.2): the initializer
+    // checks against the interned array shape leaf-wise and the
+    // elements bind the element type.
+    let passing = [
+        "pub fn f(arr: Array<I32, 2>) { let [a, b]: Array<I32, 2> = arr\n    let n = a + b\n}\n",
+        "pub fn f() { let [a, b]: Array<I32, 2> = [1, 2]\n    let n = a + b\n}\n",
+        "pub fn f(arr: Array<I32, 3>) { let [first, .., last]: Array<I32, 3> = arr\n    let n = first + last\n}\n",
+    ];
+    for source in passing {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            output.status.success(),
+            "annotated array destructuring checks:\n{stdout}"
+        );
+    }
+
+    let output = run_check(
+        "pub fn f() { let [a, b]: Array<I32, 2> = [1, 2, 3] }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("ARRAY_LENGTH_MISMATCH"),
+        "the over-long literal reports the array length:\n{stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f(arr: Array<I32, 2>) { let [a, b, c]: Array<I32, 2> = arr }\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("PATTERN_ARITY_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "the over-long pattern reports its arity:\n{stdout}"
+    );
+}
+
+#[test]
 fn destructuring_patterns_against_wrong_types_report_type_mismatch() {
     for (source, expected) in [
         (

@@ -20130,8 +20130,14 @@ fn primitive_let_statement_shape_is_supported(
         // tuple destructuring shapes (bindings/wildcards or nested
         // tuples), a rest marker admits only without a name, and the
         // initializer follows value admission. Every element binding
-        // is visible after the statement.
-        if ty.is_some() || matches!(rest, Some(Some(_))) {
+        // is visible after the statement. A composite array annotation
+        // admits syntactically — the kernel checks the initializer
+        // against the interned shape like an annotated composite
+        // binding.
+        if ty.is_some_and(|ty| !composite_annotation_shape_is_plausible(ty, type_paths)) {
+            return false;
+        }
+        if matches!(rest, Some(Some(_))) {
             return false;
         }
         let subpatterns_supported = before
