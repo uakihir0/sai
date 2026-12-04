@@ -6175,7 +6175,6 @@ fn probe_nominal_debug() {
     }
 }
 
-
 #[test]
 fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
     let output = run_check(
