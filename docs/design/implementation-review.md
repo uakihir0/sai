@@ -67,6 +67,25 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1343: Composite conditions diagnose with composite type display
+
+`if t` / `while t` with `t: (I32, I32)` — a composite value in
+condition position — now diagnoses `TYPE_MISMATCH` rendering both
+sides (`expected `Bool`, found `(I32, I32)``) instead of gating the
+whole body behind `FEATURE_NOT_IMPLEMENTED`. Sai has no truthiness
+coercion, so a composite condition can never hold — a certain
+mismatch. The `check_if_condition` tail match classifies exactly
+typed composite syntheses through the `composite_shape_tree`
+reconstruction and emits the generalized `CompositeValueTypeMismatch`
+with a primitive `Bool` expectation — one kernel arm covering `if`,
+`while`, and every condition position the shared checker serves. No
+driver mirror change was needed.
+
+**Boundary:** composite loop break values and composite call outputs
+(both need the composite output/break-type representation), composite
+operands in operator trees (spec-level trait questions), and nominal
+syntheses everywhere stay gated for their own slices.
+
 ## IR-1342: Composite branch tails at Str expectations diagnose with composite type display
 
 `let s: Str = if c { t } else { "a" }` with `t: (I32, I32)` — a

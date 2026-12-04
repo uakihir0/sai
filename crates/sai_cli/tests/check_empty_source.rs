@@ -6097,6 +6097,38 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_conditions_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn f(t: (I32, I32)) {\n    if t { }\n}\n",
+            "expected `Bool`, found `(I32, I32)`",
+        ),
+        (
+            "pub fn f(a: Array<I32, 2>) {\n    if a { }\n}\n",
+            "expected `Bool`, found `Array<I32, 2>`",
+        ),
+        (
+            "pub fn f(t: (I32, I32)) {\n    while t { }\n}\n",
+            "expected `Bool`, found `(I32, I32)`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: composite condition should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_branch_tails_at_str_expectations_report_type_diagnostics() {
     // A composite branch tail in a `Str` annotated initializer is a
     // certain mismatch naming the composite type.
