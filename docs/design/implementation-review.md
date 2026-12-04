@@ -130,6 +130,52 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1356: destructuring patterns against wrong types report TYPE_MISMATCH
+
+**Date**: 2026-12-04 (UTC)
+
+### Summary
+
+Tuple and slice destructuring patterns whose initializer never yields
+the composite kind the pattern destructures now report `TYPE_MISMATCH`
+naming both sides — `expected a tuple, found `I32``, `expected an
+array, found `(I32, I32)`` — instead of gating the whole owner.
+
+### Root cause
+
+`check_tuple_let` and `check_slice_let` returned `Err(())` for any
+non-composite or wrong-composite-kind initializer because no error
+variant could express the mismatch: the found side needed scalar,
+nominal, literal, and composite coverage in one operand.
+
+### Fix
+
+- `crates/sai_ty/src/typeck/body.rs` — `CompositeMismatchOperand` gains
+  a `Composite(CompositeBindingShape)` case (dropping the enum's
+  `Copy`); the new `PrimitiveBodyErrorKind::PatternTypeMismatch` carries
+  the pattern kind and operand. Both destructuring checkers emit it
+  for non-matching initializers and bind error-typed elements for
+  recovery; error-typed initializers recover silently since they
+  already reported their own error.
+- `crates/sai_driver/src/lib.rs` — renders `expected a tuple/an array,
+  found <type>` through the same operand display the composite
+  expectation diagnostics use.
+
+### Boundary
+
+The tuple shape display inside array literals and the `expected_tuple`
+literal-shape mismatch keep their own wording. Annotated destructuring
+already diagnoses through `check_composite_expr_expected`; slice
+patterns in `match` position stay with the exhaustiveness machinery.
+
+### Validation
+
+- `cargo test -p sai_cli --test check_empty_source
+  destructuring_patterns_against_wrong_types_report_type_mismatch` —
+  scalar at tuple pattern, tuple at slice pattern, nominal at slice
+  pattern, and array at tuple pattern all diagnose with both sides
+  named.
+
 ## IR-1355: nominal arguments at composite and `Str` parameters name the declared type
 
 **Date**: 2026-12-04 (UTC)

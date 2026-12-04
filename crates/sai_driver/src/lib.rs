@@ -23478,6 +23478,42 @@ fn primitive_body_errors_to_diagnostics(
                     "type mismatch",
                 )?
             }
+            PrimitiveBodyErrorKind::PatternTypeMismatch {
+                pattern_tuple,
+                found,
+            } => {
+                use sai_ty::typeck::body::CompositeMismatchOperand;
+                let found_name = match found {
+                    CompositeMismatchOperand::Literal(kind) => {
+                        scalar_literal_name(kind).to_string()
+                    }
+                    CompositeMismatchOperand::Scalar(scalar) => {
+                        format!("`{}`", scalar_name(scalar))
+                    }
+                    CompositeMismatchOperand::Nominal(def) => {
+                        let Some(name) = nominal_name(def) else {
+                            return Ok(None);
+                        };
+                        format!("`{name}`")
+                    }
+                    CompositeMismatchOperand::Composite(tree) => {
+                        format!("`{}`", composite_binding_shape_display(&tree))
+                    }
+                };
+                const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected {}, found {}",
+                        if pattern_tuple { "a tuple" } else { "an array" },
+                        found_name
+                    ),
+                    "type mismatch",
+                )?
+            }
             PrimitiveBodyErrorKind::CompositeTypeMismatch { expected, found } => {
                 use sai_ty::typeck::body::CompositeMismatchOperand;
                 let found_name = match found {
@@ -23492,6 +23528,9 @@ fn primitive_body_errors_to_diagnostics(
                             return Ok(None);
                         };
                         format!("`{name}`")
+                    }
+                    CompositeMismatchOperand::Composite(tree) => {
+                        format!("`{}`", composite_binding_shape_display(&tree))
                     }
                 };
                 const_literal_diagnostic(

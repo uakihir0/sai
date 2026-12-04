@@ -354,7 +354,7 @@ pub enum NominalMismatchOperand {
 /// names its type. Composite and nominal operands stay outside this
 /// slice — composites unify leaf-wise and nominals need their own
 /// declared-name display.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompositeMismatchOperand {
     Literal(ScalarLiteralKind),
     Scalar(ScalarType),
@@ -362,6 +362,11 @@ pub enum CompositeMismatchOperand {
     /// tuple or array shape. The driver renders the def's declared
     /// name like the other nominal-display diagnostics.
     Nominal(sai_hir::DefId),
+    /// A composite value of the opposite kind — tuple patterns only
+    /// destructure tuples and slice patterns only destructure arrays,
+    /// so the wrong composite kind is a certain mismatch carrying its
+    /// reconstructed display tree.
+    Composite(CompositeBindingShape),
 }
 
 /// The semantic error kind, without snapshot-bound diagnostics or source spans.
@@ -391,6 +396,15 @@ pub enum PrimitiveBodyErrorKind {
     PatternArityMismatch {
         expected: usize,
         found: usize,
+    },
+    /// A destructuring pattern whose initializer never yields the
+    /// composite kind the pattern destructures — a tuple pattern
+    /// against a non-tuple or a slice pattern against a non-array is a
+    /// `TYPE_MISMATCH` (spec: slice patterns mismatch even `Vec<U>`,
+    /// N-C-36). `pattern_tuple` selects the pattern side's article.
+    PatternTypeMismatch {
+        pattern_tuple: bool,
+        found: CompositeMismatchOperand,
     },
     /// Or-pattern alternatives bind the same name at different payload
     /// types — `OR_PATTERN_BINDING_MISMATCH` (spec 3.14).
@@ -1774,6 +1788,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// (unresolved variables fall back to the literal family, matching
     /// the scalar mismatch paths), concrete scalars and `Str` name
     /// their type.
+    /// The found-side operand for a destructuring pattern mismatch:
+    /// like the composite-expectation operand, plus composite values
+    /// of the opposite kind (arrays at tuple patterns, tuples at slice
+    /// patterns) display through their reconstructed shape tree.
+    fn pattern_mismatch_operand(
+        &self,
+        local_type: LocalType,
+    ) -> Option<CompositeMismatchOperand> {
+        if let Some(tree) = self.composite_shape_tree(local_type) {
+            return Some(CompositeMismatchOperand::Composite(tree));
+        }
+        self.composite_mismatch_operand(local_type)
+    }
+
     fn composite_mismatch_operand(
         &self,
         local_type: LocalType,
@@ -2957,13 +2985,36 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return self.bind_tuple_pattern(patterns, &element_types);
         }
         let local_type = self.check_initializer_value(init, None)?.local_type;
-        let LocalType::Composite(composite) = local_type else {
-            return Err(());
+        let tuple_elements = match local_type {
+            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned()
+            {
+                Some(CompositeType::Tuple(element_types)) => Some(element_types),
+                _ => None,
+            },
+            _ => None,
         };
-        let Some(CompositeType::Tuple(element_types)) =
-            self.composite_types.get(composite).cloned()
-        else {
-            return Err(());
+        let Some(element_types) = tuple_elements else {
+            // A tuple pattern only destructures tuple types — anything
+            // else is a certain `TYPE_MISMATCH` (spec: a tuple pattern
+            // against a non-tuple type). Error-typed initializers
+            // already reported their own error, so they bind error
+            // elements for recovery without a cascade diagnostic.
+            if matches!(local_type, LocalType::Error(_)) {
+                self.bind_error_pattern_elements(patterns);
+                return Ok(());
+            }
+            let Some(operand) = self.pattern_mismatch_operand(local_type) else {
+                return Err(());
+            };
+            self.errors.push(PrimitiveBodyError {
+                node: pat.hir_id,
+                kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                    pattern_tuple: true,
+                    found: operand,
+                },
+            });
+            self.bind_error_pattern_elements(patterns);
+            return Ok(());
         };
         if element_types.len() != patterns.len() {
             self.errors.push(PrimitiveBodyError {
@@ -3008,12 +3059,37 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Err(());
         }
         let local_type = self.check_initializer_value(init, None)?.local_type;
-        let LocalType::Composite(composite) = local_type else {
-            return Err(());
+        let array_shape = match local_type {
+            LocalType::Composite(composite) => match self.composite_types.get(composite).cloned()
+            {
+                Some(CompositeType::Array { elem, len }) => Some((elem, len)),
+                _ => None,
+            },
+            _ => None,
         };
-        let Some(CompositeType::Array { elem, len }) = self.composite_types.get(composite).cloned()
-        else {
-            return Err(());
+        let Some((elem, len)) = array_shape else {
+            // A slice pattern only tests arrays — anything else,
+            // including tuples, is a certain `TYPE_MISMATCH` (spec
+            // N-C-36: even `Vec<U>` mismatches). Error-typed
+            // initializers bind error elements without cascading.
+            if matches!(local_type, LocalType::Error(_)) {
+                self.bind_error_pattern_elements(before);
+                self.bind_error_pattern_elements(after);
+                return Ok(());
+            }
+            let Some(operand) = self.pattern_mismatch_operand(local_type) else {
+                return Err(());
+            };
+            self.errors.push(PrimitiveBodyError {
+                node: pat.hir_id,
+                kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                    pattern_tuple: false,
+                    found: operand,
+                },
+            });
+            self.bind_error_pattern_elements(before);
+            self.bind_error_pattern_elements(after);
+            return Ok(());
         };
         // Without a rest marker the pattern is exact: anything else is
         // an arity mismatch. With one, the prefix and suffix must fit
