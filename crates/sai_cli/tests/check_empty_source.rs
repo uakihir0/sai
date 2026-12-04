@@ -6176,6 +6176,88 @@ fn probe_nominal_debug() {
 }
 
 #[test]
+fn probe_destructuring_frontier() {
+    for (source, label) in [
+        (
+            "pub fn f() { let (a, b) = (1, 2) }\n",
+            "A: tuple destructure literal",
+        ),
+        (
+            "pub fn f(t: (I32, I32)) { let (a, b) = t }\n",
+            "B: tuple destructure path",
+        ),
+        (
+            "pub fn f() { let (a, b) = (1, 2)\n    let n: I32 = a\n}\n",
+            "C: destructured binding use",
+        ),
+        (
+            "pub fn f() { let [a, b] = [1, 2] }\n",
+            "D: array destructure",
+        ),
+        (
+            "pub fn f(t: (I32, I32)) { let (a, b): (I32, I32) = t }\n",
+            "E: annotated destructure",
+        ),
+        (
+            "type P { x: I32 }\npub fn f(p: P) { let P(x) = p }\n",
+            "F: record destructure",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        let gate = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATED"
+        } else {
+            "free"
+        };
+        println!("=== {} => code {:?} {}", label, output.status.code(), gate);
+    }
+}
+
+#[test]
+fn composite_literal_tails_with_projection_elements_are_checked() {
+    // Projections are valid elements in composite literal return tails
+    // (spec 6.8.4/6.9.1): field and tuple projections check leaf-wise.
+    let passing = [
+        "type P { x: I32 }\npub fn f(p: P) -> (I32, I32) { (p.x, 2) }\n",
+        "pub fn f(t: (I32, I32)) -> (I32, I32) { (t.0, t.1) }\n",
+    ];
+    for source in passing {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "projection-element tail checks: {source:?}"
+        );
+    }
+    // Leaf mismatches surface with their positions, including the
+    // literal-kind display for unfixed integer literals (IR-1179).
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(p: P) -> (Bool, I32) { (p.x, 2) }\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `Bool`, found `I32`"),
+        "field leaf mismatch is diagnosed: {stdout}"
+    );
+    let output = run_check(
+        "pub fn f(t: (I32, I32)) -> (I32, Bool) { (t.0, 1) }\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `Bool`, found an integer literal"),
+        "literal leaf mismatch keeps literal-kind display: {stdout}"
+    );
+}
+
+#[test]
 fn nominal_values_at_scalar_expectations_report_type_diagnostics() {
     // A nominal value never coerces to a scalar — tails, annotated
     // bindings, primitive arguments, and conditions diagnose the

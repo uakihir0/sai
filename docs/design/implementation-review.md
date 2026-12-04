@@ -67,6 +67,20 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1349: Composite literal return tails check projection elements through the kernel
+
+Statement-less composite literal return tails stay with the driver-side
+validators for their richer literal diagnostics — but those validators
+have no projection shapes, so tails like `(p.x, 2)` or `(t.0, 2)` gated
+even though the kernel already checks projection leaves at composite
+binding positions. The admission now routes literal tails whose elements
+include projections (recursively through nested tuple/array elements)
+to the kernel instead: correct programs pass, leaf mismatches surface
+with both sides displayed (`expected `Bool`, found `I32``), and unfixed
+integer literal leaves keep the IR-1179 literal-kind wording. Tails
+without projection elements keep the driver-side path unchanged, so no
+existing diagnostic regresses.
+
 ## IR-1348: Nominal values at scalar expectations diagnose with nominal type display
 
 `p` for `p: P` at an `I32` tail — a nominal value at a scalar
