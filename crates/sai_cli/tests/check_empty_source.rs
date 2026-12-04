@@ -6175,6 +6175,46 @@ fn probe_nominal_debug() {
     }
 }
 
+
+#[test]
+fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
+    let output = run_check(
+        concat!(
+            "type P { x: I32 }\n",
+            "fn take(t: (I32, I32)) { }\n",
+            "pub fn f(p: P) { take(p) }\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `(I32, I32)`, found `P`"),
+        "a nominal argument at a composite parameter names both sides:\n{stdout}"
+    );
+
+    let output = run_check(
+        concat!(
+            "type P { x: I32 }\n",
+            "fn take(s: Str) { }\n",
+            "pub fn f(p: P) { take(p) }\n",
+        ),
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `Str`, found `P`"),
+        "a nominal argument at a `Str` parameter names both sides:\n{stdout}"
+    );
+}
+
 #[test]
 fn array_destructuring_binds_prefix_and_suffix_elements() {
     // `let [a, b] = arr` (spec 6.21.2): the elements bind the array's
