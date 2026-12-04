@@ -130,6 +130,51 @@ the wildcard discards the value, not the checking.
 Boundary: annotated wildcards (`let _: T = ..`) stay gated — the
 annotation positions are binding-oriented and the combination is rare.
 
+## IR-1357: destructuring mismatch trees display literal leaves at their defaults
+
+**Date**: 2026-12-04 (UTC)
+
+### Summary
+
+Destructuring pattern mismatches whose found composite carries
+unresolved literal leaves — tuple literals and inferred tuple bindings
+at slice patterns — now diagnose instead of gating: `let [a, b] = (1,
+2)` reports ``expected an array, found `(I64, I64)` ``.
+
+### Root cause
+
+`composite_shape_tree` converts only `Concrete` leaves, so any
+composite with unresolved literal-variable leaves failed tree
+conversion; `pattern_mismatch_operand` then had no operand and the
+destructuring checker fell back to the owner gate. Parameter-shaped
+composites (concrete leaves) were unaffected, which is why the IR-1356
+probes passed while literal initializers still gated.
+
+### Fix
+
+- `crates/sai_ty/src/typeck/body.rs` — the pattern-mismatch path uses
+  a dedicated `pattern_shape_tree` whose literal-variable leaves fall
+  back to `literal_variable_default_type` (integer literals `I64`,
+  float `F64`), matching what the literals would default to and the
+  literal-mismatch diagnostics' expectations. The variable itself is
+  never mutated for display. The shared `composite_shape_tree` keeps
+  its exact-leaf behavior for the existing emission paths.
+
+### Boundary
+
+Extending the same defaulting display to the other composite
+diagnostics (e.g. `CompositeValueTypeMismatch` with literal-leaf
+trees) is a separate consistency question; the destructuring mismatch
+is the only position using the new tree conversion.
+
+### Validation
+
+- `cargo test -p sai_cli --test check_empty_source
+  destructuring_patterns_against_wrong_types_report_type_mismatch` —
+  direct tuple literals, inferred tuple locals, and parameter tuples
+  at slice patterns all diagnose; concrete leaves display their exact
+  types while literal leaves display their defaults.
+
 ## IR-1356: destructuring patterns against wrong types report TYPE_MISMATCH
 
 **Date**: 2026-12-04 (UTC)

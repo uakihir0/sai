@@ -6229,6 +6229,18 @@ fn destructuring_patterns_against_wrong_types_report_type_mismatch() {
             "pub fn f(arr: Array<I32, 2>) { let (a, b) = arr }\n",
             "expected a tuple, found",
         ),
+        (
+            "pub fn f() { let [a, b] = (1, 2) }\n",
+            "expected an array, found `(I64, I64)`",
+        ),
+        (
+            "pub fn f() { let t = (1, 2)\n    let [a, b] = t\n}\n",
+            "expected an array, found `(I64, I64)`",
+        ),
+        (
+            "pub fn f(t: (I32, I32)) { let [a, b] = t }\n",
+            "expected an array, found `(I32, I32)`",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");

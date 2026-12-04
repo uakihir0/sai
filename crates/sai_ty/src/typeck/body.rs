@@ -1793,10 +1793,42 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// of the opposite kind (arrays at tuple patterns, tuples at slice
     /// patterns) display through their reconstructed shape tree.
     fn pattern_mismatch_operand(&self, local_type: LocalType) -> Option<CompositeMismatchOperand> {
-        if let Some(tree) = self.composite_shape_tree(local_type) {
+        if let Some(tree) = self.pattern_shape_tree(local_type) {
             return Some(CompositeMismatchOperand::Composite(tree));
         }
         self.composite_mismatch_operand(local_type)
+    }
+
+    /// The composite shape tree a destructuring pattern mismatch
+    /// displays, like `composite_shape_tree` except literal-variable
+    /// leaves fall back to the type they would default to — an
+    /// unconstrained integer literal leaf displays as `I64`, matching
+    /// the literal-mismatch diagnostics' expectations (the variable
+    /// itself is never mutated for display).
+    fn pattern_shape_tree(&self, local_type: LocalType) -> Option<CompositeBindingShape> {
+        match local_type {
+            LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                let variable = self.literal_variables.get(id)?;
+                Some(CompositeBindingShape::Primitive(
+                    variable
+                        .resolved
+                        .unwrap_or_else(|| literal_variable_default_type(variable.kind)),
+                ))
+            }
+            LocalType::Concrete(_) => self.composite_shape_tree(local_type),
+            LocalType::Composite(index) => match self.composite_types.get(index)? {
+                CompositeType::Tuple(elements) => elements
+                    .iter()
+                    .map(|element| self.pattern_shape_tree(*element))
+                    .collect::<Option<Vec<_>>>()
+                    .map(CompositeBindingShape::Tuple),
+                CompositeType::Array { elem, len } => Some(CompositeBindingShape::Array {
+                    elem: Box::new(self.pattern_shape_tree(*elem)?),
+                    len: *len,
+                }),
+            },
+            _ => None,
+        }
     }
 
     fn composite_mismatch_operand(
