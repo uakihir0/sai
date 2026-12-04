@@ -12463,10 +12463,14 @@ fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
     symbols: &Interner,
-) -> HashMap<DefId, ForeignRecordScan> {
+) -> (
+    HashMap<DefId, ForeignRecordScan>,
+    HashMap<DefId, ForeignEnumScan>,
+) {
     let mut scans = HashMap::new();
+    let mut enum_scans: HashMap<DefId, ForeignEnumScan> = HashMap::new();
     if collection.scopes.modules.len() != collection.module_tree.modules.len() {
-        return scans;
+        return (scans, enum_scans);
     }
     for (module_scope, module) in collection
         .scopes
@@ -12474,21 +12478,27 @@ fn scan_foreign_record_fields(
         .iter()
         .zip(collection.module_tree.modules.iter())
     {
-        // Records this module declares, keyed by normalized name.
+        // Records and enums this module declares, keyed by normalized
+        // name.
         let mut declared_records: HashMap<String, DefId> = HashMap::new();
+        let mut declared_enums: HashMap<String, DefId> = HashMap::new();
         for (sym, binding) in module_scope.declared.iter() {
-            let Res::Def(DefKind::Struct, def) = binding.res else {
-                continue;
-            };
             let Ok(name) = symbols.resolve(*sym) else {
                 continue;
             };
-            declared_records.insert(
-                sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref())),
-                def,
-            );
+            let normalized =
+                sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()));
+            match binding.res {
+                Res::Def(DefKind::Struct, def) => {
+                    declared_records.insert(normalized, def);
+                }
+                Res::Def(DefKind::Enum, def) => {
+                    declared_enums.insert(normalized, def);
+                }
+                _ => {}
+            }
         }
-        if declared_records.is_empty() {
+        if declared_records.is_empty() && declared_enums.is_empty() {
             continue;
         }
         let Some(foreign_text) = snapshot
@@ -12504,6 +12514,114 @@ fn scan_foreign_record_fields(
             continue;
         };
         for item in source_file.items() {
+            if let ast::Item::Enum(enumeration) = &item {
+                let Some(enum_name) = enumeration
+                    .name()
+                    .and_then(|name| name.token())
+                    .map(|token| token.text().to_owned())
+                else {
+                    continue;
+                };
+                let normalized_enum = sai_syntax::normalize_identifier(
+                    enum_name.strip_prefix("r#").unwrap_or(&enum_name),
+                );
+                let Some(enum_def) = declared_enums.get(normalized_enum.as_str()).copied() else {
+                    continue;
+                };
+                if enumeration.attrs().next().is_some() {
+                    continue;
+                }
+                let mut variant_order: Vec<String> = Vec::new();
+                let mut unit_variants: HashSet<String> = HashSet::new();
+                let mut tuple_variants: HashMap<
+                    String,
+                    Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                > = HashMap::new();
+                let mut record_variants: HashMap<
+                    String,
+                    Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
+                > = HashMap::new();
+                if let Some(variants) = enumeration.variants() {
+                    for variant in variants.variants() {
+                        let Some(variant_name) = variant
+                            .name()
+                            .and_then(|name| name.token())
+                            .map(|token| token.text().to_owned())
+                        else {
+                            continue;
+                        };
+                        let normalized_variant = sai_syntax::normalize_identifier(
+                            variant_name.strip_prefix("r#").unwrap_or(&variant_name),
+                        );
+                        variant_order.push(normalized_variant.clone());
+                        if let Some(shape) = variant.tuple_shape() {
+                            use sai_syntax::ast::AstNode as _;
+                            let payload: Option<Vec<sai_ty::typeck::body::ConstructorFieldType>> =
+                                shape
+                                    .types()
+                                    .map(|ty| {
+                                        let range = ty.syntax().text_range();
+                                        let text = foreign_text.get(
+                                            range.start().to_usize()..range.end().to_usize(),
+                                        )?;
+                                        let trimmed: String =
+                                            text.chars().filter(|c| !c.is_whitespace()).collect();
+                                        primitive_method_field_type(&trimmed).map(
+                                            sai_ty::typeck::body::ConstructorFieldType::Primitive,
+                                        )
+                                    })
+                                    .collect();
+                            if let Some(payload) = payload {
+                                if !payload.is_empty() {
+                                    tuple_variants.insert(normalized_variant, payload);
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(record_shape) = variant.record_shape() {
+                            use sai_syntax::ast::AstNode as _;
+                            let fields: Option<
+                                Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
+                            > = record_shape
+                                .fields()
+                                .map(|field| {
+                                    let name = field.name()?.token()?.text().to_owned();
+                                    let ty = field.ty()?;
+                                    let range = ty.syntax().text_range();
+                                    let text = foreign_text
+                                        .get(range.start().to_usize()..range.end().to_usize())?;
+                                    let trimmed: String =
+                                        text.chars().filter(|c| !c.is_whitespace()).collect();
+                                    let leaf = primitive_method_field_type(&trimmed).map(
+                                        sai_ty::typeck::body::ConstructorFieldType::Primitive,
+                                    )?;
+                                    Some((
+                                        sai_syntax::normalize_identifier(
+                                            name.strip_prefix("r#").unwrap_or(&name),
+                                        ),
+                                        leaf,
+                                    ))
+                                })
+                                .collect();
+                            if let Some(fields) = fields {
+                                record_variants.insert(normalized_variant, fields);
+                            }
+                            continue;
+                        }
+                        unit_variants.insert(normalized_variant);
+                    }
+                }
+                enum_scans.insert(
+                    enum_def,
+                    ForeignEnumScan {
+                        variant_order,
+                        unit_variants,
+                        tuple_variants,
+                        record_variants,
+                    },
+                );
+                continue;
+            }
             let ast::Item::Type(type_decl) = item else {
                 continue;
             };
@@ -12594,7 +12712,7 @@ fn scan_foreign_record_fields(
             }
         }
     }
-    scans
+    (scans, enum_scans)
 }
 
 fn is_direct_self_value_expression(expression: &HirExpr<'_>) -> bool {
@@ -14958,6 +15076,30 @@ fn check_function_body_primitive_local_block(
                                 scan.str_fields.clone(),
                             ),
                         );
+                    }
+                }
+            }
+            // Foreign enum declarations (IR-1368): variants join the
+            // scan tables under the scope-visible enum name, exactly
+            // like records above.
+            if let Some(foreign) = inputs.foreign_enum_scans.borrow().as_ref() {
+                let defs = inputs.record_type_defs.borrow();
+                if let Some(defs) = defs.as_ref() {
+                    for (name, def) in defs.iter() {
+                        if enum_variant_order.contains_key(name.as_str()) {
+                            continue;
+                        }
+                        let Some(scan) = foreign.get(def) else {
+                            continue;
+                        };
+                        enum_variant_order.insert(name.clone(), scan.variant_order.clone());
+                        enum_unit_variants.insert(name.clone(), scan.unit_variants.clone());
+                        if !scan.tuple_variants.is_empty() {
+                            enum_tuple_variants.insert(name.clone(), scan.tuple_variants.clone());
+                        }
+                        if !scan.record_variants.is_empty() {
+                            enum_record_variants.insert(name.clone(), scan.record_variants.clone());
+                        }
                     }
                 }
             }
@@ -41990,6 +42132,9 @@ struct CurrentOwnerInputs {
     // package. The constructor scan merges them into its scan tables
     // under the scope-visible name when the owner's scope binds one.
     foreign_record_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignRecordScan>>>,
+    // Foreign enum declarations (IR-1368): variant scans keyed by the
+    // enum's `DefId`, mirroring the record scan.
+    foreign_enum_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignEnumScan>>>,
 }
 
 // Field scan of a record declared in a sibling module — the same data
@@ -42002,6 +42147,17 @@ struct ForeignRecordScan {
     candidates: Vec<String>,
     all_fields: HashSet<String>,
     str_fields: HashSet<String>,
+}
+
+// Variant scan of an enum declared in a sibling module — the same data
+// the same-file scan keys by normalized enum name. Payload leaves are
+// primitive-only in this slice: nominal leaves skip the variant.
+#[derive(Clone, Debug)]
+struct ForeignEnumScan {
+    variant_order: Vec<String>,
+    unit_variants: HashSet<String>,
+    tuple_variants: HashMap<String, Vec<sai_ty::typeck::body::ConstructorFieldType>>,
+    record_variants: HashMap<String, Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>>,
 }
 
 fn index_top_level_owner_descriptors(
@@ -49398,6 +49554,7 @@ impl RootDatabase {
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
+            foreign_enum_scans: std::cell::RefCell::new(None),
         })
     }
 
@@ -51617,12 +51774,15 @@ impl RootDatabase {
                                         ),
                                         Err(_) => None,
                                     };
-                                    *inputs.foreign_record_scans.borrow_mut() =
-                                        Some(scan_foreign_record_fields(
+                                    let (foreign_records, foreign_enums) =
+                                        scan_foreign_record_fields(
                                             collection,
                                             snapshot,
                                             &self.symbols,
-                                        ));
+                                        );
+                                    *inputs.foreign_record_scans.borrow_mut() =
+                                        Some(foreign_records);
+                                    *inputs.foreign_enum_scans.borrow_mut() = Some(foreign_enums);
                                     body_type_check = Some(check_function_body_type(
                                         &hir_owner,
                                         body,

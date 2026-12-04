@@ -4,6 +4,32 @@
 
 ## Open for review
 
+## IR-1368: Cross-module enum variants in expressions and patterns
+
+**Decision.** Enums imported from a sibling module
+(`use acme:empty/util.{Color}`) construct and match through the same
+foreign-scan extension as records: the package-wide module walk extracts
+enum declarations — variant order, unit variants, and tuple/record
+variants whose payload leaves are all primitive — keyed by the enum's
+`DefId` from the declaring module's phase-1 scope. The scan merge keys
+the tables under the scope-visible enum name, so variant expressions,
+tuple construction, pattern bindings, and exhaustiveness checking flow
+through the same-file machinery with no kernel changes: variant counts
+and sites were already `DefId`-driven.
+
+**Verified shapes.** Unit-variant expressions (`Color.Red`), match with
+wildcards, exhaustive matches, tuple-variant construction
+(`Shape.Circle(1)`, `Shape.Square(1, 2)`), tuple pattern bindings
+(`Shape.Circle(r) => r`), mixed unit/payload enums, and the
+`UNKNOWN_VARIANT` diagnostic for foreign enums.
+
+**Boundary.** Payload leaves are primitive-only in this slice: tuple or
+record-variant leaves naming nominal types skip the variant, which then
+gates at use (nominal payload resolution needs the foreign module's own
+scope rather than the owner's — a follow-up). Module-qualified variant
+paths (`util.Color.Red`) gate with the multi-segment callee slice.
+`Str` payload leaves mirror the local scan's staging.
+
 ## IR-1367: Cross-module record construction through imports
 
 **Decision.** Records imported from a sibling module

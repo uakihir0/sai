@@ -6263,6 +6263,51 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn imported_enum_variants_check_in_bodies_and_patterns() {
+    // Enums imported from a sibling module construct and match with the
+    // same checking local enums get (IR-1368): unit variants in
+    // expressions, tuple-variant construction and pattern bindings, and
+    // exhaustive matching all flow through the foreign scan merged into
+    // the same-file tables.
+    let util = concat!(
+        "pub enum Color { Red, Green, Blue }\n",
+        "pub enum Shape { Circle(I32), Square(I32, I32) }\n",
+        "pub enum Tree { Leaf, Node(I32) }\n",
+    );
+    for source in [
+        "use acme:empty/util.{Color}\npub fn f() -> I32 { let c = Color.Red\n0\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Color}\npub fn f(c: Color) -> I32 { match c { Color.Red => 1, _ => 0\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Color}\npub fn f(c: Color) -> I32 { match c { Color.Red => 1, Color.Green => 2, Color.Blue => 3\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Shape}\npub fn f() -> I32 { let s = Shape.Circle(1)\n0\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Shape}\npub fn f() -> I32 { let s = Shape.Square(1, 2)\n0\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Shape}\npub fn f(s: Shape) -> I32 { match s { Shape.Circle(r) => r, _ => 0\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Tree}\npub fn f() -> I32 { let t = Tree.Node(1)\n0\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+}
+
+#[test]
+fn imported_enum_unknown_variant_diagnoses() {
+    let util = "pub enum Color { Red, Green, Blue }\n";
+    let output = run_check(
+        "use acme:empty/util.{Color}\npub fn f() -> I32 { let c = Color.Violet\n0\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("UNKNOWN_VARIANT") && stdout.contains("`Color` has no variant `Violet`"),
+        "unknown variant must diagnose: {stdout}"
+    );
+}
+
+#[test]
 fn imported_record_construction_checks() {
     // Records imported from a sibling module construct with the same
     // field checking local records get (IR-1367): let, return, and
