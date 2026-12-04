@@ -67,6 +67,26 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1347: Composite break literals synthesize in inference positions
+
+`let t = loop { break (1, 2) }` — a composite break literal in an
+inference position — now infers the composite binding instead of
+gating behind `FEATURE_NOT_IMPLEMENTED`. `check_break_value`'s
+fallthrough checked every non-structural value against the function
+return type, which unit bodies and unannotated bindings do not have;
+tuple and array literals now synthesize their shape element-wise
+through the shared unannotated-initializer machinery, and the
+loop-boundary literal defaulting excludes the composite `β`'s leaf
+variables exactly like scalar `β` — so `t.0` resolves at its use
+sites downstream (`Bool` reports `expected `Bool`, found an integer
+literal` while the leaf stays unresolved). Scalar break values keep
+the return-type path their literal joining depends on.
+
+**Boundary:** composite path/call break values in inference positions
+of unit bodies (scalar values share the fallback and splitting it
+needs care), `-> Str` loop breaks, and nominal syntheses stay with
+their own slices.
+
 ## IR-1346: Composite loop break values check against the shape
 
 `loop { break (1, 2) }` at a composite expectation — a composite
