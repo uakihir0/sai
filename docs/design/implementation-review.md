@@ -149,12 +149,15 @@ the same table: the argument-shape admission gained a method-shape arm
 recursing leaf-wise, and the kernel's shared call checking already
 nests without further changes.
 
-**Boundary.** Scan-signed function calls still do not nest in arguments
-(`add(add(1, 2), 3)`) — their admission arm keys on signature presence
-and is a separate small extension — and non-path receivers
-(`(x + 1).abs()`, `f().abs()`) plus chained calls (`x.abs().signum()`)
-gate with the receiver-generalization slice, whose receiver typing
-needs the method output propagated through the receiver walk.
+Scan-signed function calls nest the same way (`add(add(1, 2), x)`,
+`add(x.abs(), x)`): the argument admission's call arm keys on either
+the method shape or scan-signature presence, and the kernel's shared
+`check_direct_call` recursion types both without further changes.
+
+**Boundary.** Non-path receivers (`(x + 1).abs()`, `f().abs()`) and
+chained calls (`x.abs().signum()`) gate with the receiver-generalization
+slice, whose receiver typing needs the method output propagated through
+the receiver walk.
 
 ## IR-1365 — Primitive integer inherent methods in `let`/`return`/operand positions
 

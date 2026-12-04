@@ -18142,7 +18142,9 @@ fn is_supported_direct_call_argument_shape(
         } if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
             if matches!(base.kind, ExprKind::Path(path)
                 if resolved_plain_local_path_binding(path, locals, inputs)
-                    .is_some_and(|binding| preceding_bindings.contains(&binding)))) =>
+                    .is_some_and(|binding| preceding_bindings.contains(&binding))))
+            || direct_call_signatures
+                .is_some_and(|signatures| signatures.contains_key(&expression.hir_id)) =>
         {
             args.iter().all(|argument| {
                 argument.name.is_none()
