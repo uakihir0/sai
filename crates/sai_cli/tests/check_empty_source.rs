@@ -6097,6 +6097,46 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_call_outputs_flow_through_positions() {
+    // Every consuming position accepts a composite call output through
+    // the shared machinery — correct uses stay clean and gate-free.
+    for source in [
+        "fn g() -> (I32, I32) { (1, 2) }\npub fn f() -> (I32, I32) { if true { g() } else { (3, 4) } }\n",
+        "fn g() -> (I32, I32) { (1, 2) }\npub fn f() -> (I32, I32) { return g() }\n",
+        "fn g() -> (I32, I32) { (1, 2) }\npub fn f() { let t = g() }\n",
+        "fn g() -> (I32, I32) { (1, 2) }\npub fn f() { var t: (I32, I32) = (0, 0)\n    t = g()\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{source:?}: correct composite output use passes clean:\n{stdout}"
+        );
+    }
+    // A composite output in a scalar branch or condition position is a
+    // certain mismatch naming both sides.
+    for (source, expected) in [
+        (
+            "fn g() -> (I32, I32) { (1, 2) }\npub fn f() -> I32 { if true { g() } else { 1 } }\n",
+            "expected `I32`, found `(I32, I32)`",
+        ),
+        (
+            "fn g() -> (I32, I32) { (1, 2) }\npub fn f() { if g() { } }\n",
+            "expected `Bool`, found `(I32, I32)`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(output.status.code(), Some(1), "{source:?}:\n{stdout}");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"") && stdout.contains(expected),
+            "{source:?}: expected a type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_call_outputs_report_type_diagnostics() {
     for (source, expected, code) in [
         (
