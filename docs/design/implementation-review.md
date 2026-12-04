@@ -67,6 +67,20 @@ Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
 stay gated for a follow-up slice; `..base` update syntax on variants
 is unsupported (record-only per spec 6.18.1).
 
+## IR-1350: Nominal values at composite return tails diagnose with both sides displayed
+
+`p` for `p: P` at a `-> (I32, I32)` tail — a nominal value at a composite
+expectation — is a certain mismatch: nothing nominal ever coerces to a
+tuple or array shape. `CompositeMismatchOperand` gains a `Nominal` def
+variant, the composite tail checker emits `CompositeTypeMismatch` for it,
+and `unify_composite_element` diagnoses nominal operands at composite
+leaves the same way. The driver renders the def's declared name through
+the IR-1348 machinery: `expected `(I32, I32)`, found `P``.
+
+Boundary: annotated composite bindings and composite call parameters
+with nominal operands still gate in the driver mirror's value admission
+— the kernel emission is in place for when that admission opens.
+
 ## IR-1349: Composite literal return tails check projection elements through the kernel
 
 Statement-less composite literal return tails stay with the driver-side

@@ -23389,6 +23389,12 @@ fn primitive_body_errors_to_diagnostics(
                     CompositeMismatchOperand::Scalar(scalar) => {
                         format!("`{}`", scalar_name(scalar))
                     }
+                    CompositeMismatchOperand::Nominal(def) => {
+                        let Some(name) = nominal_name(def) else {
+                            return Ok(None);
+                        };
+                        format!("`{name}`")
+                    }
                 };
                 const_literal_diagnostic(
                     owner.id,

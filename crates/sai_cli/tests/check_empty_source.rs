@@ -6215,6 +6215,44 @@ fn probe_destructuring_frontier() {
 }
 
 #[test]
+fn nominal_values_at_composite_tails_report_type_diagnostics() {
+    // A nominal value at a composite return tail is a certain mismatch:
+    // nothing nominal ever coerces to a tuple or array shape.
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(p: P) -> (I32, I32) { p }\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `(I32, I32)`, found `P`"),
+        "nominal at composite tail is diagnosed: {stdout}"
+    );
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(p: P) -> Array<I32, 2> { p }\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("expected `Array<I32, 2>`, found `P`"),
+        "nominal at composite array tail is diagnosed: {stdout}"
+    );
+    // A correct nominal passthrough still checks clean.
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(p: P) -> P { p }\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(output.status.success(), "nominal passthrough: correct");
+}
+
+#[test]
 fn composite_literal_tails_with_projection_elements_are_checked() {
     // Projections are valid elements in composite literal return tails
     // (spec 6.8.4/6.9.1): field and tuple projections check leaf-wise.
