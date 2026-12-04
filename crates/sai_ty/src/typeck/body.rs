@@ -2987,7 +2987,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 return Err(());
             };
             if !matches!(shape, CompositeBindingShape::Tuple(_)) {
-                return Err(());
+                // A tuple pattern annotated with an array type can
+                // never match — the wrong-kind annotation is a certain
+                // `TYPE_MISMATCH` naming both sides. The initializer
+                // still checks in inference position so its own errors
+                // surface; the bindings recover as error types.
+                self.errors.push(PrimitiveBodyError {
+                    node: pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                        pattern_tuple: true,
+                        found: CompositeMismatchOperand::Composite(shape.clone()),
+                    },
+                });
+                let _ = self.check_initializer_value(init, None);
+                self.bind_error_pattern_elements(patterns);
+                return Ok(());
             }
             let local_type = intern_composite_shape(shape, &mut self.composite_types);
             self.check_composite_expr_expected(init, local_type)?;
@@ -3104,7 +3118,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 return Err(());
             };
             if !matches!(shape, CompositeBindingShape::Array { .. }) {
-                return Err(());
+                // A slice pattern annotated with a tuple type can
+                // never match — the wrong-kind annotation is a certain
+                // `TYPE_MISMATCH` like the tuple pattern's mirror.
+                self.errors.push(PrimitiveBodyError {
+                    node: pat.hir_id,
+                    kind: PrimitiveBodyErrorKind::PatternTypeMismatch {
+                        pattern_tuple: false,
+                        found: CompositeMismatchOperand::Composite(shape.clone()),
+                    },
+                });
+                let _ = self.check_initializer_value(init, None);
+                self.bind_error_pattern_elements(before);
+                self.bind_error_pattern_elements(after);
+                return Ok(());
             }
             let local_type = intern_composite_shape(shape, &mut self.composite_types);
             self.check_composite_expr_expected(init, local_type)?;
