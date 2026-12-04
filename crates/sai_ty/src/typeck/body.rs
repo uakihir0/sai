@@ -358,6 +358,10 @@ pub enum NominalMismatchOperand {
 pub enum CompositeMismatchOperand {
     Literal(ScalarLiteralKind),
     Scalar(ScalarType),
+    /// A record or enum value: nothing nominal ever coerces to a
+    /// tuple or array shape. The driver renders the def's declared
+    /// name like the other nominal-display diagnostics.
+    Nominal(sai_hir::DefId),
 }
 
 /// The semantic error kind, without snapshot-bound diagnostics or source spans.
@@ -1779,6 +1783,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 ScalarType::Primitive(primitive),
             )),
             LocalType::Str => Some(CompositeMismatchOperand::Scalar(ScalarType::Str)),
+            LocalType::Nominal(def) => Some(CompositeMismatchOperand::Nominal(def)),
             LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
                 let variable = self.literal_variables.get(id)?;
                 Some(match variable.resolved {
@@ -1951,6 +1956,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             Ok(())
                         }
                     }
+                }
+                // A nominal value never coerces to the composite shape:
+                // the mismatch is certain, and it reports with both
+                // sides displayed like the tail-position check does.
+                LocalType::Nominal(def) => {
+                    let expected = LocalType::Composite(expected_index);
+                    let Some(tree) = self.composite_shape_tree(expected) else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node,
+                        kind: PrimitiveBodyErrorKind::CompositeTypeMismatch {
+                            expected: tree,
+                            found: CompositeMismatchOperand::Nominal(def),
+                        },
+                    });
+                    Ok(())
                 }
                 _ => Err(()),
             },
