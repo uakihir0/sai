@@ -25,6 +25,47 @@ instantiation machinery first — the same prerequisite as the integer
 `checked_*` family, `to_ascii_char`/`to_ascii_byte`, `Bool.then`, and
 float `trunc_to`/`checked_trunc_to`. Until then the primitive method
 tables are at their natural stage-0 maximum.
+## IR-1372: Float, `Byte` and `Char` inherent methods check
+
+- **Decision.** Extends the kernel's builtin inherent-method dispatch
+  (IR-1365) from integer receivers to the remaining primitive method
+  receivers of the stage-0 availability line (spec §16.5): the float
+  types `F32`/`F64` (spec §16.8.4), `Byte`, and `Char` (spec §16.9.1).
+  The float table carries the nullary `Self -> Self` methods (`abs`,
+  `signum`, `floor`, `ceil`, `trunc`, `round`, `round_ties_even`,
+  `fract`, `sqrt`), the binary arithmetic-likes (`copysign`, `min`,
+  `max`, `rem`), `clamp` with two arguments, the `Bool` classification
+  family (`is_nan` through `is_sign_positive`), the non-generic
+  conversions `to_bits` (`F32 -> U32`, `F64 -> U64`) and
+  `to_f32`/`to_f64`. The `Byte`/`Char` table carries the ASCII
+  classification family, the ASCII case mappings,
+  `eq_ignore_ascii_case`, and the `Char`-only `is_whitespace` and
+  `len_utf8`. Unknown methods on these receivers report
+  `METHOD_NOT_FOUND` exactly like integer receivers — including the
+  transcendentals, which spec §16.8.4 (N-J-17) deliberately omits.
+  **Excluded** for the same generic/nominal reasons as before:
+  `trunc_to`/`checked_trunc_to` (generic), `total_cmp` (`Ordering`
+  output), `parse`/`from_bits`/`from_digit`/`from_u32` (assoc functions
+  or `Option` outputs), `to_ascii_char`/`to_ascii_byte`/`to_digit`
+  (`Option` outputs), `Bool.then`/`then_some` (generic), `encode_utf8`
+  (borrowed-array argument), and the integer `checked_*` family.
+- **Evidence.** Probe matrix before implementation: every float method
+  shape gated in every position, while plain float values, arithmetic,
+  literals, comparisons, and float constants all passed — the gap was
+  not float values but the kernel's dispatch whitelist, which admitted
+  integer receiver types only. Root cause: the dispatch guard at
+  `check_integer_method_call`'s call site matched receiver types
+  against the integer primitives explicitly. Widening the guard to
+  `F32`/`F64`/`Byte`/`Char` plus the two tables opened the full matrix:
+  tails, let positions, returns, all diagnostics correct
+  (`METHOD_NOT_FOUND` for `sin` and for `Byte.is_whitespace`,
+  `WRONG_ARGUMENT_COUNT` for arity mismatches). Driver admission needed
+  no changes — the IR-1365/1366 arms were already receiver-type
+  agnostic, confirming the kernel-verifies design. CLI regression tests
+  `primitive_float_inherent_methods_check`,
+  `primitive_float_method_unknown_method_diagnoses`,
+  `primitive_byte_char_inherent_methods_check`,
+  `primitive_byte_char_method_scope_diagnoses`.
 
 ## IR-1371: `Str` projection return frontier — probe map (not yet implemented)
 
