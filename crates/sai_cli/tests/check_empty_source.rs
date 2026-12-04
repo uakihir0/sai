@@ -6215,6 +6215,41 @@ fn probe_destructuring_frontier() {
 }
 
 #[test]
+fn match_projection_scrutinees_drive_pattern_checking() {
+    // Tuple field projections and built-in indexing synthesize through
+    // the operand funnel: `match t.0` and `match a[0]` drive pattern
+    // checking with the projected leaf type (spec 6.14/6.22).
+    let passing = [
+        "pub fn f(t: (Bool, I32)) -> I32 { match t.0 { true => 1, false => 2 }\n}\n",
+        "pub fn f(t: (I32, I32)) -> I32 { match t.0 { 0 => 1, _ => 2 }\n}\n",
+        "pub fn f(a: Array<I32, 2>) -> I32 { match a[0] { 0 => 1, _ => 2 }\n}\n",
+        "pub fn f() -> I32 { let a: Array<I32, 2> = [1, 2]\n    match a[1] { 0 => 1, _ => 2 }\n}\n",
+        "pub fn f(t: (I32, Bool)) -> I32 { match t.1 { true => t.0, false => 0 }\n}\n",
+    ];
+    for source in passing {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "projection scrutinee match checks: {source:?}"
+        );
+    }
+    // Pattern checking uses the projected leaf type: a Bool literal
+    // pattern at an I32 leaf is a mismatch, not a gate.
+    let output = run_check(
+        "pub fn f(t: (I32, Bool)) -> I32 { match t.0 { true => 1, _ => 2 }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "pattern mismatch is diagnosed, not gated: {stdout}"
+    );
+}
+
+#[test]
 fn wildcard_let_statements_check_their_initializer() {
     // `let _ = init` (spec 6.12.1): the initializer checks in
     // inference position and nothing binds. Scalar, composite, path,
