@@ -464,13 +464,13 @@ pub enum PrimitiveBodyErrorKind {
         expected: CompositeBindingShape,
         found: CompositeMismatchOperand,
     },
-    /// `expected <primitive>, found <composite type>` — a primitive
-    /// expectation met by a composite value: a tuple or array never
-    /// coerces to a primitive scalar. The converse of
+    /// `expected <scalar>, found <composite type>` — a primitive or
+    /// `Str` expectation met by a composite value: a tuple or array
+    /// never coerces to a scalar. The converse of
     /// `CompositeTypeMismatch`, carrying the found composite as a
     /// reconstructed display tree with primitive leaves.
     CompositeValueTypeMismatch {
-        expected: PrimTy,
+        expected: ScalarType,
         found: CompositeBindingShape,
     },
     /// `expected <composite type>, found `()`` — a statement-only
@@ -5056,10 +5056,36 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     Ok(LocalType::Str)
                 }
                 LocalType::LiteralVariable(_) | LocalType::ErrorLiteralVariable(_) => Err(()),
-                LocalType::Composite(_) | LocalType::Nominal(_) => Err(()),
+                LocalType::Nominal(_) => Err(()),
+                found @ LocalType::Composite(_) => {
+                    let Some(tree) = self.composite_shape_tree(found) else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node: init.hir_id,
+                        kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                            expected: ScalarType::Str,
+                            found: tree,
+                        },
+                    });
+                    Ok(LocalType::Str)
+                }
             },
             _ => match self.check_local_path(init)? {
-                LocalType::Composite(_) | LocalType::Nominal(_) => return Err(()),
+                found @ LocalType::Composite(_) => {
+                    let Some(tree) = self.composite_shape_tree(found) else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node: init.hir_id,
+                        kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                            expected: ScalarType::Str,
+                            found: tree,
+                        },
+                    });
+                    Ok(LocalType::Str)
+                }
+                LocalType::Nominal(_) => return Err(()),
                 LocalType::Str => Ok(LocalType::Str),
                 LocalType::Concrete(found) => {
                     self.errors.push(PrimitiveBodyError {
@@ -5250,7 +5276,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.errors.push(PrimitiveBodyError {
                     node,
                     kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
-                        expected,
+                        expected: ScalarType::Primitive(expected),
                         found: tree,
                     },
                 });
@@ -6996,7 +7022,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.errors.push(PrimitiveBodyError {
                     node: expression.hir_id,
                     kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
-                        expected,
+                        expected: ScalarType::Primitive(expected),
                         found: tree,
                     },
                 });

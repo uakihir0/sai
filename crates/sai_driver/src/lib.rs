@@ -23345,7 +23345,7 @@ fn primitive_body_errors_to_diagnostics(
                     sai_diagnostics::Code::TypeMismatch,
                     format!(
                         "expected `{}`, found `{}`",
-                        scalar_name(ScalarType::Primitive(expected)),
+                        scalar_name(expected),
                         composite_binding_shape_display(&found)
                     ),
                     "type mismatch",
@@ -121096,6 +121096,54 @@ property "shared"() {}
                 "owner {index} exceeds the nested-tail slice: {check:#?}"
             );
         }
+    }
+
+    #[test]
+    fn function_body_type_check_diagnoses_composite_values_at_str_expectations() {
+        let root = concat!(
+            "pub fn tuple_at_str(t: (I32, I32)) {\n    let s: Str = t\n}\n",
+            "pub fn array_at_str(a: Array<I32, 2>) {\n    let s: Str = a\n}\n",
+            "pub fn correct_str() {\n    let s: Str = \"a\"\n}\n",
+        );
+        let (mut database, module_tree, snapshot, _) = phase1_fixture(root.as_bytes(), b"");
+        let target_cfg = target_cfg_for_check("wasm32-core").expect("target config is valid");
+        let collection = database
+            .collect_phase1_package_scopes_collection(
+                &module_tree,
+                &snapshot,
+                &target_cfg,
+                Phase1BuildContext::default(),
+            )
+            .expect("composite at Str functions collect");
+        let resolved = database
+            .resolve_function_owner_analyses(&collection, &module_tree, &snapshot)
+            .expect("function owner analyses succeed");
+
+        let owners = resolved.owners();
+        assert_eq!(owners.len(), 3);
+        // A composite value at a `Str` expectation is a certain
+        // mismatch naming the composite type — not a gate.
+        for (index, expected_message) in [
+            (0, "expected `Str`, found `(I32, I32)`"),
+            (1, "expected `Str`, found `Array<I32, 2>`"),
+        ] {
+            let FunctionBodyTypeCheck::Supported { diagnostics } = owners[index]
+                .body_type_check()
+                .expect("composite at Str mismatch remains in the supported slice")
+            else {
+                panic!("composite at Str mismatch remains in the supported slice");
+            };
+            assert_eq!(diagnostics.len(), 1, "index {index}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].code, sai_diagnostics::Code::TypeMismatch);
+            assert_eq!(diagnostics[0].message, expected_message, "index {index}");
+        }
+        // A correct `Str` initializer still passes.
+        assert!(matches!(
+            owners[2]
+                .body_type_check()
+                .expect("correct Str body check succeeds"),
+            FunctionBodyTypeCheck::Supported { diagnostics } if diagnostics.is_empty()
+        ));
     }
 
     #[test]

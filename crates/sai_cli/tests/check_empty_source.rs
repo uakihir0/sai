@@ -6097,6 +6097,34 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
+fn composite_values_at_str_expectations_report_type_diagnostics() {
+    for (source, expected) in [
+        (
+            "pub fn f(t: (I32, I32)) {\n    let s: Str = t\n}\n",
+            "expected `Str`, found `(I32, I32)`",
+        ),
+        (
+            "pub fn f(a: Array<I32, 2>) {\n    let s: Str = a\n}\n",
+            "expected `Str`, found `Array<I32, 2>`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{source:?}: composite value at a Str expectation should exit 1:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{source:?}: expected a supported type mismatch naming {expected}:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn composite_return_bare_returns_report_type_diagnostics() {
     // A bare `return` in a composite-returning body is unit-typed — a
     // certain mismatch rendering the composite shape.
