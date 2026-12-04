@@ -6263,6 +6263,67 @@ fn probe_frontier_map() {
 }
 
 #[test]
+fn imported_record_construction_checks() {
+    // Records imported from a sibling module construct with the same
+    // field checking local records get (IR-1367): let, return, and
+    // tail positions, repeated construction, and the structural
+    // diagnostics. The scan resolves the declaration through the
+    // importing module's scope, so the fields come from the foreign
+    // file even though the scan tables key on the local name.
+    let util = "pub type Point { x: I32, y: I32 }\n";
+    for source in [
+        "use acme:empty/util.{Point}\npub fn f() -> I32 { let p = Point(x: 1, y: 2)\np.x + p.y\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Point}\npub fn f() -> I32 { return Point(x: 1, y: 2).x\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Point}\npub fn make() -> Point { Point(x: 1, y: 2)\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util.{Point}\npub fn f() -> I32 { let p = Point(x: 1, y: 2)\nlet q = Point(x: 3, y: 4)\np.x + q.y\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+}
+
+#[test]
+fn imported_record_construction_reports_field_diagnostics() {
+    let util = "pub type Point { x: I32, y: I32 }\n";
+    let missing = run_check(
+        "use acme:empty/util.{Point}\npub fn f() -> I32 { let p = Point(x: 1)\n0\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    let stdout = String::from_utf8(missing.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("MISSING_FIELD") && stdout.contains("missing fields `y`"),
+        "missing field must diagnose: {stdout}"
+    );
+    let mismatch = run_check(
+        "use acme:empty/util.{Point}\npub fn f() -> I32 { let p = Point(x: true, y: 2)\n0\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    let stdout = String::from_utf8(mismatch.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "field type mismatch must diagnose: {stdout}"
+    );
+    let duplicate = run_check(
+        "use acme:empty/util.{Point}\npub fn f() -> I32 { let p = Point(x: 1, x: 2, y: 3)\n0\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    let stdout = String::from_utf8(duplicate.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("DUPLICATE_FIELD"),
+        "duplicate field must diagnose: {stdout}"
+    );
+}
+
+#[test]
 fn integer_inherent_methods_check_in_admitted_positions() {
     for source in [
         // `let` initializers (IR-1365): receiver-only and parameterized

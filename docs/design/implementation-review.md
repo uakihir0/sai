@@ -4,68 +4,43 @@
 
 ## Open for review
 
-### IR-1330 — Nested array elements unify leaf-wise
+## IR-1367: Cross-module record construction through imports
 
-Composite array elements — `[[1, 2], [3, 4]]`, `[(1, 2), (3, 4)]` —
-unify leaf-wise through the same shape walk annotated composites use:
-nested arrays build composite locals, index and project through them
-at any depth, and structural mismatches diagnose
-(`ARRAY_LENGTH_MISMATCH` for differing lengths, `TYPE_MISMATCH` for
-tuple/array shape or leaf mismatches). Mixed composite/scalar element
-pairs stay gated.
+**Decision.** Records imported from a sibling module
+(`use acme:empty/util.{Point}`) construct in bodies with the same
+checking local records get: `scan_foreign_record_fields` walks every
+module of the package, parses each file, and extracts record
+declarations whose fields are all primitive, keyed by the record's
+`DefId` resolved through the declaring module's phase-1 scope. The
+constructor scan merges a foreign record into its scan tables under the
+name the owner's scope binds it to — `record_type_defs` already resolves
+scope bindings (including item imports) to the correct `DefId`, so the
+construction sites, field types, and structural diagnostics flow through
+the same-file machinery unchanged. Local declarations win collisions.
 
-### IR-1329 — Nominal pattern payload bindings project fields
+**Positions and diagnostics.** Let initializers, `return`, and tail
+positions construct; repeated construction works; `MISSING_FIELD`,
+`DUPLICATE_FIELD`, and initializer `TYPE_MISMATCH` diagnose exactly as
+for local records. Field projections off the constructed values check.
 
-Payload bindings out of constructor patterns carry the field's nominal
-type (spec 6.21.3): `Shape.Circle(c) => c.x` for a `Circle(Point)`
-variant projects the bound record's fields exactly like a copy binding
-does, in match arms (tuple and record variants, plain and or-pattern
-alternatives) and past `let .. else` — the scan seeds the record-name
-map from the pattern's binding ids keyed leaf-wise like the kernel
-does, so mismatched projections diagnose `UNKNOWN_FIELD` and scalar
-uses diagnose `TYPE_MISMATCH` through the usual paths.
+**Frontier correction.** The wholesale `stage 0 feature `sai check` is
+not implemented` gate observed with multi-module packages is the CLI's
+coverage classification (`check_mixed_public_item_coverage` et al.),
+not a module-system limitation: it fires when the package's items fall
+outside every covered category — notably, mixed coverage requires at
+least one impl or const owner, so a package whose root holds only a
+function while a sibling module declares types gates *regardless of
+whether anything is imported*. Foreign type declarations themselves do
+not gate: an unused `use acme:empty/util.{Point}` with the record in
+the sibling module checks fine.
 
-### IR-1328 — Record variant patterns check in match arms and let-else
-
-Record-shaped variant patterns — `Shape.Circle(radius: r)` — check in
-the kernel in match arms (plain and or-pattern alternatives) and in
-`let .. else` patterns: payload bindings install leaf-wise and use in
-arm bodies, punned args (`Shape.Circle(radius)`) bind the field by the
-binding's own name, wildcards skip, and `..` rest covers partial
-patterns. The scan validates structure like record construction does
-(`DUPLICATE_FIELD`, `UNKNOWN_FIELD`, `RECORD_FIELD_NEEDS_NAME`), with
-`MISSING_FIELD` reported only when the pattern omits the `..` rest
-marker — unlike construction, partial patterns are fine with `..`
-(spec 6.21.3). Arity checks skip record-shaped patterns entirely —
-fields key by name, not position. Unknown-field args still install
-their bindings as error so arm bodies check without cascading, and
-exhaustiveness/reachability analysis is unchanged since coverage keys
-on the variant index. Nested nominal payload fields type as their
-nominal identity, so a bound `fill: Color` matches nestedly. Patterns
-through transparent aliases (`S.Circle(radius: r)` for
-`type S = Shape`) resolve like tuple variants do.
-
-Boundary: literal payload patterns inside record-shaped constructors
-(`Shape.Circle(radius: 1)`) stay gated — cross-arm bool coverage
-recovery is positional and would need name keying; `var`-mode puns
-gate like they do in tuple patterns.
-
-### IR-1327 — Record variant construction checks in function bodies
-
-Record-shaped enum variants — `Shape.Circle(radius: 1)` — scan their
-fields leaf-wise like tuple payload positions (primitives plus
-single-segment nominal leaves), validate structure like record
-constructors (`DUPLICATE_FIELD`, `UNKNOWN_FIELD`, `MISSING_FIELD`,
-`RECORD_FIELD_NEEDS_NAME`), and check field initializers through the
-kernel in every construction position: inferred and annotated
-initializers, tail returns, pass-through copies, call arguments, and
-statement positions. Construction through transparent aliases keys the
-scan by the declared enum name like tuple variants do; nominal payload
-fields construct nested enum and record values.
-
-Boundary: patterns over record variants (`Shape.Circle(radius: r)`)
-stay gated for a follow-up slice; `..base` update syntax on variants
-is unsupported (record-only per spec 6.18.1).
+**Boundary.** Module-qualified construction (`util.Point(..)`) gates —
+the constructor scan matches single-segment callees; resolving
+multi-segment callee paths through module resolution is the natural
+next extension. `Str` fields gate exactly as they do for local records
+(pre-existing Str-typing limitation, not a scan gap). Composite-typed
+fields (nested records) skip the foreign record — construction gates
+while unrelated usage checks — mirroring the local scan's staging.
 
 ## IR-1354: Array destructuring binds prefix and suffix elements
 
