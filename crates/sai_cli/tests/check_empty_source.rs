@@ -36466,6 +36466,64 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn instantiated_field_constructor_validation_checks() {
+    // Record construction validates instantiation-typed field
+    // initializers as the base nominal: `Holder(v: MyOpt.Some(1))`
+    // with `type Holder { v: MyOpt<I32> }` checks end to end, sound
+    // because the body's unique instantiation table pins every value
+    // of the enum to the seeded instantiation — which the transitive
+    // seeding supplies from the `let h: Holder` annotation itself.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub type Holder {\nv: MyOpt<I32>,\n}\n";
+    for (label, body) in [
+        (
+            "direct construction then projection match",
+            "pub fn f() -> I32 {\nlet h: Holder = Holder(v: MyOpt.Some(1))\nmatch h.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "annotated initializer variable",
+            "pub fn f() -> I32 {\nlet o: MyOpt<I32> = MyOpt.Some(1)\nlet h: Holder = Holder(v: o)\nmatch h.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "parameter-mediated initializer",
+            "pub fn f(h: Holder, o: MyOpt<I32>) -> I32 {\nlet h2: Holder = Holder(v: o)\nmatch h2.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "copy-mediated projection after construction",
+            "pub fn f() -> I32 {\nlet h: Holder = Holder(v: MyOpt.Some(1))\nlet h2: Holder = h\nmatch h2.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+    ] {
+        let src = format!("{prelude}{body}");
+        let output = run_check(&src, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness pins: a mistyped enum payload diagnoses TYPE_MISMATCH
+    // through the construction, and an initializer annotated at a
+    // conflicting instantiation gates — never a silent pass, since
+    // the value genuinely is not the field's instantiation.
+    let src = format!(
+        "{prelude}pub fn f() -> I32 {{\nlet h: Holder = Holder(v: MyOpt.Some(\"s\"))\n0\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped constructor payload must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let src = format!(
+        "{prelude}pub fn f() -> I32 {{\nlet o: MyOpt<Str> = MyOpt.None\nlet h: Holder = Holder(v: o)\n0\n}}\n"
+    );
+    assert!(
+        !run_check(&src, "", &[], &[]).status.success(),
+        "a conflicting-instantiation initializer must gate"
+    );
+}
+
+#[test]
 fn signature_transitive_instantiation_seeding_checks() {
     // A parameter, receiver, or return type mentioning a record
     // transitively mentions every instantiation spelled in that
@@ -36562,18 +36620,6 @@ fn signature_transitive_instantiation_seeding_checks() {
         "mistyped receiver-scrutinee payload use must diagnose: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    // Known boundary: record constructor validation does not yet
-    // validate instantiation-typed field initializers, so constructing
-    // a `Holder` gates — even with the initializer value annotated
-    // elsewhere. A follow-up slice over the same seeding.
-    let src = format!(
-        "{prelude}{holder}pub fn f() -> I32 {{\nvar h: Holder = Holder(v: MyOpt.Some(1))\nmatch h.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n"
-    );
-    assert!(!run_check(&src, "", &[], &[]).status.success());
-    let src = format!(
-        "{prelude}{holder}pub fn f() -> I32 {{\nlet o: MyOpt<I32> = MyOpt.Some(1)\nlet h: Holder = Holder(v: o)\n0\n}}\n"
-    );
-    assert!(!run_check(&src, "", &[], &[]).status.success());
 }
 
 #[test]

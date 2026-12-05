@@ -16952,16 +16952,51 @@ fn check_function_body_primitive_local_block(
                     };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
-                    // this slice.
+                    // this slice. An instantiation-spelled field type
+                    // (`v: MyOpt<I32>`) validates initializers as the
+                    // base nominal exactly like a bare one — sound
+                    // because the body's unique instantiation table
+                    // pins every value of the enum in this body to the
+                    // seeded instantiation. The field-declared leaves
+                    // must match the seed exactly: a conflicting seed
+                    // means the value the initializer produces is not
+                    // the field's instantiation, and without any seed
+                    // the initializer cannot type either — both gate.
+                    let composite_field_def = |ty: &String| {
+                        let (base, leaf_texts) = match split_generic_type_text(ty.as_str()) {
+                            Some((base, args)) => (base, Some(args)),
+                            None => (ty.clone(), None),
+                        };
+                        if !records.contains_key(base.as_str())
+                            && !enum_variant_order.contains_key(base.as_str())
+                        {
+                            return None;
+                        }
+                        let def = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(base.as_str()).copied())?;
+                        if let Some(leaf_texts) = leaf_texts {
+                            let leaves: Option<Vec<InstantiationLeaf>> = leaf_texts
+                                .iter()
+                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                .collect();
+                            match (leaves, generic_instantiations.get(&def)) {
+                                (Some(leaves), Some(seeded)) if *seeded == leaves => {}
+                                _ => return None,
+                            }
+                        }
+                        Some(def)
+                    };
                     let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
                             || composite_fields.is_some_and(|composite| {
-                                composite.get(field.as_str()).is_some_and(|ty| {
-                                    records.contains_key(ty.as_str())
-                                        || enum_variant_order.contains_key(ty.as_str())
-                                })
+                                composite
+                                    .get(field.as_str())
+                                    .is_some_and(|ty| composite_field_def(ty).is_some())
                             })
                     }) {
                         return;
@@ -17027,17 +17062,7 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorFieldType::Str
                             } else if let Some(field_def) = composite_fields
                                 .and_then(|composite| composite.get(normalized_field.as_str()))
-                                .filter(|ty| {
-                                    records.contains_key(ty.as_str())
-                                        || enum_variant_order.contains_key(ty.as_str())
-                                })
-                                .and_then(|ty| {
-                                    inputs
-                                        .record_type_defs
-                                        .borrow()
-                                        .as_ref()
-                                        .and_then(|defs| defs.get(ty.as_str()).copied())
-                                })
+                                .and_then(&composite_field_def)
                             {
                                 sai_ty::typeck::body::ConstructorFieldType::Record(field_def)
                             } else {

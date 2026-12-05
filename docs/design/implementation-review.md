@@ -802,13 +802,22 @@ classification interned the whole instantiation text (`MyOpt<I32>`)
 as a type name, failed resolution, and inhibited every method of the
 record whole — instantiation-spelled fields now resolve their base
 name and classify as known-but-unprojectable exactly like bare
-enum-typed fields. What genuinely remains open: record constructor
-validation does not yet validate instantiation-typed field
-initializers — `Holder(v: MyOpt.Some(1))` gates even with the
-initializer annotated elsewhere, whether or not the construction
-feeds a projection — plus the foreign-record, generic-record-base,
+enum-typed fields. Constructor validation then landed as the second
+consumer: `Holder(v: MyOpt.Some(1))` checks end to end. The record
+constructor scan validates instantiation-typed field initializers as
+the base nominal — sound because the body's unique instantiation
+table pins every value of the enum to the seeded instantiation, and
+the field-declared leaves must match the seed exactly, so a
+conflicting initializer (`MyOpt<Str>` into a `MyOpt<I32>` field)
+gates rather than mistyping. The transitive seeding supplies the
+seed from the `let h: Holder` annotation itself, so no additional
+mention is needed; mistyped enum payloads diagnose TYPE_MISMATCH
+through the construction exactly like seeded constructor use. What
+genuinely remains open: the foreign-record, generic-record-base,
 composite-shaped-mention, and unannotated-call-return traversal
-limits above.
+limits above, plus construction where the record type is never
+mentioned anywhere (the constructor expression itself does not root
+the traversal — a possible but unanalyzed extension).
 
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
