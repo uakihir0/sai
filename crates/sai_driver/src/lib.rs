@@ -15664,7 +15664,87 @@ fn check_function_body_primitive_local_block(
                 _ => {}
             });
         }
-        for (def, instantiation) in let_annotation_instantiations {
+        // Call-return propagation: `var x = g()` with `g() ->
+        // MyOpt<I32>` seeds the caller's table from the callee's
+        // declared return instantiation, so the value flowing in
+        // checks like a mention did. The map keys local function
+        // names to their AST return types — sibling HIR is outside
+        // this owner's reach, and the extraction is text-keyed like
+        // the construction scan's payload leaves. Calls whose callee
+        // is not a local plain-path function seed nothing, so
+        // imported, method, and shadowed calls gate exactly like
+        // before; conflicting returns across a body's calls gate the
+        // body under the same unique-instantiation invariant.
+        let mut call_return_instantiations: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> =
+            Vec::new();
+        if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
+            let mut function_returns: Vec<(String, sai_syntax::ast::Type)> = Vec::new();
+            for item in source_file.items() {
+                if let ast::Item::Function(function) = item {
+                    let Some(name) = function.name().and_then(|name| name.token()) else {
+                        continue;
+                    };
+                    let normalized = sai_syntax::normalize_identifier(
+                        name.text().strip_prefix("r#").unwrap_or(name.text()),
+                    );
+                    if let Some(ret_ty) = function.ret_type().and_then(|ret| ret.ty()) {
+                        function_returns.push((normalized, ret_ty));
+                    }
+                }
+            }
+            if std::env::var("CR_DEBUG").is_ok() {
+                eprintln!("cr-debug: function_returns len {}", function_returns.len());
+            }
+            if !function_returns.is_empty() {
+                let mut collect_call_returns = |block: &HirBlock<'_>| {
+                    visit_block_expressions(block, &mut |expression| {
+                        let ExprKind::Call { callee, .. } = expression.kind else {
+                            return;
+                        };
+                        let ExprKind::Path(callee_path) = callee.kind else {
+                            return;
+                        };
+                        if callee_path.root != PathRoot::Plain
+                            || callee_path.segments.len() != 1
+                            || callee_path.segments[0].args.is_some()
+                        {
+                            return;
+                        }
+                        if std::env::var("CR_DEBUG").is_ok() {
+                            eprintln!("cr-debug: saw plain call expr");
+                        }
+                        let Ok(callee_name) = symbols.resolve(callee_path.segments[0].name.sym)
+                        else {
+                            return;
+                        };
+                        let normalized = sai_syntax::normalize_identifier(
+                            callee_name.strip_prefix("r#").unwrap_or(callee_name.as_ref()),
+                        );
+                        if std::env::var("CR_DEBUG").is_ok() {
+                            eprintln!("cr-debug: call {} returns-map {:?}", normalized, function_returns.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+                        }
+                        for (function_name, ret_ty) in &function_returns {
+                            if *function_name == normalized {
+                                let before = call_return_instantiations.len();
+                                collect_ast_generic_instantiations(
+                                    ret_ty,
+                                    inputs,
+                                    &mut call_return_instantiations,
+                                );
+                                if std::env::var("CR_DEBUG").is_ok() {
+                                    eprintln!("cr-debug: extracted {} entries", call_return_instantiations.len() - before);
+                                }
+                            }
+                        }
+                    });
+                };
+                collect_call_returns(body_block);
+            }
+        }
+        for (def, instantiation) in let_annotation_instantiations
+            .into_iter()
+            .chain(call_return_instantiations)
+        {
             match generic_instantiations.entry(def) {
                 std::collections::hash_map::Entry::Occupied(entry)
                     if *entry.get() != instantiation =>
@@ -15676,6 +15756,9 @@ fn check_function_body_primitive_local_block(
                     slot.insert(instantiation);
                 }
             }
+        }
+        if std::env::var("CR_DEBUG").is_ok() {
+            eprintln!("cr-debug: table now {} entries", generic_instantiations.len());
         }
         if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
             let mut records: HashMap<String, HashMap<String, sai_resolve::prelude::PrimTy>> =
@@ -21742,6 +21825,107 @@ fn collect_generic_instantiations_recursively(
                     *arg_ty, type_paths, symbols, inputs, out,
                 );
             }
+        }
+    }
+}
+
+/// AST-level counterpart of the recursive instantiation collector,
+/// keyed by source text exactly like the construction scan's payload
+/// leaves. Call-return seeding needs sibling functions' return types
+/// before the kernel walk, when only the module AST is at hand:
+/// `MyOpt<I32>` resolves its base through the nominal def map and
+/// each argument leaf-wise — primitive, `Str`, or a nominal def —
+/// recursing into generic arguments so nested mentions seed too.
+/// Unresolvable leaves fail the whole extraction, so generic
+/// functions (`-> MyOpt<T>`), qualified returns, and unsupported
+/// shapes seed nothing and gate exactly like before.
+fn collect_ast_generic_instantiations(
+    ty: &sai_syntax::ast::Type,
+    inputs: &CurrentOwnerInputs,
+    out: &mut Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)>,
+) {
+    use sai_syntax::ast::AstNode as _;
+    let Some(path) = sai_syntax::ast::PathType::cast(ty.syntax().clone()) else {
+        return;
+    };
+    let segments: Vec<_> = path.segments().collect();
+    let [segment] = segments.as_slice() else {
+        return;
+    };
+    let Some(args) = segment.generic_args() else {
+        return;
+    };
+    let leaf_of = |ty: &sai_syntax::ast::Type| -> Option<InstantiationLeaf> {
+        let range = ty.syntax().text_range();
+        let text = inputs
+            .source
+            .text()
+            .get(range.start().to_usize()..range.end().to_usize())?;
+        let trimmed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(primitive) = primitive_method_field_type(&trimmed) {
+            return Some(InstantiationLeaf::Primitive(primitive));
+        }
+        if trimmed == "Str" {
+            return Some(InstantiationLeaf::Str);
+        }
+        let normalized =
+            sai_syntax::normalize_identifier(trimmed.strip_prefix("r#").unwrap_or(&trimmed));
+        // Nested generic arguments yield the bare nominal leaf — the
+        // nested definition's own instantiation seeds through the
+        // recursion below, exactly like the HIR-level collector.
+        let base = normalized.split('<').next().unwrap_or(&normalized);
+        inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(base).copied())
+            .map(InstantiationLeaf::Nominal)
+    };
+    let Some(type_name) = segment.name() else {
+        return;
+    };
+    let name_range = type_name.syntax().text_range();
+    let Some(name_text) = inputs
+        .source
+        .text()
+        .get(name_range.start().to_usize()..name_range.end().to_usize())
+    else {
+        return;
+    };
+    let normalized_type = sai_syntax::normalize_identifier(
+        name_text.strip_prefix("r#").unwrap_or(name_text),
+    );
+    let def = inputs
+        .record_type_defs
+        .borrow()
+        .as_ref()
+        .and_then(|defs| defs.get(normalized_type.as_str()).copied());
+    let mut instantiation = Vec::new();
+    let mut failed = false;
+    for arg in args.type_args() {
+        let Some(arg_ty) = arg.ty() else {
+            failed = true;
+            break;
+        };
+        match leaf_of(&arg_ty) {
+            Some(leaf) => instantiation.push(leaf),
+            None => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    if let Some(def) = def
+        && !failed
+        && !instantiation.is_empty()
+    {
+        out.push((def, instantiation));
+    }
+    // Recurse into the type arguments regardless of whether the outer
+    // extraction succeeded — mirroring the HIR-level collector.
+    for arg in args.type_args() {
+        if let Some(arg_ty) = arg.ty() {
+            collect_ast_generic_instantiations(&arg_ty, inputs, out);
         }
     }
 }

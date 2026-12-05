@@ -6828,6 +6828,23 @@ fn multiparam_generic_instantiations_check() {
 }
 
 #[test]
+fn probe_cr() {
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for (label, src) in [
+        ("U1 unannotated var construct+match", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", prelude)),
+        ("U2 direct match on call", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn f() -> I32 {{ match g() {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", prelude)),
+        ("U3 construct from call payload", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v + 1, MyOpt.None => 0 }}\n}}\n", prelude)),
+        ("U4 conflicting calls gate", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nvar y = h()\n0\n}}\n", prelude)),
+        ("U5 non-called function no interference", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", prelude)),
+    ] {
+        let output = run_check(&src, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let status = if output.status.success() { "pass".to_owned() } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") { "GATED[fni]".to_owned() } else { "GATED[other]".to_owned() };
+        println!("=== {}: {}", label, status);
+    }
+}
+
+#[test]
 fn nominal_generic_instantiations_check() {
     // Nominal instantiation arguments (`MyOpt<Point>`) substitute into
     // constructor leaves exactly like primitive ones: construction,
