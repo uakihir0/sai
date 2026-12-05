@@ -4,6 +4,42 @@
 
 ## Open for review
 
+## IR-1375: Record parameters in `-> Str` bodies — the IR-1371 gap resolved
+
+- **Decision.** Single-parameter `-> Str` functions may now take a
+  record: `pub fn first(n: Name) -> Str { n.first }` checks, in tail,
+  `return`, and let-indirected positions. The driver admission for the
+  single-parameter Str walk resolves the parameter type through
+  `resolve_record_type_def` in addition to the family table: record
+  parameters seed nothing into `str_bindings` — they are not `Str`
+  values — but no longer fail admission. Everything downstream was
+  already in place: the scan seeds `Str`-field projections into the
+  shared projection table regardless of the owner's return type, the
+  driver's `check_function_str_tail` consults
+  `str_self_field_projected_family` first, and the kernel's
+  `check_str_branch_tail` admits `Field` tails keyed by the same table.
+- **Evidence.** The IR-1371 probe map had located the gap in "how
+  `-> Str` returns validate non-literal values" — instrumented
+  re-investigation refined it: the gap was not the tail at all but the
+  parameter list. The control probe `pub fn f(n: Name) -> Str { "a" }`
+  (record param, literal tail, projection nowhere) gated exactly like
+  the projection cases, and the walk-entry instrumentation showed
+  `resolve_function_direct_type` yielding `None` for the record type —
+  the family-table resolution has no record arm, so the admission
+  failed before any tail analysis ran. After wiring record resolution:
+  the full matrix passes — bare projection tail, `return`, let-then-
+  path, literal tails with unused record params, and the primitive-body
+  regression alongside. Remaining boundaries, all consistent with the
+  existing design: a record value used directly as a `Str` (`n` as the
+  tail) still gates — the kernel cannot yet display nominal types in
+  mismatch positions (`LocalType::Nominal(_) => return Err(())` in the
+  Str tail checker); unknown fields gate rather than diagnose; Regression tests
+  `str_body_record_parameter_projections_check` and
+  `str_body_record_multi_parameter_projections_check`. (The
+  dual-/multi-parameter walks admit record parameters through the same
+  resolution — the multi-param seeding restructures to a per-pair
+  `Option` so the zip stays aligned while records seed nothing.)
+
 ## IR-1374: Inherent method chains — `x.abs().signum()` at every position
 
 - **Decision.** Builtin primitive method calls now chain: the receiver
