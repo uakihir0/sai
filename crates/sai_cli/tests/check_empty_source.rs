@@ -6797,6 +6797,19 @@ fn multiparam_generic_instantiations_check() {
     assert!(!wrong.status.success());
     let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
     assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    // Conflicting multi-parameter mentions gate conservatively
+    // under the unique-instantiation invariant.
+    let conflict = run_check(
+        &format!(
+            "{}pub fn f(a: Either<I32, Bool>, b: Either<Bool, I32>) -> I32 {{ 0\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
 }
 
 #[test]

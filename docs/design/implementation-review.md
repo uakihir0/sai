@@ -507,6 +507,15 @@ remaining use-position frontier is precisely mapped by instrumentation:
   One residual gap is orthogonal: matching directly on a
   projection (`match b.v`) gates exactly like the non-generic
   shape — a scrutinee-position frontier, not a generics gap.
+  **Verified — multi-parameter instantiations**: `Either<L, R>`
+  with two type parameters works end to end without further
+  implementation — the vector-of-leaves table generalized
+  naturally. Construction, leaf-wise matches per parameter
+  position (including `Str` payloads), pass-through, and returns
+  all check; wrong payloads at either position surface
+  TYPE_MISMATCH. This is the `Result<T, E>` shape — user programs
+  can define Result-like types today, which shrinks the builtin
+  `sai:core` slice to injection plus bare-variant resolution.
   **Frontier — call-return instantiation propagation**: probe
   matrix (R1–R4) confirms non-generic returns propagate fully —
   `var c = g()` / `match g()` / record projections all pass. The
