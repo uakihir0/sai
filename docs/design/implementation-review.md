@@ -284,6 +284,41 @@ valuable hygiene, but it is not fixing a known user-facing bug.
   `primitive_method_chain_mismatch_diagnoses` (chain output type vs
   return type produces TYPE_MISMATCH, not a gate).
 
+## Realistic-program frontier probe — the stage-0 language is broader than documented
+
+Post-#649 probe of bread-and-butter program shapes (single-file,
+no sibling modules needed): **all of these check today** —
+function-calling-function, recursion (`fact` with if/else), `while`
+loops with mutable variables, array literals with indexing, nested
+matches, inherent method declarations with `self: borrow Self`
+receivers, and method calls on both let-bound values and
+construction temporaries (`Point(x: 3).double()`). The genuine
+remaining frontier is exactly:
+
+- `for` loops gate — they need the `Iterator` trait machinery, a
+  spec-level structural feature, not a stage-0 gap.
+- `Str + Str` concatenation gates — per spec §16.5 it desugars
+  through `impl Add<Str> for Str` in `alloc` producing `String`;
+  trait operator dispatch plus the alloc library are both beyond
+  stage 0. The gate is correct behavior, not a bug.
+- `Option`/`Result` (IR-1373 below) — but note the kernel is NOT
+  starting from zero: `sai_ty` already interns `TyKind::Adt(DefId,
+  Arc<[Ty]>)` nominal applications with explicit type arguments,
+  `TyKind::Param` type parameters, and substitution machinery
+  (`GenericArg`, `SubstitutionError`); signature lowering already
+  validates generic nominal applications for direct local records
+  and enums with region-free fields. The IR-1373 slice is therefore
+  builtin-type instantiation and the constructor/match surface, not
+  a from-scratch generics implementation.
+
+Cautionary note for future probes, learned again this session:
+receiver syntax is `self: borrow Self` (not bare `self`), record
+declarations are `type X { ... }` (not `pub record X`), and string
+literals in Rust probe sources need doubled escaping. Three of this
+session's apparent frontiers were probe-syntax artifacts; every
+frontier claim should now require a same-shape control probe with
+known-good syntax before being recorded.
+
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
 Probe findings recorded for the next large slice. Although the stage-0
