@@ -416,6 +416,25 @@ remaining use-position frontier is precisely mapped by instrumentation:
   construction/match need the substitution of the body's unique
   instantiation in the scan tables, and `let` annotations are the
   next wiring step.
+  **Update — substitution and calls landed**: the scan recognizes
+  parameter-typed payload leaves and substitutes them through the
+  body's unique instantiation before registration, so payload
+  construction and match check leaf-wise with no kernel changes
+  (`match m { MyOpt.Some(v) => v, MyOpt.None => default }` binds `v`
+  at the instantiated type; wrong payloads diagnose TYPE_MISMATCH
+  through the substitution). The return type's instantiation seeds
+  ahead of the block scan so construction at the return position
+  resolves. Calls through generic-typed signatures sign — as bare
+  record types — exactly when every instantiation the callee mentions
+  is covered by the caller body's own table at the same arguments,
+  so each bare-def comparison in the body still refers to one
+  consistent instantiation per definition. The slice's known
+  boundaries: unannotated construction gates (no inference),
+  same-def-at-two-instantiations in one body gates even when the
+  values never interact (the invariant is syntactic, not
+  flow-based), foreign-module generic enums need substitution at the
+  consumption side, and generic record construction/projection is
+  the same scan substitution applied to the record tables.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
