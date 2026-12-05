@@ -36466,6 +36466,101 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn signature_transitive_instantiation_seeding_checks() {
+    // A parameter, receiver, or return type mentioning a record
+    // transitively mentions every instantiation spelled in that
+    // record's field types: `fn f(h: Holder)` with
+    // `type Holder { v: MyOpt<I32> }` seeds the body table with
+    // `MyOpt<I32>` exactly like an explicit mention, so projecting
+    // `h.v` and matching it types the payload binding without any
+    // other mention of the enum. Explicit mentions always win —
+    // transitive seeds insert into vacant slots only — so a body
+    // annotating `MyOpt<Str>` keeps checking, with projections of the
+    // transitively conflicting field gating conservatively.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let holder = "pub type Holder {\nv: MyOpt<I32>,\n}\n";
+    // Opened shapes: the direct projection match, a copy-mediated
+    // projection, and a nested chain through a bare nominal field all
+    // check end to end.
+    for (label, decls, body) in [
+        (
+            "direct projection match",
+            holder,
+            "pub fn f(h: Holder) -> I32 {\nmatch h.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "copy-mediated projection match",
+            holder,
+            "pub fn f(h: Holder) -> I32 {\nvar g = h\nmatch g.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "nested chain through a bare nominal field",
+            "pub type Inner {\nw: MyOpt<I32>,\n}\npub type Holder {\nv: Inner,\n}\n",
+            "pub fn f(h: Holder) -> I32 {\nmatch h.v.w {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "explicit mention coexists when the field is never projected",
+            holder,
+            "pub fn f(h: Holder) -> I32 {\nvar x: MyOpt<Str> = MyOpt.None\n0\n}\n",
+        ),
+    ] {
+        let src = format!("{prelude}{decls}{body}");
+        let output = run_check(&src, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness pins: a mistyped payload binding use diagnoses
+    // TYPE_MISMATCH, a non-exhaustive match over the projection
+    // diagnoses NON_EXHAUSTIVE_MATCH, and projecting the field whose
+    // transitive instantiation conflicts with the body's explicit
+    // mention gates — never a silent pass.
+    let src = format!(
+        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nmatch h.v {{\nMyOpt.Some(x) => {{\nvar s: Str = x\n0\n}},\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped payload use must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let src = format!(
+        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nmatch h.v {{\nMyOpt.Some(x) => x,\n}}\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE"),
+        "non-exhaustive projection match must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let src = format!(
+        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nvar x: MyOpt<Str> = MyOpt.None\nmatch h.v {{\nMyOpt.Some(y) => y,\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    assert!(
+        !run_check(&src, "", &[], &[]).status.success(),
+        "a projection conflicting with the explicit mention must gate"
+    );
+    // Known boundaries: the receiver scrutinee (`match self.v`) keys
+    // through the self-field scan rather than the projection scan, so
+    // it does not yet key instantiation-typed fields; and record
+    // constructor validation does not yet validate instantiation-typed
+    // field initializers, so let-mediated construction gates. Both are
+    // follow-up slices over the same seeding.
+    let src = format!(
+        "{prelude}{holder}impl Holder {{\npub fn get(self) -> I32 {{\nmatch self.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.get()\n}}\n"
+    );
+    assert!(!run_check(&src, "", &[], &[]).status.success());
+    let src = format!(
+        "{prelude}{holder}pub fn f() -> I32 {{\nvar h: Holder = Holder(v: MyOpt.Some(1))\nmatch h.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    assert!(!run_check(&src, "", &[], &[]).status.success());
+}
+
+#[test]
 fn instantiated_generic_field_types_check() {
     // A record field typed with a generic instantiation
     // (`type Holder { v: MyOpt<I32> }`) is verifiable: the base names a
