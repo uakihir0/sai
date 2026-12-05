@@ -6563,6 +6563,70 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_signature_calls_check() {
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let unwrapped = "pub fn unwrap_or(m: MyOpt<I32>, default: I32) -> I32 { match m { MyOpt.Some(v) => v, MyOpt.None => default }\n}\n";
+    // Calls through generic-typed signatures sign when the callee's
+    // instantiations are covered by the caller body's own table: a
+    // param passing into a helper, consistent callees combined, and
+    // nominal outputs flowing back out through the return position.
+    for source in [
+        format!(
+            "{}{}pub fn f(m: MyOpt<I32>) -> I32 {{ unwrap_or(m, 0)\n}}\n",
+            decl, unwrapped
+        ),
+        format!(
+            "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\n{}pub fn f(m: MyOpt<I32>) -> I32 {{ take(m) + unwrap_or(m, 0)\n}}\n",
+            decl, unwrapped
+        ),
+        format!(
+            "{}pub fn make(m: MyOpt<I32>) -> MyOpt<I32> {{ m\n}}\npub fn f(m: MyOpt<I32>) -> MyOpt<I32> {{ make(m)\n}}\n",
+            decl
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "call through generic signature checks: {}\n{}",
+            source,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // A callee instantiated beyond the caller body's table never
+    // signs — `take_bool` cannot receive a `MyOpt<I32>` value through
+    // the bare-def comparison.
+    let output = run_check(
+        &format!(
+            "{}pub fn take_bool(x: MyOpt<Bool>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take_bool(m)\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "instantiation-conflicting callee stays unsigned"
+    );
+    // Argument checking is genuine: a scalar where the nominal
+    // parameter belongs reports TYPE_MISMATCH.
+    let output = run_check(
+        &format!(
+            "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take(1)\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "wrong argument type against a generic parameter reports TYPE_MISMATCH"
+    );
+}
+
+#[test]
 fn generic_payload_construction_and_match_check() {
     let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
     // Payload construction at the return position and match with
@@ -6703,9 +6767,8 @@ fn generic_nominal_use_positions_check() {
             && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
         "a foreign enum's variant against the generic return reports TYPE_MISMATCH"
     );
-    // Calls through generic-typed signatures stay conservatively
-    // unsigned — passing an opaque value to a callee gates rather than
-    // comparing bare definitions across instantiations.
+    // Calls through generic-typed signatures sign when the callee's
+    // instantiations are covered by the caller body's table.
     let output = run_check(
         &format!(
             "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take(m)\n}}\n",
@@ -6716,8 +6779,9 @@ fn generic_nominal_use_positions_check() {
         &[],
     );
     assert!(
-        !output.status.success(),
-        "calls through generic-typed signatures gate conservatively"
+        output.status.success(),
+        "covered calls through generic-typed signatures check: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

@@ -26576,6 +26576,14 @@ struct PrimitiveFunctionCallSignature {
     owner: OwnerId,
     parameters: Vec<FunctionDirectType>,
     output: FunctionDirectType,
+    /// Generic nominal instantiations this signature mentions, keyed by
+    /// the nominal definition. Nominal parameters and outputs sign as
+    /// bare `Record` types like non-generic ones — sound only when the
+    /// caller body mentions each of these definitions at the same
+    /// instantiation, which the call-site scan cross-checks against the
+    /// body-wide table before signing. A signature internally
+    /// conflicting on one definition never signs at all.
+    instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>>,
     /// Positions whose parameter type is a tuple or array, keyed by
     /// parameter index. The positional vec holds
     /// `FunctionDirectType::Unit` there — unambiguous because unit-typed
@@ -26653,6 +26661,68 @@ fn function_direct_type_name(ty: FunctionDirectType) -> &'static str {
         FunctionDirectType::Unit => "()",
         FunctionDirectType::Record(_) => "<record>",
     }
+}
+
+/// The generic nominal instantiations a body's own signature mentions
+/// (parameters and return type), merged under the unique-instantiation
+/// invariant: one definition spelling two different argument lists is
+/// a conflict the caller reports by erasing the entry, leaving the
+/// body gated downstream exactly like an unsupported shape.
+fn signature_generic_instantiations(
+    sig: &sai_hir::body::FnSig<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> HashMap<sai_hir::DefId, Vec<ConstLiteralType>> {
+    let mut table = HashMap::new();
+    let tys = sig
+        .params
+        .iter()
+        .map(|parameter| parameter.ty)
+        .chain(sig.ret.iter().map(|ret| *ret));
+    for ty in tys {
+        let Some((def, instantiation)) =
+            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+        else {
+            continue;
+        };
+        match table.entry(def) {
+            std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != instantiation => {
+                table.insert(def, instantiation);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(instantiation);
+            }
+        }
+    }
+    table
+}
+
+/// The callee signatures signable in a body with the given
+/// instantiation table: a callee mentioning generic nominal
+/// instantiations signs only when every one of them is covered by the
+/// body's own table at the same arguments. Then every bare-def
+/// comparison the kernel makes in the body refers to the body's one
+/// consistent instantiation per definition — values can never cross
+/// instantiations through a call. Callees whose instantiations reach
+/// beyond the table stay unsigned and their calls gate.
+fn signatures_covered_by_body(
+    signatures: &HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature>,
+    body_table: &HashMap<sai_hir::DefId, Vec<ConstLiteralType>>,
+) -> HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature> {
+    if signatures.values().all(|sig| sig.instantiations.is_empty()) {
+        return signatures.clone();
+    }
+    signatures
+        .iter()
+        .filter(|(_, sig)| {
+            sig.instantiations
+                .iter()
+                .all(|(def, instantiation)| body_table.get(def) == Some(instantiation))
+        })
+        .map(|(def, sig)| (*def, sig.clone()))
+        .collect()
 }
 
 fn direct_primitive_call_sites(
@@ -51353,6 +51423,8 @@ impl RootDatabase {
             let mut composite_parameters = HashMap::new();
             let mut parameters = Vec::with_capacity(sig.params.len());
             let mut params_resolve = true;
+            let mut instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>> = HashMap::new();
+            let mut signature_conflicting = false;
             for (param_index, parameter) in sig.params.iter().enumerate() {
                 if parameter.is_self || parameter.mutable {
                     params_resolve = false;
@@ -51378,7 +51450,28 @@ impl RootDatabase {
                     // identity so calls check arguments against the
                     // same record type.
                     None => resolve_record_type_def(*parameter.ty, Some(&type_paths))
-                        .map(FunctionDirectType::Record),
+                        .map(FunctionDirectType::Record)
+                        .or_else(|| {
+                            let (def, instantiation) = resolve_generic_nominal_instantiation(
+                                *parameter.ty,
+                                Some(&type_paths),
+                                &self.symbols,
+                                &inputs,
+                            )?;
+                            match instantiations.entry(def) {
+                                std::collections::hash_map::Entry::Occupied(entry)
+                                    if *entry.get() != instantiation =>
+                                {
+                                    signature_conflicting = true;
+                                    return None;
+                                }
+                                std::collections::hash_map::Entry::Occupied(_) => {}
+                                std::collections::hash_map::Entry::Vacant(slot) => {
+                                    slot.insert(instantiation);
+                                }
+                            }
+                            Some(FunctionDirectType::Record(def))
+                        }),
                 };
                 let Some(resolved) = resolved else {
                     // Tuple and array parameters sign through the
@@ -51407,7 +51500,7 @@ impl RootDatabase {
                 };
                 parameters.push(resolved);
             }
-            if !params_resolve {
+            if !params_resolve || signature_conflicting {
                 continue;
             }
             // No return annotation is the unit output — `pub fn take(x:
@@ -51434,23 +51527,44 @@ impl RootDatabase {
                     Some(FunctionDirectType::Unit) => FunctionDirectType::Unit,
                     None => match resolve_record_type_def(*return_ty, Some(&type_paths)) {
                         Some(def) => FunctionDirectType::Record(def),
-                        None => match resolve_composite_binding_shape(
+                        None => match resolve_generic_nominal_instantiation(
                             *return_ty,
                             Some(&type_paths),
                             &self.symbols,
                             &inputs,
-                            &collection.target_cfg,
                         ) {
-                            Some(
-                                shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                                | sai_ty::typeck::body::CompositeBindingShape::Array {
-                                    ..
-                                }),
-                            ) => {
-                                composite_output = Some(shape);
-                                FunctionDirectType::Unit
+                            Some((def, instantiation)) => {
+                                match instantiations.entry(def) {
+                                    std::collections::hash_map::Entry::Occupied(entry)
+                                        if *entry.get() != instantiation =>
+                                    {
+                                        continue;
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(_) => {}
+                                    std::collections::hash_map::Entry::Vacant(slot) => {
+                                        slot.insert(instantiation);
+                                    }
+                                }
+                                FunctionDirectType::Record(def)
                             }
-                            _ => continue,
+                            None => match resolve_composite_binding_shape(
+                                *return_ty,
+                                Some(&type_paths),
+                                &self.symbols,
+                                &inputs,
+                                &collection.target_cfg,
+                            ) {
+                                Some(
+                                    shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                    | sai_ty::typeck::body::CompositeBindingShape::Array {
+                                        ..
+                                    }),
+                                ) => {
+                                    composite_output = Some(shape);
+                                    FunctionDirectType::Unit
+                                }
+                                _ => continue,
+                            },
                         },
                     },
                     _ => continue,
@@ -51461,6 +51575,7 @@ impl RootDatabase {
                 owner: descriptor.owner,
                 parameters,
                 output,
+                instantiations,
                 composite_parameters,
                 composite_output,
             };
@@ -52804,12 +52919,30 @@ impl RootDatabase {
                                         )),
                                         Err(error) => Err(error.clone()),
                                     };
+                                    let body_generic_table = match hir_owner.node {
+                                        OwnerNode::Item(item) => match item.kind {
+                                            ItemKind::Fn { sig, .. } => {
+                                                signature_generic_instantiations(
+                                                    &sig,
+                                                    resolved_type_paths,
+                                                    &self.symbols,
+                                                    &inputs,
+                                                )
+                                            }
+                                            _ => HashMap::new(),
+                                        },
+                                        _ => HashMap::new(),
+                                    };
+                                    let covered_signatures = signatures_covered_by_body(
+                                        &primitive_function_call_signatures,
+                                        &body_generic_table,
+                                    );
                                     let direct_call_signatures =
                                         module_paths.as_ref().ok().map(|module_paths| {
                                             direct_primitive_call_sites(
                                                 body,
                                                 module_paths,
-                                                &primitive_function_call_signatures,
+                                                &covered_signatures,
                                                 collection.module_tree.package,
                                                 &inputs,
                                                 &module_members,
@@ -63179,11 +63312,32 @@ impl RootDatabase {
                                     // through the same module-path map
                                     // function bodies use, so field
                                     // arguments pass their declared type
-                                    // into a callee.
+                                    // into a callee. Generic-involving
+                                    // callees sign only when covered by
+                                    // the method body's own instantiation
+                                    // table, exactly like free functions.
+                                    let body_generic_table = match member_hir.node {
+                                        OwnerNode::Item(item) => match item.kind {
+                                            ItemKind::Fn { sig, .. } => {
+                                                signature_generic_instantiations(
+                                                    &sig,
+                                                    resolved_type_paths,
+                                                    &self.symbols,
+                                                    &inputs,
+                                                )
+                                            }
+                                            _ => HashMap::new(),
+                                        },
+                                        _ => HashMap::new(),
+                                    };
+                                    let covered_signatures = signatures_covered_by_body(
+                                        &primitive_function_call_signatures,
+                                        &body_generic_table,
+                                    );
                                     let direct_call_signatures = direct_primitive_call_sites(
                                         body,
                                         &module,
-                                        &primitive_function_call_signatures,
+                                        &covered_signatures,
                                         collection.module_tree.package,
                                         &inputs,
                                         &module_members,
