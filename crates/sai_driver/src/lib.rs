@@ -8660,6 +8660,7 @@ fn check_function_body_shape_dispatch(
             locals,
             type_paths,
             None,
+            None,
             direct_call_signatures,
             const_path_types,
             semantic_types,
@@ -11381,6 +11382,7 @@ fn check_inherent_method_body_type<'a>(
             locals,
             type_paths,
             Some(enum_def),
+            None,
             direct_call_signatures,
             const_path_types,
             semantic_types,
@@ -11712,6 +11714,19 @@ fn check_inherent_method_body_type<'a>(
         locals,
         type_paths,
         None,
+        // A `Str` shadow in the impl file — a record or enum spelling
+        // the prelude name — makes the string-method machinery unable
+        // to tell a nominal-typed `self` projection from the core
+        // string, so seeding the receiver there would admit string
+        // methods on shadow-typed fields. Those impls stay gated whole,
+        // exactly as before this slice.
+        if field_types.str_name_taken {
+            None
+        } else {
+            impl_head_def_id.and_then(|(def, kind)| {
+                matches!(kind, DefKind::Struct).then_some((body_receiver.binding, def))
+            })
+        },
         Some(&prim_calls),
         const_path_types,
         semantic_types,
@@ -15352,6 +15367,7 @@ fn check_function_body_primitive_local_block(
     locals: &LocalResolution,
     type_paths: Option<&TypeOwnerPathResolution>,
     enum_receiver_def: Option<sai_hir::DefId>,
+    record_receiver: Option<(sai_hir::BindingId, sai_hir::DefId)>,
     direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     const_path_types: Option<&HashMap<HirId, FunctionDirectType>>,
     semantic_types: &sai_ty::ty::TyInterner,
@@ -15408,6 +15424,23 @@ fn check_function_body_primitive_local_block(
     let mut nominal_inferred_inits: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     let mut nominal_binding_record_names: HashMap<sai_hir::BindingId, String> = HashMap::new();
     let mut str_admissions = StrShapeAdmissions::default();
+    // A record receiver (`self: borrow Self` in a record's inherent
+    // impl) seeds the nominal machinery exactly like a record-typed
+    // parameter: the projection scan then types `self.<field>` through
+    // the same fixpoint a `pub fn f(x: R)` parameter uses, so enum
+    // field projections admit as match scrutinees and copy chains
+    // propagate. The receiver stays out of the explicit signature —
+    // the primitive parameter mirror cannot type it — so the seed
+    // enters here directly rather than through the parameter loop.
+    if let Some((receiver_binding, receiver_def)) = record_receiver {
+        nominal_initial_bindings.insert(receiver_binding, receiver_def);
+        if let Some(name) = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+            defs.iter()
+                .find_map(|(name, def)| (*def == receiver_def).then(|| name.clone()))
+        }) {
+            nominal_binding_record_names.insert(receiver_binding, name);
+        }
+    }
     if sig.params.len() != body.params.len() {
         return Ok(None);
     }
