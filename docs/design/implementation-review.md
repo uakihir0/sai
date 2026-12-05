@@ -334,6 +334,50 @@ surfaces, and only then (4) the builtin `Option`/`Result` identities
 themselves. Each layer will gate independently until wired — the
 same slice-by-slice pattern as the qualified-module-path vein.
 
+**IR-1373 layer-1 landed; the instantiation-tracking constraint.** Layer
+1 (type-parameter-only generic enum declarations) merged as #650 —
+investigation showed the parser, HIR, kernel payload-template machinery
+(`LocalEnumAdtDef`, substitution, `TyKind::Adt` instantiation), and the
+driver's `local_nominal_definitions` builder all already handle generic
+declarations; only the syntactic admission gates rejected them. The
+remaining use-position frontier is precisely mapped by instrumentation:
+
+- `lower_fn_sig` lowers `MyOpt<I32>` signature annotations successfully
+  today — semantic instantiation is complete. The body walk then
+  declines the function because its direct-type resolution
+  (`resolve_function_direct_type` / `resolve_record_type_def`) has no
+  generic arm: paths with generic arguments return `None`, the
+  parameter seeds nothing, and every walk returns `Unsupported`.
+- **Naive erasure is unsound in two distinct ways, both verified by
+  analysis.** (1) Without arity validation, `E<I32>` on a non-generic
+  `E` would erase to `E` and pass — an invalid program checking clean;
+  arity must validate against the target's type-parameter count
+  (`local_nominals` already keys exactly this by `DefId`). (2) Even
+  arity-validated erasure breaks type safety across value flow:
+  `pub fn f(x: MyOpt<I32>) -> MyOpt<Bool> { x }` would pass with both
+  ends erased to the same opaque `MyOpt`. **The opaque binding key must
+  be the instantiated type** — interned `TyKind::Adt(def, args)` whose
+  interner equality is exact — so distinct instantiations stay
+  distinct. That in turn means the walk needs either the signature
+  projection's semantic types (computed in the same query *before* the
+  body check, so threading is possible) or the means to lower types
+  itself (`local_nominals` + resolution — the deep-threading option).
+- Additional coverage observation: the signature projection is
+  currently not part of any coverage requirement — invalid signatures
+  gate only because body-walk admission re-resolves types textually.
+  Once the walk consumes validated semantic types instead, coverage
+  should require `FunctionSignatureProjection::Supported` so invalid
+  signatures cannot ride through on trivial bodies.
+- The correct slice order for use positions: (a) thread semantic
+  signature types (or `local_nominals` for on-the-spot lowering) into
+  the walk admission, keying opaque nominal bindings by interned
+  instantiated type; (b) construction sites instantiate payload types
+  through the constructor scan (`ConstructorFieldType` is currently
+  primitive-leaf only — parameters need representation as
+  `Param`-indexed leaves substituted at the site's instantiation); (c)
+  match patterns mirror (b). Builtin `Option`/`Result` then arrive as
+  kernel-side identities over the same machinery.
+
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
 Probe findings recorded for the next large slice. Although the stage-0
