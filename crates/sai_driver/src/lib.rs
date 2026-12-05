@@ -15678,7 +15678,8 @@ fn check_function_body_primitive_local_block(
             .body_generic_instantiations
             .borrow()
             .as_ref()
-            .map(|table| {
+            .filter(|(entry_owner, _)| *entry_owner == owner.id)
+            .map(|(_, table)| {
                 table
                     .iter()
                     .map(|(def, instantiation)| (*def, instantiation.clone()))
@@ -44052,11 +44053,13 @@ struct CurrentOwnerInputs {
     // before the body walk so the in-body scan seeding sees exactly
     // the table the coverage filter signed against. Sibling-function
     // HIR is outside the owner's reach, so the scan seeding cannot
-    // re-derive callee returns on its own; the `RefCell` keeps the
-    // shared `&CurrentOwnerInputs` threading unchanged like the other
-    // per-owner scratch tables.
-    body_generic_instantiations:
-        std::cell::RefCell<Option<HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>>>,
+    // re-derive callee returns on its own. The inputs instance is
+    // shared across a file's owners, so the entry keys its owner —
+    // a body reads it only when the owner matches, and stale entries
+    // from previously walked owners stay inert otherwise.
+    body_generic_instantiations: std::cell::RefCell<
+        Option<(sai_hir::OwnerId, HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>)>,
+    >,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<
@@ -53832,7 +53835,7 @@ impl RootDatabase {
                                         );
                                     }
                                     *inputs.body_generic_instantiations.borrow_mut() =
-                                        Some(body_generic_table.clone());
+                                        Some((hir_owner.id, body_generic_table.clone()));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
@@ -64231,7 +64234,7 @@ impl RootDatabase {
                                         _ => HashMap::new(),
                                     };
                                     *inputs.body_generic_instantiations.borrow_mut() =
-                                        Some(body_generic_table.clone());
+                                        Some((member_hir.id, body_generic_table.clone()));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,

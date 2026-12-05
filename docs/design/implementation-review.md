@@ -542,6 +542,13 @@ remaining use-position frontier is precisely mapped by instrumentation:
   must key off the OUTPUT type only), and thread it into both
   the coverage filter and the body checker so the two tables
   cannot diverge.
+  **Update — landed**: the owner-level table adopts the
+  instantiations of directly-called callees (plain and
+  module-qualified paths alike, through the same module-member
+  lookup the call-site indexer uses), and the body walk merges
+  exactly that table through the per-owner inputs scratch — no
+  parallel extraction. Foreign callees propagate identically
+  since adoption reads signature-carried instantiations.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
