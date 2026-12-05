@@ -181,28 +181,40 @@ scope-visible name.
   instrumentation caught it — scan inserted, merge merged, kernel
   consumed, yet the verdict failed.)
 
-**V4 frontier re-probed — does not exist; the real bug is same-name
-type collision.** Enum variant expressions in `if` branch tails check
-fine in every shape probed on main: local enums (`if c { Color.Red }
-else { Color.Green }` as a `-> Color` tail), qualified/imported enums,
-tuple-variant and record-variant branches all pass. The earlier
-"imported enums gate too" observation was probe pollution: the probe
-harness compiled an UNUSED sibling module declaring a same-named enum,
-and THAT is the real bug — a foreign module declaring `Color` breaks
-the compilation of a local unrelated `Color` even with no import.
-Mechanism hypothesis: the scan tables are keyed by normalized NAME
-(`enum_variant_order`, `records`, `record_type_defs`), foreign scans
-merge under declared names, and the collision resolves the local
-variant sites to the foreign enum's `DefId` — the kernel then compares
-`site.def != expected` (the local enum) and gates. The proper fix is
-the long-planned DefId-keying of the scan tables; a pragmatic stopgap
-must guarantee scope-visible local entries always win every merge
-(audit the foreign enum/record merge guards — the record merge has a
-`contains_key` guard but enum tables and insertion ORDER need
-verification). Repro: local `pub enum Color { Red, Green }` +
-`if c { Color.Red } else { Color.Green }` tail + an unused sibling
-`src/util.sai` declaring `pub enum Color` — gates; remove the sibling
-and it passes.
+**V4 frontier re-probed — does not exist, and neither does the
+same-name type collision: the real bug was a stage-0 coverage hole
+for function-only multi-file packages, fixed in #649.** Enum variant
+expressions in `if` branch tails check fine in every shape. The
+earlier "if-tails gate" observation was probe pollution: the probe
+harness compiled an unused sibling module, and ANY non-empty sibling
+module used to gate the whole package. Instrumentation showed the
+function body itself dispatching `supported` while the CLI still
+emitted the generic stage-0 `FEATURE_NOT_IMPLEMENTED` — the failure
+was never in the typechecker. Root cause: the stage-0 coverage
+classifier had no category for multi-file packages whose only items
+are functions and nominal type declarations — the single-function
+path requires exactly one source file, and the mixed candidate
+required an impl owner, a const item, or a fn+const mix package-wide
+(which is why every pre-existing multi-file test happened to carry a
+`pub const` — the shape was load-bearing). The mixed candidate now
+admits function-only multi-file packages, and the coverage check
+accepts function-only owner sets; single-file function-only sources
+keep their dedicated analysis paths. Soundness is structural: the
+coverage check still requires every body supported, every type owner
+resolved, and clean resolution/lowering diagnostics — bodies with
+type errors diagnose as leaf errors exactly once, and unsupportable
+bodies gate as before.
+
+The "same-name type collision" theory recorded here previously was
+itself a phantom, in two layers. First, the supposed enum collision
+(`util.sai` declaring its own `Color` breaking a local unrelated
+`Color`) passes fine once the coverage hole is fixed — no enum
+collision exists. Second, the apparent record collision was invalid
+probe syntax: records declare as `type X { ... }`, and the probe's
+`pub record X { ... }` sibling was a syntax error that correctly
+failed compilation. With correct syntax, same-name and diff-name
+record siblings alike pass. DefId-keying the scan tables remains
+valuable hygiene, but it is not fixing a known user-facing bug.
 
 ## IR-1375: Record parameters in `-> Str` bodies — the IR-1371 gap resolved
 
