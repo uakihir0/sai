@@ -324,7 +324,17 @@ slice: `if x < 2` checks, but pure-literal comparisons (`1 < 2`) and
 logical operators over literals or comparisons (`true && true`, `1 < 2
 && 3 < 4`, `!false`) gate — mostly the ambiguous-literal-inference
 shapes the stage-0 operator slice deliberately excludes, plus logical
-operators not yet admitting comparison operands.
+operators not yet admitting comparison operands. The logical-operator
+matrix is sharper than that, though: `!a` on a boolean variable, `a &&
+b` over boolean variables, and `x < 2 && y > 2` over fully typed
+comparison operands all gate in `if` conditions, while `!`/`&&` are
+implemented in narrower positions (unary-not arguments to direct calls
+check, per the operator test matrix). Equality (`x == 1`) and ordering
+comparisons over typed operands check. **Compound conditions are
+therefore the top bread-and-butter frontier** — ahead of generic use
+positions for everyday-program impact — and the implementation shape
+is scan/admission extension of an operator matrix that already exists
+in narrower positions, not new kernel machinery.
 
 Cautionary note for future probes, learned again this session:
 receiver syntax is `self: borrow Self` (not bare `self`), record
