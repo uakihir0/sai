@@ -6563,6 +6563,257 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn realistic_multifile_program_checks() {
+    // A realistic multi-file program inside the implemented subset
+    // passes end to end: cross-module generic enums with payload
+    // construction and match, records with inherent methods, recursion,
+    // while loops with mutable variables, arrays with indexing, and
+    // chained boolean logic.
+    let util = concat!("pub enum MyOpt<T> {\n", "Some(T),\n", "None,\n", "}\n",);
+    let model = concat!(
+        "pub type Point {\n",
+        "x: I32,\n",
+        "y: I32,\n",
+        "}\n",
+        "impl Point {\n",
+        "pub fn mag2(self: borrow Self) -> I32 {\n",
+        "self.x * self.x + self.y * self.y\n",
+        "}\n",
+        "}\n",
+        "pub fn origin() -> Point { Point(x: 0, y: 0\n)\n}\n",
+    );
+    let main_src = concat!(
+        "use acme:empty/util.{MyOpt}\n",
+        "use acme:empty/model.{Point}\n",
+        "fn fact(n: I32) -> I32 {\n",
+        "if n <= 1 { 1 } else { n * fact(n - 1) }\n",
+        "}\n",
+        "fn count_valid(points: Array<I32, 3>, threshold: I32) -> I32 {\n",
+        "var total = 0\n",
+        "var i = 0\n",
+        "while i < 3 {\n",
+        "if points[i] > threshold and points[i] < 100 {\n",
+        "total = total + 1\n",
+        "}\n",
+        "i = i + 1\n",
+        "}\n",
+        "total\n",
+        "}\n",
+        "pub fn run() -> I32 {\n",
+        "let p = Point(x: 3, y: 4\n)\n",
+        "let d = p.mag2()\n",
+        "let m: MyOpt<I32> = MyOpt.Some(d)\n",
+        "let v = match m { MyOpt.Some(x) => x, MyOpt.None => 0 }\n",
+        "let arr = [1, 50, 200]\n",
+        "let c = count_valid(arr, 10)\n",
+        "fact(5) + v + c\n",
+        "}\n",
+    );
+    assert!(
+        run_check(
+            main_src,
+            "",
+            &[("src/util.sai", util), ("src/model.sai", model)],
+            &[],
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn breadth_shapes_check() {
+    let cases: [(&str, &str, bool); 10] = [
+        (
+            "S1 str param passthrough",
+            "pub fn f(s: Str) -> Str { s\n}\n",
+            true,
+        ),
+        (
+            "S2 nested record project",
+            "pub type Inner {\nv: I32,\n}\npub type Outer {\ninner: Inner,\n}\npub fn f(o: Outer) -> I32 { o.inner.v\n}\n",
+            true,
+        ),
+        (
+            "S3 enum record variant",
+            "pub enum E {\nV(x: I32),\nW,\n}\npub fn f() -> I32 { let e = E.V(x: 1\n)\nmatch e { E.V(x: v) => v, E.W => 0 }\n}\n",
+            true,
+        ),
+        (
+            "S4 early return",
+            "pub fn f(x: I32) -> I32 { if x < 0 { return 0\n}\nx\n}\n",
+            true,
+        ),
+        (
+            "S5 nested if expr",
+            "pub fn f(x: I32) -> I32 { let y = if x > 0 { 1 } else { 2 }\ny\n}\n",
+            true,
+        ),
+        (
+            "S6 match in match",
+            "pub enum E {\nA,\nB,\n}\npub fn f(x: I32) -> I32 { match x { 0 => match x { _ => 1 }, _ => 2 }\n}\n",
+            true,
+        ),
+        (
+            "S7 mutable reassign chain",
+            "pub fn f() -> I32 { var x = 1\nx = x + 1\nx = x * 2\nx\n}\n",
+            true,
+        ),
+        (
+            "S8 comparison ops",
+            "pub fn f(x: I32) -> Bool { x >= 1 and x <= 10 and x != 5\n}\n",
+            true,
+        ),
+        (
+            "S9 nested blocks",
+            "pub fn f() -> I32 { let x = { let y = 1\ny + 1 }\nx\n}\n",
+            true,
+        ),
+        (
+            "S10 negative index literal",
+            "pub fn f() -> I32 { let x = 0 - 5\nx\n}\n",
+            true,
+        ),
+    ];
+    for (label, src, _) in cases {
+        assert!(
+            run_check(src, "", &[], &[]).status.success(),
+            "{label} must pass"
+        );
+    }
+}
+
+#[test]
+fn foreign_generic_record_use_positions_check() {
+    // Imported generic records substitute parameter-typed fields
+    // through the importing body's unique instantiation at consumption
+    // time: construction, projection, pass-through, and let-annotated
+    // bindings all work like the local shapes. Wrong field types
+    // surface leaf mismatches; unmentioned construction stays gated.
+    let util = "pub type Box<T> {\nv: T,\n}\n";
+    let imp = "use acme:empty/util.{Box}\n";
+    for src in [
+        format!(
+            "{}pub fn f(b: Box<I32>) -> I32 {{ let x = Box(v: 1\n)\nx.v\n}}\n",
+            imp
+        ),
+        format!("{}pub fn f(b: Box<I32>) -> I32 {{ b.v\n}}\n", imp),
+        format!("{}pub fn f(b: Box<I32>) -> Box<I32> {{ b\n}}\n", imp),
+        format!(
+            "{}pub fn f() -> I32 {{ let x: Box<I32> = Box(v: 1\n)\nx.v\n}}\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // A wrongly typed constructor leaf surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f(b: Box<I32>) -> I32 {{ let x = Box(v: true\n)\n0\n}}\n",
+            imp
+        ),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Construction without any instantiation mention stays gated.
+    let unmentioned = run_check(
+        &format!("{}pub fn f() -> I32 {{ let x = Box(v: 1\n)\n0\n}}\n", imp),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!unmentioned.status.success());
+    assert!(String::from_utf8_lossy(&unmentioned.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+}
+
+#[test]
+fn foreign_generic_enum_use_positions_check() {
+    // Imported generic enums substitute payload leaves through the
+    // importing body's unique instantiation at consumption time:
+    // construction, match, pass-through, and unit variants all work
+    // exactly like the local shapes. Wrong payloads surface leaf
+    // mismatches, non-exhaustive matches diagnose, conflicting or
+    // absent mentions stay conservatively gated.
+    let util = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let imp = "use acme:empty/util.{MyOpt}\n";
+    for src in [
+        format!("{}pub fn f(m: MyOpt<I32>) -> MyOpt<I32> {{ m\n}}\n", imp),
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.None\n}}\n", imp),
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(1)\n}}\n", imp),
+        format!(
+            "{}pub fn f(m: MyOpt<I32>) -> I32 {{ match m {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // A wrongly typed constructor payload surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(true)\n}}\n", imp),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // A non-exhaustive match diagnoses rather than gating.
+    let nonexhaustive = run_check(
+        &format!(
+            "{}pub fn f(m: MyOpt<I32>) -> I32 {{ match m {{ MyOpt.Some(v) => v }}\n}}\n",
+            imp
+        ),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!nonexhaustive.status.success());
+    let nonexhaustive_stdout = String::from_utf8_lossy(&nonexhaustive.stdout);
+    assert!(
+        nonexhaustive_stdout.contains("NON_EXHAUSTIVE"),
+        "{nonexhaustive_stdout}"
+    );
+    // Conflicting mentions and unmentioned construction gate.
+    for src in [
+        format!("{}pub fn f(m: MyOpt<I32>) -> MyOpt<Bool> {{ m\n}}\n", imp),
+        format!("{}pub fn f() -> I32 {{ let x = MyOpt.Some(1)\n0\n}}\n", imp),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", util)], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    }
+    // Let annotations seed foreign instantiations too.
+    assert!(run_check(
+        &format!("{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", imp),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    )
+    .status
+    .success());
+}
+
+#[test]
 fn generic_let_annotations_check() {
     // Let annotations are independent instantiation sources: `let x:
     // MyOpt<I32> = ..` pins the body's instantiation even without any

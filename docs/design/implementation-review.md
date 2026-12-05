@@ -441,8 +441,31 @@ remaining use-position frontier is precisely mapped by instrumentation:
   known boundaries: unannotated construction without any mention
   gates (no inference), same-def-at-two-instantiations in one body
   gates even when the values never interact (the invariant is
-  syntactic, not flow-based), and foreign-module generic types need
-  substitution at the consumption side.
+  syntactic, not flow-based). Foreign-module generic types need
+  consumption-side substitution — landed next, see below.
+  **Update — foreign types landed**: imported generic enums and
+  records construct, match, and project in importing bodies. The
+  foreign scans are body-independent, so parameter leaves cannot
+  substitute at scan time — enum payload leaves scan as index-marked
+  leaves (`ForeignPayloadLeaf::Param`) and record fields key by
+  parameter index instead of the composite-type texts, then both
+  per-body consumption merges substitute them through the body's
+  unique instantiation. Soundness boundaries are identical to the
+  local shapes: wrong payloads surface TYPE_MISMATCH, conflicting or
+  absent mentions gate conservatively. Remaining gaps: qualified type
+  references (`util.MyOpt<I32>` — multi-segment type paths), `Str`/
+  unit instantiations of parameter leaves, unannotated construction
+  inference, multiple instantiations per body, generic functions and
+  methods.
+  **Qualified type references are a separate pre-generics frontier**:
+  probe controls showed `pub fn f(p: util.Point) -> I32` gates even
+  for non-generic records — qualified type paths in signature and
+  annotation positions are outside the body-walk admission entirely
+  (IR-1369 covered qualified constructor expressions and patterns, not
+  type positions). `util.MyOpt<I32>` therefore cannot resolve until
+  qualified type references in general land — a slice spanning the
+  signature-lowering and body-walk type resolution rather than the
+  instantiation machinery.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
