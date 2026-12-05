@@ -12547,7 +12547,7 @@ fn scan_qualified_tuple_variant_sites(
     foreign_enums: &HashMap<DefId, ForeignEnumScan>,
     requesting_package: PackageId,
     symbols: &Interner,
-) -> HashMap<HirId, (DefId, Vec<sai_ty::typeck::body::ConstructorFieldType>)> {
+) -> HashMap<HirId, (DefId, Vec<ForeignPayloadLeaf>)> {
     let mut sites = HashMap::new();
     if module_paths.owner != body.owner {
         return sites;
@@ -12601,7 +12601,22 @@ fn scan_qualified_tuple_variant_sites(
         let normalized_variant = sai_syntax::normalize_identifier(
             variant.strip_prefix("r#").unwrap_or(variant.as_ref()),
         );
+        // Non-generic payloads register as resolved leaves; generic
+        // ones carry the scan's param-indexed representation so the
+        // consumption merge substitutes them through the body's
+        // unique instantiation.
         if let Some(payload) = scan.tuple_variants.get(normalized_variant.as_str()) {
+            sites.insert(
+                expression.hir_id,
+                (
+                    enum_def,
+                    payload
+                        .iter()
+                        .map(|leaf| ForeignPayloadLeaf::Resolved(*leaf))
+                        .collect(),
+                ),
+            );
+        } else if let Some(payload) = scan.param_tuple_variants.get(normalized_variant.as_str()) {
             sites.insert(expression.hir_id, (enum_def, payload.clone()));
         }
     });
@@ -12615,13 +12630,7 @@ fn scan_qualified_record_variant_sites(
     foreign_enums: &HashMap<DefId, ForeignEnumScan>,
     requesting_package: PackageId,
     symbols: &Interner,
-) -> HashMap<
-    HirId,
-    (
-        DefId,
-        Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
-    ),
-> {
+) -> HashMap<HirId, (DefId, Vec<(sai_hir::Symbol, ForeignPayloadLeaf)>)> {
     let mut sites = HashMap::new();
     if module_paths.owner != body.owner {
         return sites;
@@ -12675,15 +12684,27 @@ fn scan_qualified_record_variant_sites(
         let normalized_variant = sai_syntax::normalize_identifier(
             variant.strip_prefix("r#").unwrap_or(variant.as_ref()),
         );
-        let Some(fields) = scan.record_variants.get(normalized_variant.as_str()) else {
+        // Non-generic fields register as resolved leaves; generic
+        // ones carry the scan's param-indexed representation so the
+        // consumption merge substitutes them through the body's
+        // unique instantiation.
+        let fields: Vec<(String, ForeignPayloadLeaf)> = if let Some(fields) =
+            scan.record_variants.get(normalized_variant.as_str())
+        {
+            fields
+                .iter()
+                .map(|(name, leaf)| (name.clone(), ForeignPayloadLeaf::Resolved(*leaf)))
+                .collect()
+        } else if let Some(fields) = scan.param_record_variants.get(normalized_variant.as_str()) {
+            fields.clone()
+        } else {
             return;
         };
         // Validate conservatively like the qualified constructor scan:
         // every argument named or punned, no duplicates, every name a
         // declared field, and full coverage — otherwise no site.
         let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
-        let mut site_fields: Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)> =
-            Vec::new();
+        let mut site_fields: Vec<(sai_hir::Symbol, ForeignPayloadLeaf)> = Vec::new();
         let mut valid = true;
         for argument in args {
             let field_sym = if let Some(arg_name) = argument.name {
@@ -12719,7 +12740,7 @@ fn scan_qualified_record_variant_sites(
                 .iter()
                 .find(|(field_name, _)| *field_name == normalized)
             {
-                site_fields.push((field_sym, *leaf));
+                site_fields.push((field_sym, leaf.clone()));
             } else {
                 valid = false;
                 break;
@@ -12728,7 +12749,7 @@ fn scan_qualified_record_variant_sites(
         if !valid {
             return;
         }
-        for (field_name, _) in fields {
+        for (field_name, _) in &fields {
             let covered = site_fields.iter().any(|(sym, _)| {
                 symbols.resolve(*sym).is_ok_and(|written| {
                     sai_syntax::normalize_identifier(
@@ -12757,7 +12778,7 @@ fn scan_qualified_enum_pattern_sites(
     foreign_enums: &HashMap<DefId, ForeignEnumScan>,
     requesting_package: PackageId,
     symbols: &Interner,
-) -> HashMap<HirId, sai_ty::typeck::body::EnumPatternSite> {
+) -> HashMap<HirId, QualifiedEnumPatternSite> {
     let mut sites = HashMap::new();
     if module_paths.owner != body.owner {
         return sites;
@@ -12828,33 +12849,58 @@ fn scan_qualified_enum_pattern_sites(
                 if scan.unit_variants.contains(normalized_variant.as_str()) {
                     sites.insert(
                         pattern_hir_id,
-                        sai_ty::typeck::body::EnumPatternSite {
+                        QualifiedEnumPatternSite {
                             def: enum_def,
                             variant: variant_index,
                             payload: Vec::new(),
                             record: None,
                         },
                     );
-                } else if let Some(payload) = scan.tuple_variants.get(normalized_variant.as_str()) {
+                } else if let Some(payload) = scan
+                    .tuple_variants
+                    .get(normalized_variant.as_str())
+                    .map(|payload| {
+                        payload
+                            .iter()
+                            .map(|leaf| ForeignPayloadLeaf::Resolved(*leaf))
+                            .collect::<Vec<_>>()
+                    })
+                    .or_else(|| {
+                        scan.param_tuple_variants
+                            .get(normalized_variant.as_str())
+                            .cloned()
+                    })
+                {
                     sites.insert(
                         pattern_hir_id,
-                        sai_ty::typeck::body::EnumPatternSite {
+                        QualifiedEnumPatternSite {
                             def: enum_def,
                             variant: variant_index,
-                            payload: payload.clone(),
+                            payload,
                             record: None,
                         },
                     );
-                } else if let Some(fields) = scan.record_variants.get(normalized_variant.as_str()) {
+                } else if let Some(fields) = scan
+                    .record_variants
+                    .get(normalized_variant.as_str())
+                    .map(|fields| {
+                        fields
+                            .iter()
+                            .map(|(name, leaf)| (name.clone(), ForeignPayloadLeaf::Resolved(*leaf)))
+                            .collect::<Vec<_>>()
+                    })
+                    .or_else(|| {
+                        scan.param_record_variants
+                            .get(normalized_variant.as_str())
+                            .cloned()
+                    })
+                {
                     // Record-variant patterns validate conservatively:
                     // every written field resolves to a declared field
                     // with no duplicates, and partial coverage needs the
                     // `..` rest — otherwise no site.
                     let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
-                    let mut site_fields: Vec<(
-                        sai_hir::Symbol,
-                        sai_ty::typeck::body::ConstructorFieldType,
-                    )> = Vec::new();
+                    let mut site_fields: Vec<(sai_hir::Symbol, ForeignPayloadLeaf)> = Vec::new();
                     let mut valid = true;
                     for argument in ctor_args.unwrap_or_default() {
                         let field_sym = if let Some(name) = argument.name {
@@ -12885,14 +12931,14 @@ fn scan_qualified_enum_pattern_sites(
                             .iter()
                             .find(|(field_name, _)| *field_name == normalized)
                         {
-                            site_fields.push((field_sym, *leaf));
+                            site_fields.push((field_sym, leaf.clone()));
                         } else {
                             valid = false;
                             break;
                         }
                     }
                     if valid && !ctor_has_rest {
-                        for (field_name, _) in fields {
+                        for (field_name, _) in &fields {
                             let covered = site_fields.iter().any(|(sym, _)| {
                                 symbols.resolve(*sym).is_ok_and(|written| {
                                     sai_syntax::normalize_identifier(
@@ -12909,7 +12955,7 @@ fn scan_qualified_enum_pattern_sites(
                     if valid {
                         sites.insert(
                             pattern_hir_id,
-                            sai_ty::typeck::body::EnumPatternSite {
+                            QualifiedEnumPatternSite {
                                 def: enum_def,
                                 variant: variant_index,
                                 payload: Vec::new(),
@@ -16381,35 +16427,7 @@ fn check_function_body_primitive_local_block(
                         // leaves cannot all substitute — no mention in
                         // the body, or a non-primitive instantiation —
                         // stays unregistered and its uses gate.
-                        let substitute_foreign_leaf = |leaf: &ForeignPayloadLeaf,
-                                                       instantiation: Option<
-                            &Vec<InstantiationLeaf>,
-                        >|
-                         -> Option<
-                            sai_ty::typeck::body::ConstructorFieldType,
-                        > {
-                            match leaf {
-                                ForeignPayloadLeaf::Resolved(leaf) => Some(*leaf),
-                                ForeignPayloadLeaf::Param(index) => {
-                                    match instantiation.and_then(|inst| inst.get(*index)) {
-                                        Some(InstantiationLeaf::Primitive(primitive)) => Some(
-                                            sai_ty::typeck::body::ConstructorFieldType::Primitive(
-                                                *primitive,
-                                            ),
-                                        ),
-                                        Some(InstantiationLeaf::Str) => {
-                                            Some(sai_ty::typeck::body::ConstructorFieldType::Str)
-                                        }
-                                        Some(InstantiationLeaf::Nominal(def)) => Some(
-                                            sai_ty::typeck::body::ConstructorFieldType::Record(
-                                                *def,
-                                            ),
-                                        ),
-                                        _ => None,
-                                    }
-                                }
-                            }
-                        };
+
                         let instantiation = generic_instantiations.get(def);
                         if !scan.param_tuple_variants.is_empty() {
                             let substituted: HashMap<
@@ -16421,7 +16439,9 @@ fn check_function_body_primitive_local_block(
                                 .filter_map(|(variant, leaves)| {
                                     let substituted: Option<Vec<_>> = leaves
                                         .iter()
-                                        .map(|leaf| substitute_foreign_leaf(leaf, instantiation))
+                                        .map(|leaf| {
+                                            substitute_foreign_payload_leaf(leaf, instantiation)
+                                        })
                                         .collect();
                                     substituted.map(|leaves| (variant.clone(), leaves))
                                 })
@@ -16444,7 +16464,7 @@ fn check_function_body_primitive_local_block(
                                     let substituted: Option<Vec<_>> = fields
                                         .iter()
                                         .map(|(field, leaf)| {
-                                            substitute_foreign_leaf(leaf, instantiation)
+                                            substitute_foreign_payload_leaf(leaf, instantiation)
                                                 .map(|leaf| (field.clone(), leaf))
                                         })
                                         .collect();
@@ -18458,12 +18478,24 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(enum_variant_sites.clone())
     };
-    // Merge qualified tuple variant construction sites (IR-1369).
+    // Merge qualified tuple variant construction sites (IR-1369):
+    // param-indexed leaves substitute through the body's unique
+    // instantiation exactly like the imported foreign merge — a site
+    // whose leaves cannot all substitute stays unregistered and its
+    // use gates conservatively.
     if let Some(qualified) = inputs.qualified_tuple_variant_sites.borrow().as_ref() {
-        for (hir_id, site) in qualified {
+        for (hir_id, (def, leaves)) in qualified {
+            let instantiation = generic_instantiations.get(def);
+            let Some(substituted) = leaves
+                .iter()
+                .map(|leaf| substitute_foreign_payload_leaf(leaf, instantiation))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             enum_tuple_variant_sites
                 .entry(*hir_id)
-                .or_insert_with(|| site.clone());
+                .or_insert_with(|| (*def, substituted));
         }
     }
     *inputs.enum_tuple_variant_sites.borrow_mut() = if enum_tuple_variant_sites.is_empty() {
@@ -18471,12 +18503,23 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(enum_tuple_variant_sites.clone())
     };
-    // Merge qualified record-variant construction sites (IR-1369).
+    // Merge qualified record-variant construction sites (IR-1369) —
+    // same substitution rule as the tuple sites.
     if let Some(qualified) = inputs.qualified_record_variant_sites.borrow().as_ref() {
-        for (hir_id, site) in qualified {
+        for (hir_id, (def, fields)) in qualified {
+            let instantiation = generic_instantiations.get(def);
+            let Some(substituted) = fields
+                .iter()
+                .map(|(sym, leaf)| {
+                    substitute_foreign_payload_leaf(leaf, instantiation).map(|leaf| (*sym, leaf))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             enum_record_variant_sites
                 .entry(*hir_id)
-                .or_insert_with(|| site.clone());
+                .or_insert_with(|| (*def, substituted));
         }
     }
     *inputs.enum_record_variant_sites.borrow_mut() = if enum_record_variant_sites.is_empty() {
@@ -18487,7 +18530,42 @@ fn check_function_body_primitive_local_block(
     // Merge qualified enum pattern sites (IR-1369): `util.Color.Red`
     // match arm patterns scanned where module resolution is available.
     if let Some(qualified) = inputs.qualified_enum_pattern_sites.borrow().as_ref() {
-        for (hir_id, site) in qualified {
+        for (hir_id, qualified_site) in qualified {
+            // Substitute param-indexed payload leaves through the
+            // body's unique instantiation before the kernel sees the
+            // site — unsubstitutable leaves keep the pattern
+            // unregistered and its use gates conservatively.
+            let instantiation = generic_instantiations.get(&qualified_site.def);
+            let Some(payload) = qualified_site
+                .payload
+                .iter()
+                .map(|leaf| substitute_foreign_payload_leaf(leaf, instantiation))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let record = match qualified_site.record.as_ref() {
+                Some(fields) => {
+                    let Some(fields) = fields
+                        .iter()
+                        .map(|(sym, leaf)| {
+                            substitute_foreign_payload_leaf(leaf, instantiation)
+                                .map(|leaf| (*sym, leaf))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    Some(fields)
+                }
+                None => None,
+            };
+            let site = sai_ty::typeck::body::EnumPatternSite {
+                def: qualified_site.def,
+                variant: qualified_site.variant,
+                payload,
+                record,
+            };
             enum_pattern_sites
                 .entry(*hir_id)
                 .or_insert_with(|| site.clone());
@@ -21520,7 +21598,17 @@ fn resolve_nominal_instantiation_argument(
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
-    if path.root != PathRoot::Plain || path.segments.len() != 1 || path.segments[0].args.is_some() {
+    // Multi-segment qualified nominal arguments (`util.Point` inside
+    // `util.MyOpt<util.Point>`) resolve through the same module-alias
+    // path resolution as the outer type — only the generic-argument
+    // position stays excluded since nested instantiations are not
+    // representable yet.
+    if path.root != PathRoot::Plain
+        || path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.args.is_some())
+    {
         return None;
     }
     let type_paths = type_paths?;
@@ -21530,7 +21618,9 @@ fn resolve_nominal_instantiation_argument(
                 base: Res::Def(DefKind::Struct | DefKind::Enum, def),
                 ..
             },
-        ) if res.resolved_segments == res.segment_count && res.segment_count == 1 => {
+        ) if res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len() =>
+        {
             Some(InstantiationLeaf::Nominal(*def))
         }
         _ => None,
@@ -43831,24 +43921,19 @@ struct CurrentOwnerInputs {
     // Qualified enum pattern sites (IR-1369): `util.Color.Red` in
     // match arm position — keyed by the pattern's `HirId`.
     qualified_enum_pattern_sites:
-        std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
+        std::cell::RefCell<Option<HashMap<HirId, QualifiedEnumPatternSite>>>,
     // Qualified tuple variant construction sites (IR-1369):
-    // `util.Shape.Circle(1)` — keyed by the call's `HirId`.
-    qualified_tuple_variant_sites: std::cell::RefCell<
-        Option<HashMap<HirId, (DefId, Vec<sai_ty::typeck::body::ConstructorFieldType>)>>,
-    >,
+    // `util.Shape.Circle(1)` — keyed by the call's `HirId`. Payload
+    // leaves stay param-indexed so generic foreign enums substitute
+    // at the consumption merge through the body's unique
+    // instantiation; non-generic leaves ride along as `Resolved`.
+    qualified_tuple_variant_sites:
+        std::cell::RefCell<Option<HashMap<HirId, (DefId, Vec<ForeignPayloadLeaf>)>>>,
     // Qualified record-variant construction sites (IR-1369):
-    // `util.E.V(x: 1)` — keyed by the call's `HirId`.
+    // `util.E.V(x: 1)` — keyed by the call's `HirId`, leaves
+    // param-indexed exactly like the tuple sites.
     qualified_record_variant_sites: std::cell::RefCell<
-        Option<
-            HashMap<
-                HirId,
-                (
-                    DefId,
-                    Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
-                ),
-            >,
-        >,
+        Option<HashMap<HirId, (DefId, Vec<(sai_hir::Symbol, ForeignPayloadLeaf)>)>>,
     >,
     // Foreign enum declarations (IR-1368): variant scans keyed by the
     // enum's `DefId`, mirroring the record scan.
@@ -43906,6 +43991,44 @@ struct ForeignEnumScan {
 enum ForeignPayloadLeaf {
     Resolved(sai_ty::typeck::body::ConstructorFieldType),
     Param(usize),
+}
+
+/// Substitutes one foreign payload leaf through the body's unique
+/// instantiation — the shared rule the imported consumption merge and
+/// the qualified-site consumption merges both apply. Resolved leaves
+/// pass through; parameter leaves map primitive, `Str`, and nominal
+/// instantiations onto their constructor representations, and
+/// anything else (no mention, or an unsupported leaf kind) fails the
+/// leaf so the variant stays unregistered and its uses gate.
+fn substitute_foreign_payload_leaf(
+    leaf: &ForeignPayloadLeaf,
+    instantiation: Option<&Vec<InstantiationLeaf>>,
+) -> Option<sai_ty::typeck::body::ConstructorFieldType> {
+    match leaf {
+        ForeignPayloadLeaf::Resolved(leaf) => Some(*leaf),
+        ForeignPayloadLeaf::Param(index) => match instantiation.and_then(|inst| inst.get(*index)) {
+            Some(InstantiationLeaf::Primitive(primitive)) => Some(
+                sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive),
+            ),
+            Some(InstantiationLeaf::Str) => Some(sai_ty::typeck::body::ConstructorFieldType::Str),
+            Some(InstantiationLeaf::Nominal(def)) => {
+                Some(sai_ty::typeck::body::ConstructorFieldType::Record(*def))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// A qualified enum pattern site before per-body substitution — the
+/// driver-side mirror of the kernel's `EnumPatternSite` whose payload
+/// leaves stay param-indexed until the consumption merge substitutes
+/// them through the body's unique instantiation.
+#[derive(Clone, Debug)]
+struct QualifiedEnumPatternSite {
+    def: DefId,
+    variant: usize,
+    payload: Vec<ForeignPayloadLeaf>,
+    record: Option<Vec<(sai_hir::Symbol, ForeignPayloadLeaf)>>,
 }
 
 fn index_top_level_owner_descriptors(

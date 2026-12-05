@@ -472,20 +472,26 @@ remaining use-position frontier is precisely mapped by instrumentation:
   identical `DefId`. All shapes work across module boundaries through
   the consumption-time substitution, wrong nominal payloads surface
   TYPE_MISMATCH, and conflicting instantiations gate as before.
-  **Correction — qualified type references already work; the frontier
-  is qualified *generic* instantiation only**: the earlier probe
-  control omitted the `use acme:empty/util` module-alias import, so
-  its `util.Point` mentions were meaningless and gated — another
-  probe artifact of the classic shape. With the alias present,
-  qualified non-generic type references pass in parameter, return,
-  and construction positions (the IR-1369 regression tests cover
-  them). The genuine residual frontier is narrower: payload
-  construction and match through qualified generic constructors
-  (`util.MyOpt.Some(1)`), since the construction scan's substitution
-  covers imported and declared forms so far. Qualified generic
-  *signature* positions instantiate end to end — the extraction's
-  single-segment requirement was an early return only, and relaxing
-  it to read arguments off the last segment opened them.
+  **Correction — qualified type references already work; qualified
+  generics landed subsequently**: the earlier probe control omitted
+  the `use acme:empty/util` module-alias import, so its `util.Point`
+  mentions were meaningless and gated — another probe artifact of the
+  classic shape. With the alias present, qualified non-generic type
+  references pass in parameter, return, and construction positions
+  (the IR-1369 regression tests cover them). Qualified generics then
+  landed in two steps: signature positions opened by relaxing the
+  extraction's single-segment early return (the generic arguments sit
+  on the last segment, and the path resolution already validates the
+  qualifier chain), and construction/match opened by carrying
+  param-indexed payload leaves through the qualified scans — tuple,
+  record-shaped, and pattern scans alike — and substituting them at
+  the per-body consumption merge exactly like the imported foreign
+  merge. Qualified nominal instantiation arguments
+  (`util.MyOpt<util.Point>`) resolve through the same relaxation.
+  Wrong payloads surface leaf TYPE_MISMATCH, unannotated construction
+  and conflicting instantiations gate conservatively, and
+  non-exhaustive qualified matches diagnose through the foreign
+  scan's variant order.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
