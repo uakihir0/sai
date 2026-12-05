@@ -150,6 +150,36 @@ instrumentation prefix: a stale `[QP]` filter hid every `[QS]` line
 for several rounds, making a working scan look like it never ran.
 Always pair instrumentation prefix and probe filter in the same edit.
 
+
+**Implementation update — constructor, enum-variant, and
+type-annotation halves landed.** The constructor half merged
+(`d83e0d3c`): `util.Point(x: 1, y: 2)` constructs, validates fields
+leaf-wise (wrong types, unknown fields, missing fields all diagnose),
+and projections on the result resolve. The enum-variant half plus
+qualified type annotations follow: unit-variant expressions and
+patterns (`util.Color.Red`), tuple-variant construction and payload
+patterns (`util.Shape.Circle(r)`), or-patterns, and type annotations
+in parameter AND return position (`p: util.Point`, `-> util.Point`)
+all check. The pattern-position scan resolves the true multi-segment
+pattern paths through direct scope lookup on the first segment — no
+resolution-table entries exist for those either — and the
+parameter-seeding fix keys off the foreign scan's DECLARED name,
+merged unconditionally since qualified records never have a
+scope-visible name.
+
+**Remaining gaps, precisely scoped:**
+
+- Record-shaped enum variants through qualified paths —
+  `util.E.V(x: 1)` construction and `util.E.V(x: r)` patterns —
+  both gate. The scope-visible tables
+  `enum_record_variants` / `enum_record_variant_sites` (≈ line 15069)
+  exist and work for imported enums; the slice needs a
+  `scan_qualified_record_variant_sites` following the
+  `scan_qualified_tuple_variant_sites` template — mechanical extension.
+- Enum variant expressions in `if`/`else` branch tails gate even for
+  IMPORTED enums (control-probed: not qualified-specific) — a general
+  visitor-coverage frontier independent of IR-1369.
+
 ## IR-1375: Record parameters in `-> Str` bodies — the IR-1371 gap resolved
 
 - **Decision.** Single-parameter `-> Str` functions may now take a

@@ -12497,6 +12497,249 @@ fn primitive_method_field_type(ty: &str) -> Option<sai_resolve::prelude::PrimTy>
 /// the foreign record scan. Only fully valid constructions register a
 /// site: unknown, duplicate, missing, or composite-typed fields leave
 /// the expression unadmitted in this slice.
+/// Qualified unit variant sites (IR-1369): `util.Color.Red` — a field
+/// expression whose own base is a field access on a module alias. The
+/// alias resolves through the owner's module resolution, the `Color`
+/// member through the package member index, and the variant validates
+/// against the foreign enum scan. Unknown variants stay unadmitted in
+/// this slice.
+/// Qualified enum pattern sites (IR-1369): `util.Color.Red` in a
+/// match arm — a three-segment constructor pattern path. The first
+/// segment resolves as a module alias through the path's own
+/// resolution entry, the type member through the package member
+/// index, and the variant validates against the foreign enum scan.
+/// Qualified tuple variant construction sites (IR-1369):
+/// `util.Shape.Circle(1)` — a call whose callee is a field chain
+/// through a module alias. Payload leaves validate against the
+/// foreign enum scan; the site registers the enum `DefId` and the
+/// payload leaf types, mirroring the same-file scan.
+fn scan_qualified_tuple_variant_sites(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    members: &ModuleMemberIndex<'_>,
+    foreign_enums: &HashMap<DefId, ForeignEnumScan>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> HashMap<HirId, (DefId, Vec<sai_ty::typeck::body::ConstructorFieldType>)> {
+    let mut sites = HashMap::new();
+    if module_paths.owner != body.owner {
+        return sites;
+    }
+    visit_expression_tree(&body.value, &mut |expression| {
+        let ExprKind::Call { callee, .. } = expression.kind else {
+            return;
+        };
+        let ExprKind::Field {
+            base: type_base,
+            name: variant_name,
+            args: None,
+        } = callee.kind
+        else {
+            return;
+        };
+        let ExprKind::Field {
+            base: alias_base,
+            name: type_name,
+            args: None,
+        } = type_base.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(base_path) = alias_base.kind else {
+            return;
+        };
+        if base_path.root != PathRoot::Plain
+            || base_path.segments.len() != 1
+            || base_path.segments[0].args.is_some()
+        {
+            return;
+        }
+        let Some(PathRes { base: base_res, .. }) = module_paths.paths.get(&base_path.hir_id) else {
+            return;
+        };
+        let ModuleMemberLookup::Found(binding) =
+            members.lookup(*base_res, type_name.sym, requesting_package)
+        else {
+            return;
+        };
+        let Res::Def(DefKind::Enum, enum_def) = binding.res else {
+            return;
+        };
+        let Some(scan) = foreign_enums.get(&enum_def) else {
+            return;
+        };
+        let Ok(variant) = symbols.resolve(variant_name.sym) else {
+            return;
+        };
+        let normalized_variant = sai_syntax::normalize_identifier(
+            variant.strip_prefix("r#").unwrap_or(variant.as_ref()),
+        );
+        if let Some(payload) = scan.tuple_variants.get(normalized_variant.as_str()) {
+            sites.insert(expression.hir_id, (enum_def, payload.clone()));
+        }
+    });
+    sites
+}
+
+fn scan_qualified_enum_pattern_sites(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    module_scope: &Phase1ModuleScopes,
+    members: &ModuleMemberIndex<'_>,
+    foreign_enums: &HashMap<DefId, ForeignEnumScan>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> HashMap<HirId, sai_ty::typeck::body::EnumPatternSite> {
+    let mut sites = HashMap::new();
+    if module_paths.owner != body.owner {
+        return sites;
+    }
+    visit_expression_tree(&body.value, &mut |expression| {
+        let ExprKind::Match { arms, .. } = expression.kind else {
+            return;
+        };
+        for arm in arms {
+            let mut patterns: Vec<(sai_hir::HirId, _)> = Vec::new();
+            match arm.pat.kind {
+                sai_hir::patterns::PatKind::Ctor { path, .. } => {
+                    patterns.push((arm.pat.hir_id, path))
+                }
+                sai_hir::patterns::PatKind::Or(alternatives) => {
+                    for alternative in alternatives {
+                        if let sai_hir::patterns::PatKind::Ctor { path, .. } = alternative.kind {
+                            patterns.push((alternative.hir_id, path));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for (pattern_hir_id, path) in patterns {
+                if path.root != PathRoot::Plain
+                    || path.segments.len() != 3
+                    || path.segments.iter().any(|segment| segment.args.is_some())
+                {
+                    continue;
+                }
+                let Some(binding) = module_scope.scope.get(&path.segments[0].name.sym) else {
+                    continue;
+                };
+                let base_res = binding.res;
+                let ModuleMemberLookup::Found(binding) =
+                    members.lookup(base_res, path.segments[1].name.sym, requesting_package)
+                else {
+                    continue;
+                };
+                let Res::Def(DefKind::Enum, enum_def) = binding.res else {
+                    continue;
+                };
+                let Some(scan) = foreign_enums.get(&enum_def) else {
+                    continue;
+                };
+                let Ok(variant) = symbols.resolve(path.segments[2].name.sym) else {
+                    continue;
+                };
+                let normalized_variant = sai_syntax::normalize_identifier(
+                    variant.strip_prefix("r#").unwrap_or(variant.as_ref()),
+                );
+                let Some(variant_index) = scan
+                    .variant_order
+                    .iter()
+                    .position(|name| name.as_str() == normalized_variant)
+                else {
+                    continue;
+                };
+                if scan.unit_variants.contains(normalized_variant.as_str()) {
+                    sites.insert(
+                        pattern_hir_id,
+                        sai_ty::typeck::body::EnumPatternSite {
+                            def: enum_def,
+                            variant: variant_index,
+                            payload: Vec::new(),
+                            record: None,
+                        },
+                    );
+                } else if let Some(payload) = scan.tuple_variants.get(normalized_variant.as_str()) {
+                    sites.insert(
+                        pattern_hir_id,
+                        sai_ty::typeck::body::EnumPatternSite {
+                            def: enum_def,
+                            variant: variant_index,
+                            payload: payload.clone(),
+                            record: None,
+                        },
+                    );
+                }
+            }
+        }
+    });
+    sites
+}
+
+fn scan_qualified_unit_variant_sites(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    members: &ModuleMemberIndex<'_>,
+    foreign_enums: &HashMap<DefId, ForeignEnumScan>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> HashMap<HirId, DefId> {
+    let mut sites = HashMap::new();
+    if module_paths.owner != body.owner {
+        return sites;
+    }
+    visit_expression_tree(&body.value, &mut |expression| {
+        let ExprKind::Field {
+            base: type_base,
+            name: variant_name,
+            args: None,
+        } = expression.kind
+        else {
+            return;
+        };
+        let ExprKind::Field {
+            base: alias_base,
+            name: type_name,
+            args: None,
+        } = type_base.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(base_path) = alias_base.kind else {
+            return;
+        };
+        if base_path.root != PathRoot::Plain
+            || base_path.segments.len() != 1
+            || base_path.segments[0].args.is_some()
+        {
+            return;
+        }
+        let Some(PathRes { base: base_res, .. }) = module_paths.paths.get(&base_path.hir_id) else {
+            return;
+        };
+        let ModuleMemberLookup::Found(binding) =
+            members.lookup(*base_res, type_name.sym, requesting_package)
+        else {
+            return;
+        };
+        let Res::Def(DefKind::Enum, enum_def) = binding.res else {
+            return;
+        };
+        let Some(scan) = foreign_enums.get(&enum_def) else {
+            return;
+        };
+        let Ok(variant) = symbols.resolve(variant_name.sym) else {
+            return;
+        };
+        let normalized_variant = sai_syntax::normalize_identifier(
+            variant.strip_prefix("r#").unwrap_or(variant.as_ref()),
+        );
+        if scan.unit_variants.contains(normalized_variant.as_str()) {
+            sites.insert(expression.hir_id, enum_def);
+        }
+    });
+    sites
+}
+
 fn scan_qualified_constructor_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
@@ -14758,6 +15001,20 @@ fn check_function_body_primitive_local_block(
                                     ),
                                 );
                             }
+                        } else {
+                            // Qualified type annotations (`util.Point`):
+                            // the record has no scope-visible name — seed
+                            // the declared name from the foreign scan so
+                            // projections on the parameter resolve (IR-1369).
+                            if let Some(scan) = inputs
+                                .foreign_record_scans
+                                .borrow()
+                                .as_ref()
+                                .and_then(|foreign| foreign.get(&def))
+                            {
+                                nominal_binding_record_names
+                                    .insert(body_parameter.binding, scan.declared_name.clone());
+                            }
                         }
                     }
                     continue;
@@ -15303,15 +15560,13 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                 }
-                // Qualified constructions (`util.Point`): the record has
-                // no scope-visible name, so merge its scan under the
-                // declared name — the projection machinery keys off
-                // these tables (IR-1369).
-                if let Some(qualified) = inputs.qualified_constructor_sites.borrow().as_ref() {
-                    for site in qualified.values() {
-                        let Some(scan) = foreign.get(&site.def) else {
-                            continue;
-                        };
+                // Qualified references (`util.Point` constructions and
+                // type annotations alike): the record has no scope-visible
+                // name, so merge every remaining foreign scan under its
+                // declared name — the projection machinery keys off these
+                // tables (IR-1369). Scope-visible merges above win ties.
+                {
+                    for scan in foreign.values() {
                         if records.contains_key(scan.declared_name.as_str()) {
                             continue;
                         }
@@ -17342,11 +17597,27 @@ fn check_function_body_primitive_local_block(
             }
         }
     }
+    // Merge qualified unit variant sites (IR-1369): `util.Color.Red`
+    // scanned at the pipeline stage where module resolution is
+    // available.
+    if let Some(qualified) = inputs.qualified_unit_variant_sites.borrow().as_ref() {
+        for (hir_id, def) in qualified {
+            enum_variant_sites.entry(*hir_id).or_insert(*def);
+        }
+    }
     *inputs.enum_unit_variant_sites.borrow_mut() = if enum_variant_sites.is_empty() {
         None
     } else {
         Some(enum_variant_sites.clone())
     };
+    // Merge qualified tuple variant construction sites (IR-1369).
+    if let Some(qualified) = inputs.qualified_tuple_variant_sites.borrow().as_ref() {
+        for (hir_id, site) in qualified {
+            enum_tuple_variant_sites
+                .entry(*hir_id)
+                .or_insert_with(|| site.clone());
+        }
+    }
     *inputs.enum_tuple_variant_sites.borrow_mut() = if enum_tuple_variant_sites.is_empty() {
         None
     } else {
@@ -17357,6 +17628,15 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(enum_record_variant_sites.clone())
     };
+    // Merge qualified enum pattern sites (IR-1369): `util.Color.Red`
+    // match arm patterns scanned where module resolution is available.
+    if let Some(qualified) = inputs.qualified_enum_pattern_sites.borrow().as_ref() {
+        for (hir_id, site) in qualified {
+            enum_pattern_sites
+                .entry(*hir_id)
+                .or_insert_with(|| site.clone());
+        }
+    }
     *inputs.enum_pattern_sites.borrow_mut() = if enum_pattern_sites.is_empty() {
         None
     } else {
@@ -42455,6 +42735,19 @@ struct CurrentOwnerInputs {
     // available, then merged into the walk's constructor table.
     qualified_constructor_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
+    // Qualified unit variant sites (IR-1369): `util.Color.Red` — the
+    // outer field expression's `HirId` mapped to the enum's `DefId`,
+    // scanned where module resolution is available.
+    qualified_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
+    // Qualified enum pattern sites (IR-1369): `util.Color.Red` in
+    // match arm position — keyed by the pattern's `HirId`.
+    qualified_enum_pattern_sites:
+        std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
+    // Qualified tuple variant construction sites (IR-1369):
+    // `util.Shape.Circle(1)` — keyed by the call's `HirId`.
+    qualified_tuple_variant_sites: std::cell::RefCell<
+        Option<HashMap<HirId, (DefId, Vec<sai_ty::typeck::body::ConstructorFieldType>)>>,
+    >,
     // Foreign enum declarations (IR-1368): variant scans keyed by the
     // enum's `DefId`, mirroring the record scan.
     foreign_enum_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignEnumScan>>>,
@@ -49884,6 +50177,9 @@ impl RootDatabase {
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
             qualified_constructor_sites: std::cell::RefCell::new(None),
+            qualified_unit_variant_sites: std::cell::RefCell::new(None),
+            qualified_enum_pattern_sites: std::cell::RefCell::new(None),
+            qualified_tuple_variant_sites: std::cell::RefCell::new(None),
             foreign_enum_scans: std::cell::RefCell::new(None),
         })
     }
@@ -52127,6 +52423,61 @@ impl RootDatabase {
                                             None
                                         } else {
                                             Some(qualified_sites)
+                                        };
+                                    let qualified_variants = match module_paths.as_ref() {
+                                        Ok(module_paths) => scan_qualified_unit_variant_sites(
+                                            body,
+                                            module_paths,
+                                            &module_members,
+                                            &foreign_enums,
+                                            collection.module_tree.package,
+                                            &self.symbols,
+                                        ),
+                                        Err(_) => HashMap::new(),
+                                    };
+                                    *inputs.qualified_unit_variant_sites.borrow_mut() =
+                                        if qualified_variants.is_empty() {
+                                            None
+                                        } else {
+                                            Some(qualified_variants)
+                                        };
+                                    let qualified_patterns =
+                                        match (&module_scope, module_paths.as_ref()) {
+                                            (Ok(module_scope), Ok(module_paths)) => {
+                                                scan_qualified_enum_pattern_sites(
+                                                    body,
+                                                    module_paths,
+                                                    module_scope,
+                                                    &module_members,
+                                                    &foreign_enums,
+                                                    collection.module_tree.package,
+                                                    &self.symbols,
+                                                )
+                                            }
+                                            _ => HashMap::new(),
+                                        };
+                                    *inputs.qualified_enum_pattern_sites.borrow_mut() =
+                                        if qualified_patterns.is_empty() {
+                                            None
+                                        } else {
+                                            Some(qualified_patterns)
+                                        };
+                                    let qualified_tuples = match module_paths.as_ref() {
+                                        Ok(module_paths) => scan_qualified_tuple_variant_sites(
+                                            body,
+                                            module_paths,
+                                            &module_members,
+                                            &foreign_enums,
+                                            collection.module_tree.package,
+                                            &self.symbols,
+                                        ),
+                                        Err(_) => HashMap::new(),
+                                    };
+                                    *inputs.qualified_tuple_variant_sites.borrow_mut() =
+                                        if qualified_tuples.is_empty() {
+                                            None
+                                        } else {
+                                            Some(qualified_tuples)
                                         };
                                     *inputs.foreign_record_scans.borrow_mut() =
                                         Some(foreign_records);
