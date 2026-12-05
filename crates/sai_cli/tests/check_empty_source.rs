@@ -6544,6 +6544,56 @@ fn qualified_record_variant_patterns_check() {
 }
 
 #[test]
+fn fn_only_multi_module_packages_check() {
+    let other_mod = "pub enum Other {\nA,\n}\n";
+    // A lone function body in the root module checks even when sibling
+    // modules carry only nominal type declarations — the mixed-items
+    // slice no longer requires a const or impl owner package-wide.
+    let output = run_check(
+        "pub fn f() -> I32 { 1\n}\n",
+        "",
+        &[("src/util.sai", other_mod)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "lone function with type-only sibling module: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // The same shape with an enum-consuming if-tail body.
+    let output = run_check(
+        "pub enum Color {\nRed,\nGreen,\n}\npub fn f(c: Bool) -> Color { if c { Color.Red } else { Color.Green }\n}\n",
+        "",
+        &[("src/util.sai", other_mod)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "enum if-tail with type-only sibling module: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // Body errors in the same shape still diagnose rather than passing
+    // silently or collapsing into the generic coverage diagnostic.
+    let output = run_check(
+        "pub fn f() -> I32 { true\n}\n",
+        "",
+        &[("src/util.sai", other_mod)],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("\"code\":\"TYPE_MISMATCH\"").count(),
+        1,
+        "body errors diagnose exactly once in fn-only multi-module packages: {stdout}"
+    );
+    assert!(
+        !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "analyzed bodies report leaf diagnostics, not the coverage gate: {stdout}"
+    );
+}
+
+#[test]
 fn qualified_record_variant_constructions_check() {
     // Record-shaped enum variants through module-alias qualified
     // paths — `util.E.V(x: 1)` — construct in tail, let, and
