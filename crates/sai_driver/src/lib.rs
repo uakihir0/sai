@@ -15001,6 +15001,20 @@ fn check_function_body_primitive_local_block(
                                     ),
                                 );
                             }
+                        } else {
+                            // Qualified type annotations (`util.Point`):
+                            // the record has no scope-visible name — seed
+                            // the declared name from the foreign scan so
+                            // projections on the parameter resolve (IR-1369).
+                            if let Some(scan) = inputs
+                                .foreign_record_scans
+                                .borrow()
+                                .as_ref()
+                                .and_then(|foreign| foreign.get(&def))
+                            {
+                                nominal_binding_record_names
+                                    .insert(body_parameter.binding, scan.declared_name.clone());
+                            }
                         }
                     }
                     continue;
@@ -15546,15 +15560,13 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                 }
-                // Qualified constructions (`util.Point`): the record has
-                // no scope-visible name, so merge its scan under the
-                // declared name — the projection machinery keys off
-                // these tables (IR-1369).
-                if let Some(qualified) = inputs.qualified_constructor_sites.borrow().as_ref() {
-                    for site in qualified.values() {
-                        let Some(scan) = foreign.get(&site.def) else {
-                            continue;
-                        };
+                // Qualified references (`util.Point` constructions and
+                // type annotations alike): the record has no scope-visible
+                // name, so merge every remaining foreign scan under its
+                // declared name — the projection machinery keys off these
+                // tables (IR-1369). Scope-visible merges above win ties.
+                {
+                    for scan in foreign.values() {
                         if records.contains_key(scan.declared_name.as_str()) {
                             continue;
                         }
