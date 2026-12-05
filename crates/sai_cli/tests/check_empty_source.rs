@@ -36464,3 +36464,53 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
         );
     }
 }
+
+#[test]
+fn instantiated_generic_field_types_check() {
+    // A record field typed with a generic instantiation
+    // (`type Holder { v: MyOpt<I32> }`) is verifiable: the base names a
+    // declared or imported type and every argument leaf is primitive,
+    // `Str`, a type parameter, or a bare declared/imported name. The
+    // declaration admits beside any body, and the projection keys the
+    // base nominal — with the instantiation otherwise seeded, the
+    // projected scrutinee matches with payload bindings exactly like a
+    // directly annotated value (IR-1369 follow-up).
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for src in [
+        format!("{prelude}pub type Holder {{\nv: MyOpt<I32>,\n}}\npub fn f() -> I32 {{\n0\n}}\n"),
+        format!(
+            "{prelude}pub type Holder {{\nv: MyOpt<I32>,\n}}\npub fn f(h: Holder) -> I32 {{\nvar o: MyOpt<I32> = MyOpt.Some(1)\nmatch h.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n"
+        ),
+    ] {
+        let output = run_check(&src, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "instantiated generic field types check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Wrong-arity and non-generic instantiations are certain semantic
+    // defects: the lowering rejects them, and the coverage gate must
+    // not pass them silently — they gate conservatively. An unknown
+    // argument leaf stays gated at the syntactic admission.
+    for (label, decl) in [
+        ("wrong arity", "pub type Holder {\nv: MyOpt<I32, I32>,\n}\n"),
+        ("arguments on a non-generic enum", ""),
+    ] {
+        let enum_decl = if decl.is_empty() {
+            "pub enum MyOpt {\nSome(I32),\nNone,\n}\npub type Holder {\nv: MyOpt<I32>,\n}\n"
+        } else {
+            prelude
+        };
+        let src = format!("{enum_decl}{decl}pub fn f() -> I32 {{\n0\n}}\n");
+        let output = run_check(&src, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label}: the invalid instantiation must not pass"
+        );
+    }
+    let src = format!(
+        "{prelude}pub type Holder {{\nv: MyOpt<Unknown>,\n}}\npub fn f() -> I32 {{\n0\n}}\n"
+    );
+    assert!(!run_check(&src, "", &[], &[]).status.success());
+}

@@ -3164,6 +3164,34 @@ impl TypeOwnerResolution {
         self.kind
     }
 
+    /// Whether the record field-type projection is free of certain
+    /// instantiation defects. Most field lowering errors are routine:
+    /// the semantic lowering is a work in progress that does not yet
+    /// cover valid shapes like bare nominal-typed fields, so those
+    /// errors cannot close coverage. A wrong-arity instantiation is
+    /// different — `MyOpt<I32, I32>` for a one-parameter enum, or
+    /// arguments on a non-generic type — no valid program produces it,
+    /// and the coverage gate cannot see it on its own, so it must
+    /// close coverage rather than pass silently. Owners without a
+    /// record projection (enums, aliases) validate vacuously, and an
+    /// `Unsupported` projection does not close coverage on its own:
+    /// unsupported means the shape is outside the checked slice, which
+    /// the scan-level gates already cover conservatively.
+    pub fn record_field_types_validate(&self) -> bool {
+        match &self.local_record_field_types {
+            None => true,
+            Some(LocalRecordFieldTypesProjection::Supported { fields, .. }) => {
+                fields.iter().all(|field| {
+                    !matches!(
+                        field.ty,
+                        Err(sai_ty::lower_ty::UnsupportedTy::WrongNumberOfGenericArguments)
+                    )
+                })
+            }
+            Some(LocalRecordFieldTypesProjection::Unsupported { .. }) => true,
+        }
+    }
+
     pub fn path_resolution(
         &self,
     ) -> Result<&TypeOwnerPathResolution, &OwnerControlFlowResolutionError> {
@@ -18366,32 +18394,65 @@ fn check_function_body_primitive_local_block(
                         } else if let Some(nominal_def) = record_composite_fields
                             .get(record_name)
                             .and_then(|composite| composite.get(normalized.as_str()))
-                            .filter(|ty| {
-                                records.contains_key(ty.as_str())
-                                    || enum_variant_order.contains_key(ty.as_str())
-                            })
                             .and_then(|ty| {
+                                // An instantiated generic field type
+                                // (`v: MyOpt<I32>`) keys its base nominal
+                                // exactly like a bare one — the projection
+                                // IS that enum/record, and payload leaves
+                                // substitute through the body's unique
+                                // instantiation table. Consistency is
+                                // mandatory: when the table already seeds
+                                // the base def, the field-declared leaves
+                                // must match it exactly — keying otherwise
+                                // would substitute wrong payload types.
+                                // Unverifiable leaves (type parameters,
+                                // nested generics) key only while the
+                                // table has no seed to conflict with.
+                                let (base, leaf_texts) = match split_generic_type_text(ty.as_str())
+                                {
+                                    Some((base, args)) => (base, Some(args)),
+                                    None => (ty.clone(), None),
+                                };
+                                if !records.contains_key(base.as_str())
+                                    && !enum_variant_order.contains_key(base.as_str())
+                                {
+                                    return None;
+                                }
                                 // The field type text means what the
                                 // declaring module means by the name —
                                 // foreign scans merge under declared
                                 // names regardless of imports, so the
                                 // nominal key resolves through them
                                 // when the owner's scope cannot.
-                                inputs
+                                let def = inputs
                                     .record_type_defs
                                     .borrow()
                                     .as_ref()
-                                    .and_then(|defs| defs.get(ty.as_str()).copied())
+                                    .and_then(|defs| defs.get(base.as_str()).copied())
                                     .or_else(|| {
                                         inputs.foreign_record_scans.borrow().as_ref().and_then(
                                             |foreign| {
                                                 foreign.iter().find_map(|(def, scan)| {
-                                                    (scan.declared_name.as_str() == ty.as_str())
+                                                    (scan.declared_name.as_str() == base.as_str())
                                                         .then_some(*def)
                                                 })
                                             },
                                         )
-                                    })
+                                    })?;
+                                if let Some(leaf_texts) = leaf_texts {
+                                    let leaves: Option<Vec<InstantiationLeaf>> = leaf_texts
+                                        .iter()
+                                        .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                        .collect();
+                                    match (leaves, generic_instantiations.get(&def)) {
+                                        (Some(leaves), Some(seeded)) if *seeded != leaves => {
+                                            return None;
+                                        }
+                                        (None, Some(_)) => return None,
+                                        _ => {}
+                                    }
+                                }
+                                Some(def)
                             })
                         {
                             // `b.color` — an enum/record-typed field reads
@@ -21954,6 +22015,96 @@ fn resolve_generic_nominal_instantiation(
 /// arguments. `Box<MyOpt<I32>>` yields both `(Box, [Nominal(MyOpt)])`
 /// and `(MyOpt, [I32])`, so the per-body table seeds every definition
 /// the mention depends on. Non-instantiation types collect nothing.
+/// Split a generic instantiation text `Base<A, B<..>>` into the base
+/// name and its angle-depth-aware argument texts. Returns `None` when
+/// the text is not an instantiation — no `<`, unbalanced angles, or
+/// empty arguments. Scan-level record field types arrive as source
+/// text, so the projection scan needs this syntactic split where the
+/// type-reference level extraction does not reach.
+fn split_generic_type_text(text: &str) -> Option<(String, Vec<String>)> {
+    let open = text.find('<')?;
+    if !text.ends_with('>') {
+        return None;
+    }
+    let base = text[..open].trim();
+    if base.is_empty() {
+        return None;
+    }
+    let inner = &text[open + 1..text.len() - 1];
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' => {
+                depth = depth.checked_sub(1)?;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                let trimmed = current.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                args.push(trimmed.to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    args.push(trimmed.to_owned());
+    Some((base.to_owned(), args))
+}
+
+/// Resolve one instantiation leaf text — a primitive name, `Str`, or
+/// a nominal type the owner's scope or the foreign scan declares —
+/// mirroring `collect_generic_instantiations_recursively` at the scan's
+/// text level. Nested generic leaves stay unresolved: the leaf table
+/// is flat and cannot represent their parameters, so callers treat
+/// them as unverifiable.
+fn resolve_text_instantiation_leaf(
+    text: &str,
+    inputs: &CurrentOwnerInputs,
+) -> Option<InstantiationLeaf> {
+    let normalized = sai_syntax::normalize_identifier(text.strip_prefix("r#").unwrap_or(text));
+    if normalized.contains('<') {
+        return None;
+    }
+    if let Some(primitive) = primitive_method_field_type(&normalized) {
+        return Some(InstantiationLeaf::Primitive(primitive));
+    }
+    if normalized == "Str" {
+        return Some(InstantiationLeaf::Str);
+    }
+    let def = inputs
+        .record_type_defs
+        .borrow()
+        .as_ref()
+        .and_then(|defs| defs.get(normalized.as_str()).copied())
+        .or_else(|| {
+            inputs
+                .foreign_record_scans
+                .borrow()
+                .as_ref()
+                .and_then(|foreign| {
+                    foreign.iter().find_map(|(def, scan)| {
+                        (scan.declared_name.as_str() == normalized.as_str()).then_some(*def)
+                    })
+                })
+        })?;
+    Some(InstantiationLeaf::Nominal(def))
+}
+
 fn collect_generic_instantiations_recursively(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
@@ -57472,7 +57623,7 @@ impl RootDatabase {
                     member_scopes,
                 )?;
                 let local_record_field_types = if descriptor.kind == TopLevelOwnerKind::Struct {
-                    Some(self.lower_local_record_field_types(
+                    let projection = self.lower_local_record_field_types(
                         collection,
                         &local_nominal_definitions,
                         &local_type_alias_definitions,
@@ -57481,7 +57632,16 @@ impl RootDatabase {
                         &inputs,
                         &hir_owner,
                         &path_resolution,
-                    ))
+                    );
+                    if let LocalRecordFieldTypesProjection::Unsupported { reason, .. } = &projection
+                    {
+                    }
+                    if let LocalRecordFieldTypesProjection::Supported { fields, .. } = &projection {
+                        for field in fields.iter() {
+                            if let Err(err) = &field.ty {}
+                        }
+                    }
+                    Some(projection)
                 } else {
                     None
                 };
