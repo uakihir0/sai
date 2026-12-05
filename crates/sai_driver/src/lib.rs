@@ -13414,15 +13414,34 @@ fn scan_foreign_record_fields(
             let Some(struct_def) = type_decl.struct_def() else {
                 continue;
             };
-            if type_decl.attrs().next().is_some()
-                || type_decl
-                    .syntax()
-                    .children()
-                    .any(|child| ast::GenericParamList::can_cast(child.kind()))
-                || struct_def.where_clause().is_some()
-            {
+            // Generic parameter lists no longer exclude the record:
+            // parameter-typed fields scan as parameter leaves and
+            // substitute per body in the consumption merge, exactly
+            // like foreign enum payload leaves.
+            if type_decl.attrs().next().is_some() || struct_def.where_clause().is_some() {
                 continue;
             }
+            let type_param_names: Vec<String> = type_decl
+                .generic_params()
+                .map(|params| {
+                    params
+                        .params()
+                        .filter_map(|param| {
+                            let sai_syntax::ast::GenericParam::Type(type_param) = param else {
+                                return None;
+                            };
+                            type_param
+                                .name()
+                                .and_then(|name| name.token())
+                                .map(|token| {
+                                    sai_syntax::normalize_identifier(
+                                        token.text().strip_prefix("r#").unwrap_or(token.text()),
+                                    )
+                                })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let type_name_span =
                 sai_diagnostics::Span::new(module.file, type_name_node.syntax().text_range());
             let mut fields: HashMap<String, sai_resolve::prelude::PrimTy> = HashMap::new();
@@ -13430,6 +13449,7 @@ fn scan_foreign_record_fields(
             let mut str_fields: HashSet<String> = HashSet::new();
             let mut candidates: Vec<String> = Vec::new();
             let mut composite_type_texts: HashMap<String, String> = HashMap::new();
+            let mut param_fields: HashMap<String, usize> = HashMap::new();
             let mut admissible = true;
             if let Some(field_list) = struct_def.fields() {
                 for field in field_list.fields() {
@@ -13464,6 +13484,17 @@ fn scan_foreign_record_fields(
                         fields.insert(normalized_field, primitive);
                     } else if ty_text == "Str" {
                         str_fields.insert(normalized_field);
+                    } else if let Some(index) = type_param_names.iter().position(|name| {
+                        *name
+                            == sai_syntax::normalize_identifier(
+                                ty_text.strip_prefix("r#").unwrap_or(ty_text.as_str()),
+                            )
+                    }) {
+                        // A parameter-typed field substitutes per body in
+                        // the consumption merge — it never joins the
+                        // composite texts, so a same-named record cannot
+                        // capture it.
+                        param_fields.insert(normalized_field, index);
                     } else {
                         // Composite fields mirror the same-file scan: the
                         // normalized type text resolves against the
@@ -13489,6 +13520,8 @@ fn scan_foreign_record_fields(
                         all_fields,
                         str_fields,
                         composite_type_texts,
+                        type_param_names,
+                        param_fields,
                     },
                 );
             }
@@ -16133,6 +16166,29 @@ fn check_function_body_primitive_local_block(
             // records use. Local declarations win name collisions —
             // scope resolution would diagnose the ambiguity anyway.
             if let Some(foreign) = inputs.foreign_record_scans.borrow().as_ref() {
+                // Generic foreign records substitute parameter-typed
+                // fields through this body's unique instantiation,
+                // exactly like foreign enum payload leaves: without a
+                // mention the parameter fields stay absent and their
+                // construction/projection gates.
+                let merged_scan_fields =
+                    |def: &sai_hir::DefId,
+                     scan: &ForeignRecordScan|
+                     -> HashMap<String, sai_resolve::prelude::PrimTy> {
+                        let mut fields = scan.fields.clone();
+                        if !scan.param_fields.is_empty() {
+                            if let Some(instantiation) = generic_instantiations.get(def) {
+                                for (field, index) in &scan.param_fields {
+                                    if let Some(ConstLiteralType::Primitive(primitive)) =
+                                        instantiation.get(*index)
+                                    {
+                                        fields.insert(field.clone(), *primitive);
+                                    }
+                                }
+                            }
+                        }
+                        fields
+                    };
                 let defs = inputs.record_type_defs.borrow();
                 if let Some(defs) = defs.as_ref() {
                     for (name, def) in defs.iter() {
@@ -16142,7 +16198,7 @@ fn check_function_body_primitive_local_block(
                         let Some(scan) = foreign.get(def) else {
                             continue;
                         };
-                        records.insert(name.clone(), scan.fields.clone());
+                        records.insert(name.clone(), merged_scan_fields(def, scan));
                         record_meta.insert(
                             name.clone(),
                             (
@@ -16164,11 +16220,11 @@ fn check_function_body_primitive_local_block(
                 // declared name — the projection machinery keys off these
                 // tables (IR-1369). Scope-visible merges above win ties.
                 {
-                    for scan in foreign.values() {
+                    for (def, scan) in foreign.iter() {
                         if records.contains_key(scan.declared_name.as_str()) {
                             continue;
                         }
-                        records.insert(scan.declared_name.clone(), scan.fields.clone());
+                        records.insert(scan.declared_name.clone(), merged_scan_fields(def, scan));
                         record_meta.insert(
                             scan.declared_name.clone(),
                             (
@@ -43648,6 +43704,12 @@ struct ForeignRecordScan {
     all_fields: HashSet<String>,
     str_fields: HashSet<String>,
     composite_type_texts: HashMap<String, String>,
+    // Generic records: ordered type parameter names plus the fields
+    // typed by one of them (field name → parameter index). The scan is
+    // body-independent, so substitution happens in the per-body
+    // consumption merge exactly like foreign enum payload leaves.
+    type_param_names: Vec<String>,
+    param_fields: HashMap<String, usize>,
 }
 
 // Variant scan of an enum declared in a sibling module — the same data

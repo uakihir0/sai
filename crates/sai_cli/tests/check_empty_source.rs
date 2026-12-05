@@ -6563,6 +6563,61 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn foreign_generic_record_use_positions_check() {
+    // Imported generic records substitute parameter-typed fields
+    // through the importing body's unique instantiation at consumption
+    // time: construction, projection, pass-through, and let-annotated
+    // bindings all work like the local shapes. Wrong field types
+    // surface leaf mismatches; unmentioned construction stays gated.
+    let util = "pub type Box<T> {\nv: T,\n}\n";
+    let imp = "use acme:empty/util.{Box}\n";
+    for src in [
+        format!(
+            "{}pub fn f(b: Box<I32>) -> I32 {{ let x = Box(v: 1\n)\nx.v\n}}\n",
+            imp
+        ),
+        format!("{}pub fn f(b: Box<I32>) -> I32 {{ b.v\n}}\n", imp),
+        format!("{}pub fn f(b: Box<I32>) -> Box<I32> {{ b\n}}\n", imp),
+        format!(
+            "{}pub fn f() -> I32 {{ let x: Box<I32> = Box(v: 1\n)\nx.v\n}}\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // A wrongly typed constructor leaf surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f(b: Box<I32>) -> I32 {{ let x = Box(v: true\n)\n0\n}}\n",
+            imp
+        ),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Construction without any instantiation mention stays gated.
+    let unmentioned = run_check(
+        &format!("{}pub fn f() -> I32 {{ let x = Box(v: 1\n)\n0\n}}\n", imp),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!unmentioned.status.success());
+    assert!(String::from_utf8_lossy(&unmentioned.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+}
+
+#[test]
 fn foreign_generic_enum_use_positions_check() {
     // Imported generic enums substitute payload leaves through the
     // importing body's unique instantiation at consumption time:
