@@ -44058,7 +44058,10 @@ struct CurrentOwnerInputs {
     // a body reads it only when the owner matches, and stale entries
     // from previously walked owners stay inert otherwise.
     body_generic_instantiations: std::cell::RefCell<
-        Option<(sai_hir::OwnerId, HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>)>,
+        Option<(
+            sai_hir::OwnerId,
+            HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+        )>,
     >,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
@@ -64219,7 +64222,7 @@ impl RootDatabase {
                                     // callees sign only when covered by
                                     // the method body's own instantiation
                                     // table, exactly like free functions.
-                                    let body_generic_table = match member_hir.node {
+                                    let mut body_generic_table = match member_hir.node {
                                         OwnerNode::Item(item) => match item.kind {
                                             ItemKind::Fn { sig, .. } => {
                                                 signature_generic_instantiations(
@@ -64233,6 +64236,14 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    adopt_called_signature_instantiations(
+                                        body,
+                                        &module,
+                                        &primitive_function_call_signatures,
+                                        &module_members,
+                                        collection.module_tree.package,
+                                        &mut body_generic_table,
+                                    );
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((member_hir.id, body_generic_table.clone()));
                                     let covered_signatures = signatures_covered_by_body(

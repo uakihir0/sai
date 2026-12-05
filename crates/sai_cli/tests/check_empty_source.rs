@@ -6877,6 +6877,13 @@ fn call_return_instantiation_propagation_check() {
                 .success()
         );
     }
+    // Method bodies propagate identically — the inherent-method
+    // pipeline runs the same adoption keyed by the member owner.
+    let method_src = format!(
+        "{}{}pub type Worker {{\nv: I32,\n}}\nimpl Worker {{\npub fn run(self: borrow Self) -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n}}\npub fn f() -> I32 {{ 0\n}}\n",
+        prelude, mk_g
+    );
+    assert!(run_check(&method_src, "", &[], &[]).status.success());
     // Calling two callees at conflicting instantiations of the same
     // definition gates the body conservatively.
     let conflict = run_check(
