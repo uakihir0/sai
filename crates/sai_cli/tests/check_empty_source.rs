@@ -6563,6 +6563,46 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_record_declarations_check() {
+    // A record whose only generic parameters are plain type parameters
+    // declares like a non-generic record: parameter-typed fields are
+    // valid leaves, duplicate parameters reject, and unused parameters
+    // are legal per spec.
+    let output = run_check(
+        "pub type Pair<T> {\na: T,\nb: I32,\n}\npub fn f() -> I32 { 1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "generic record declaration checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = run_check(
+        "pub type Pair<T, U> {\na: T,\nb: U,\n}\npub fn f() -> I32 { 1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "two-parameter generic record declaration checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = run_check(
+        "pub type Pair<T, T> {\na: T,\n}\npub fn f() -> I32 { 1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "duplicate generic parameters still gate"
+    );
+}
+
+#[test]
 fn generic_enum_declarations_check() {
     // Type-parameter-only generic enum declarations check: the kernel's
     // payload-template machinery validates binders, and unused type

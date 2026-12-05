@@ -2573,10 +2573,6 @@ fn check_type_decl_primitive_fields(
     if type_decl.attrs().next().is_some()
         || type_decl
             .syntax()
-            .children()
-            .any(|child| sai_syntax::ast::GenericParamList::can_cast(child.kind()))
-        || type_decl
-            .syntax()
             .descendants()
             .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()))
         || type_decl.syntax().descendants().any(|node| {
@@ -2589,6 +2585,21 @@ fn check_type_decl_primitive_fields(
     {
         return false;
     }
+    // Plain type parameters admit exactly like generic enums: no const
+    // parameters, no bounds, unique names. A field typed with one of
+    // the parameters is then a valid leaf.
+    let type_param_names: HashSet<String> = if type_decl
+        .syntax()
+        .children()
+        .any(|child| sai_syntax::ast::GenericParamList::can_cast(child.kind()))
+    {
+        let Some(names) = generic_type_param_names(type_decl.generic_params()) else {
+            return false;
+        };
+        names
+    } else {
+        HashSet::new()
+    };
     let Some(fields) = struct_def.fields() else {
         return true;
     };
@@ -2642,6 +2653,9 @@ fn check_type_decl_primitive_fields(
                             return false;
                         };
                         let normalized = normalize_type_name(text);
+                        if type_param_names.contains(&normalized) {
+                            return true;
+                        }
                         // `Self` is invalid outside `impl`/`trait` headers —
                         // a `type r#Self` decl must not let it pass as a
                         // record name (upstream rejects it on type-path
