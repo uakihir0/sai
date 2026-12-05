@@ -6563,6 +6563,81 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn foreign_generic_enum_use_positions_check() {
+    // Imported generic enums substitute payload leaves through the
+    // importing body's unique instantiation at consumption time:
+    // construction, match, pass-through, and unit variants all work
+    // exactly like the local shapes. Wrong payloads surface leaf
+    // mismatches, non-exhaustive matches diagnose, conflicting or
+    // absent mentions stay conservatively gated.
+    let util = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let imp = "use acme:empty/util.{MyOpt}\n";
+    for src in [
+        format!("{}pub fn f(m: MyOpt<I32>) -> MyOpt<I32> {{ m\n}}\n", imp),
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.None\n}}\n", imp),
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(1)\n}}\n", imp),
+        format!(
+            "{}pub fn f(m: MyOpt<I32>) -> I32 {{ match m {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // A wrongly typed constructor payload surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(true)\n}}\n", imp),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // A non-exhaustive match diagnoses rather than gating.
+    let nonexhaustive = run_check(
+        &format!(
+            "{}pub fn f(m: MyOpt<I32>) -> I32 {{ match m {{ MyOpt.Some(v) => v }}\n}}\n",
+            imp
+        ),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!nonexhaustive.status.success());
+    let nonexhaustive_stdout = String::from_utf8_lossy(&nonexhaustive.stdout);
+    assert!(
+        nonexhaustive_stdout.contains("NON_EXHAUSTIVE"),
+        "{nonexhaustive_stdout}"
+    );
+    // Conflicting mentions and unmentioned construction gate.
+    for src in [
+        format!("{}pub fn f(m: MyOpt<I32>) -> MyOpt<Bool> {{ m\n}}\n", imp),
+        format!("{}pub fn f() -> I32 {{ let x = MyOpt.Some(1)\n0\n}}\n", imp),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", util)], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    }
+    // Let annotations seed foreign instantiations too.
+    assert!(run_check(
+        &format!("{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", imp),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    )
+    .status
+    .success());
+}
+
+#[test]
 fn generic_let_annotations_check() {
     // Let annotations are independent instantiation sources: `let x:
     // MyOpt<I32> = ..` pins the body's instantiation even without any

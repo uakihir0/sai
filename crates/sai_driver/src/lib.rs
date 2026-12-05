@@ -13178,6 +13178,27 @@ fn scan_foreign_record_fields(
                 if enumeration.attrs().next().is_some() {
                     continue;
                 }
+                let type_param_names: Vec<String> = enumeration
+                    .generic_params()
+                    .map(|params| {
+                        params
+                            .params()
+                            .filter_map(|param| {
+                                let sai_syntax::ast::GenericParam::Type(type_param) = param else {
+                                    return None;
+                                };
+                                type_param
+                                    .name()
+                                    .and_then(|name| name.token())
+                                    .map(|token| {
+                                        sai_syntax::normalize_identifier(
+                                            token.text().strip_prefix("r#").unwrap_or(token.text()),
+                                        )
+                                    })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut variant_order: Vec<String> = Vec::new();
                 let mut unit_variants: HashSet<String> = HashSet::new();
                 let mut tuple_variants: HashMap<
@@ -13188,6 +13209,10 @@ fn scan_foreign_record_fields(
                     String,
                     Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
                 > = HashMap::new();
+                let mut param_tuple_variants: HashMap<String, Vec<ForeignPayloadLeaf>> =
+                    HashMap::new();
+                let mut param_record_variants: HashMap<String, Vec<(String, ForeignPayloadLeaf)>> =
+                    HashMap::new();
                 if let Some(variants) = enumeration.variants() {
                     for variant in variants.variants() {
                         let Some(variant_name) = variant
@@ -13203,46 +13228,85 @@ fn scan_foreign_record_fields(
                         variant_order.push(normalized_variant.clone());
                         if let Some(shape) = variant.tuple_shape() {
                             use sai_syntax::ast::AstNode as _;
-                            let payload: Option<Vec<sai_ty::typeck::body::ConstructorFieldType>> =
-                                shape
-                                    .types()
-                                    .map(|ty| {
-                                        let range = ty.syntax().text_range();
-                                        let text = foreign_text.get(
-                                            range.start().to_usize()..range.end().to_usize(),
-                                        )?;
-                                        let trimmed: String =
-                                            text.chars().filter(|c| !c.is_whitespace()).collect();
-                                        primitive_method_field_type(&trimmed)
-                                            .map(
-                                                sai_ty::typeck::body::ConstructorFieldType::Primitive,
+                            // Leaves resolve like the local scan —
+                            // primitive, then nominal, then parameter —
+                            // except parameter leaves stay unsubstituted:
+                            // the scan is body-independent, so the
+                            // per-body consumption merge substitutes
+                            // them through the body's unique
+                            // instantiation.
+                            let payload: Option<Vec<ForeignPayloadLeaf>> = shape
+                                .types()
+                                .map(|ty| {
+                                    let range = ty.syntax().text_range();
+                                    let text = foreign_text.get(
+                                        range.start().to_usize()..range.end().to_usize(),
+                                    )?;
+                                    let trimmed: String =
+                                        text.chars().filter(|c| !c.is_whitespace()).collect();
+                                    primitive_method_field_type(&trimmed)
+                                        .map(|primitive| {
+                                            ForeignPayloadLeaf::Resolved(
+                                                sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                                    primitive,
+                                                ),
                                             )
-                                            .or_else(|| {
-                                                let normalized = sai_syntax::normalize_identifier(
-                                                    trimmed.strip_prefix("r#").unwrap_or(&trimmed),
-                                                );
-                                                record_type_defs
-                                                    .and_then(|defs| {
-                                                        defs.get(normalized.as_str()).copied()
-                                                    })
-                                                    .map(
-                                                        sai_ty::typeck::body::ConstructorFieldType::Record,
+                                        })
+                                        .or_else(|| {
+                                            let normalized = sai_syntax::normalize_identifier(
+                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
+                                            );
+                                            record_type_defs
+                                                .and_then(|defs| {
+                                                    defs.get(normalized.as_str()).copied()
+                                                })
+                                                .map(|def| {
+                                                    ForeignPayloadLeaf::Resolved(
+                                                        sai_ty::typeck::body::ConstructorFieldType::Record(
+                                                            def,
+                                                        ),
                                                     )
-                                            })
-                                    })
-                                    .collect();
+                                                })
+                                        })
+                                        .or_else(|| {
+                                            let normalized = sai_syntax::normalize_identifier(
+                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
+                                            );
+                                            type_param_names
+                                                .iter()
+                                                .position(|name| *name == normalized)
+                                                .map(ForeignPayloadLeaf::Param)
+                                        })
+                                })
+                                .collect();
                             if let Some(payload) = payload {
                                 if !payload.is_empty() {
-                                    tuple_variants.insert(normalized_variant, payload);
+                                    if payload
+                                        .iter()
+                                        .any(|leaf| matches!(leaf, ForeignPayloadLeaf::Param(_)))
+                                    {
+                                        param_tuple_variants.insert(normalized_variant, payload);
+                                    } else {
+                                        tuple_variants.insert(
+                                            normalized_variant,
+                                            payload
+                                                .into_iter()
+                                                .filter_map(|leaf| match leaf {
+                                                    ForeignPayloadLeaf::Resolved(leaf) => {
+                                                        Some(leaf)
+                                                    }
+                                                    ForeignPayloadLeaf::Param(_) => None,
+                                                })
+                                                .collect(),
+                                        );
+                                    }
                                 }
                             }
                             continue;
                         }
                         if let Some(record_shape) = variant.record_shape() {
                             use sai_syntax::ast::AstNode as _;
-                            let fields: Option<
-                                Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
-                            > = record_shape
+                            let fields: Option<Vec<(String, ForeignPayloadLeaf)>> = record_shape
                                 .fields()
                                 .map(|field| {
                                     let name = field.name()?.token()?.text().to_owned();
@@ -13252,18 +13316,36 @@ fn scan_foreign_record_fields(
                                         .get(range.start().to_usize()..range.end().to_usize())?;
                                     let trimmed: String =
                                         text.chars().filter(|c| !c.is_whitespace()).collect();
-                                    let leaf = primitive_method_field_type(&trimmed).map(
-                                        sai_ty::typeck::body::ConstructorFieldType::Primitive,
-                                    )
+                                    let leaf = primitive_method_field_type(&trimmed)
+                                        .map(|primitive| {
+                                            ForeignPayloadLeaf::Resolved(
+                                                sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                                    primitive,
+                                                ),
+                                            )
+                                        })
                                         .or_else(|| {
                                             let normalized = sai_syntax::normalize_identifier(
                                                 trimmed.strip_prefix("r#").unwrap_or(&trimmed),
                                             );
                                             record_type_defs
                                                 .and_then(|defs| defs.get(normalized.as_str()).copied())
-                                                .map(
-                                                    sai_ty::typeck::body::ConstructorFieldType::Record,
-                                                )
+                                                .map(|def| {
+                                                    ForeignPayloadLeaf::Resolved(
+                                                        sai_ty::typeck::body::ConstructorFieldType::Record(
+                                                            def,
+                                                        ),
+                                                    )
+                                                })
+                                        })
+                                        .or_else(|| {
+                                            let normalized = sai_syntax::normalize_identifier(
+                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
+                                            );
+                                            type_param_names
+                                                .iter()
+                                                .position(|name| *name == normalized)
+                                                .map(ForeignPayloadLeaf::Param)
                                         })?;
                                     Some((
                                         sai_syntax::normalize_identifier(
@@ -13274,7 +13356,25 @@ fn scan_foreign_record_fields(
                                 })
                                 .collect();
                             if let Some(fields) = fields {
-                                record_variants.insert(normalized_variant, fields);
+                                if fields
+                                    .iter()
+                                    .any(|(_, leaf)| matches!(leaf, ForeignPayloadLeaf::Param(_)))
+                                {
+                                    param_record_variants.insert(normalized_variant, fields);
+                                } else {
+                                    record_variants.insert(
+                                        normalized_variant,
+                                        fields
+                                            .into_iter()
+                                            .filter_map(|(name, leaf)| match leaf {
+                                                ForeignPayloadLeaf::Resolved(leaf) => {
+                                                    Some((name, leaf))
+                                                }
+                                                ForeignPayloadLeaf::Param(_) => None,
+                                            })
+                                            .collect(),
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -13288,6 +13388,9 @@ fn scan_foreign_record_fields(
                         unit_variants,
                         tuple_variants,
                         record_variants,
+                        type_param_names,
+                        param_tuple_variants,
+                        param_record_variants,
                     },
                 );
                 continue;
@@ -16104,6 +16207,82 @@ fn check_function_body_primitive_local_block(
                         }
                         if !scan.record_variants.is_empty() {
                             enum_record_variants.insert(name.clone(), scan.record_variants.clone());
+                        }
+                        // Generic foreign enums: parameter-carrying
+                        // variants substitute through this body's
+                        // unique instantiation, exactly like the local
+                        // scan substitutes at scan time. A variant whose
+                        // leaves cannot all substitute — no mention in
+                        // the body, or a non-primitive instantiation —
+                        // stays unregistered and its uses gate.
+                        let substitute_foreign_leaf = |leaf: &ForeignPayloadLeaf,
+                                                       instantiation: Option<
+                            &Vec<ConstLiteralType>,
+                        >|
+                         -> Option<
+                            sai_ty::typeck::body::ConstructorFieldType,
+                        > {
+                            match leaf {
+                                ForeignPayloadLeaf::Resolved(leaf) => Some(*leaf),
+                                ForeignPayloadLeaf::Param(index) => {
+                                    match instantiation.and_then(|inst| inst.get(*index)) {
+                                        Some(ConstLiteralType::Primitive(primitive)) => Some(
+                                            sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                                *primitive,
+                                            ),
+                                        ),
+                                        _ => None,
+                                    }
+                                }
+                            }
+                        };
+                        let instantiation = generic_instantiations.get(def);
+                        if !scan.param_tuple_variants.is_empty() {
+                            let substituted: HashMap<
+                                String,
+                                Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                            > = scan
+                                .param_tuple_variants
+                                .iter()
+                                .filter_map(|(variant, leaves)| {
+                                    let substituted: Option<Vec<_>> = leaves
+                                        .iter()
+                                        .map(|leaf| substitute_foreign_leaf(leaf, instantiation))
+                                        .collect();
+                                    substituted.map(|leaves| (variant.clone(), leaves))
+                                })
+                                .collect();
+                            if !substituted.is_empty() {
+                                enum_tuple_variants
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .extend(substituted);
+                            }
+                        }
+                        if !scan.param_record_variants.is_empty() {
+                            let substituted: HashMap<
+                                String,
+                                Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>,
+                            > = scan
+                                .param_record_variants
+                                .iter()
+                                .filter_map(|(variant, fields)| {
+                                    let substituted: Option<Vec<_>> = fields
+                                        .iter()
+                                        .map(|(field, leaf)| {
+                                            substitute_foreign_leaf(leaf, instantiation)
+                                                .map(|leaf| (field.clone(), leaf))
+                                        })
+                                        .collect();
+                                    substituted.map(|fields| (variant.clone(), fields))
+                                })
+                                .collect();
+                            if !substituted.is_empty() {
+                                enum_record_variants
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .extend(substituted);
+                            }
                         }
                     }
                 }
@@ -43480,6 +43659,24 @@ struct ForeignEnumScan {
     unit_variants: HashSet<String>,
     tuple_variants: HashMap<String, Vec<sai_ty::typeck::body::ConstructorFieldType>>,
     record_variants: HashMap<String, Vec<(String, sai_ty::typeck::body::ConstructorFieldType)>>,
+    // Generic enums: ordered type parameter names plus the variants
+    // whose payloads mention them. The scan is body-independent, so
+    // parameter leaves stay unsubstituted here — the per-body
+    // consumption merge substitutes them through the body's unique
+    // instantiation exactly like the local scan substitutes at scan
+    // time. Non-parameter leaves resolve eagerly like any other scan.
+    type_param_names: Vec<String>,
+    param_tuple_variants: HashMap<String, Vec<ForeignPayloadLeaf>>,
+    param_record_variants: HashMap<String, Vec<(String, ForeignPayloadLeaf)>>,
+}
+
+/// A foreign payload leaf before per-body substitution: either an
+/// eagerly resolved leaf like any non-generic scan produces, or a
+/// type parameter by index into the enum's `type_param_names`.
+#[derive(Clone, Debug)]
+enum ForeignPayloadLeaf {
+    Resolved(sai_ty::typeck::body::ConstructorFieldType),
+    Param(usize),
 }
 
 fn index_top_level_owner_descriptors(
