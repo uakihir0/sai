@@ -36466,6 +36466,33 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn zzz_probe_foreign_traversal() {
+    let util = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub type Holder {\nv: MyOpt<I32>,\n}\npub enum Color {\nRed,\nGreen,\n}\npub type Holder2 {\nw: Color,\n}\n";
+    for (label, source) in [
+        (
+            "foreign-param",
+            "use acme:empty/util\npub fn f(h: util.Holder) -> I32 {\nmatch h.v {\nutil.MyOpt.Some(x) => x,\nutil.MyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "foreign-mismatch",
+            "use acme:empty/util\npub fn f(h: util.Holder) -> I32 {\nmatch h.v {\nutil.MyOpt.Some(x) => {\nlet bad: Str = x\n0\n},\nutil.MyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "foreign-explicit-seed",
+            "use acme:empty/util\npub fn f(h: util.Holder) -> I32 {\nlet o: util.MyOpt<I32> = util.MyOpt.None\nmatch h.v {\nutil.MyOpt.Some(x) => x,\nutil.MyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "foreign-nongeneric-control",
+            "use acme:empty/util\npub fn f(h: util.Holder2) -> I32 {\nmatch h.w {\nutil.Color.Red => 1,\nutil.Color.Green => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        println!("PROBE {label}: success={} mismatch={}", output.status.success(), stdout.matches("TYPE_MISMATCH").count());
+    }
+}
+
+#[test]
 fn instantiated_field_call_return_binding_seeds_transitively() {
     // An unannotated binding initialized from a direct call —
     // `var h = make()` — mentions the callee's record return type

@@ -890,6 +890,66 @@ local declarations only), substitution-aware traversal through
 generic record bases, composite-shaped mention roots, and
 constructor-rooted traversal.
 
+**Foreign-record traversal — implementation analysis (probed gap,
+not yet implemented).** Both qualified (`util.MyOpt.Some(x)`) and
+bare patterns against a foreign record's instantiated field gate
+today. The implementation surface is smaller than the ordering
+obstacle suggests: `inputs.foreign_record_scans` populates in
+`resolve_function_owner_analyses_inner` *before* the body scan runs
+(the scan itself reads it at line ~15652, ahead of the seeding
+pass), so no repipelining is needed — the seeding pass can borrow
+the foreign scan tables directly. `ForeignRecordScan.
+composite_type_texts` carries exactly the field type texts the
+local traversal parses out of source. The genuine missing piece is
+name resolution *in the foreign module's scope*: the field text
+`MyOpt<I32>` names the enum as the foreign module spells it, and no
+name→DefId table for foreign modules exists in the scan inputs
+today — `scan_foreign_record_fields` builds `declared_records`/
+`declared_enums` internally per module but discards them. The slice
+therefore decomposes as: (a) extend the foreign scan outputs with a
+per-module (or flattened, consistent with the existing
+declared-name discipline) nominal name→DefId table covering both
+records and enums; (b) in the traversal loop, when the root def is
+absent from `record_type_defs`, look up the foreign scan by DefId
+and walk its `composite_type_texts` with the same
+`split_generic_type_text` parsing, resolving bases and leaves
+through the new table plus the existing
+`resolve_text_instantiation_leaf` foreign fallback; (c) nested
+chains across the module boundary then traverse for free since
+leaf/base resolution is already def-keyed. Note the probe's bare
+-variant spelling gates for an independent reason — bare variant
+resolution does not exist at all — so the slice's regression tests
+must use module-qualified variant paths.
+
+**Foreign traversal — implementation state (mid-flight handoff).**
+The seeding side of the slice is implemented on branch
+`devin/foreign-traversal` (uncommitted-to-main worktree state at
+handoff): `ForeignEnumScan` gained a `declared_name` field, and the
+transitive seeding loop has a foreign branch that flattens every
+scanned foreign record/enum declared name into a nominal table
+(ambiguous cross-module names skipped), walks foreign
+`composite_type_texts` with the same parsing, and seeds vacant-only
+— compiles clean. **However the probe bisect re-scoped the slice
+significantly: even the NON-GENERIC control
+(`match h.w { util.Color.Red => .. }` with `h: util.Holder2`,
+`type Holder2 { w: Color }`) gates.** The blocker is therefore not
+instantiation seeding at all — foreign record projections as match
+scrutinees are unsupported one layer down, for plain enum fields
+alike. Next steps in order: (1) probe whether a let-mediated copy
+(`let w = h.w` / matching a copied projection) checks — if yes the
+gap is scrutinee keying only, if no the foreign projection scan
+itself does not key composite fields; (2) trace the projection
+scan's foreign field-type resolution — the keying machinery
+resolves field type texts against local tables, and foreign
+composite fields likely never become keyed projections; (3) only
+then does the seeding implementation here become load-bearing. The
+bisect probes live in `zzz_probe_foreign_traversal` in
+check_empty_source.rs (uncommitted) — convert the passing shapes
+into regression tests once the downstream blocker is fixed. The
+seeding implementation itself is conservative-additive (foreign
+defs were previously skipped entirely) and can either ride the
+downstream fix's PR or be validated independently first.
+
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
 the three primitive-only programs pass (`free-shipping-check`,
