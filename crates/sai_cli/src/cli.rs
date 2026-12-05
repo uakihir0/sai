@@ -3628,6 +3628,30 @@ fn check_source_is_mixed_public_items_fragment(
                             element.as_token().is_some_and(|token| token.has_error())
                         })
                 });
+                // Plain type parameters admit like the single-file path:
+                // no const parameters, no bounds, unique names. The
+                // parameters count as known type names inside the
+                // variant payloads — and, for a public enum, as public
+                // surface, since a generic type's parameters are part
+                // of its own interface by construction.
+                let enum_generic_names = if enumeration.generic_params().is_some() {
+                    let Some(names) = generic_type_param_names(enumeration.generic_params()) else {
+                        return (false, false, false, false);
+                    };
+                    names
+                } else {
+                    HashSet::new()
+                };
+                // Shadow the package-wide sets with the parameter-scoped
+                // clones for the rest of this arm: every payload check
+                // below then sees the parameters as known names while
+                // other items keep the unscoped sets.
+                let mut type_names = type_names.clone();
+                let mut public_type_names = public_type_names.clone();
+                for name in &enum_generic_names {
+                    type_names.insert(name.clone());
+                    public_type_names.insert(name.clone());
+                }
                 let variants_are_supported = enumeration.variants().is_some_and(|variants| {
                     let mut variant_names = HashSet::new();
                     variants.variants().all(|variant| {
@@ -3689,7 +3713,6 @@ fn check_source_is_mixed_public_items_fragment(
                     })
                 });
                 if enumeration.attrs().next().is_some()
-                    || enumeration.generic_params().is_some()
                     || enumeration.where_clause().is_some()
                     || enumeration
                         .syntax()

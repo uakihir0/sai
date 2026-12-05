@@ -6593,6 +6593,30 @@ fn generic_enum_declarations_check() {
             "unsupported generic shapes stay gated: {source}"
         );
     }
+    // Multi-file packages admit generic enum declarations both in the
+    // root module and in type-only sibling modules.
+    let output = run_check(
+        "pub fn f() -> I32 { 1\n}\n",
+        "",
+        &[("src/util.sai", "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n")],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "generic enum declaration in sibling module checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = run_check(
+        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
+        "",
+        &[("src/util.sai", "pub enum Other {\nA,\n}\n")],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "generic enum declaration in root with sibling module checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     // Uses of generic types in signatures, construction, and match are
     // the next slices and remain gated for now.
     let output = run_check(
