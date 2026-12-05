@@ -36424,3 +36424,43 @@ fn tuple_match_patterns_destructure_leaf_wise() {
         "guarded-only coverage should diagnose non-exhaustive:\n{stdout}"
     );
 }
+
+#[test]
+fn qualified_let_annotations_diagnose_initializer_mismatches() {
+    // A wrong-typed initializer against a qualified let annotation is
+    // a certain mismatch, diagnosed exactly like the imported and
+    // same-file spellings — never gated. Every combination of
+    // qualified/imported annotation and construction path reports
+    // `TYPE_MISMATCH` with the initializer's span (IR-1146 parity).
+    let util = "pub type Inner {\nn: I32,\n}\n";
+    for (label, root) in [
+        (
+            "both-qualified",
+            "use acme:empty/util\npub fn f() -> I32 {\nvar i: util.Inner = util.Inner(n: true)\ni.n\n}\n",
+        ),
+        (
+            "imported-annotation-qualified-construction",
+            "use acme:empty/util\nuse acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: Inner = util.Inner(n: true)\ni.n\n}\n",
+        ),
+        (
+            "qualified-annotation-imported-construction",
+            "use acme:empty/util\nuse acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: util.Inner = Inner(n: true)\ni.n\n}\n",
+        ),
+        (
+            "both-imported",
+            "use acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: Inner = Inner(n: true)\ni.n\n}\n",
+        ),
+    ] {
+        let output = run_check(root, "", &[("src/util.sai", util)], &[]);
+        assert!(!output.status.success(), "{label}: a mismatch must fail");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+            "{label}: the mismatch diagnoses TYPE_MISMATCH, not a gate: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label}: the body must not gate: {stdout}"
+        );
+    }
+}
