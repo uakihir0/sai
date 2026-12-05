@@ -6810,6 +6810,21 @@ fn multiparam_generic_instantiations_check() {
     );
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    // Foreign multi-parameter instantiations substitute the same
+    // way — imported and module-qualified shapes both check.
+    let util = "pub enum Either<L, R> {\nLeft(L),\nRight(R),\n}\n";
+    let imp = "use acme:empty/util.{Either}\n";
+    for src in [
+        format!("{}pub fn f(e: Either<I32, Bool>) -> I32 {{ match e {{ Either.Left(v) => v, Either.Right(b) => 0 }}\n}}\n", imp),
+        format!("{}pub fn f() -> Either<I32, Bool> {{ Either.Left(1\n)\n}}\n", imp),
+        "use acme:empty/util\npub fn f(e: util.Either<I32, Bool>) -> I32 { match e { util.Either.Left(v) => v, util.Either.Right(b) => 0 }\n}\n".to_owned(),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
 }
 
 #[test]
