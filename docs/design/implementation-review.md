@@ -507,6 +507,16 @@ remaining use-position frontier is precisely mapped by instrumentation:
   One residual gap is orthogonal: matching directly on a
   projection (`match b.v`) gates exactly like the non-generic
   shape — a scrutinee-position frontier, not a generics gap.
+  **Frontier — call-return instantiation propagation**: probe
+  matrix (R1–R4) confirms non-generic returns propagate fully —
+  `var c = g()` / `match g()` / record projections all pass. The
+  generic shape `var x = g()` with `g() -> MyOpt<I32>` gates
+  because nothing seeds the caller's per-body table: instantiation
+  seeding is a pre-walk syntactic pass, while callee resolution
+  (`direct_call_signatures` keyed by hir-id) only exists after the
+  kernel walk. Closing it needs either driver-side pre-walk callee
+  resolution or a deferred seeding pass — bounded but genuinely
+  new infrastructure, distinct from more scan substitution.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
