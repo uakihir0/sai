@@ -457,6 +457,15 @@ remaining use-position frontier is precisely mapped by instrumentation:
   unit instantiations of parameter leaves, unannotated construction
   inference, multiple instantiations per body, generic functions and
   methods.
+  **Qualified type references are a separate pre-generics frontier**:
+  probe controls showed `pub fn f(p: util.Point) -> I32` gates even
+  for non-generic records — qualified type paths in signature and
+  annotation positions are outside the body-walk admission entirely
+  (IR-1369 covered qualified constructor expressions and patterns, not
+  type positions). `util.MyOpt<I32>` therefore cannot resolve until
+  qualified type references in general land — a slice spanning the
+  signature-lowering and body-walk type resolution rather than the
+  instantiation machinery.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
