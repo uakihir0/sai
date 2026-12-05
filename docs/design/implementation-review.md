@@ -368,6 +368,15 @@ remaining use-position frontier is precisely mapped by instrumentation:
   Once the walk consumes validated semantic types instead, coverage
   should require `FunctionSignatureProjection::Supported` so invalid
   signatures cannot ride through on trivial bodies.
+- Generic record declarations needed only the same admission:
+  `lower_local_record_field_types` already wires
+  `with_field_type_params` end to end (validated binders, fresh field
+  contexts, per-field lowering), so `type Pair<T> { a: T, b: I32 }`
+  checks once the fragment/single-file gates admit plain type
+  parameters. The body-side context (`for_body`) still carries no
+  `local_nominals` at all — body resolution of nominal types is the
+  driver-side scan machinery documented below, which is where
+  instantiation tracking must land.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
