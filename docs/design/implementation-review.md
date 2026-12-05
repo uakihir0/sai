@@ -4,6 +4,52 @@
 
 ## Open for review
 
+## IR-1369-seed: Qualified module paths — design investigation (not yet implemented)
+
+Probe-confirmed gates: `util.Point(...)` construction, `util.Color.Red`
+variant access, and qualified construction with projection all gate,
+while their single-segment imported equivalents (`use ...{Point}` then
+`Point(...)`) all pass after IR-1367/1368/1370.
+
+**Root cause located.** The constructor scan in the primitive body walk
+bails on any callee path that is not a single plain segment:
+
+```rust
+if callee_path.root != PathRoot::Plain
+    || callee_path.segments.len() != 1
+    || callee_path.segments[0].args.is_some()
+{
+    return;
+}
+```
+
+(≈ line 15178 of `crates/sai_driver/src/lib.rs`.) The scan then keys on
+the callee NAME as a string (`normalized_type`) and reverse-maps
+through `record_type_defs` only for transparent aliases.
+
+**Design direction.** The scan tables are DefId-keyed at the bottom:
+foreign scans index by `DefId`, and `record_type_defs` maps
+scope-visible names to `DefId`s. The resolver (`type_paths`) already
+resolves type paths structurally — the open empirical question is
+whether module-qualified paths in expression position receive
+`PathRes` entries today. If they do, the implementation unifies rather
+than extends: resolve the callee path through `type_paths` first —
+single-segment imports and multi-segment qualified paths alike — take
+the `Res::Def(DefKind::Struct | DefKind::Enum, def)` identity, and look
+the scan tables up by `DefId` directly, making the string-name keying
+a fallback instead of the primary path. Enum variant paths
+(`util.Color.Red` — three segments) need the same treatment in the
+`LocalEnumVariantPathResolution` machinery (≈ line 46210), which is the
+larger half of the slice. Sizing: multi-session vein; the constructor
+half is the smaller, higher-value first step since construction is the
+more common shape.
+
+**Adjacent frontier recorded this session.** The integer/float
+constants of spec §16.8.1 (`I32_MAX`, `F64_INFINITY`, …) are
+module-level const items of `sai:core/num` — not associated consts —
+so their availability rides on cross-package module imports of the
+core library itself, a layer above even IR-1369.
+
 ## IR-1375: Record parameters in `-> Str` bodies — the IR-1371 gap resolved
 
 - **Decision.** Single-parameter `-> Str` functions may now take a
