@@ -6509,6 +6509,48 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn qualified_record_construction_checks() {
+    // Records construct through module-alias qualified paths —
+    // `use acme:empty/util` then `util.Point(x: 1, y: 2)` — with the
+    // same field checking imported constructions get (IR-1369). The
+    // scan resolves the alias through the owner's module resolution
+    // and the member through the package member index, keyed by the
+    // record's `DefId` in the foreign scan; the walk merges the scan
+    // tables under the declared name so projections resolve.
+    let util = "pub type Point { x: I32, y: I32 }\n";
+    for source in [
+        "use acme:empty/util\npub fn f() -> I32 { let p = util.Point(x: 1, y: 2)\np.x\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let p = util.Point(x: 1, y: 2)\np.x + p.y\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let p = util.Point(x: 1, y: 2)\nlet q = util.Point(x: 3, y: 4)\np.x + q.y\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let p = util.Point(x: 1, y: 2)\nreturn p.y\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+}
+#[test]
+fn qualified_record_construction_field_type_checks() {
+    // Field values type-check leaf-wise through qualified
+    // constructions: a `Bool` literal where an `I32` field belongs is
+    // a type error, not a gate.
+    let util = "pub type Point { x: I32, y: I32 }\n";
+    let output = run_check(
+        "use acme:empty/util\npub fn f() -> I32 { let p = util.Point(x: true, y: 2)\n0\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout");
+    assert!(
+        !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "qualified constructor field type mismatch should diagnose, not gate: {stdout}"
+    );
+    assert!(!output.status.success(), "type mismatch must fail");
+}
+#[test]
 fn imported_composite_construction_checks() {
     // Foreign records with record-typed fields and foreign enums with
     // nominal payload leaves construct when both types are visible in

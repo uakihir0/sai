@@ -12901,6 +12901,7 @@ fn scan_foreign_record_fields(
                     def,
                     ForeignRecordScan {
                         type_name_span,
+                        declared_name: normalized_type.clone(),
                         fields,
                         candidates,
                         all_fields,
@@ -15204,6 +15205,27 @@ fn check_function_body_primitive_local_block(
                                     }
                                 }
                             }
+                        } else if let ExprKind::Field { .. } = callee.kind {
+                            // Qualified construction `util.Point(...)`: name the
+                            // binding after the record's declared name so field
+                            // projections resolve (IR-1369).
+                            if let Some(record_name) = inputs
+                                .qualified_constructor_sites
+                                .borrow()
+                                .as_ref()
+                                .and_then(|sites| sites.get(&init.hir_id))
+                                .and_then(|site| {
+                                    inputs.foreign_record_scans.borrow().as_ref().and_then(
+                                        |foreign| {
+                                            foreign
+                                                .get(&site.def)
+                                                .map(|scan| scan.declared_name.clone())
+                                        },
+                                    )
+                                })
+                            {
+                                nominal_binding_record_names.insert(binding, record_name);
+                            }
                         }
                     }
                 }
@@ -15278,6 +15300,36 @@ fn check_function_body_primitive_local_block(
                         if !scan.composite_type_texts.is_empty() {
                             record_composite_fields
                                 .insert(name.clone(), scan.composite_type_texts.clone());
+                        }
+                    }
+                }
+                // Qualified constructions (`util.Point`): the record has
+                // no scope-visible name, so merge its scan under the
+                // declared name — the projection machinery keys off
+                // these tables (IR-1369).
+                if let Some(qualified) = inputs.qualified_constructor_sites.borrow().as_ref() {
+                    for site in qualified.values() {
+                        let Some(scan) = foreign.get(&site.def) else {
+                            continue;
+                        };
+                        if records.contains_key(scan.declared_name.as_str()) {
+                            continue;
+                        }
+                        records.insert(scan.declared_name.clone(), scan.fields.clone());
+                        record_meta.insert(
+                            scan.declared_name.clone(),
+                            (
+                                scan.type_name_span,
+                                scan.candidates.clone(),
+                                scan.all_fields.clone(),
+                                scan.str_fields.clone(),
+                            ),
+                        );
+                        if !scan.composite_type_texts.is_empty() {
+                            record_composite_fields.insert(
+                                scan.declared_name.clone(),
+                                scan.composite_type_texts.clone(),
+                            );
                         }
                     }
                 }
@@ -17334,6 +17386,18 @@ fn check_function_body_primitive_local_block(
             constructor_sites
                 .entry(*hir_id)
                 .or_insert_with(|| site.clone());
+            // Name direct construction projection bases (`util.Point(...).x`)
+            // after the declared record so field projections resolve (IR-1369).
+            if let Some(scan) = inputs
+                .foreign_record_scans
+                .borrow()
+                .as_ref()
+                .and_then(|foreign| foreign.get(&site.def))
+            {
+                constructor_record_names
+                    .entry(*hir_id)
+                    .or_insert_with(|| scan.declared_name.clone());
+            }
         }
     }
     *inputs.record_constructor_sites.borrow_mut() = if constructor_sites.is_empty() {
@@ -42402,6 +42466,11 @@ struct CurrentOwnerInputs {
 #[derive(Clone, Debug)]
 struct ForeignRecordScan {
     type_name_span: sai_diagnostics::Span,
+    // Normalized declared name of the record in its owning module.
+    // Qualified constructions (`util.Point`) merge the scan into the
+    // walk's name-keyed tables under this name, since no scope binding
+    // provides one (IR-1369).
+    declared_name: String,
     fields: HashMap<String, sai_resolve::prelude::PrimTy>,
     candidates: Vec<String>,
     all_fields: HashSet<String>,
