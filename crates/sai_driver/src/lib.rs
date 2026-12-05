@@ -13164,6 +13164,23 @@ fn scan_qualified_constructor_sites(
     sites
 }
 
+// A foreign record's declared name backs the scan tables regardless
+// of imports (IR-1369), so reverse lookups that key a record's DefId
+// back to its scan-table name fall back here when the owner's scope
+// cannot name the type — the value-without-import shape projects
+// exactly like the imported one.
+fn foreign_declared_record_name(
+    inputs: &CurrentOwnerInputs,
+    def: sai_hir::DefId,
+) -> Option<String> {
+    inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .and_then(|foreign| foreign.get(&def))
+        .map(|scan| scan.declared_name.clone())
+}
+
 fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
@@ -16242,8 +16259,11 @@ fn check_function_body_primitive_local_block(
                         }) = direct_call_signatures
                             .and_then(|signatures| signatures.get(&init.hir_id))
                         {
-                            if let Some(record_name) =
-                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                            if let Some(record_name) = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| {
                                     // Prefer the declared name — the
                                     // field-projection walk keys
                                     // `records` by it — so a transparent
@@ -16263,6 +16283,7 @@ fn check_function_body_primitive_local_block(
                                             })
                                         })
                                 })
+                                .or_else(|| foreign_declared_record_name(inputs, *output_def))
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
                             }
@@ -18174,14 +18195,18 @@ fn check_function_body_primitive_local_block(
                                 else {
                                     return;
                                 };
-                                let Some(record_name) =
-                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                let Some(record_name) = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| {
                                         defs.iter().find_map(|(name, def)| {
                                             (*def == output_def
                                                 && records.contains_key(name.as_str()))
                                             .then(|| name.clone())
                                         })
                                     })
+                                    .or_else(|| foreign_declared_record_name(inputs, output_def))
                                 else {
                                     return;
                                 };

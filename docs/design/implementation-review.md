@@ -801,9 +801,17 @@ reverse lookup keys the leaf's DefId through the foreign scan's
 declared name (foreign records merge into the scan tables under
 declared names regardless of imports), so `match w { Wrap.V(i) =>
 i.leaf.v }` chains without any leaf import. Record-variant field
-bindings resolve identically. Imported types inside the foreign
-file itself remain outside the slice — a leaf the declaring module
-neither declares nor resolves conservatively stays unresolvable.
+bindings resolve identically. Call-return values seed the binding's
+record name through the same fallback, so `var i = util.make()`
+projects, copies propagate, and direct call-base projections
+(`util.make().n`) read the output record's fields. Imported types
+inside the foreign file itself remain outside the slice — a leaf the
+declaring module neither declares nor resolves conservatively stays
+unresolvable. **Adjacent frontier discovered while probing:**
+qualified *let annotations* (`var i: util.Inner = util.make()`)
+gate even without any projection — the let-annotation machinery
+resolves plain paths only; qualified signature annotations already
+work, so this is a small annotation-resolution follow-up.
 
 ## IR-1368: Cross-module enum variants in expressions and patterns
 

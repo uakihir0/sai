@@ -7296,6 +7296,23 @@ fn foreign_nominal_payload_leaves_resolve_in_the_declaring_module() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+    // Call returns seed the binding's record name through the same
+    // fallback: `var i = util.make()` projects, copies propagate, and
+    // direct call-base projections read the output record's fields —
+    // all without importing the record type itself.
+    let maker_util = "pub type Inner {\nn: I32,\n}\npub fn make() -> Inner { Inner(n: 1)\n}\n";
+    for src in [
+        "use acme:empty/util\npub fn f() -> I32 { var i = util.make()\ni.n\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { var i = util.make()\nvar j = i\nj.n\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { util.make().n\n}\n".to_string(),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", maker_util)], &[]);
+        assert!(
+            output.status.success(),
+            "foreign call-return values project through the declaring module: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     let record_variant_util =
         "pub type Inner {\nn: I32,\n}\npub enum Shape {\nC(inner: Inner, k: I32),\n}\n";
     let output = run_check(
