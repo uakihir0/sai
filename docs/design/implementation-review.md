@@ -890,6 +890,135 @@ local declarations only), substitution-aware traversal through
 generic record bases, composite-shaped mention roots, and
 constructor-rooted traversal.
 
+**Foreign-record traversal — implementation analysis (probed gap,
+not yet implemented).** Both qualified (`util.MyOpt.Some(x)`) and
+bare patterns against a foreign record's instantiated field gate
+today. The implementation surface is smaller than the ordering
+obstacle suggests: `inputs.foreign_record_scans` populates in
+`resolve_function_owner_analyses_inner` *before* the body scan runs
+(the scan itself reads it at line ~15652, ahead of the seeding
+pass), so no repipelining is needed — the seeding pass can borrow
+the foreign scan tables directly. `ForeignRecordScan.
+composite_type_texts` carries exactly the field type texts the
+local traversal parses out of source. The genuine missing piece is
+name resolution *in the foreign module's scope*: the field text
+`MyOpt<I32>` names the enum as the foreign module spells it, and no
+name→DefId table for foreign modules exists in the scan inputs
+today — `scan_foreign_record_fields` builds `declared_records`/
+`declared_enums` internally per module but discards them. The slice
+therefore decomposes as: (a) extend the foreign scan outputs with a
+per-module (or flattened, consistent with the existing
+declared-name discipline) nominal name→DefId table covering both
+records and enums; (b) in the traversal loop, when the root def is
+absent from `record_type_defs`, look up the foreign scan by DefId
+and walk its `composite_type_texts` with the same
+`split_generic_type_text` parsing, resolving bases and leaves
+through the new table plus the existing
+`resolve_text_instantiation_leaf` foreign fallback; (c) nested
+chains across the module boundary then traverse for free since
+leaf/base resolution is already def-keyed. Note the probe's bare
+-variant spelling gates for an independent reason — bare variant
+resolution does not exist at all — so the slice's regression tests
+must use module-qualified variant paths.
+
+**Foreign traversal — implementation state (mid-flight handoff).**
+The seeding side of the slice is implemented on branch
+`devin/foreign-traversal` (uncommitted-to-main worktree state at
+handoff): `ForeignEnumScan` gained a `declared_name` field, and the
+transitive seeding loop has a foreign branch that flattens every
+scanned foreign record/enum declared name into a nominal table
+(ambiguous cross-module names skipped), walks foreign
+`composite_type_texts` with the same parsing, and seeds vacant-only
+— compiles clean. **However the probe bisect re-scoped the slice
+significantly: even the NON-GENERIC control
+(`match h.w { util.Color.Red => .. }` with `h: util.Holder2`,
+`type Holder2 { w: Color }`) gates.** The blocker is therefore not
+instantiation seeding at all — foreign record projections as match
+scrutinees are unsupported one layer down, for plain enum fields
+alike. Next steps in order: (1) probe whether a let-mediated copy
+(`let w = h.w` / matching a copied projection) checks — if yes the
+gap is scrutinee keying only, if no the foreign projection scan
+itself does not key composite fields; (2) trace the projection
+scan's foreign field-type resolution — the keying machinery
+resolves field type texts against local tables, and foreign
+composite fields likely never become keyed projections; (3) only
+then does the seeding implementation here become load-bearing. The
+bisect probes live in `zzz_probe_foreign_traversal` in
+check_empty_source.rs (uncommitted) — convert the passing shapes
+into regression tests once the downstream blocker is fixed. The
+seeding implementation itself is conservative-additive (foreign
+defs were previously skipped entirely) and can either ride the
+downstream fix's PR or be validated independently first.
+**Bisect answer (decisive):** `let w = h.w` gates even when the
+copy is merely *used as a value* with no match at all, while a
+primitive projection of the same foreign record (`let x = h.p`)
+passes — so foreign composite-field projections never key in the
+scan at all, independent of match machinery. The fix belongs in
+the projection scan's foreign field-type resolution: foreign
+`composite_type_texts` need the same nominal keying path local
+composite fields already get, resolving the type text through the
+flattened foreign nominal table (or per-module scope). Once a
+foreign enum-typed projection keys as a nominal value, the match
+scrutinee machinery (already nominal-keyed) and the seeding
+implementation on this branch should compose without further
+surgery.
+
+**Landed — the consumption-side fix was small and surgical.** The
+composite-field nominal keying in the projection scan (driver
+~line 18720) already fell back to foreign *record* scans by
+declared name, exactly per the design comment that the field type
+text means what the declaring module means — but (a) the guard
+only consulted `records`/`enum_variant_order` name tables, into
+which foreign enums never merge unless imported by name (the enum
+merge lacks the declared-name fallback loop records have — a
+deliberate visibility discipline, since those tables drive
+bare-name constructor resolution), and (b) the def resolution's
+fallback covered `foreign_record_scans` only, never
+`foreign_enum_scans`. Rather than touching the merge tables —
+which would have leaked foreign names into bare constructor
+resolution — the fix extends the keying path itself: the guard
+additionally accepts base names carried by either foreign scan
+table, and the resolution chains a foreign enum scan fallback
+using the `declared_name` field added to `ForeignEnumScan` for
+this slice. Combined with the seeding implementation, foreign
+instantiated projections now check end to end: `match h.v` with
+`h: util.Holder` where `type Holder { v: MyOpt<I32> }` passes,
+non-generic `match h.w` passes, let-mediated copies pass, and
+mistyped payloads / missing variants diagnose TYPE_MISMATCH /
+NON_EXHAUSTIVE exactly like local records. Regression coverage:
+`foreign_record_nominal_field_projections_check`. Known accepted
+limitation, consistent with the pre-existing record fallback:
+resolution iterates the scan tables, so two foreign modules
+exporting the same declared name resolve first-found rather than
+diagnosing ambiguity — the seeding side is stricter (skips
+ambiguous names), so a collision gates conservatively at worst.
+
+**Deeper trace (partial, next-step entry points).** The foreign
+merge machinery already exists and already carries composite
+fields: at driver line ~16882-16910 every foreign scan merges into
+`records`/`record_meta`/`record_composite_fields` under its
+`declared_name`, with `merged_composite` copying the scan's
+`composite_type_texts` verbatim, and foreign enums likewise merge
+into `enum_variant_order` under declared names. Direct foreign
+enum parameters (`pub fn f(e: util.E)` matching `util.E.V(x)`)
+have passing tests since IR-1369, so foreign enums do resolve in
+matches. The composite merge being present means the gate for
+`let w = h.w` lives in the *consumption* half: either (a) the
+projection scan never keys `h.w` as a composite projection at all
+— the scan walk's field-type classification for foreign-merged
+records may still consult only local declaration tables upstream
+of the merge, or reject the record binding before field lookup —
+or (b) the keyed projection's nominal resolution fails because
+the composite type text `Color` is looked up in tables the merge
+populates under a *different* key discipline than the consumption
+lookup expects. Next step: instrument the scan walk where
+composite projection initializers resolve (`nominal_field_projections`
+insertion for `let w = h.w` shapes) and determine whether the
+projection keys but misresolves, or never keys; the two branches
+have very different fixes. Entry points: the copy-projection
+seeding inside the scan fixpoint (~line 16570 comment "`let i =
+o.inner`") and the nominal projection keying at ~line 18411.
+
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
 the three primitive-only programs pass (`free-shipping-check`,

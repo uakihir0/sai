@@ -13627,6 +13627,7 @@ fn scan_foreign_record_fields(
                 enum_scans.insert(
                     enum_def,
                     ForeignEnumScan {
+                        declared_name: normalized_enum.clone(),
                         variant_order,
                         unit_variants,
                         tuple_variants,
@@ -16015,17 +16016,111 @@ fn check_function_body_primitive_local_block(
                     });
                 }
                 let mut transitive_visited: HashSet<sai_hir::DefId> = HashSet::new();
+                // Nominal names spelled in foreign field type texts
+                // resolve in the foreign module's scope: flatten the
+                // declared names of every scanned foreign record and
+                // enum into one table, skipping names ambiguous
+                // across modules — consistent with the declared-name
+                // discipline the consumption merge already uses.
+                let mut foreign_nominal_defs: HashMap<String, sai_hir::DefId> = HashMap::new();
+                let mut ambiguous_foreign_names: HashSet<String> = HashSet::new();
+                if let Some(foreign) = inputs.foreign_record_scans.borrow().as_ref() {
+                    for (scan_def, scan) in foreign.iter() {
+                        if foreign_nominal_defs
+                            .insert(scan.declared_name.clone(), *scan_def)
+                            .is_some()
+                        {
+                            ambiguous_foreign_names.insert(scan.declared_name.clone());
+                        }
+                    }
+                }
+                if let Some(foreign) = inputs.foreign_enum_scans.borrow().as_ref() {
+                    for (scan_def, scan) in foreign.iter() {
+                        if foreign_nominal_defs
+                            .insert(scan.declared_name.clone(), *scan_def)
+                            .is_some()
+                        {
+                            ambiguous_foreign_names.insert(scan.declared_name.clone());
+                        }
+                    }
+                }
+                for name in &ambiguous_foreign_names {
+                    foreign_nominal_defs.remove(name);
+                }
                 while let Some(def) = transitive_pending.pop() {
                     if !transitive_visited.insert(def) {
                         continue;
                     }
-                    let Some(record_name) =
-                        inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                            defs.iter().find_map(|(name, record_def)| {
-                                (*record_def == def).then(|| name.clone())
-                            })
+                    // Foreign records carry no local declaration, but
+                    // their scan preserves the composite field type
+                    // texts: walk them with the same instantiation
+                    // parsing, resolving names in the foreign module's
+                    // scope through the flattened table.
+                    let local_record = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                        defs.iter().find_map(|(name, record_def)| {
+                            (*record_def == def).then(|| name.clone())
                         })
-                    else {
+                    });
+                    if local_record.is_none() {
+                        let foreign_texts: Vec<String> = inputs
+                            .foreign_record_scans
+                            .borrow()
+                            .as_ref()
+                            .and_then(|foreign| foreign.get(&def))
+                            .map(|scan| scan.composite_type_texts.values().cloned().collect())
+                            .unwrap_or_default();
+                        for type_text in foreign_texts {
+                            if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
+                                let normalized_base = sai_syntax::normalize_identifier(
+                                    base.strip_prefix("r#").unwrap_or(base.as_str()),
+                                );
+                                let base_def = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(normalized_base.as_str()).copied())
+                                    .or_else(|| {
+                                        foreign_nominal_defs.get(normalized_base.as_str()).copied()
+                                    });
+                                let Some(base_def) = base_def else {
+                                    continue;
+                                };
+                                let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
+                                    .iter()
+                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                    .collect();
+                                if let Some(leaves) = leaves {
+                                    for leaf in &leaves {
+                                        if let InstantiationLeaf::Nominal(leaf_def) = leaf {
+                                            transitive_pending.push(*leaf_def);
+                                        }
+                                    }
+                                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                                        generic_instantiations.entry(base_def)
+                                    {
+                                        slot.insert(leaves);
+                                    }
+                                }
+                            } else {
+                                let normalized = sai_syntax::normalize_identifier(
+                                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
+                                );
+                                let field_def = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(normalized.as_str()).copied())
+                                    .or_else(|| {
+                                        foreign_nominal_defs.get(normalized.as_str()).copied()
+                                    });
+                                if let Some(field_def) = field_def {
+                                    transitive_pending.push(field_def);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(record_name) = local_record else {
                         continue;
                     };
                     // Only records declared in this file traverse —
@@ -18634,17 +18729,37 @@ fn check_function_body_primitive_local_block(
                                     Some((base, args)) => (base, Some(args)),
                                     None => (ty.clone(), None),
                                 };
+                                // The field type text means what the
+                                // declaring module means by the name —
+                                // foreign scans key under declared
+                                // names regardless of imports, so a
+                                // foreign record or enum the owner's
+                                // scope cannot name still admits the
+                                // projection here.
+                                let foreign_declared = |inputs: &CurrentOwnerInputs| {
+                                    let in_records =
+                                        inputs.foreign_record_scans.borrow().as_ref().is_some_and(
+                                            |foreign| {
+                                                foreign.iter().any(|(_, scan)| {
+                                                    scan.declared_name.as_str() == base.as_str()
+                                                })
+                                            },
+                                        );
+                                    in_records
+                                        || inputs.foreign_enum_scans.borrow().as_ref().is_some_and(
+                                            |foreign| {
+                                                foreign.iter().any(|(_, scan)| {
+                                                    scan.declared_name.as_str() == base.as_str()
+                                                })
+                                            },
+                                        )
+                                };
                                 if !records.contains_key(base.as_str())
                                     && !enum_variant_order.contains_key(base.as_str())
+                                    && !foreign_declared(inputs)
                                 {
                                     return None;
                                 }
-                                // The field type text means what the
-                                // declaring module means by the name —
-                                // foreign scans merge under declared
-                                // names regardless of imports, so the
-                                // nominal key resolves through them
-                                // when the owner's scope cannot.
                                 let def = inputs
                                     .record_type_defs
                                     .borrow()
@@ -18652,6 +18767,16 @@ fn check_function_body_primitive_local_block(
                                     .and_then(|defs| defs.get(base.as_str()).copied())
                                     .or_else(|| {
                                         inputs.foreign_record_scans.borrow().as_ref().and_then(
+                                            |foreign| {
+                                                foreign.iter().find_map(|(def, scan)| {
+                                                    (scan.declared_name.as_str() == base.as_str())
+                                                        .then_some(*def)
+                                                })
+                                            },
+                                        )
+                                    })
+                                    .or_else(|| {
+                                        inputs.foreign_enum_scans.borrow().as_ref().and_then(
                                             |foreign| {
                                                 foreign.iter().find_map(|(def, scan)| {
                                                     (scan.declared_name.as_str() == base.as_str())
@@ -44778,6 +44903,11 @@ struct ForeignRecordScan {
 // primitive-only in this slice: nominal leaves skip the variant.
 #[derive(Clone, Debug)]
 struct ForeignEnumScan {
+    // Normalized declared name of the enum in its owning module —
+    // the same discipline as ForeignRecordScan::declared_name, used
+    // here to resolve nominal names spelled in foreign field type
+    // texts during transitive instantiation traversal.
+    declared_name: String,
     variant_order: Vec<String>,
     unit_variants: HashSet<String>,
     tuple_variants: HashMap<String, Vec<sai_ty::typeck::body::ConstructorFieldType>>,
