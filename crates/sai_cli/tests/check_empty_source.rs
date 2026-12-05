@@ -6509,6 +6509,31 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn qualified_enum_variant_paths_check() {
+    // Enum variants construct and match through module-alias
+    // qualified paths — `use acme:empty/util` then `util.Color.Red`
+    // and `util.Shape.Circle(1)` — with the same checking imported
+    // variants get (IR-1369). The pipeline scan resolves the alias
+    // through module resolution or the scope bindings directly for
+    // pattern paths, the type member through the package member
+    // index, and validates variants against the foreign enum scan.
+    let util = "pub enum Color { Red, Green }\npub enum Shape { Circle(I32), Dot }\n";
+    for source in [
+        "use acme:empty/util\npub fn f() -> I32 { let c = util.Color.Red\n0\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let s = util.Shape.Circle(1)\n0\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let c = util.Color.Red\nmatch c { util.Color.Red => 1, _ => 0\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let c = util.Color.Red\nmatch c { util.Color.Red | util.Color.Green => 1, _ => 0\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> I32 { let s = util.Shape.Circle(41)\nmatch s { util.Shape.Circle(r) => r, _ => 0\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> util.Color { util.Color.Red\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+}
+#[test]
 fn qualified_record_construction_checks() {
     // Records construct through module-alias qualified paths —
     // `use acme:empty/util` then `util.Point(x: 1, y: 2)` — with the
