@@ -169,20 +169,30 @@ scope-visible name.
 
 **Remaining gaps, precisely scoped:**
 
-- Record-shaped enum variant CONSTRUCTION through qualified paths
-  landed (`util.E.V(x: 1)` in tail, let, and statement positions,
-  leaf-wise `TYPE_MISMATCH` validation) — `scan_qualified_record_variant_sites`
-  follows the tuple-variant template with conservative structural
-  validation. PATTERNS (`util.E.V(x: r)` in match arms) remain gated:
-  a scan arm extending `scan_qualified_enum_pattern_sites` exists on
-  local branch `devin/wip-ir-1369-record-variant-patterns` (compiles,
-  populates `EnumPatternSite.record` conservatively) but probe still
-  gates — the foreign scan populates `record_variants` correctly, so
-  the failure is downstream: instrument the scan-arm hit and merged
-  `sites.len()` to bisect scan vs walk-merge vs kernel consumption
-  (the kernel's record-pattern verification of qualified paths is the
-  prime suspect — payload-binding seeding at ≈ line 16658 runs only in
-  the walk's own scan loop, not for merged qualified sites).
+- Record-shaped enum variants through qualified paths are fully
+  landed — construction (`util.E.V(x: 1)`, tail/let/statement) and
+  match patterns (`util.E.V(x: r)`, named/punned/wildcard). The
+  pattern half surfaced a latent bug: qualified-only matches never
+  populated `enum_variant_counts`, so the exhaustiveness verdict
+  compared coverage against `usize::MAX` and every qualified match
+  diagnosed `NON_EXHAUSTIVE_MATCH` — the walk merge now seeds counts
+  from the foreign scan's variant order. (The bug affected unit and
+  tuple qualified patterns alike; record patterns were simply where
+  instrumentation caught it — scan inserted, merge merged, kernel
+  consumed, yet the verdict failed.)
+
+**V4 frontier re-probed — paradox inversion.** Enum variant
+expressions in `if` branch tails: the QUALIFIED/IMPORTED case now
+passes (`if c { util.Color.Red } else { util.Color.Green }` as a
+`-> util.Color` tail) — fixed incidentally by the qualified scan
+work — while the LOCAL case (`-> Color` with `Color.Red` branches)
+GATES. Scan coverage is not the cause: `visit_expression_tree`
+descends into `if` branches fully (cond, then-block, els). The gate
+is downstream — the local scan's name-keyed insertion path or the
+kernel/driver admission for nominal tails. Next probe: instrument
+whether the local scan inserts `enum_variant_sites` for branch-tail
+Field expressions, then whether the kernel's nominal-tail Field arm
+is reached.
 - Enum variant expressions in `if`/`else` branch tails gate even for
   IMPORTED enums (control-probed: not qualified-specific) — a general
   visitor-coverage frontier independent of IR-1369.
