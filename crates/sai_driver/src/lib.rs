@@ -8924,10 +8924,17 @@ fn check_function_body_shape_dispatch(
     };
 
     let diagnostics = if let Some((parameter, body_parameter)) = parameter {
-        let parameter_family =
-            resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs)
-                .and_then(str_parameter_family);
-        if let Some(parameter_family) = parameter_family
+        let parameter_direct =
+            resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs);
+        let parameter_family = parameter_direct.and_then(str_parameter_family);
+        // A record parameter carries no `Str` family — it never seeds the
+        // local group — but it must not fail admission either: its field
+        // projections (`n.first` for a `first: Str` field) resolve through
+        // the scan-seeded projection tables the tail walk already
+        // consults, so `-> Str` bodies can return them.
+        let nominal_parameter = matches!(parameter_direct, Some(FunctionDirectType::Record(_)))
+            || resolve_record_type_def(*parameter.ty, type_paths).is_some();
+        if (parameter_family.is_some() || nominal_parameter)
             && matches!(
                 sig.ret.and_then(|ty| {
                     resolve_function_direct_type(*ty, type_paths, symbols, inputs)
@@ -8938,14 +8945,18 @@ fn check_function_body_shape_dispatch(
             // A `Str`/scalar parameter seeds the local group: `let copy =
             // param` and a param-path tail or scrutinee resolve through
             // it. Scalar parameters are concrete-typed like the checker's
-            // parameter local — they carry no literal seed.
-            let mut str_bindings = StrLocalBindings::from([(
-                body_parameter.binding,
-                StrLocalEntry {
-                    family: parameter_family,
-                    literal: None,
-                },
-            )]);
+            // parameter local — they carry no literal seed. A record
+            // parameter seeds nothing.
+            let mut str_bindings = StrLocalBindings::default();
+            if let Some(parameter_family) = parameter_family {
+                str_bindings.insert(
+                    body_parameter.binding,
+                    StrLocalEntry {
+                        family: parameter_family,
+                        literal: None,
+                    },
+                );
+            }
             let augmented_str_calls = str_method_call_signatures(
                 block,
                 &str_bindings,

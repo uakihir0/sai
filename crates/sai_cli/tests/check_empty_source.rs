@@ -6379,6 +6379,40 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn str_body_record_parameter_projections_check() {
+    for source in [
+        "type Name { first: Str, age: I32 }
+pub fn f(n: Name) -> Str { n.first
+}
+pub const K: I32 = 1
+",
+        "type Name { first: Str, age: I32 }
+pub fn f(n: Name) -> Str { return n.first
+}
+pub const K: I32 = 1
+",
+        "type Name { first: Str, age: I32 }
+pub fn f(n: Name) -> Str { let x = n.first
+x
+}
+pub const K: I32 = 1
+",
+        "type Name { first: Str, age: I32 }
+pub fn f(n: Name) -> Str { \"a\"
+}
+pub const K: I32 = 1
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "record-parameter Str bodies must check, got {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn primitive_inherent_method_chains_check() {
     for source in [
         "pub fn f(x: I32) -> I32 { x.abs().signum()
