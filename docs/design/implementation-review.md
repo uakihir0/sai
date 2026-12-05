@@ -368,6 +368,19 @@ remaining use-position frontier is precisely mapped by instrumentation:
   Once the walk consumes validated semantic types instead, coverage
   should require `FunctionSignatureProjection::Supported` so invalid
   signatures cannot ride through on trivial bodies.
+- Construction-scan findings (post-#650 probes): unit variants of
+  generic enums already register in the variant scan unconditionally,
+  so `let x = MyOpt.None` checks without any new machinery — correct,
+  since unit construction needs no instantiation. Tuple/record variant
+  payloads resolve textually in the scan (`primitive_method_field_type`
+  or the record-definition table): a parameter payload like `T` matches
+  neither, so `Some(T)` is never registered and construction gates
+  conservatively. Nonexistent variants on generic enums already
+  diagnose properly (not the coverage gate). `ConstructorFieldType`
+  needs a parameter-indexed leaf variant, the scan needs the enum's
+  parameter names to recognize them, and construction sites need the
+  substitution of the site's instantiation — exactly the slice-(b)
+  machinery below.
 - The correct slice order for use positions: (a) thread semantic
   signature types (or `local_nominals` for on-the-spot lowering) into
   the walk admission, keying opaque nominal bindings by interned
