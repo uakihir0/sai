@@ -862,12 +862,18 @@ paths — the kernel needed no changes since it is table-driven.
 Harness probing also confirmed the *generic* qualified spelling
 (`var x: util.MyOpt<I32> = ..`) already resolved through
 `resolve_generic_nominal_instantiation`, so the slice shrank to
-the non-generic path alone. Residual boundary: a wrong-type
-initializer under a qualified annotation conservatively gates where
-the imported spelling diagnoses `TYPE_MISMATCH` — soundness is
-preserved (the program is rejected either way); the diagnostic
-parity gap sits in the constructor-mismatch machinery. Probe
-harness note: ad-hoc CLI probing misleads twice over — `sai check`
+the non-generic path alone. Correction (PR #66x follow-up): the
+initially recorded residual boundary — a wrong-type initializer
+under a qualified annotation gating where the imported spelling
+diagnoses `TYPE_MISMATCH` — was an artifact of invalid probing and
+does not exist: with the harness's required `use acme:empty/util`
+module import in place, every combination of qualified/imported
+annotation and construction spelling diagnoses `TYPE_MISMATCH` with
+no gate, pinned by
+`qualified_let_annotations_diagnose_initializer_mismatches`. The
+false observation was itself the probe-harness trap documented
+below — the probe omitted the module import, so the whole command
+fell back before type checking. Probe harness note: ad-hoc CLI probing misleads twice over — `sai check`
 without the test harness's exact package layout reports a fallback
 `FEATURE_NOT_IMPLEMENTED` for the whole command, and piping the
 cargo invocation makes `$?` the pipe tail's exit status. Probe
