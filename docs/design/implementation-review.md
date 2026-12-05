@@ -117,13 +117,18 @@ alias base, and the member lookup returns `Found` — yet validation
 still produces zero sites, so the slice is inert and not user-visible.
 Remaining work, in order:
 
-1. Diagnose the validation gap: the failure sits between the
-   successful `Found` lookup and site insertion. Suspects: the
-   member's `binding.res` is not `DefKind::Struct` as the scan
-   expects, the foreign scan lookup misses the `DefId`, or the
-   conservative argument validation rejects. One instrumented probe
-   printing `binding.res` and the foreign-scan hit decides it — but
-   note the probe-output pitfall below.
+1. Diagnose the validation gap — NARROWED in the same session: the
+   member binding IS a `DefKind::Struct` match (the probe passed that
+   arm), the foreign scan lookup hits (`foreign hit: true`), the scan
+   contents are correct (`fields=2 candidates=2`, no composite
+   fields), both constructor arguments resolve in the scan (`arg
+   field: x`, `arg field: y` with no lookup miss). The argument
+   validation loop therefore COMPLETES. The failure is downstream of
+   it: either the candidates coverage check (immediately after the
+   loop) or — if the site in fact registers — the gate is in the
+   walk's admission or kernel layers, which remain unprobed either
+   way. The single next probe: print the scan's final `sites.len()`
+   and the walk-merge hit to bisect those two possibilities.
 2. Even with sites registering, downstream layers are unprobed: the
    walk's admission whitelists almost certainly reject call
    expressions whose callee is a field chain, and the kernel's
