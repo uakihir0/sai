@@ -7262,6 +7262,69 @@ fn foreign_generic_record_use_positions_check() {
 }
 
 #[test]
+fn foreign_nominal_payload_leaves_resolve_in_the_declaring_module() {
+    // `util` declares both `Color` and `Wrap.V(Color)`. Matching the
+    // payload does not require importing the leaf type into the using
+    // module: the leaf means what the declaring module means by the
+    // name, so the scan resolves it there first — the value-without-
+    // import shape checks, exhaustiveness included.
+    let util = "pub enum Color {\nRed,\nBlue,\n}\npub enum Wrap {\nV(Color),\nU(I32),\n}\npub fn make() -> Wrap { Wrap.V(Color.Red)\n}\n";
+    for src in [
+        "use acme:empty/util.{Wrap}\npub fn f(w: Wrap) -> I32 { match w { Wrap.V(c) => 1, Wrap.U(x) => x }\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { var w = util.make()\nmatch w { util.Wrap.V(c) => 1, util.Wrap.U(x) => x }\n}\n".to_string(),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", util)], &[]);
+        assert!(
+            output.status.success(),
+            "foreign nominal payloads resolve through the declaring module: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Payload bindings project without the leaf import too: the
+    // reverse lookup keys the leaf's DefId through the foreign scan's
+    // declared name, and chained projections resolve each step the
+    // same way.
+    let leaf_util = "pub type Leaf {\nv: I32,\n}\npub type Inner {\nleaf: Leaf,\nn: I32,\n}\npub enum Wrap {\nV(Inner),\n}\n";
+    for src in [
+        "use acme:empty/util.{Wrap}\npub fn f(w: Wrap) -> I32 { match w { Wrap.V(i) => i.n }\n}\n".to_string(),
+        "use acme:empty/util.{Wrap}\npub fn f(w: Wrap) -> I32 { match w { Wrap.V(i) => i.leaf.v }\n}\n".to_string(),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", leaf_util)], &[]);
+        assert!(
+            output.status.success(),
+            "foreign payload bindings project through the declaring module: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let record_variant_util =
+        "pub type Inner {\nn: I32,\n}\npub enum Shape {\nC(inner: Inner, k: I32),\n}\n";
+    let output = run_check(
+        "use acme:empty/util.{Shape}\npub fn f(s: Shape) -> I32 { match s { Shape.C(inner: i, k) => i.n + k }\n}\n",
+        "",
+        &[("src/util.sai", record_variant_util)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "record-variant field bindings project through the declaring module: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // Exhaustiveness still diagnoses through the same resolution.
+    let output = run_check(
+        "use acme:empty/util.{Wrap}\npub fn f(w: Wrap) -> I32 { match w { Wrap.V(c) => 1 }\n}\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE"),
+        "a non-exhaustive foreign-payload match reports NON_EXHAUSTIVE: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn foreign_generic_enum_use_positions_check() {
     // Imported generic enums substitute payload leaves through the
     // importing body's unique instantiation at consumption time:
