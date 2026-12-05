@@ -6622,6 +6622,58 @@ fn realistic_multifile_program_checks() {
 }
 
 #[test]
+fn str_enum_payloads_check() {
+    // `Str` enum payload leaves construct and match like primitive
+    // ones — locally, in record-shaped variants, across module
+    // boundaries, and through generic substitution (`MyOpt<Str>`).
+    // Wrongly typed payloads surface leaf mismatches.
+    let gdecl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for src in [
+        "pub enum E {\nV(Str),\nW,\n}\npub fn f() -> E { E.V(\"a\")\n}\n".to_owned(),
+        "pub enum E {\nV(Str),\nW,\n}\npub fn f(e: E) -> I32 { match e { E.V(s) => 1, E.W => 0 }\n}\n".to_owned(),
+        "pub enum E {\nV(s: Str),\nW,\n}\npub fn f() -> E { E.V(s: \"a\"\n)\n}\n".to_owned(),
+        "pub enum E {\nV(s: Str),\nW,\n}\npub fn f(e: E) -> I32 { match e { E.V(s: x) => 1, E.W => 0 }\n}\n".to_owned(),
+        format!("{}pub fn f() -> MyOpt<Str> {{ MyOpt.Some(\"a\")\n}}\n", gdecl),
+        format!("{}pub fn f(m: MyOpt<Str>) -> I32 {{ match m {{ MyOpt.Some(s) => 1, MyOpt.None => 0 }}\n}}\n", gdecl),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // Foreign shapes: imported non-generic and generic Str payloads.
+    let util = "pub enum E {\nV(Str),\nW,\n}\npub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    assert!(
+        run_check(
+            "use acme:empty/util.{E}\npub fn f() -> E { E.V(\"a\")\n}\n",
+            "",
+            &[("src/util.sai", util)],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_check(
+            "use acme:empty/util.{MyOpt}\npub fn f() -> MyOpt<Str> { MyOpt.Some(\"a\")\n}\n",
+            "",
+            &[("src/util.sai", util)],
+            &[],
+        )
+        .status
+        .success()
+    );
+    // Wrongly typed payloads surface leaf type mismatches, not gates.
+    for src in [
+        "pub enum E {\nV(Str),\nW,\n}\npub fn f() -> E { E.V(1)\n}\n".to_owned(),
+        format!("{}pub fn f() -> MyOpt<Str> {{ MyOpt.Some(1)\n}}\n", gdecl),
+    ] {
+        let wrong = run_check(&src, "", &[], &[]);
+        assert!(!wrong.status.success());
+        let stdout = String::from_utf8_lossy(&wrong.stdout);
+        assert!(stdout.contains("TYPE_MISMATCH"), "{stdout}");
+        assert!(!stdout.contains("FEATURE_NOT_IMPLEMENTED"), "{stdout}");
+    }
+}
+
+#[test]
 fn breadth_shapes_check() {
     let cases: [(&str, &str, bool); 10] = [
         (
