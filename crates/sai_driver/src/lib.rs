@@ -15664,72 +15664,27 @@ fn check_function_body_primitive_local_block(
                 _ => {}
             });
         }
-        // Call-return propagation: `var x = g()` with `g() ->
-        // MyOpt<I32>` seeds the caller's table from the callee's
-        // declared return instantiation, so the value flowing in
-        // checks like a mention did. The map keys local function
-        // names to their AST return types — sibling HIR is outside
-        // this owner's reach, and the extraction is text-keyed like
-        // the construction scan's payload leaves. Calls whose callee
-        // is not a local plain-path function seed nothing, so
-        // imported, method, and shadowed calls gate exactly like
-        // before; conflicting returns across a body's calls gate the
-        // body under the same unique-instantiation invariant.
-        let mut call_return_instantiations: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> =
-            Vec::new();
-        if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
-            let mut function_returns: Vec<(String, sai_syntax::ast::Type)> = Vec::new();
-            for item in source_file.items() {
-                if let ast::Item::Function(function) = item {
-                    let Some(name) = function.name().and_then(|name| name.token()) else {
-                        continue;
-                    };
-                    let normalized = sai_syntax::normalize_identifier(
-                        name.text().strip_prefix("r#").unwrap_or(name.text()),
-                    );
-                    if let Some(ret_ty) = function.ret_type().and_then(|ret| ret.ty()) {
-                        function_returns.push((normalized, ret_ty));
-                    }
-                }
-            }
-            if !function_returns.is_empty() {
-                let mut collect_call_returns = |block: &HirBlock<'_>| {
-                    visit_block_expressions(block, &mut |expression| {
-                        let ExprKind::Call { callee, .. } = expression.kind else {
-                            return;
-                        };
-                        let ExprKind::Path(callee_path) = callee.kind else {
-                            return;
-                        };
-                        if callee_path.root != PathRoot::Plain
-                            || callee_path.segments.len() != 1
-                            || callee_path.segments[0].args.is_some()
-                        {
-                            return;
-                        }
-                        let Ok(callee_name) = symbols.resolve(callee_path.segments[0].name.sym)
-                        else {
-                            return;
-                        };
-                        let normalized = sai_syntax::normalize_identifier(
-                            callee_name
-                                .strip_prefix("r#")
-                                .unwrap_or(callee_name.as_ref()),
-                        );
-                        for (function_name, ret_ty) in &function_returns {
-                            if *function_name == normalized {
-                                collect_ast_generic_instantiations(
-                                    ret_ty,
-                                    inputs,
-                                    &mut call_return_instantiations,
-                                );
-                            }
-                        }
-                    });
-                };
-                collect_call_returns(body_block);
-            }
-        }
+        // Call-return propagation merges the owner-level table the
+        // coverage filter signed against: it already carries callee
+        // instantiations adopted from the body's direct calls, so
+        // `var x = g()` with `g() -> MyOpt<I32>` seeds the scan table
+        // exactly like a mention — foreign callees included, since the
+        // adoption reads signature-carried instantiations rather than
+        // anything file-local. The entries are consistent with the
+        // signature-derived seeding by construction, so the merge
+        // below cannot conflict on them; let-annotation mentions still
+        // conflict-check on their own terms.
+        let call_return_instantiations: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> = inputs
+            .body_generic_instantiations
+            .borrow()
+            .as_ref()
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|(def, instantiation)| (*def, instantiation.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         for (def, instantiation) in let_annotation_instantiations
             .into_iter()
             .chain(call_return_instantiations)
@@ -21686,7 +21641,6 @@ fn resolve_nominal_instantiation_argument(
     inputs: &CurrentOwnerInputs,
 ) -> Option<InstantiationLeaf> {
     let _ = symbols;
-    let _ = inputs;
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
@@ -21811,106 +21765,6 @@ fn collect_generic_instantiations_recursively(
                     *arg_ty, type_paths, symbols, inputs, out,
                 );
             }
-        }
-    }
-}
-
-/// AST-level counterpart of the recursive instantiation collector,
-/// keyed by source text exactly like the construction scan's payload
-/// leaves. Call-return seeding needs sibling functions' return types
-/// before the kernel walk, when only the module AST is at hand:
-/// `MyOpt<I32>` resolves its base through the nominal def map and
-/// each argument leaf-wise — primitive, `Str`, or a nominal def —
-/// recursing into generic arguments so nested mentions seed too.
-/// Unresolvable leaves fail the whole extraction, so generic
-/// functions (`-> MyOpt<T>`), qualified returns, and unsupported
-/// shapes seed nothing and gate exactly like before.
-fn collect_ast_generic_instantiations(
-    ty: &sai_syntax::ast::Type,
-    inputs: &CurrentOwnerInputs,
-    out: &mut Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)>,
-) {
-    use sai_syntax::ast::AstNode as _;
-    let Some(path) = sai_syntax::ast::PathType::cast(ty.syntax().clone()) else {
-        return;
-    };
-    let segments: Vec<_> = path.segments().collect();
-    let [segment] = segments.as_slice() else {
-        return;
-    };
-    let Some(args) = segment.generic_args() else {
-        return;
-    };
-    let leaf_of = |ty: &sai_syntax::ast::Type| -> Option<InstantiationLeaf> {
-        let range = ty.syntax().text_range();
-        let text = inputs
-            .source
-            .text()
-            .get(range.start().to_usize()..range.end().to_usize())?;
-        let trimmed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some(primitive) = primitive_method_field_type(&trimmed) {
-            return Some(InstantiationLeaf::Primitive(primitive));
-        }
-        if trimmed == "Str" {
-            return Some(InstantiationLeaf::Str);
-        }
-        let normalized =
-            sai_syntax::normalize_identifier(trimmed.strip_prefix("r#").unwrap_or(&trimmed));
-        // Nested generic arguments yield the bare nominal leaf — the
-        // nested definition's own instantiation seeds through the
-        // recursion below, exactly like the HIR-level collector.
-        let base = normalized.split('<').next().unwrap_or(&normalized);
-        inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get(base).copied())
-            .map(InstantiationLeaf::Nominal)
-    };
-    let Some(type_name) = segment.name() else {
-        return;
-    };
-    let name_range = type_name.syntax().text_range();
-    let Some(name_text) = inputs
-        .source
-        .text()
-        .get(name_range.start().to_usize()..name_range.end().to_usize())
-    else {
-        return;
-    };
-    let normalized_type =
-        sai_syntax::normalize_identifier(name_text.strip_prefix("r#").unwrap_or(name_text));
-    let def = inputs
-        .record_type_defs
-        .borrow()
-        .as_ref()
-        .and_then(|defs| defs.get(normalized_type.as_str()).copied());
-    let mut instantiation = Vec::new();
-    let mut failed = false;
-    for arg in args.type_args() {
-        let Some(arg_ty) = arg.ty() else {
-            failed = true;
-            break;
-        };
-        match leaf_of(&arg_ty) {
-            Some(leaf) => instantiation.push(leaf),
-            None => {
-                failed = true;
-                break;
-            }
-        }
-    }
-    if let Some(def) = def
-        && !failed
-        && !instantiation.is_empty()
-    {
-        out.push((def, instantiation));
-    }
-    // Recurse into the type arguments regardless of whether the outer
-    // extraction succeeded — mirroring the HIR-level collector.
-    for arg in args.type_args() {
-        if let Some(arg_ty) = arg.ty() {
-            collect_ast_generic_instantiations(&arg_ty, inputs, out);
         }
     }
 }
@@ -27584,7 +27438,8 @@ fn adopt_called_signature_instantiations(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
-    inputs: &CurrentOwnerInputs,
+    members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
     body_table: &mut HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
 ) {
     let ExprKind::Block(block) = body.value.kind else {
@@ -27598,24 +27453,62 @@ fn adopt_called_signature_instantiations(
         else {
             return;
         };
-        let ExprKind::Path(path) = callee.kind else {
-            return;
+        let target = match callee.kind {
+            ExprKind::Path(path) => {
+                if path.root != PathRoot::Plain
+                    || path.segments.len() != 1
+                    || path.segments[0].args.is_some()
+                {
+                    return;
+                }
+                let Some(PathRes {
+                    base: Res::Def(DefKind::Fn, target),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = module_paths.paths.get(&path.hir_id)
+                else {
+                    return;
+                };
+                *target
+            }
+            // `util.g(..)` — a use-bound module alias followed by the
+            // member name resolves through the same module-member
+            // lookup the call-site indexer performs.
+            ExprKind::Field {
+                base,
+                name,
+                args: None,
+            } => {
+                let ExprKind::Path(base_path) = base.kind else {
+                    return;
+                };
+                if base_path.root != PathRoot::Plain
+                    || base_path.segments.len() != 1
+                    || base_path.segments[0].args.is_some()
+                {
+                    return;
+                }
+                let Some(PathRes {
+                    base: base_res,
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = module_paths.paths.get(&base_path.hir_id)
+                else {
+                    return;
+                };
+                let ModuleMemberLookup::Found(binding) =
+                    members.lookup(*base_res, name.sym, requesting_package)
+                else {
+                    return;
+                };
+                let Res::Def(DefKind::Fn, target) = binding.res else {
+                    return;
+                };
+                target
+            }
+            _ => return,
         };
-        if path.root != PathRoot::Plain
-            || path.segments.len() != 1
-            || path.segments[0].args.is_some()
-        {
-            return;
-        }
-        let Some(PathRes {
-            base: Res::Def(DefKind::Fn, target),
-            resolved_segments: 1,
-            segment_count: 1,
-        }) = module_paths.paths.get(&path.hir_id)
-        else {
-            return;
-        };
-        if let Some(signature) = signatures.get(target) {
+        if let Some(signature) = signatures.get(&target) {
             for (def, instantiation) in &signature.instantiations {
                 candidates.push((*def, instantiation.clone()));
             }
@@ -27631,7 +27524,6 @@ fn adopt_called_signature_instantiations(
             }
         }
     }
-    let _ = inputs;
 }
 
 fn signatures_covered_by_body(
@@ -44155,6 +44047,16 @@ struct CurrentOwnerInputs {
     record_constructor_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
+    // The owner-level body instantiation table — signature mentions
+    // plus instantiations adopted from directly-called callees — set
+    // before the body walk so the in-body scan seeding sees exactly
+    // the table the coverage filter signed against. Sibling-function
+    // HIR is outside the owner's reach, so the scan seeding cannot
+    // re-derive callee returns on its own; the `RefCell` keeps the
+    // shared `&CurrentOwnerInputs` threading unchanged like the other
+    // per-owner scratch tables.
+    body_generic_instantiations:
+        std::cell::RefCell<Option<HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>>>,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<
@@ -51712,6 +51614,7 @@ impl RootDatabase {
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
+            body_generic_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
@@ -53923,10 +53826,13 @@ impl RootDatabase {
                                             body,
                                             module_paths,
                                             &primitive_function_call_signatures,
-                                            &inputs,
+                                            &module_members,
+                                            collection.module_tree.package,
                                             &mut body_generic_table,
                                         );
                                     }
+                                    *inputs.body_generic_instantiations.borrow_mut() =
+                                        Some(body_generic_table.clone());
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
@@ -64324,6 +64230,8 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    *inputs.body_generic_instantiations.borrow_mut() =
+                                        Some(body_generic_table.clone());
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,

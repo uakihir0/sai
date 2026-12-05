@@ -6860,6 +6860,23 @@ fn call_return_instantiation_propagation_check() {
     ] {
         assert!(run_check(&src, "", &[], &[]).status.success());
     }
+    // Foreign callees propagate the same way — imported and
+    // module-qualified shapes both check, since the adoption reads
+    // signature-carried instantiations rather than anything
+    // file-local.
+    let util =
+        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn g() -> MyOpt<I32> { MyOpt.Some(1\n)\n}\n";
+    let imp = "use acme:empty/util.{g, MyOpt}\n";
+    for src in [
+        format!("{}pub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", imp),
+        "use acme:empty/util\npub fn f() -> I32 { var x = util.g()\nmatch x { util.MyOpt.Some(v) => v, util.MyOpt.None => 0 }\n}\n".to_owned(),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
     // Calling two callees at conflicting instantiations of the same
     // definition gates the body conservatively.
     let conflict = run_check(
