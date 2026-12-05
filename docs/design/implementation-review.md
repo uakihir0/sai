@@ -963,6 +963,32 @@ scrutinee machinery (already nominal-keyed) and the seeding
 implementation on this branch should compose without further
 surgery.
 
+**Deeper trace (partial, next-step entry points).** The foreign
+merge machinery already exists and already carries composite
+fields: at driver line ~16882-16910 every foreign scan merges into
+`records`/`record_meta`/`record_composite_fields` under its
+`declared_name`, with `merged_composite` copying the scan's
+`composite_type_texts` verbatim, and foreign enums likewise merge
+into `enum_variant_order` under declared names. Direct foreign
+enum parameters (`pub fn f(e: util.E)` matching `util.E.V(x)`)
+have passing tests since IR-1369, so foreign enums do resolve in
+matches. The composite merge being present means the gate for
+`let w = h.w` lives in the *consumption* half: either (a) the
+projection scan never keys `h.w` as a composite projection at all
+— the scan walk's field-type classification for foreign-merged
+records may still consult only local declaration tables upstream
+of the merge, or reject the record binding before field lookup —
+or (b) the keyed projection's nominal resolution fails because
+the composite type text `Color` is looked up in tables the merge
+populates under a *different* key discipline than the consumption
+lookup expects. Next step: instrument the scan walk where
+composite projection initializers resolve (`nominal_field_projections`
+insertion for `let w = h.w` shapes) and determine whether the
+projection keys but misresolves, or never keys; the two branches
+have very different fixes. Entry points: the copy-projection
+seeding inside the scan fixpoint (~line 16570 comment "`let i =
+o.inner`") and the nominal projection keying at ~line 18411.
+
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
 the three primitive-only programs pass (`free-shipping-check`,
