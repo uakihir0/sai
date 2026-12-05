@@ -77,6 +77,74 @@ module-level const items of `sai:core/num` — not associated consts —
 so their availability rides on cross-package module imports of the
 core library itself, a layer above even IR-1369.
 
+**Investigation update (later session) — empirical questions answered,
+scan infrastructure landed on branch.** The open empirical question is
+now settled, and it reshapes the design direction above:
+
+- `type_paths` does NOT resolve expression-position qualified paths,
+  and neither does `locals` — both probed empty for the field-chain
+  head. The design direction "resolve through `type_paths` first" is
+  therefore wrong as written. What DOES carry the resolution is
+  `module_paths` (`ModuleResolution`): the base `util` path of
+  `util.Point(...)` resolves there. SAI keeps three distinct
+  resolution tables — `locals` for values, `type_paths` for types,
+  `module_paths` for module-relative resolution — and any probe or
+  consumer must consult the right one.
+- The callee of `util.Point(...)` is NOT a multi-segment `Path` in
+  HIR. It is a field chain: `Field { base: Path(util), name: Point,
+  args: None }` — the same shape the const scan already handles for
+  `helper2.LIMIT` member access on module aliases in
+  `const_literal_path_sites` (≈ line 25911), which is the exact
+  implementation template: single-segment plain base, resolution
+  through `module_paths.paths`, member resolution through
+  `members.lookup(base_res, name, requesting_package)` from the
+  package `ModuleMemberIndex`. `direct_enum_variant_type_head`
+  unwraps deeper chains when needed.
+- Threading the scan inputs into the primitive walk is impractical —
+  the constructor scan's call sites sit inside
+  `check_function_body_shape_dispatch` and
+  `check_inherent_method_body_type`, several layers below the
+  pipeline stage that holds module resolution. The working
+  architecture instead scans at the pipeline stage itself (≈ line
+  51891, where foreign scans are populated and `module_scope`,
+  `module_paths`, and `module_members` are all in scope) and publishes
+  through a new `qualified_constructor_sites` inputs side channel
+  that the walk merges into its constructor table.
+
+Branch `devin/ir-1369-qualified-scan` (`c47fdfcb`) carries this scan
+infrastructure: instrumentation verified the scan runs, resolves the
+alias base, and the member lookup returns `Found` — yet validation
+still produces zero sites, so the slice is inert and not user-visible.
+Remaining work, in order:
+
+1. Diagnose the validation gap: the failure sits between the
+   successful `Found` lookup and site insertion. Suspects: the
+   member's `binding.res` is not `DefKind::Struct` as the scan
+   expects, the foreign scan lookup misses the `DefId`, or the
+   conservative argument validation rejects. One instrumented probe
+   printing `binding.res` and the foreign-scan hit decides it — but
+   note the probe-output pitfall below.
+2. Even with sites registering, downstream layers are unprobed: the
+   walk's admission whitelists almost certainly reject call
+   expressions whose callee is a field chain, and the kernel's
+   constructor verification of that callee shape is unverified.
+   Expect at least one admission layer to need widening, following
+   the IR-1365/1366 kernel-verifies precedent.
+3. Enum variant paths (`util.Color.Red`) remain the larger half —
+   same member-resolution pattern applied to the
+   `LocalEnumVariantPathResolution` machinery and the pattern-site
+   scans.
+
+**Probe-harness lesson that cost several rounds this session.** The
+CLI harness captures compile stderr into `output.stderr` and asserts
+it is EMPTY for passing compiles — instrumentation `eprintln!` in the
+driver therefore (a) never appears in terminal output unless the probe
+re-prints captured lines, and (b) FAILS unrelated passing tests when
+left in. Worse, the probe re-print filter must match the
+instrumentation prefix: a stale `[QP]` filter hid every `[QS]` line
+for several rounds, making a working scan look like it never ran.
+Always pair instrumentation prefix and probe filter in the same edit.
+
 ## IR-1375: Record parameters in `-> Str` bodies — the IR-1371 gap resolved
 
 - **Decision.** Single-parameter `-> Str` functions may now take a
