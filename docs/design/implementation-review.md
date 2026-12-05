@@ -492,6 +492,21 @@ remaining use-position frontier is precisely mapped by instrumentation:
   and conflicting instantiations gate conservatively, and
   non-exhaustive qualified matches diagnose through the foreign
   scan's variant order.
+  **Update — nested distinct-definition instantiations landed**:
+  `Box<MyOpt<I32>>` seeds recursively — every mention collects the
+  outer instantiation plus, recursively, each type argument's own
+  instantiation into the per-body table, so construction
+  (`Box(v: MyOpt.Some(1))`), projection pass-through, and
+  let-mediated matches check leaf-wise across the nesting. Nested
+  nominal arguments yield the bare nominal leaf under the same
+  invariant. Same-definition nesting (`MyOpt<MyOpt<I32>>`) is
+  inherently multi-instantiation and stays gated by design — it
+  needs the end-to-end interned-types epic, not more seeding.
+  Match-arm bindings carry the substituted record leaf, so
+  `match m { Some(b) => b.v }` projects through the nesting too.
+  One residual gap is orthogonal: matching directly on a
+  projection (`match b.v`) gates exactly like the non-generic
+  shape — a scrutinee-position frontier, not a generics gap.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,

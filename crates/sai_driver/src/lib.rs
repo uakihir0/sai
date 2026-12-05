@@ -15477,21 +15477,36 @@ fn check_function_body_primitive_local_block(
                 // the same opaque binding as bare nominal ones: the
                 // per-body unique-instantiation table keeps the
                 // kernel's bare-def comparison sound.
-                if let Some((def, instantiation)) = resolve_generic_nominal_instantiation(
+                // Nested instantiations seed recursively: a
+                // `Box<MyOpt<I32>>` parameter seeds both `Box` and the
+                // inner `MyOpt` at their own arguments, so payload
+                // substitution through either definition resolves
+                // under the same per-body invariant.
+                if let Some((def, _)) = resolve_generic_nominal_instantiation(
                     *parameter.ty,
                     type_paths,
                     symbols,
                     inputs,
                 ) {
-                    match generic_instantiations.entry(def) {
-                        std::collections::hash_map::Entry::Occupied(entry)
-                            if *entry.get() != instantiation =>
-                        {
-                            return Ok(None);
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {}
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert(instantiation);
+                    let mut parameter_instantiations = Vec::new();
+                    collect_generic_instantiations_recursively(
+                        *parameter.ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        &mut parameter_instantiations,
+                    );
+                    for (seed_def, seed_instantiation) in parameter_instantiations {
+                        match generic_instantiations.entry(seed_def) {
+                            std::collections::hash_map::Entry::Occupied(entry)
+                                if *entry.get() != seed_instantiation =>
+                            {
+                                return Ok(None);
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => {}
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(seed_instantiation);
+                            }
                         }
                     }
                     nominal_initial_bindings.insert(body_parameter.binding, def);
@@ -15535,9 +15550,15 @@ fn check_function_body_primitive_local_block(
     // populated ahead of the block walk. The pass-through return
     // handling below repeats the extraction as a consistency check.
     if let Some(return_ty) = sig.ret {
-        if let Some((def, instantiation)) =
-            resolve_generic_nominal_instantiation(*return_ty, type_paths, symbols, inputs)
-        {
+        let mut return_instantiations = Vec::new();
+        collect_generic_instantiations_recursively(
+            *return_ty,
+            type_paths,
+            symbols,
+            inputs,
+            &mut return_instantiations,
+        );
+        for (def, instantiation) in return_instantiations {
             match generic_instantiations.entry(def) {
                 std::collections::hash_map::Entry::Occupied(entry)
                     if *entry.get() != instantiation =>
@@ -15625,11 +15646,13 @@ fn check_function_body_primitive_local_block(
             let mut collect_let_annotations = |block: &HirBlock<'_>| {
                 for stmt in block.stmts {
                     if let StmtKind::Let { ty: Some(ty), .. } = stmt.kind {
-                        if let Some(pair) =
-                            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
-                        {
-                            let_annotation_instantiations.push(pair);
-                        }
+                        collect_generic_instantiations_recursively(
+                            *ty,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            &mut let_annotation_instantiations,
+                        );
                     }
                 }
             };
@@ -21600,15 +21623,13 @@ fn resolve_nominal_instantiation_argument(
     };
     // Multi-segment qualified nominal arguments (`util.Point` inside
     // `util.MyOpt<util.Point>`) resolve through the same module-alias
-    // path resolution as the outer type — only the generic-argument
-    // position stays excluded since nested instantiations are not
-    // representable yet.
-    if path.root != PathRoot::Plain
-        || path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.args.is_some())
-    {
+    // path resolution as the outer type. A nested generic
+    // instantiation (`MyOpt<I32>` inside `Box<MyOpt<I32>>`) yields the
+    // bare nominal leaf as well: the recursive seeding at the mention
+    // sites seeds the nested definition's own instantiation into the
+    // same per-body table, so the bare-def comparison stays sound
+    // under the unique-instantiation invariant.
+    if path.root != PathRoot::Plain {
         return None;
     }
     let type_paths = type_paths?;
@@ -21688,6 +21709,41 @@ fn resolve_generic_nominal_instantiation(
         }
     }
     Some((def, instantiation))
+}
+
+/// Collects every generic instantiation a type mention carries: the
+/// outer instantiation plus, recursively, any nested ones in its type
+/// arguments. `Box<MyOpt<I32>>` yields both `(Box, [Nominal(MyOpt)])`
+/// and `(MyOpt, [I32])`, so the per-body table seeds every definition
+/// the mention depends on. Non-instantiation types collect nothing.
+fn collect_generic_instantiations_recursively(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    out: &mut Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)>,
+) {
+    let TyKind::Path(path) = ty.kind else {
+        return;
+    };
+    if path.root != PathRoot::Plain {
+        return;
+    }
+    if let Some(pair) = resolve_generic_nominal_instantiation(ty, type_paths, symbols, inputs) {
+        out.push(pair);
+    }
+    // Recurse into the type arguments regardless of whether the outer
+    // extraction succeeded — an unsupported outer shape must not hide
+    // nested mentions the body still has to instantiate consistently.
+    if let Some(args) = path.segments.last().and_then(|segment| segment.args) {
+        for arg in args.args.iter().copied() {
+            if let GenericArg::Type(arg_ty) = arg {
+                collect_generic_instantiations_recursively(
+                    *arg_ty, type_paths, symbols, inputs, out,
+                );
+            }
+        }
+    }
 }
 
 /// Syntactic plausibility of a composite `let` annotation: a non-empty
