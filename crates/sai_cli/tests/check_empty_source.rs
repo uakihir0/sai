@@ -662,17 +662,27 @@ fn inherent_method_self_fields_survive_enum_siblings() {
         let source = format!("{decl}{method}pub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n");
         assert_success_result(run_check(&source, "", &[], &[]), "wasm32-core", "dev");
     }
-    // `self.v` — a declared field the scan cannot project — gates
-    // without an `UNKNOWN_FIELD` misdiagnosis.
-    let gated = format!(
-        "{decl}impl Holder {{\npub fn check(self: borrow Self) -> I32 {{\nmatch self.v {{\nColor.Red => 1,\nColor.Blue => 0,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n"
+    // `match self.v` — the receiver seeds the nominal scan like a
+    // record-typed parameter, so enum-typed field projections admit as
+    // match scrutinees exactly like the locals-side shapes (IR-1372):
+    // direct, copy-mediated, and payload-carrying enums all check.
+    for method in [
+        "impl Holder {\npub fn check(self: borrow Self) -> I32 {\nmatch self.v {\nColor.Red => 1,\nColor.Blue => 0,\n}\n}\n}\n",
+        "impl Holder {\npub fn check(self: borrow Self) -> I32 {\nlet c = self.v\nmatch c {\nColor.Red => 1,\nColor.Blue => 0,\n}\n}\n}\n",
+        "impl Holder {\npub fn check(self: borrow Self) -> I32 {\nlet c = self\nc.n\n}\n}\n",
+    ] {
+        let source = format!("{decl}{method}pub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n");
+        assert_success_result(run_check(&source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // A non-exhaustive match on the self-field projection diagnoses.
+    let non_exhaustive = format!(
+        "{decl}impl Holder {{\npub fn check(self: borrow Self) -> I32 {{\nmatch self.v {{\nColor.Red => 1,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n"
     );
-    let output = run_check(&gated, "", &[], &[]);
+    let output = run_check(&non_exhaustive, "", &[], &[]);
     let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
     assert!(
-        stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\"")
-            && !stdout.contains("\"code\":\"UNKNOWN_FIELD\""),
-        "the enum-typed self field gates without an UNKNOWN_FIELD misdiagnosis:\n{stdout}"
+        stdout.contains("\"code\":\"NON_EXHAUSTIVE_MATCH\""),
+        "a non-exhaustive self-field match reports NON_EXHAUSTIVE_MATCH:\n{stdout}"
     );
     // A genuinely unknown field still diagnoses `UNKNOWN_FIELD`.
     let unknown = format!(
@@ -5673,19 +5683,6 @@ fn unsupported_inherent_method_shapes_remain_gated() {
             ),
         ),
         (
-            "receiver used in body",
-            concat!(
-                "type Counter { marker: I32 }\n",
-                "impl Counter {\n",
-                "    pub fn add_one(self: borrow Self, value: I32) -> I32 {\n",
-                "        let receiver_copy = self\n",
-                "        let result = value + 1\n",
-                "        result\n",
-                "    }\n",
-                "}\n",
-            ),
-        ),
-        (
             "nested receiver field",
             concat!(
                 "type Counter { marker: I32 }\n",
@@ -5693,18 +5690,6 @@ fn unsupported_inherent_method_shapes_remain_gated() {
                 "    pub fn current_count(self: borrow Self) -> I32 {\n",
                 "        let nested = self.missing.value\n",
                 "        nested\n",
-                "    }\n",
-                "}\n",
-            ),
-        ),
-        (
-            "receiver field with generic arguments",
-            concat!(
-                "type Counter { marker: I32 }\n",
-                "impl Counter {\n",
-                "    pub fn current_count(self: borrow Self) -> I32 {\n",
-                "        let field = self.missing<I32>\n",
-                "        field\n",
                 "    }\n",
                 "}\n",
             ),
@@ -5812,6 +5797,25 @@ fn unsupported_inherent_method_shapes_remain_gated() {
     for (shape, source) in cases {
         assert_check_stays_gated_without_syntax_errors(&run_check(source, "", &[], &[]), shape);
     }
+
+    // `self.missing` — even spelled with meaningless generic arguments —
+    // is not a field of the receiver's record: the nominal scan diagnoses
+    // `UNKNOWN_FIELD` precisely rather than gating the whole body.
+    let source = concat!(
+        "type Counter { marker: I32 }\n",
+        "impl Counter {\n",
+        "    pub fn current_count(self: borrow Self) -> I32 {\n",
+        "        let field = self.missing<I32>\n",
+        "        field\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"UNKNOWN_FIELD\""),
+        "an unknown self field diagnoses UNKNOWN_FIELD: {stdout}"
+    );
 
     // A bare parameter path tail (`{ value }`) type-checks like an
     // annotated one — the method body diagnoses `TypeMismatch` rather
