@@ -21546,10 +21546,14 @@ fn resolve_generic_nominal_instantiation(
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
-    if path.root != PathRoot::Plain || path.segments.len() != 1 {
+    // Multi-segment qualified paths (`util.MyOpt<I32>`) instantiate
+    // exactly like single-segment ones: the generic arguments sit on
+    // the last segment, and the path resolution already validates the
+    // qualifier chain through the module-alias machinery (IR-1369).
+    if path.root != PathRoot::Plain {
         return None;
     }
-    let args = path.segments[0].args?;
+    let args = path.segments.last()?.args?;
     if args.args.is_empty() {
         return None;
     }

@@ -6680,6 +6680,39 @@ fn nominal_record_instantiations_check() {
 }
 
 #[test]
+fn qualified_generic_signatures_check() {
+    // Qualified generic type references (`util.MyOpt<I32>`) in
+    // signature positions instantiate exactly like scope-visible
+    // ones: opaque parameters, pass-through returns, and unit-variant
+    // construction at the return position all check. Payload
+    // construction and match through qualified generic constructors
+    // gate conservatively — the construction scan's substitution
+    // covers imported and declared forms so far.
+    let util = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let imp = "use acme:empty/util\n";
+    for src in [
+        format!(
+            "{}pub fn f(m: util.MyOpt<I32>) -> util.MyOpt<I32> {{ m\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f(m: util.MyOpt<I32>) -> I32 {{ 0\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f() -> util.MyOpt<I32> {{ util.MyOpt.None\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
 fn nominal_generic_instantiations_check() {
     // Nominal instantiation arguments (`MyOpt<Point>`) substitute into
     // constructor leaves exactly like primitive ones: construction,

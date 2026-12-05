@@ -472,15 +472,20 @@ remaining use-position frontier is precisely mapped by instrumentation:
   identical `DefId`. All shapes work across module boundaries through
   the consumption-time substitution, wrong nominal payloads surface
   TYPE_MISMATCH, and conflicting instantiations gate as before.
-  **Qualified type references are a separate pre-generics frontier**:
-  probe controls showed `pub fn f(p: util.Point) -> I32` gates even
-  for non-generic records — qualified type paths in signature and
-  annotation positions are outside the body-walk admission entirely
-  (IR-1369 covered qualified constructor expressions and patterns, not
-  type positions). `util.MyOpt<I32>` therefore cannot resolve until
-  qualified type references in general land — a slice spanning the
-  signature-lowering and body-walk type resolution rather than the
-  instantiation machinery.
+  **Correction — qualified type references already work; the frontier
+  is qualified *generic* instantiation only**: the earlier probe
+  control omitted the `use acme:empty/util` module-alias import, so
+  its `util.Point` mentions were meaningless and gated — another
+  probe artifact of the classic shape. With the alias present,
+  qualified non-generic type references pass in parameter, return,
+  and construction positions (the IR-1369 regression tests cover
+  them). The genuine residual frontier is narrower: payload
+  construction and match through qualified generic constructors
+  (`util.MyOpt.Some(1)`), since the construction scan's substitution
+  covers imported and declared forms so far. Qualified generic
+  *signature* positions instantiate end to end — the extraction's
+  single-segment requirement was an early return only, and relaxing
+  it to read arguments off the last segment opened them.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
