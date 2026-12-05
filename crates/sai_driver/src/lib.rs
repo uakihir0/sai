@@ -11610,6 +11610,21 @@ fn check_inherent_method_body_type<'a>(
     // node in the body contributes its projection (or unknown-field
     // diagnostic); nodes that are not self fields stay unrecorded and
     // gate through the admission mirrors.
+    // The receiver seeding decision is shared between the scan below
+    // and the unknown-field diagnosis in this walk: once the seed
+    // puts `self` into the scan fixpoint, the scan owns unknown-field
+    // diagnostics and this walk only records them.
+    // Receiver seeding stays local: a foreign self record's nested
+    // chains are not fully backed by the scan's foreign coverage, and
+    // seeding there would swallow unknown-field diagnostics whole —
+    // the method walk keeps owning foreign receivers exactly as before.
+    let receiver_seed = if field_types.str_name_taken || field_types.self_is_foreign {
+        None
+    } else {
+        impl_head_def_id.and_then(|(def, kind)| {
+            matches!(kind, DefKind::Struct).then_some((body_receiver.binding, def))
+        })
+    };
     let mut collect_error = None;
     visit_block_expressions(method_block, &mut |expression| {
         // A method-syntax `self.<name>(..)` callee is a call, not a
@@ -11647,6 +11662,7 @@ fn check_inherent_method_body_type<'a>(
             symbols,
             inputs,
             snapshot,
+            receiver_seed.is_some(),
         ) {
             Ok(_) => {}
             Err(error) => collect_error = Some(error),
@@ -11720,13 +11736,7 @@ fn check_inherent_method_body_type<'a>(
         // string, so seeding the receiver there would admit string
         // methods on shadow-typed fields. Those impls stay gated whole,
         // exactly as before this slice.
-        if field_types.str_name_taken {
-            None
-        } else {
-            impl_head_def_id.and_then(|(def, kind)| {
-                matches!(kind, DefKind::Struct).then_some((body_receiver.binding, def))
-            })
-        },
+        receiver_seed,
         Some(&prim_calls),
         const_path_types,
         semantic_types,
@@ -11753,6 +11763,10 @@ fn check_inherent_method_body_type<'a>(
 struct InherentMethodPrimitiveFields {
     type_name: String,
     type_name_span: sai_diagnostics::Span,
+    // The self record resolves through a `use` import into another
+    // package file: the nominal scan's foreign coverage does not back
+    // receiver seeding there, so seeded scanning stays local-only.
+    self_is_foreign: bool,
     fields: HashMap<String, sai_resolve::prelude::PrimTy>,
     // `Str` fields are not `PrimTy`, but `self.<name>` on one is a
     // valid `s.len()`/`s.is_empty()` receiver — tracked by name.
@@ -11818,6 +11832,7 @@ fn collect_inherent_method_self_field(
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
+    scan_owns_unknown_diagnosis: bool,
 ) -> Result<bool, OwnerControlFlowResolutionError> {
     // `self.<record-field>` is a receiver — handled without a
     // projection, so a bare value use still gates.
@@ -11838,15 +11853,20 @@ fn collect_inherent_method_self_field(
             }
             NestedSelfField::Unknown { name, record } => {
                 unknown_self_fields.insert(expression.hir_id);
-                diagnostics.push(unknown_self_field_diagnostic(
-                    owner,
-                    &record.type_name,
-                    record.type_name_span,
-                    &record.candidate_names,
-                    name,
-                    inputs,
-                    snapshot,
-                )?);
+                // When the receiver seeds the nominal scan, the scan
+                // fixpoint owns this diagnostic — pushing it here too
+                // would report the same field twice.
+                if !scan_owns_unknown_diagnosis {
+                    diagnostics.push(unknown_self_field_diagnostic(
+                        owner,
+                        &record.type_name,
+                        record.type_name_span,
+                        &record.candidate_names,
+                        name,
+                        inputs,
+                        snapshot,
+                    )?);
+                }
             }
         }
         return Ok(true);
@@ -11887,15 +11907,20 @@ fn collect_inherent_method_self_field(
                 return Ok(true);
             }
             unknown_self_fields.insert(expression.hir_id);
-            diagnostics.push(unknown_self_field_diagnostic(
-                owner,
-                &fields.type_name,
-                fields.type_name_span,
-                &fields.candidate_names,
-                name,
-                inputs,
-                snapshot,
-            )?);
+            // Same ownership split as the nested case: a seeded
+            // receiver puts this expression in the scan fixpoint's
+            // record-meta walk, which diagnoses it there.
+            if !scan_owns_unknown_diagnosis {
+                diagnostics.push(unknown_self_field_diagnostic(
+                    owner,
+                    &fields.type_name,
+                    fields.type_name_span,
+                    &fields.candidate_names,
+                    name,
+                    inputs,
+                    snapshot,
+                )?);
+            }
         }
     }
     Ok(true)
@@ -12532,6 +12557,7 @@ fn inherent_method_primitive_field_types(
             .unwrap_or(&self_record.type_name)
             .to_owned(),
         type_name_span: self_record.type_name_span,
+        self_is_foreign,
         fields: field_types,
         str_fields: str_field_types,
         nonprojectable_fields,
