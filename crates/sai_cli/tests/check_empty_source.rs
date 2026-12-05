@@ -313,6 +313,31 @@ fn enum_typed_record_projection_admits_as_match_scrutinee() {
         "match on a chained enum-typed projection checks: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+    // Tuple-variant payloads bind through the projection exactly like
+    // the let-mediated shape, and the `if let` desugar (spec 6.14.2)
+    // is source-agnostic — both spellings check.
+    let output = run_check(
+        "pub enum MyOpt {\nSome(I32),\nNone,\n}\npub type Holder {\nv: MyOpt,\n}\npub fn f(b: Holder) -> I32 { match b.v { MyOpt.Some(x) => x, MyOpt.None => 0 }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "tuple-variant payload bindings through a projection scrutinee check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = run_check(
+        "pub enum MyOpt {\nSome(I32),\nNone,\n}\npub type Holder {\nv: MyOpt,\n}\npub fn f(b: Holder) -> I32 { if let MyOpt.Some(x) = b.v { x } else { 0 }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "if-let on an enum-typed projection checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     // A non-exhaustive projection-scrutinee match still diagnoses.
     let output = run_check(
         &format!(
