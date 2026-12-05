@@ -6097,85 +6097,6 @@ fn composite_call_argument_mismatches_report_type_errors() {
 }
 
 #[test]
-fn probe_nominal_output_debug() {
-    for (source, label) in [
-        (
-            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> I32 { g() }\n",
-            "output-at-scalar-tail",
-        ),
-        (
-            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { let n: I32 = g() }\n",
-            "output-at-scalar-binding",
-        ),
-        (
-            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() { if g() { }\n}\n",
-            "output-in-condition",
-        ),
-        (
-            "type P { x: I32 }\nfn g() -> P { P(x: 1) }\npub fn f() -> P { g() }\n",
-            "output-passthrough",
-        ),
-    ] {
-        let output = run_check(source, "", &[], &[]);
-        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-        let gate = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATED"
-        } else {
-            "free"
-        };
-        println!("=== {} => code {:?} {}", label, output.status.code(), gate);
-    }
-}
-
-#[test]
-fn probe_nominal_debug() {
-    for (source, label) in [
-        (
-            "type P { x: I32 }\npub fn f(p: P) -> I32 { p.x }\n",
-            "field-proj",
-        ),
-        (
-            "type P { x: I32 }\npub fn f(p: P) -> P { p }\n",
-            "nominal-passthrough",
-        ),
-        (
-            "type P { x: I32 }\npub fn f(p: P) { let q: P = p }\n",
-            "nominal-binding",
-        ),
-        (
-            "type P { x: I32 }\npub fn f(p: P) -> I32 { p }\n",
-            "nominal-at-scalar",
-        ),
-    ] {
-        let output = run_check(source, "", &[], &[]);
-        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-        let gate = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATED"
-        } else {
-            "free"
-        };
-        let message = stdout
-            .lines()
-            .filter_map(|line| {
-                if !line.contains("\"primary\"") || line.contains("\"primary\":null") {
-                    return None;
-                }
-                let start = line.find("\"message\"")?;
-                Some(&line[start..(start + 90).min(line.len())])
-            })
-            .next()
-            .unwrap_or("");
-        println!(
-            "=== {} => code {:?} {} {}",
-            label,
-            output.status.code(),
-            gate,
-            message
-        );
-    }
-}
-
-#[test]
 fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
     let output = run_check(
         concat!(
@@ -6212,54 +6133,6 @@ fn nominal_arguments_at_non_nominal_parameters_report_the_declared_name() {
             && stdout.contains("expected `Str`, found `P`"),
         "a nominal argument at a `Str` parameter names both sides:\n{stdout}"
     );
-}
-
-#[test]
-fn probe_frontier_map() {
-    for (source, label) in [
-        (
-            "fn produce() -> (I32, I32) { (1, 2)\n}\npub fn f() { let _ = produce() }\n",
-            "A: discard composite call",
-        ),
-        ("pub fn f() { let _: I32 = 1 }\n", "B: annotated wildcard"),
-        (
-            "type P { x: I32 }\npub fn f(p: P) { let P(x: a) = p\n    let n = a\n}\n",
-            "C: record named destructure",
-        ),
-        (
-            "type P { x: I32 }\npub fn f(p: P) { let P(x) = p\n    let n = x\n}\n",
-            "D: record punned destructure",
-        ),
-        (
-            "pub fn f(arr: Array<I32, 2>) -> I32 { match arr { [a, b] => a + b\n}\n}\n",
-            "E: slice in match single arm",
-        ),
-        (
-            "pub fn f(x: I32) -> I32 { match x { 1 => 10, _ => 20\n}\n}\n",
-            "F: literal match scalar baseline",
-        ),
-        (
-            "pub fn f() { let x = 1\n    x += 2\n}\n",
-            "G: compound assign immutable",
-        ),
-        (
-            "pub fn f() { var x = 1\n    x += 2\n    let n = x\n}\n",
-            "H: compound assign mutable",
-        ),
-    ] {
-        let output = run_check(source, "", &[], &[]);
-        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
-        let state = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATED"
-        } else {
-            if output.status.success() {
-                "pass"
-            } else {
-                "diag"
-            }
-        };
-        println!("=== {} => {}", label, state);
-    }
 }
 
 #[test]
@@ -6544,25 +6417,6 @@ fn qualified_record_variant_patterns_check() {
 }
 
 #[test]
-fn probe_gen_diag() {
-    let output = run_check(
-        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for l in stdout.lines() {
-        if l.contains("\"code\"") {
-            println!("=== {}", &l[..l.len().min(260)]);
-        }
-    }
-    if !stdout.contains("\"code\"") {
-        println!("=== no diagnostics, success: {}", output.status.success());
-    }
-}
-
-#[test]
 fn realistic_multifile_program_checks() {
     // A realistic multi-file program inside the implemented subset
     // passes end to end: cross-module generic enums with payload
@@ -6709,6 +6563,121 @@ fn qualified_generic_signatures_check() {
                 .status
                 .success()
         );
+    }
+}
+
+#[test]
+fn qualified_generic_constructions_check() {
+    // Qualified generic constructors (`util.MyOpt.Some(1)`) construct
+    // and match exactly like imported ones: the qualified scans carry
+    // param-indexed payload leaves and the consumption merge
+    // substitutes them through the body's unique instantiation.
+    // Tuple and record-shaped variants, `Str` payloads, and qualified
+    // nominal instantiation arguments (`util.MyOpt<util.Point>`) all
+    // check; wrong payloads surface leaf TYPE_MISMATCH, unannotated
+    // construction and conflicting instantiations gate
+    // conservatively, and non-exhaustive matches diagnose.
+    let util = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let imp = "use acme:empty/util\n";
+    for src in [
+        format!(
+            "{}pub fn f(m: util.MyOpt<I32>) -> I32 {{ let y = util.MyOpt.Some(1\n)\nmatch m {{ util.MyOpt.Some(v) => v, util.MyOpt.None => 0 }}\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f(m: util.MyOpt<I32>) -> I32 {{ match m {{ util.MyOpt.Some(v) => v, util.MyOpt.None => 0 }}\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f() -> util.MyOpt<I32> {{ util.MyOpt.Some(1\n)\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f() -> util.MyOpt<Str> {{ util.MyOpt.Some(\"a\"\n)\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // Record-shaped variants construct and match through qualified
+    // generic paths, named fields checked leaf-wise.
+    let util_rec = "pub enum E<T> {\nV(x: T, y: I32),\nW,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> util.E<I32> {{ util.E.V(x: 1, y: 2\n)\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f(m: util.E<I32>) -> I32 {{ match m {{ util.E.V(x: x, y: y) => x + y, util.E.W => 0 }}\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util_rec)], &[])
+                .status
+                .success()
+        );
+    }
+    // Qualified nominal instantiation arguments resolve through the
+    // same module-alias path resolution as the outer type.
+    let util_nom = "pub type Point {\nx: I32,\n}\npub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    assert!(run_check(
+        "use acme:empty/util\npub fn f() -> util.MyOpt<util.Point> { util.MyOpt.Some(util.Point(x: 1\n)\n)\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util_nom)],
+        &[],
+    )
+    .status
+    .success());
+    // A wrongly typed payload surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f() -> util.MyOpt<I32> {{ util.MyOpt.Some(true\n)\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Omitting a variant diagnoses non-exhaustive — qualified
+    // coverage counts through the foreign scan's variant order.
+    let nonexhaustive = run_check(
+        &format!(
+            "{}pub fn f(m: util.E<I32>) -> I32 {{ match m {{ util.E.V(x: x, y: y) => x + y\n}}\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        "",
+        &[("src/util.sai", util_rec)],
+        &[],
+    );
+    assert!(!nonexhaustive.status.success());
+    assert!(String::from_utf8_lossy(&nonexhaustive.stdout).contains("NON_EXHAUSTIVE"),);
+    // Unannotated construction without any mention gates — no
+    // inference — as do conflicting instantiations in one body.
+    for src in [
+        format!(
+            "{}pub fn f() -> I32 {{ match util.MyOpt.Some(1\n) {{ util.MyOpt.Some(v) => v, util.MyOpt.None => 0 }}\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+        format!(
+            "{}pub fn f(m: util.MyOpt<I32>, n: util.MyOpt<Bool>) -> I32 {{ 0\n}}\npub const K: I32 = 1\n",
+            imp
+        ),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", util)], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
     }
 }
 
