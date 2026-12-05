@@ -6379,6 +6379,69 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn primitive_inherent_method_chains_check() {
+    for source in [
+        "pub fn f(x: I32) -> I32 { x.abs().signum()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: I32) -> I32 { let y = x.abs().signum()
+y
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: I32) -> U32 { x.abs().reverse_bits().count_ones()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: I32) -> I32 { x.wrapping_add(1).abs()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: F64) -> F64 { x.floor().sqrt()
+}
+pub const K: I32 = 1
+",
+        "pub fn f(x: I32) -> Bool { x.abs().signum() > 0
+}
+pub const K: I32 = 1
+",
+        "pub fn f(b: Byte) -> Bool { b.to_ascii_uppercase().is_ascii_uppercase()
+}
+pub const K: I32 = 1
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "method chains must check, got {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn primitive_method_chain_mismatch_diagnoses() {
+    // `count_ones` yields `U32` — returning the chain from an
+    // `I32` body is a plain type mismatch, not a gate.
+    let output = run_check(
+        "pub fn f(x: I32) -> I32 { x.abs().count_ones()
+}
+pub const K: I32 = 1
+",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("stdout");
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "chain output mismatch must report TYPE_MISMATCH, got {stdout}"
+    );
+}
+
+#[test]
 fn imported_composite_construction_checks() {
     // Foreign records with record-typed fields and foreign enums with
     // nominal payload leaves construct when both types are visible in

@@ -4,6 +4,38 @@
 
 ## Open for review
 
+## IR-1374: Inherent method chains — `x.abs().signum()` at every position
+
+- **Decision.** Builtin primitive method calls now chain: the receiver
+  of a method call may itself be a method call, at any depth, in tail,
+  let, return, and operand positions. Kernel-side, receiver typing
+  generalizes from paths-only to a small dispatch — paths type through
+  the shared local-path walk, nested calls re-enter `check_direct_call`
+  so the builtin table validates each link, and the chain bottoms out
+  at its root path. The kernel's scalar-tail whitelist drops its
+  path-receiver restriction entirely: method-shaped tails admit
+  shallowly and the dispatch routes primitive vs signature receivers
+  exactly as in value positions. Error-typed receivers propagate the
+  recovery type instead of gating over an already-reported diagnostic.
+  Driver-side, admission keys on two shared helpers:
+  `primitive_method_receiver_is_chain` for shape-only sites and
+  `primitive_method_receiver_root_path` for resolution-sensitive sites,
+  which extract the chain's root path and apply the existing
+  preceding-binding check to it.
+- **Evidence.** Before: chains gated in every position except where
+  they never type-checked at all. After: probe matrix passes at tail,
+  let, triple-depth, argument-carrying links, float and byte/char
+  chains, and comparison operands; single-link regressions clean.
+  Known limitation recorded: an unknown method in a chain's interior
+  (`x.nosuch().abs()`) reports the gate rather than surfacing the
+  interior `METHOD_NOT_FOUND` — the interior diagnostic is pushed but
+  the driver-side admission still rejects the body shape first; a
+  follow-up could thread the recovery through driver admission, but
+  the gate is never wrong, only less specific. Regression tests
+  `primitive_inherent_method_chains_check` and
+  `primitive_method_chain_mismatch_diagnoses` (chain output type vs
+  return type produces TYPE_MISMATCH, not a gate).
+
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
 Probe findings recorded for the next large slice. Although the stage-0

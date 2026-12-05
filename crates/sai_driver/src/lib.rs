@@ -17337,7 +17337,7 @@ fn check_function_body_primitive_local_block(
             // the receiver type, the method name, and the arguments.
             || (matches!(tail.kind, ExprKind::Call { callee, base: None, .. }
                 if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
-                    if matches!(base.kind, ExprKind::Path(_)))))
+                    if primitive_method_receiver_is_chain(base))))
     });
     let is_supported_binary_tail = matches!(tail_kind, Some(ExprKind::Binary(..)));
     let is_supported_literal_tail = matches!(tail_kind, Some(ExprKind::Lit(_)));
@@ -17740,7 +17740,7 @@ fn check_function_body_primitive_local_block(
                 // shapes like the constructor tails above.
                 let method_tail = matches!(tail.kind, ExprKind::Call { callee, base: None, .. }
                     if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
-                        if matches!(base.kind, ExprKind::Path(_))));
+                        if primitive_method_receiver_is_chain(base)));
                 if method_tail {
                     if !args.iter().all(|argument| {
                         argument.name.is_none()
@@ -18206,6 +18206,46 @@ fn expr_by_hir_id<'a>(
     block.tail.and_then(|tail| find_expr_in_tree(tail, target))
 }
 
+/// Shape predicate for a builtin-method receiver chain: a plain path,
+/// or a nested method call — `x.abs().signum()` — whose own receiver is
+/// a chain. Admission is shape-only here because the kernel's builtin
+/// method table owns every type decision; the chain bottoms out at a
+/// path by construction, so the kernel's receiver typing terminates.
+fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
+    match expression.kind {
+        ExprKind::Path(_) => true,
+        ExprKind::Call {
+            callee, base: None, ..
+        } => {
+            matches!(callee.kind, ExprKind::Field { base, args: None, .. } if primitive_method_receiver_is_chain(base))
+        }
+        _ => false,
+    }
+}
+
+/// Extracts the innermost path of a builtin-method receiver chain —
+/// the path the chain bottoms out at. Resolution-sensitive admission
+/// sites key their checks on that root, since every link above it is
+/// validated by the kernel's builtin method table.
+fn primitive_method_receiver_root_path<'hir>(expression: &HirExpr<'hir>) -> Option<HirPath<'hir>> {
+    match expression.kind {
+        ExprKind::Path(path) => Some(path),
+        ExprKind::Call {
+            callee, base: None, ..
+        } => {
+            if let ExprKind::Field {
+                base, args: None, ..
+            } = callee.kind
+            {
+                primitive_method_receiver_root_path(base)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn resolved_plain_local_path_binding(
     path: HirPath<'_>,
     locals: &LocalResolution,
@@ -18492,9 +18532,9 @@ fn is_supported_direct_call_argument_shape(
             args,
             base: None,
         } if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
-            if matches!(base.kind, ExprKind::Path(path)
-                if resolved_plain_local_path_binding(path, locals, inputs)
-                    .is_some_and(|binding| preceding_bindings.contains(&binding))))
+            if primitive_method_receiver_root_path(base)
+                .and_then(|path| resolved_plain_local_path_binding(path, locals, inputs))
+                .is_some_and(|binding| preceding_bindings.contains(&binding)))
             || direct_call_signatures
                 .is_some_and(|signatures| signatures.contains_key(&expression.hir_id)) =>
         {
@@ -19130,9 +19170,9 @@ fn primitive_direct_call_operand_shape_is_supported(
     // method shape shallowly with its argument leaves admitted the same
     // way — exactly the value-position treatment.
     if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
-        if matches!(base.kind, ExprKind::Path(path)
-            if resolved_plain_local_path_binding(path, locals, inputs)
-                .is_some_and(|binding| preceding_bindings.contains(&binding))))
+        if primitive_method_receiver_root_path(base)
+            .and_then(|path| resolved_plain_local_path_binding(path, locals, inputs))
+            .is_some_and(|binding| preceding_bindings.contains(&binding)))
     {
         return args.iter().all(|argument| {
             argument.name.is_none()
@@ -19714,7 +19754,7 @@ fn primitive_value_expression_shape_is_supported(
             callee,
             args,
             base: None,
-        } if matches!(callee.kind, ExprKind::Field { base, .. } if matches!(base.kind, ExprKind::Path(path) if resolved_plain_local_path_binding(path, locals, inputs).is_some_and(|binding| preceding_bindings.contains(&binding))))
+        } if matches!(callee.kind, ExprKind::Field { base, .. } if primitive_method_receiver_root_path(base).and_then(|path| resolved_plain_local_path_binding(path, locals, inputs)).is_some_and(|binding| preceding_bindings.contains(&binding)))
             && args.iter().all(|argument| {
                 argument.name.is_none()
                     && is_supported_direct_call_argument_shape(
