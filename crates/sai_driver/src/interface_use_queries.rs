@@ -7239,6 +7239,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         qualified_unit_variant_sites: std::cell::RefCell::new(None),
         qualified_enum_pattern_sites: std::cell::RefCell::new(None),
         qualified_tuple_variant_sites: std::cell::RefCell::new(None),
+        qualified_record_variant_sites: std::cell::RefCell::new(None),
         foreign_enum_scans: std::cell::RefCell::new(None),
     }
 }

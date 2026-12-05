@@ -12581,6 +12581,147 @@ fn scan_qualified_tuple_variant_sites(
     sites
 }
 
+fn scan_qualified_record_variant_sites(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    members: &ModuleMemberIndex<'_>,
+    foreign_enums: &HashMap<DefId, ForeignEnumScan>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> HashMap<
+    HirId,
+    (
+        DefId,
+        Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
+    ),
+> {
+    let mut sites = HashMap::new();
+    if module_paths.owner != body.owner {
+        return sites;
+    }
+    visit_expression_tree(&body.value, &mut |expression| {
+        let ExprKind::Call { callee, args, .. } = expression.kind else {
+            return;
+        };
+        let ExprKind::Field {
+            base: type_base,
+            name: variant_name,
+            args: None,
+        } = callee.kind
+        else {
+            return;
+        };
+        let ExprKind::Field {
+            base: alias_base,
+            name: type_name,
+            args: None,
+        } = type_base.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(base_path) = alias_base.kind else {
+            return;
+        };
+        if base_path.root != PathRoot::Plain
+            || base_path.segments.len() != 1
+            || base_path.segments[0].args.is_some()
+        {
+            return;
+        }
+        let Some(PathRes { base: base_res, .. }) = module_paths.paths.get(&base_path.hir_id) else {
+            return;
+        };
+        let ModuleMemberLookup::Found(binding) =
+            members.lookup(*base_res, type_name.sym, requesting_package)
+        else {
+            return;
+        };
+        let Res::Def(DefKind::Enum, enum_def) = binding.res else {
+            return;
+        };
+        let Some(scan) = foreign_enums.get(&enum_def) else {
+            return;
+        };
+        let Ok(variant) = symbols.resolve(variant_name.sym) else {
+            return;
+        };
+        let normalized_variant = sai_syntax::normalize_identifier(
+            variant.strip_prefix("r#").unwrap_or(variant.as_ref()),
+        );
+        let Some(fields) = scan.record_variants.get(normalized_variant.as_str()) else {
+            return;
+        };
+        // Validate conservatively like the qualified constructor scan:
+        // every argument named or punned, no duplicates, every name a
+        // declared field, and full coverage — otherwise no site.
+        let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+        let mut site_fields: Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)> =
+            Vec::new();
+        let mut valid = true;
+        for argument in args {
+            let field_sym = if let Some(arg_name) = argument.name {
+                Some(arg_name.sym)
+            } else if let ExprKind::Path(path) = argument.expr.kind {
+                if path.root == PathRoot::Plain
+                    && path.segments.len() == 1
+                    && path.segments[0].args.is_none()
+                {
+                    Some(path.segments[0].name.sym)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(field_sym) = field_sym else {
+                valid = false;
+                break;
+            };
+            if !seen.insert(field_sym) {
+                valid = false;
+                break;
+            }
+            let Ok(written) = symbols.resolve(field_sym) else {
+                valid = false;
+                break;
+            };
+            let normalized = sai_syntax::normalize_identifier(
+                written.strip_prefix("r#").unwrap_or(written.as_ref()),
+            );
+            if let Some((_, leaf)) = fields
+                .iter()
+                .find(|(field_name, _)| *field_name == normalized)
+            {
+                site_fields.push((field_sym, *leaf));
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            return;
+        }
+        for (field_name, _) in fields {
+            let covered = site_fields.iter().any(|(sym, _)| {
+                symbols.resolve(*sym).is_ok_and(|written| {
+                    sai_syntax::normalize_identifier(
+                        written.strip_prefix("r#").unwrap_or(written.as_ref()),
+                    ) == *field_name
+                })
+            });
+            if !covered {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            return;
+        }
+        sites.insert(expression.hir_id, (enum_def, site_fields));
+    });
+    sites
+}
+
 fn scan_qualified_enum_pattern_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
@@ -17623,6 +17764,14 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(enum_tuple_variant_sites.clone())
     };
+    // Merge qualified record-variant construction sites (IR-1369).
+    if let Some(qualified) = inputs.qualified_record_variant_sites.borrow().as_ref() {
+        for (hir_id, site) in qualified {
+            enum_record_variant_sites
+                .entry(*hir_id)
+                .or_insert_with(|| site.clone());
+        }
+    }
     *inputs.enum_record_variant_sites.borrow_mut() = if enum_record_variant_sites.is_empty() {
         None
     } else {
@@ -42748,6 +42897,19 @@ struct CurrentOwnerInputs {
     qualified_tuple_variant_sites: std::cell::RefCell<
         Option<HashMap<HirId, (DefId, Vec<sai_ty::typeck::body::ConstructorFieldType>)>>,
     >,
+    // Qualified record-variant construction sites (IR-1369):
+    // `util.E.V(x: 1)` — keyed by the call's `HirId`.
+    qualified_record_variant_sites: std::cell::RefCell<
+        Option<
+            HashMap<
+                HirId,
+                (
+                    DefId,
+                    Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
+                ),
+            >,
+        >,
+    >,
     // Foreign enum declarations (IR-1368): variant scans keyed by the
     // enum's `DefId`, mirroring the record scan.
     foreign_enum_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignEnumScan>>>,
@@ -50180,6 +50342,7 @@ impl RootDatabase {
             qualified_unit_variant_sites: std::cell::RefCell::new(None),
             qualified_enum_pattern_sites: std::cell::RefCell::new(None),
             qualified_tuple_variant_sites: std::cell::RefCell::new(None),
+            qualified_record_variant_sites: std::cell::RefCell::new(None),
             foreign_enum_scans: std::cell::RefCell::new(None),
         })
     }
@@ -52478,6 +52641,23 @@ impl RootDatabase {
                                             None
                                         } else {
                                             Some(qualified_tuples)
+                                        };
+                                    let qualified_records = match module_paths.as_ref() {
+                                        Ok(module_paths) => scan_qualified_record_variant_sites(
+                                            body,
+                                            module_paths,
+                                            &module_members,
+                                            &foreign_enums,
+                                            collection.module_tree.package,
+                                            &self.symbols,
+                                        ),
+                                        Err(_) => HashMap::new(),
+                                    };
+                                    *inputs.qualified_record_variant_sites.borrow_mut() =
+                                        if qualified_records.is_empty() {
+                                            None
+                                        } else {
+                                            Some(qualified_records)
                                         };
                                     *inputs.foreign_record_scans.borrow_mut() =
                                         Some(foreign_records);

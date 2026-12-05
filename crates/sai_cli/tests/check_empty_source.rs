@@ -6509,6 +6509,41 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn qualified_record_variant_constructions_check() {
+    // Record-shaped enum variants through module-alias qualified
+    // paths — `util.E.V(x: 1)` — construct in tail, let, and
+    // statement positions, with leaf-wise type validation. Match
+    // patterns on record variants through qualified paths remain a
+    // frontier (the pattern-position scan is not yet extended).
+    let util = "pub enum E {\nV(x: I32),\n}\n";
+    for source in [
+        "use acme:empty/util\npub fn f() -> util.E { util.E.V(x: 1)\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() -> util.E { var e = util.E.V(x: 1)\ne\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f() { util.E.V(x: 1)\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub enum E2 {\nW(x: I32, y: I32),\n}\npub fn f() -> util.E { util.E.V(x: 1)\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+    // Leaf-wise type validation reaches through the qualified scan:
+    // a Bool initializer for the I32 field diagnoses TYPE_MISMATCH.
+    let output = run_check(
+        "use acme:empty/util\npub fn f() -> util.E { util.E.V(x: true)\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+        "wrong leaf type must diagnose TYPE_MISMATCH:\n{stdout}"
+    );
+}
+#[test]
 fn qualified_type_annotations_check() {
     // Record type annotations through module-alias qualified paths —
     // `p: util.Point` parameters and `-> util.Point` returns — admit
