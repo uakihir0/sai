@@ -311,6 +311,27 @@ remaining frontier is exactly:
   builtin-type instantiation and the constructor/match surface, not
   a from-scratch generics implementation.
 
+Follow-up probe refinements (post-layer-1): chained method calls were
+never a frontier — the original probe chained `double() -> I32`, which
+is ill-typed in any language (no `double` on `I32`), and the compiler
+correctly reported METHOD_NOT_FOUND; valid self-returning chains
+(`p.inc().inc()`, including on temporaries and in tail position) all
+check. Nested records declare, construct, and project (`o.inner.x`),
+enum variants with record payloads construct and match, `Str` literals
+bind and pass as parameters, nested direct calls check, and **the
+boolean operators work in full**: sai's logical operators are the
+keywords `and`/`or`/`not` (not `&&`/`||`/`!` — an earlier version of
+this note probed the wrong spellings and reported a phantom frontier),
+and typed comparisons compound freely (`x < 2 and y > 2`, `not a`,
+`(x < 2 and x > 0) or x == 5` all check, including pure-literal
+operands). The only genuine operator-matrix gate left is the
+pure-literal comparison (`1 < 2`), the ambiguous-literal-inference
+shape the stage-0 slice deliberately excludes. Bread-and-butter
+program shapes are therefore essentially complete; the remaining
+structural frontiers are generic use positions (IR-1373 below), the
+core-library module consts, and the spec-level `for`/operator-trait
+machinery.
+
 Cautionary note for future probes, learned again this session:
 receiver syntax is `self: borrow Self` (not bare `self`), record
 declarations are `type X { ... }` (not `pub record X`), and string
@@ -333,6 +354,72 @@ instantiation into owner resolution, (3) construction and match
 surfaces, and only then (4) the builtin `Option`/`Result` identities
 themselves. Each layer will gate independently until wired — the
 same slice-by-slice pattern as the qualified-module-path vein.
+
+**IR-1373 layer-1 landed; the instantiation-tracking constraint.** Layer
+1 (type-parameter-only generic enum declarations) merged as #650 —
+investigation showed the parser, HIR, kernel payload-template machinery
+(`LocalEnumAdtDef`, substitution, `TyKind::Adt` instantiation), and the
+driver's `local_nominal_definitions` builder all already handle generic
+declarations; only the syntactic admission gates rejected them. The
+remaining use-position frontier is precisely mapped by instrumentation:
+
+- `lower_fn_sig` lowers `MyOpt<I32>` signature annotations successfully
+  today — semantic instantiation is complete. The body walk then
+  declines the function because its direct-type resolution
+  (`resolve_function_direct_type` / `resolve_record_type_def`) has no
+  generic arm: paths with generic arguments return `None`, the
+  parameter seeds nothing, and every walk returns `Unsupported`.
+- **Naive erasure is unsound in two distinct ways, both verified by
+  analysis.** (1) Without arity validation, `E<I32>` on a non-generic
+  `E` would erase to `E` and pass — an invalid program checking clean;
+  arity must validate against the target's type-parameter count
+  (`local_nominals` already keys exactly this by `DefId`). (2) Even
+  arity-validated erasure breaks type safety across value flow:
+  `pub fn f(x: MyOpt<I32>) -> MyOpt<Bool> { x }` would pass with both
+  ends erased to the same opaque `MyOpt`. **The opaque binding key must
+  be the instantiated type** — interned `TyKind::Adt(def, args)` whose
+  interner equality is exact — so distinct instantiations stay
+  distinct. That in turn means the walk needs either the signature
+  projection's semantic types (computed in the same query *before* the
+  body check, so threading is possible) or the means to lower types
+  itself (`local_nominals` + resolution — the deep-threading option).
+- Additional coverage observation: the signature projection is
+  currently not part of any coverage requirement — invalid signatures
+  gate only because body-walk admission re-resolves types textually.
+  Once the walk consumes validated semantic types instead, coverage
+  should require `FunctionSignatureProjection::Supported` so invalid
+  signatures cannot ride through on trivial bodies.
+- Generic record declarations needed only the same admission:
+  `lower_local_record_field_types` already wires
+  `with_field_type_params` end to end (validated binders, fresh field
+  contexts, per-field lowering), so `type Pair<T> { a: T, b: I32 }`
+  checks once the fragment/single-file gates admit plain type
+  parameters. The body-side context (`for_body`) still carries no
+  `local_nominals` at all — body resolution of nominal types is the
+  driver-side scan machinery documented below, which is where
+  instantiation tracking must land.
+- Construction-scan findings (post-#650 probes): unit variants of
+  generic enums already register in the variant scan unconditionally,
+  so `let x = MyOpt.None` checks without any new machinery — correct,
+  since unit construction needs no instantiation. Tuple/record variant
+  payloads resolve textually in the scan (`primitive_method_field_type`
+  or the record-definition table): a parameter payload like `T` matches
+  neither, so `Some(T)` is never registered and construction gates
+  conservatively. Nonexistent variants on generic enums already
+  diagnose properly (not the coverage gate). `ConstructorFieldType`
+  needs a parameter-indexed leaf variant, the scan needs the enum's
+  parameter names to recognize them, and construction sites need the
+  substitution of the site's instantiation — exactly the slice-(b)
+  machinery below.
+- The correct slice order for use positions: (a) thread semantic
+  signature types (or `local_nominals` for on-the-spot lowering) into
+  the walk admission, keying opaque nominal bindings by interned
+  instantiated type; (b) construction sites instantiate payload types
+  through the constructor scan (`ConstructorFieldType` is currently
+  primitive-leaf only — parameters need representation as
+  `Param`-indexed leaves substituted at the site's instantiation); (c)
+  match patterns mirror (b). Builtin `Option`/`Result` then arrive as
+  kernel-side identities over the same machinery.
 
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
