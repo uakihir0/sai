@@ -10499,6 +10499,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             self.record_expression_type(scrutinee.hir_id, LocalType::Nominal(*def));
             return Some(*def);
         }
+        // `match b.color { .. }` — an enum-typed record field
+        // projection scrutinizes exactly like the let-mediated shape:
+        // the driver scan already keys the projection's nominal
+        // identity, so the field arm resolves it here rather than
+        // gating the direct-projection spelling.
+        if matches!(scrutinee.kind, ExprKind::Field { .. })
+            && let Some(def) = self
+                .input
+                .nominal_field_projections
+                .and_then(|fields| fields.get(&scrutinee.hir_id))
+        {
+            self.record_expression_type(scrutinee.hir_id, LocalType::Nominal(*def));
+            return Some(*def);
+        }
         None
     }
 
