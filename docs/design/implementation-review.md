@@ -625,18 +625,9 @@ that table. Exhaustiveness diagnoses normally and chained projections
 (`o.inner.v`) work. Record-typed projections keep conservative
 behavior — wildcard-only matches pass, enum-variant patterns against
 them stay gated. Enum-typed *self-field* projections in method bodies
-now check too — **the bounded follow-up has landed**: the receiver
-seeds the nominal binding machinery exactly like a record-typed
-parameter, and the general scan types `self.<field>` through the
-same fixpoint, so match scrutinees, payload bindings, copy chains
-(`let c = self`), and exhaustiveness all work with no kernel
-changes. Two companion fixes landed with it: enum-typed fields no
-longer poison the impl's primitive projections (they are recorded
-as known-but-unprojectable instead of a whole-scan `None`), and a
-`Str` shadow in the impl file keeps receiver seeding off — the
-string-method machinery cannot tell a shadow-typed projection from
-the core string, so those impls gate whole as before. Unknown self
-fields diagnose `UNKNOWN_FIELD` exactly once.
+remain gated: the method pipeline keys self fields in the
+primitive-only table and has no nominal self-field scan — a bounded
+follow-up.
 Foreign-typed fields (`v: util.Color`) likewise gate in both
 spellings: the composite-field scan keys plain type names only, so
 the qualified spelling never reaches the nominal table — the same
