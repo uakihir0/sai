@@ -2339,9 +2339,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .input
                 .call_signatures
                 .is_some_and(|signatures| signatures.contains_key(&tail.hir_id))
+            // Method-shaped tails admit shallowly at any chain depth —
+            // `x.abs()` or `x.abs().signum()` alike: the builtin
+            // dispatch validates the receiver chain link by link, and
+            // non-primitive receivers route to the signature-driven
+            // paths exactly as in value positions.
             || matches!(tail.kind, ExprKind::Call { callee, base: None, .. }
-                if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
-                    if matches!(base.kind, ExprKind::Path(_))));
+                if matches!(callee.kind, ExprKind::Field { args: None, .. }));
         let is_supported_unary_tail = match tail.kind {
             ExprKind::Unary(operator, operand)
                 if matches!(operator, UnOp::Neg | UnOp::BitNot | UnOp::Not) =>
@@ -13068,6 +13072,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// call's. Unknown methods on integer receivers report
     /// `METHOD_NOT_FOUND` — the receiver being a known integer means
     /// the method itself is what is missing.
+    /// Types a builtin-method receiver. Paths type through the shared
+    /// local-path walk; anything else — above all a nested method call
+    /// in a chain like `x.abs().signum()` — types through the general
+    /// expression path, which re-enters the builtin dispatch for the
+    /// inner call. The chain bottoms out at a path or a literal-bearing
+    /// expression, so the recursion is bounded by the expression tree.
+    fn type_method_receiver(&mut self, receiver: &Expr<'hir>) -> Result<LocalType, ()> {
+        match receiver.kind {
+            ExprKind::Path(_) => self.check_local_path(receiver),
+            // A method chain link — `x.abs()` in `x.abs().signum()` —
+            // is itself a direct call: the dispatch re-enters this same
+            // builtin path for it, bottoming out at the chain's root
+            // path. Anything else stays outside the slice.
+            ExprKind::Call { .. } => self.check_direct_call(receiver),
+            _ => Err(()),
+        }
+    }
+
     fn check_integer_method_call(
         &mut self,
         expression: &Expr<'hir>,
@@ -13076,10 +13098,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         name: sai_hir::types::Name,
         args: &'hir [sai_hir::expressions::Arg<'hir>],
     ) -> Result<LocalType, ()> {
-        if !matches!(receiver.kind, ExprKind::Path(_)) {
-            return Err(());
+        let receiver_type = self.type_method_receiver(receiver)?;
+        // An error-typed receiver — `x.nosuch()` in `x.nosuch().abs()`
+        // — already reported its own diagnostic; propagate the recovery
+        // instead of gating the chain over it.
+        if matches!(receiver_type, LocalType::Error(_)) {
+            return Ok(receiver_type);
         }
-        let receiver_type = self.check_local_path(receiver)?;
         let LocalType::Concrete(prim) = receiver_type else {
             return Err(());
         };
@@ -13207,9 +13232,8 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             name,
             args: None,
         } = callee.kind
-            && matches!(receiver.kind, ExprKind::Path(_))
             && matches!(
-                self.check_local_path(receiver),
+                self.type_method_receiver(receiver),
                 Ok(LocalType::Concrete(
                     PrimTy::I8
                         | PrimTy::I16
