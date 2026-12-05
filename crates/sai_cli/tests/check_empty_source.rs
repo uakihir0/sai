@@ -6563,6 +6563,73 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_record_use_positions_check() {
+    // Generic records construct, project, and return under a
+    // consistent instantiation; construction without any mention stays
+    // conservatively gated; wrong field types surface as leaf type
+    // mismatches.
+    assert!(run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f(b: Box<I32>) -> I32 { let x = Box(v: 1\n)\nx.v\n}\n",
+        "",
+        &[],
+        &[],
+    )
+    .status
+    .success());
+    assert!(
+        run_check(
+            "pub type Box<T> {\nv: T,\n}\npub fn f(b: Box<I32>) -> I32 { b.v\n}\n",
+            "",
+            &[],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_check(
+            "pub type Box<T> {\nv: T,\n}\npub fn f() -> Box<I32> { Box(v: 1\n)\n}\n",
+            "",
+            &[],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert!(run_check(
+        "pub type Pair<T, U> {\na: T,\nb: U,\n}\npub fn f(p: Pair<I32, Bool>) -> I32 { p.a\n}\n",
+        "",
+        &[],
+        &[],
+    )
+    .status
+    .success());
+    // A wrongly typed constructor leaf surfaces the leaf mismatch.
+    let wrong = run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f(b: Box<I32>) -> I32 { let x = Box(v: true\n)\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Construction without any instantiation mention stays gated.
+    let unmentioned = run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f() -> I32 { let x = Box(v: 1\n)\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!unmentioned.status.success());
+    assert!(String::from_utf8_lossy(&unmentioned.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+}
+
+#[test]
 fn generic_signature_calls_check() {
     let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
     let unwrapped = "pub fn unwrap_or(m: MyOpt<I32>, default: I32) -> I32 { match m { MyOpt.Some(v) => v, MyOpt.None => default }\n}\n";

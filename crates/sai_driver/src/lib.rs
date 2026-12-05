@@ -11868,16 +11868,30 @@ fn parse_inherent_method_record(
     type_decl: &ast::TypeDecl,
     inputs: &CurrentOwnerInputs,
 ) -> Option<ParsedMethodRecord> {
+    parse_inherent_method_record_with_generics(type_decl, inputs, false)
+}
+
+fn parse_inherent_method_record_with_generics(
+    type_decl: &ast::TypeDecl,
+    inputs: &CurrentOwnerInputs,
+    allow_generics: bool,
+) -> Option<ParsedMethodRecord> {
     let type_name_node = type_decl.name()?;
     let type_name = type_name_node.token()?.text().to_owned();
     let type_name_span =
         sai_diagnostics::Span::new(inputs.source.id(), type_name_node.syntax().text_range());
     let struct_def = type_decl.struct_def()?;
+    // Generic parameter lists still exclude the record for the
+    // inherent-method consumers, whose scan cannot substitute
+    // parameter-typed fields; the body-walk consumer opts in through
+    // `allow_generics` because it applies the body's unique
+    // instantiation when scanning the leaves.
     if type_decl.attrs().next().is_some()
-        || type_decl
-            .syntax()
-            .children()
-            .any(|child| ast::GenericParamList::can_cast(child.kind()))
+        || (!allow_generics
+            && type_decl
+                .syntax()
+                .children()
+                .any(|child| ast::GenericParamList::can_cast(child.kind())))
         || type_decl
             .syntax()
             .descendants()
@@ -15638,7 +15652,57 @@ fn check_function_body_primitive_local_block(
                     }
                 }
                 if let ast::Item::Type(type_decl) = item {
-                    if let Some(parsed) = parse_inherent_method_record(&type_decl, inputs) {
+                    if let Some(parsed) =
+                        parse_inherent_method_record_with_generics(&type_decl, inputs, true)
+                    {
+                        // Generic records substitute parameter-typed
+                        // fields through the body's unique instantiation,
+                        // exactly like enum payload leaves: `Box<T> { v:
+                        // T }` in a body mentioning `Box<I32>` scans `v`
+                        // as I32.
+                        let record_param_names: Vec<String> = type_decl
+                            .generic_params()
+                            .map(|params| {
+                                params
+                                    .params()
+                                    .filter_map(|param| {
+                                        let sai_syntax::ast::GenericParam::Type(type_param) = param
+                                        else {
+                                            return None;
+                                        };
+                                        type_param.name().and_then(|name| name.token()).map(
+                                            |token| {
+                                                sai_syntax::normalize_identifier(
+                                                    token
+                                                        .text()
+                                                        .strip_prefix("r#")
+                                                        .unwrap_or(token.text()),
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let record_key_for_instantiation = sai_syntax::normalize_identifier(
+                            parsed
+                                .type_name
+                                .strip_prefix("r#")
+                                .unwrap_or(&parsed.type_name),
+                        );
+                        let record_instantiation: Option<Vec<ConstLiteralType>> =
+                            if record_param_names.is_empty() {
+                                None
+                            } else {
+                                inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| {
+                                        defs.get(record_key_for_instantiation.as_str()).copied()
+                                    })
+                                    .and_then(|def| generic_instantiations.get(&def).cloned())
+                            };
                         let mut fields = HashMap::new();
                         let mut all_fields = HashSet::new();
                         let mut str_fields = HashSet::new();
@@ -15655,8 +15719,29 @@ fn check_function_body_primitive_local_block(
                                 let normalized_field_type = sai_syntax::normalize_identifier(
                                     type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
                                 );
-                                composite_type_texts
-                                    .insert(field_name.clone(), normalized_field_type);
+                                // A parameter leaf substitutes through
+                                // the instantiation when it resolves to
+                                // a primitive; other leaves keep the
+                                // composite/nominal path.
+                                let substituted = record_param_names
+                                    .iter()
+                                    .position(|name| *name == normalized_field_type)
+                                    .and_then(|index| {
+                                        record_instantiation.as_ref().and_then(|inst| {
+                                            match inst.get(index) {
+                                                Some(ConstLiteralType::Primitive(primitive)) => {
+                                                    Some(*primitive)
+                                                }
+                                                _ => None,
+                                            }
+                                        })
+                                    });
+                                if let Some(primitive) = substituted {
+                                    fields.insert(field_name.clone(), primitive);
+                                } else {
+                                    composite_type_texts
+                                        .insert(field_name.clone(), normalized_field_type);
+                                }
                             }
                         }
                         let key = sai_syntax::normalize_identifier(
