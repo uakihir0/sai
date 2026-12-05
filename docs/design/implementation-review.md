@@ -453,10 +453,25 @@ remaining use-position frontier is precisely mapped by instrumentation:
   unique instantiation. Soundness boundaries are identical to the
   local shapes: wrong payloads surface TYPE_MISMATCH, conflicting or
   absent mentions gate conservatively. Remaining gaps: qualified type
-  references (`util.MyOpt<I32>` — multi-segment type paths), `Str`/
-  unit instantiations of parameter leaves, unannotated construction
+  references (`util.MyOpt<I32>` — multi-segment type paths), unit
+  instantiations of parameter leaves, unannotated construction
   inference, multiple instantiations per body, generic functions and
   methods.
+  **Update — `Str` and nominal instantiation leaves landed**: `Str`
+  instantiations substitute through the same machinery (scans admit
+  `Str` leaves exactly like directly spelled `Str` payloads), and
+  nominal type arguments (`MyOpt<Point>`, `Box<Point>`) instantiate
+  end to end: instantiation arguments resolve to a dedicated
+  `InstantiationLeaf` (primitive/`Str`/nominal — deliberately not the
+  const-literal type, so unit or future literal kinds can never leak
+  into the instantiation table), and nominal leaves map onto
+  `ConstructorFieldType::Record` exactly like non-generic nominal
+  payloads. Record fields substitute nominal instantiations through
+  the composite-field mechanism by the type's scope-visible name —
+  sound because scope resolution round-trips the name back to the
+  identical `DefId`. All shapes work across module boundaries through
+  the consumption-time substitution, wrong nominal payloads surface
+  TYPE_MISMATCH, and conflicting instantiations gate as before.
   **Qualified type references are a separate pre-generics frontier**:
   probe controls showed `pub fn f(p: util.Point) -> I32` gates even
   for non-generic records — qualified type paths in signature and

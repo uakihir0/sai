@@ -6622,6 +6622,164 @@ fn realistic_multifile_program_checks() {
 }
 
 #[test]
+fn nominal_record_instantiations_check() {
+    // Records substitute nominal and `Str` instantiations through the
+    // same machinery as primitive ones: nominal leaves route through
+    // the composite-field mechanism by the type's scope-visible name,
+    // `Str` leaves join the scan's `Str` set. Construction, projection,
+    // and pass-through work locally and across module boundaries;
+    // wrongly typed fields surface leaf mismatches.
+    let prelude = "pub type Point {\nx: I32,\n}\npub type Box<T> {\nv: T,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> Box<Point> {{ Box(v: Point(x: 1\n)\n)\n}}\n",
+            prelude
+        ),
+        format!("{}pub fn f(b: Box<Point>) -> I32 {{ b.v.x\n}}\n", prelude),
+        format!(
+            "{}pub fn f(b: Box<Point>) -> Box<Point> {{ b\n}}\n",
+            prelude
+        ),
+        "pub type Box<T> {\nv: T,\n}\npub fn f() -> Box<Str> { Box(v: \"a\"\n)\n}\n".to_owned(),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // Foreign shapes construct and project identically.
+    let util = "pub type Point {\nx: I32,\n}\npub type Box<T> {\nv: T,\n}\n";
+    let imp = "use acme:empty/util.{Box, Point}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> Box<Point> {{ Box(v: Point(x: 1\n)\n)\n}}\n",
+            imp
+        ),
+        format!("{}pub fn f(b: Box<Point>) -> I32 {{ b.v.x\n}}\n", imp),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // A wrongly typed nominal field surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!(
+            "{}pub type Other {{\ny: I32,\n}}\npub fn f() -> Box<Point> {{ Box(v: Other(y: 1\n)\n)\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+}
+
+#[test]
+fn nominal_generic_instantiations_check() {
+    // Nominal instantiation arguments (`MyOpt<Point>`) substitute into
+    // constructor leaves exactly like primitive ones: construction,
+    // match with payload projection, pass-through, and let annotations
+    // all work. Wrongly typed payloads surface leaf mismatches;
+    // conflicting instantiations gate conservatively.
+    let prelude = "pub type Point {\nx: I32,\n}\npub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> MyOpt<Point> {{ MyOpt.Some(Point(x: 1\n)\n)\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(m: MyOpt<Point>) -> MyOpt<Point> {{ m\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(m: MyOpt<Point>) -> I32 {{ match m {{ MyOpt.Some(p) => p.x, MyOpt.None => 0 }}\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<Point> = MyOpt.Some(Point(x: 5\n)\n)\nmatch x {{ MyOpt.Some(p) => p.x, MyOpt.None => 0 }}\n}}\n",
+            prelude
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // A wrongly typed nominal payload surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!(
+            "{}pub type Other {{\ny: I32,\n}}\npub fn f() -> MyOpt<Point> {{ MyOpt.Some(Other(y: 1\n)\n)\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Conflicting instantiations stay conservatively gated.
+    let conflict = run_check(
+        &format!(
+            "{}pub fn f(m: MyOpt<Point>) -> MyOpt<I32> {{ m\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    // Enum types instantiate as nominal arguments identically —
+    // construction, pass-through, and a nested match on the enum
+    // payload all check.
+    let enum_prelude =
+        "pub enum Color {\nRed,\nBlue,\n}\npub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> MyOpt<Color> {{ MyOpt.Some(Color.Red\n)\n}}\n",
+            enum_prelude
+        ),
+        format!(
+            "{}pub fn f(m: MyOpt<Color>) -> MyOpt<Color> {{ m\n}}\n",
+            enum_prelude
+        ),
+        format!(
+            "{}pub fn f(m: MyOpt<Color>) -> I32 {{ match m {{ MyOpt.Some(c) => match c {{ Color.Red => 1, Color.Blue => 2 }}, MyOpt.None => 0 }}\n}}\n",
+            enum_prelude
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // Foreign nominal instantiations substitute identically: an
+    // imported generic enum over an imported record constructs and
+    // matches across module boundaries.
+    let util = "pub type Point {\nx: I32,\n}\npub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    assert!(run_check(
+        "use acme:empty/util.{MyOpt, Point}\npub fn f() -> MyOpt<Point> { MyOpt.Some(Point(x: 1\n)\n)\n}\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    )
+    .status
+    .success());
+    assert!(run_check(
+        "use acme:empty/util.{MyOpt, Point}\npub fn f(m: MyOpt<Point>) -> I32 { match m { MyOpt.Some(p) => p.x, MyOpt.None => 0 }\n}\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    )
+    .status
+    .success());
+}
+
+#[test]
 fn str_enum_payloads_check() {
     // `Str` enum payload leaves construct and match like primitive
     // ones — locally, in record-shaped variants, across module
