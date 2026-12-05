@@ -6755,6 +6755,51 @@ fn nested_generic_instantiations_check() {
 }
 
 #[test]
+fn multiparam_generic_instantiations_check() {
+    // Multi-parameter instantiations (`Either<I32, Bool>`) work end
+    // to end — the per-body table keys a vector of leaves per
+    // definition, so two-parameter enums construct, match leaf-wise
+    // per parameter position (including `Str` payloads), pass
+    // through, and return. This is the `Result<T, E>` shape user
+    // programs need.
+    let prelude = "pub enum Either<L, R> {\nLeft(L),\nRight(R),\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f(e: Either<I32, Bool>) -> I32 {{ match e {{ Either.Left(v) => v, Either.Right(b) => if b {{ 1 }} else {{ 0 }} }}\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f() -> Either<I32, Bool> {{ Either.Left(1\n)\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(e: Either<I32, Str>) -> I32 {{ match e {{ Either.Left(v) => v, Either.Right(s) => 0 }}\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(e: Either<I32, Bool>) -> Either<I32, Bool> {{ e\n}}\n",
+            prelude
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // A wrongly typed second-parameter payload surfaces the leaf
+    // mismatch at the right position.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f() -> Either<I32, Bool> {{ Either.Right(1\n)\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+}
+
+#[test]
 fn nominal_generic_instantiations_check() {
     // Nominal instantiation arguments (`MyOpt<Point>`) substitute into
     // constructor leaves exactly like primitive ones: construction,
