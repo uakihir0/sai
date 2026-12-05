@@ -6622,6 +6622,68 @@ fn realistic_multifile_program_checks() {
 }
 
 #[test]
+fn breadth_shapes_check() {
+    let cases: [(&str, &str, bool); 10] = [
+        (
+            "S1 str param passthrough",
+            "pub fn f(s: Str) -> Str { s\n}\n",
+            true,
+        ),
+        (
+            "S2 nested record project",
+            "pub type Inner {\nv: I32,\n}\npub type Outer {\ninner: Inner,\n}\npub fn f(o: Outer) -> I32 { o.inner.v\n}\n",
+            true,
+        ),
+        (
+            "S3 enum record variant",
+            "pub enum E {\nV(x: I32),\nW,\n}\npub fn f() -> I32 { let e = E.V(x: 1\n)\nmatch e { E.V(x: v) => v, E.W => 0 }\n}\n",
+            true,
+        ),
+        (
+            "S4 early return",
+            "pub fn f(x: I32) -> I32 { if x < 0 { return 0\n}\nx\n}\n",
+            true,
+        ),
+        (
+            "S5 nested if expr",
+            "pub fn f(x: I32) -> I32 { let y = if x > 0 { 1 } else { 2 }\ny\n}\n",
+            true,
+        ),
+        (
+            "S6 match in match",
+            "pub enum E {\nA,\nB,\n}\npub fn f(x: I32) -> I32 { match x { 0 => match x { _ => 1 }, _ => 2 }\n}\n",
+            true,
+        ),
+        (
+            "S7 mutable reassign chain",
+            "pub fn f() -> I32 { var x = 1\nx = x + 1\nx = x * 2\nx\n}\n",
+            true,
+        ),
+        (
+            "S8 comparison ops",
+            "pub fn f(x: I32) -> Bool { x >= 1 and x <= 10 and x != 5\n}\n",
+            true,
+        ),
+        (
+            "S9 nested blocks",
+            "pub fn f() -> I32 { let x = { let y = 1\ny + 1 }\nx\n}\n",
+            true,
+        ),
+        (
+            "S10 negative index literal",
+            "pub fn f() -> I32 { let x = 0 - 5\nx\n}\n",
+            true,
+        ),
+    ];
+    for (label, src, _) in cases {
+        assert!(
+            run_check(src, "", &[], &[]).status.success(),
+            "{label} must pass"
+        );
+    }
+}
+
+#[test]
 fn foreign_generic_record_use_positions_check() {
     // Imported generic records substitute parameter-typed fields
     // through the importing body's unique instantiation at consumption
