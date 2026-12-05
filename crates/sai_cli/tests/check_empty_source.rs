@@ -356,6 +356,25 @@ fn enum_typed_record_projection_admits_as_match_scrutinee() {
     );
 }
 #[test]
+fn user_defined_result_shape_composes_end_to_end() {
+    // The practical generics milestone: a user-defined two-parameter
+    // `Result` shape composes call-return propagation (`var r = f()`),
+    // match-arm payload bindings, construction in tail position and
+    // record field projections in one program.
+    let output = run_check(
+        "pub enum MyResult<T, E> {\nOk(T),\nErr(E),\n}\npub type Config {\nretries: I32,\n}\npub fn parse(input: I32) -> MyResult<I32, Str> {\nif input > 0 { MyResult.Ok(input) } else { MyResult.Err(\"non-positive\") }\n}\npub fn validate(c: Config) -> MyResult<I32, Str> {\nvar r = parse(c.retries)\nmatch r {\nMyResult.Ok(v) => MyResult.Ok(v),\nMyResult.Err(e) => MyResult.Err(e),\n}\n}\npub fn run(c: Config) -> I32 {\nvar outcome = validate(c)\nmatch outcome {\nMyResult.Ok(v) => v,\nMyResult.Err(e) => 0,\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "user-defined Result shape composes end to end: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn enum_impl_self_receiver_calls_check() {
     for source in [
         "enum E { A(I32), B }\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n    pub fn other(self: borrow Self) -> I32 {\n        self.value()\n    }\n}\npub fn f(e: E) -> I32 {\n    e.other()\n}\n\n",
