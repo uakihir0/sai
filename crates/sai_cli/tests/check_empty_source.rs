@@ -36466,6 +36466,7 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+
 fn core_option_result_resolve_and_check() {
     // The synthesized `sai:core` availability types resolve in type
     // position, construct through qualified variant paths, and match
@@ -36520,6 +36521,19 @@ fn core_option_result_resolve_and_check() {
     assert!(
         stdout.contains("NON_EXHAUSTIVE_MATCH"),
         "partial match should diagnose NON_EXHAUSTIVE_MATCH: {stdout}"
+    );
+    // Shadowing: a user-declared enum of the same name overwrites the
+    // synthetic entirely — the user's variants match and synthetic
+    // variants no longer resolve.
+    let shadow = "pub enum Option {\nYes,\nNo,\n}\npub fn f(x: Option) -> I32 {\nmatch x {\nOption.Yes => 1,\nOption.No => 0,\n}\n}\n";
+    assert!(
+        run_check(shadow, "", &[], &[]).status.success(),
+        "a user-declared Option shadows the synthetic"
+    );
+    let shadowed_variant = "pub enum Option {\nYes,\nNo,\n}\npub fn f(x: Option) -> I32 {\nmatch x {\nOption.Yes => 1,\nOption.No => 0,\nOption.None => 2,\n}\n}\n";
+    assert!(
+        !run_check(shadowed_variant, "", &[], &[]).status.success(),
+        "synthetic variants must not resolve through a shadowing enum"
     );
     // Unannotated constructor bindings gate — at exact parity with
     // user-declared generic enums, where the same shape gates. This
