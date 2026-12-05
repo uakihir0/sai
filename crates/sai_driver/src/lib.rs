@@ -11742,6 +11742,12 @@ struct InherentMethodPrimitiveFields {
     // `Str` fields are not `PrimTy`, but `self.<name>` on one is a
     // valid `s.len()`/`s.is_empty()` receiver — tracked by name.
     str_fields: HashSet<String>,
+    // Fields whose type is a nominal type this scan cannot project —
+    // an enum, or a record the nested tables do not cover. They are
+    // real fields: `self.<name>` on one must gate conservatively
+    // rather than misdiagnose `UNKNOWN_FIELD`, and their presence must
+    // not poison the record's primitive projections.
+    nonprojectable_fields: HashSet<String>,
     candidate_names: Vec<String>,
     // `self.<name>` fields whose type is another record in this file,
     // by field name → record name. Such a field is a receiver only:
@@ -11848,6 +11854,21 @@ fn collect_inherent_method_self_field(
             });
             if is_str_field {
                 str_field_projections.insert(expression.hir_id, "`Str`");
+                return Ok(true);
+            }
+            // A field whose type the scan cannot project (an enum, or
+            // a record outside the nested tables) is still a declared
+            // field: record nothing so the use gates conservatively,
+            // but never misdiagnose it as unknown.
+            let is_nonprojectable = symbols.resolve(name.sym).ok().is_some_and(|spelling| {
+                fields.nonprojectable_fields.contains(
+                    sai_syntax::normalize_identifier(
+                        spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                    )
+                    .as_str(),
+                )
+            });
+            if is_nonprojectable {
                 return Ok(true);
             }
             unknown_self_fields.insert(expression.hir_id);
@@ -12423,6 +12444,7 @@ fn inherent_method_primitive_field_types(
     let mut field_types = HashMap::new();
     let mut str_field_types = HashSet::new();
     let mut receiver_fields = HashMap::new();
+    let mut nonprojectable_fields = HashSet::new();
     let mut candidate_names = Vec::new();
     for (field_name, ty_text, spelling) in &self_record.fields {
         if let Some(field_type) = primitive_method_field_type(ty_text) {
@@ -12459,7 +12481,28 @@ fn inherent_method_primitive_field_types(
             } else if ty_text == "Str" && !str_name_taken {
                 str_field_types.insert(field_name.clone());
             } else {
-                return None;
+                // A field whose type resolves to a nominal type the
+                // projection scan cannot represent — an enum, or a
+                // record outside the nested tables — is a real field
+                // the scan simply cannot project: record it so
+                // `self.<name>` gates without an `UNKNOWN_FIELD`
+                // misdiagnosis, and keep the record's primitive
+                // projections usable. A type that resolves to nothing
+                // at all keeps the conservative whole-impl gate.
+                let normalized_ty =
+                    sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
+                let resolves_to_nominal = symbols
+                    .intern(normalized_ty.as_ref())
+                    .ok()
+                    .and_then(|symbol| module_scope.scope.get(&symbol))
+                    .is_some_and(|binding| {
+                        matches!(binding.res, Res::Def(DefKind::Struct | DefKind::Enum, _))
+                    });
+                if resolves_to_nominal {
+                    nonprojectable_fields.insert(field_name.clone());
+                } else {
+                    return None;
+                }
             }
         }
         candidate_names.push(spelling.clone());
@@ -12476,6 +12519,7 @@ fn inherent_method_primitive_field_types(
         type_name_span: self_record.type_name_span,
         fields: field_types,
         str_fields: str_field_types,
+        nonprojectable_fields,
         candidate_names,
         record_fields: receiver_fields,
         nested,
