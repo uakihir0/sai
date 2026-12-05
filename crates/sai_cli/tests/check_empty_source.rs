@@ -6563,6 +6563,356 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_let_annotations_check() {
+    // Let annotations are independent instantiation sources: `let x:
+    // MyOpt<I32> = ..` pins the body's instantiation even without any
+    // signature mention, so construction, match, and record projection
+    // all substitute through it. Conflicting annotations stay
+    // conservatively gated; wrong payload types surface as leaf type
+    // mismatches.
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            decl
+        ),
+        format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.None\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            decl
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    assert!(run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f() -> I32 { let x: Box<I32> = Box(v: 1\n)\nx.v\n}\n",
+        "",
+        &[],
+        &[],
+    )
+    .status
+    .success());
+    // Conflicting instantiations in one body stay conservatively gated.
+    let conflict = run_check(
+        &format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nlet y: MyOpt<Bool> = MyOpt.None\n0\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    // A wrongly typed payload surfaces the leaf mismatch, not a gate.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(true)\n0\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+}
+
+#[test]
+fn generic_record_use_positions_check() {
+    // Generic records construct, project, and return under a
+    // consistent instantiation; construction without any mention stays
+    // conservatively gated; wrong field types surface as leaf type
+    // mismatches.
+    assert!(run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f(b: Box<I32>) -> I32 { let x = Box(v: 1\n)\nx.v\n}\n",
+        "",
+        &[],
+        &[],
+    )
+    .status
+    .success());
+    assert!(
+        run_check(
+            "pub type Box<T> {\nv: T,\n}\npub fn f(b: Box<I32>) -> I32 { b.v\n}\n",
+            "",
+            &[],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_check(
+            "pub type Box<T> {\nv: T,\n}\npub fn f() -> Box<I32> { Box(v: 1\n)\n}\n",
+            "",
+            &[],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert!(run_check(
+        "pub type Pair<T, U> {\na: T,\nb: U,\n}\npub fn f(p: Pair<I32, Bool>) -> I32 { p.a\n}\n",
+        "",
+        &[],
+        &[],
+    )
+    .status
+    .success());
+    // A wrongly typed constructor leaf surfaces the leaf mismatch.
+    let wrong = run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f(b: Box<I32>) -> I32 { let x = Box(v: true\n)\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Construction without any instantiation mention stays gated.
+    let unmentioned = run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f() -> I32 { let x = Box(v: 1\n)\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!unmentioned.status.success());
+    assert!(String::from_utf8_lossy(&unmentioned.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+}
+
+#[test]
+fn generic_signature_calls_check() {
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let unwrapped = "pub fn unwrap_or(m: MyOpt<I32>, default: I32) -> I32 { match m { MyOpt.Some(v) => v, MyOpt.None => default }\n}\n";
+    // Calls through generic-typed signatures sign when the callee's
+    // instantiations are covered by the caller body's own table: a
+    // param passing into a helper, consistent callees combined, and
+    // nominal outputs flowing back out through the return position.
+    for source in [
+        format!(
+            "{}{}pub fn f(m: MyOpt<I32>) -> I32 {{ unwrap_or(m, 0)\n}}\n",
+            decl, unwrapped
+        ),
+        format!(
+            "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\n{}pub fn f(m: MyOpt<I32>) -> I32 {{ take(m) + unwrap_or(m, 0)\n}}\n",
+            decl, unwrapped
+        ),
+        format!(
+            "{}pub fn make(m: MyOpt<I32>) -> MyOpt<I32> {{ m\n}}\npub fn f(m: MyOpt<I32>) -> MyOpt<I32> {{ make(m)\n}}\n",
+            decl
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "call through generic signature checks: {}\n{}",
+            source,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // A callee instantiated beyond the caller body's table never
+    // signs — `take_bool` cannot receive a `MyOpt<I32>` value through
+    // the bare-def comparison.
+    let output = run_check(
+        &format!(
+            "{}pub fn take_bool(x: MyOpt<Bool>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take_bool(m)\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "instantiation-conflicting callee stays unsigned"
+    );
+    // Argument checking is genuine: a scalar where the nominal
+    // parameter belongs reports TYPE_MISMATCH.
+    let output = run_check(
+        &format!(
+            "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take(1)\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "wrong argument type against a generic parameter reports TYPE_MISMATCH"
+    );
+}
+
+#[test]
+fn generic_payload_construction_and_match_check() {
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    // Payload construction at the return position and match with
+    // substituted payload bindings check under the body's unique
+    // instantiation — the `unwrap_or` shape end to end.
+    for source in [
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(1)\n}}\n", decl),
+        format!(
+            "{}pub fn unwrap_or(m: MyOpt<I32>, default: I32) -> I32 {{ match m {{ MyOpt.Some(v) => v, MyOpt.None => default }}\n}}\n",
+            decl
+        ),
+        "pub enum Pair<T, U> {\nBoth(T, U),\nNothing,\n}\npub fn f() -> Pair<I32, Bool> { Pair.Both(1, true\n)\n}\n".to_owned(),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "generic payload construction/match checks: {}\n{}",
+            source,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Payload type errors diagnose leaf-wise through the substitution:
+    // `Some(true)` at `MyOpt<I32>` and a positionally swapped pair are
+    // both TYPE_MISMATCH, not gates.
+    for source in [
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(true)\n}}\n", decl),
+        "pub enum Pair<T, U> {\nBoth(T, U),\nNothing,\n}\npub fn f() -> Pair<I32, Bool> { Pair.Both(true, 1\n)\n}\n".to_owned(),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+            "wrong payload type reports TYPE_MISMATCH: {}",
+            source
+        );
+    }
+    // Exhaustiveness checking applies to generic enums like any enum.
+    let output = run_check(
+        &format!(
+            "{}pub fn f(m: MyOpt<I32>) -> I32 {{ match m {{ MyOpt.Some(v) => v }}\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE"),
+        "missing arms on a generic enum report NON_EXHAUSTIVE_MATCH"
+    );
+    // Unannotated payload construction stays gated: the instantiation
+    // must come from a signature mention, never from inference.
+    let output = run_check(
+        &format!(
+            "{}pub fn f() -> I32 {{ let x = MyOpt.Some(1)\n0\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "unannotated payload construction gates conservatively"
+    );
+}
+
+#[test]
+fn generic_nominal_use_positions_check() {
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    // Opaque parameters, pass-through returns, unit-variant
+    // construction at the return position, and copies through `let`
+    // bindings all check under one consistent instantiation.
+    for source in [
+        format!("{}pub fn f(x: MyOpt<I32>) -> I32 {{ 0\n}}\n", decl),
+        format!("{}pub fn f(x: MyOpt<I32>) -> MyOpt<I32> {{ x\n}}\n", decl),
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.None\n}}\n", decl),
+        format!(
+            "{}pub fn f(x: MyOpt<I32>) -> MyOpt<I32> {{ let y = x\ny\n}}\n",
+            decl
+        ),
+        format!(
+            "{}pub fn f(x: MyOpt<I32>, y: MyOpt<I32>) -> MyOpt<I32> {{ x\n}}\n",
+            decl
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "generic use position checks: {}\n{}",
+            source,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // A body mentioning one generic definition at two different
+    // instantiations is unsound under the kernel's bare-definition
+    // comparison, so it gates — pass-through confusion as well as
+    // conflicting-but-unused parameter pairs.
+    for source in [
+        format!("{}pub fn f(x: MyOpt<Bool>) -> MyOpt<I32> {{ x\n}}\n", decl),
+        format!(
+            "{}pub fn f(x: MyOpt<I32>, y: MyOpt<Bool>) -> I32 {{ 0\n}}\n",
+            decl
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "conflicting instantiations gate: {}",
+            source
+        );
+    }
+    // Return-position checking is genuine: a wrong tail type reports
+    // TYPE_MISMATCH, and so does another enum's variant.
+    let output = run_check(
+        &format!("{}pub fn f() -> MyOpt<I32> {{ 0\n}}\n", decl),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "wrong tail type against a generic return reports TYPE_MISMATCH"
+    );
+    let output = run_check(
+        &format!(
+            "{}pub enum Other {{\nA,\n}}\npub fn f() -> MyOpt<I32> {{ Other.A\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "a foreign enum's variant against the generic return reports TYPE_MISMATCH"
+    );
+    // Calls through generic-typed signatures sign when the callee's
+    // instantiations are covered by the caller body's table.
+    let output = run_check(
+        &format!(
+            "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take(m)\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "covered calls through generic-typed signatures check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn generic_record_declarations_check() {
     // A record whose only generic parameters are plain type parameters
     // declares like a non-generic record: parameter-typed fields are
@@ -6657,8 +7007,9 @@ fn generic_enum_declarations_check() {
         "generic enum declaration in root with sibling module checks: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    // Uses of generic types in signatures, construction, and match are
-    // the next slices and remain gated for now.
+    // Signature annotations check under the unique-instantiation
+    // slice; payload construction, match, and calls through
+    // generic-typed signatures remain gated for now.
     let output = run_check(
         "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f(x: MyOpt<I32>) -> I32 { 0\n}\n",
         "",
@@ -6666,8 +7017,9 @@ fn generic_enum_declarations_check() {
         &[],
     );
     assert!(
-        !output.status.success(),
-        "generic type annotations remain gated pending the instantiation slice"
+        output.status.success(),
+        "generic type annotations check under the unique-instantiation slice: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

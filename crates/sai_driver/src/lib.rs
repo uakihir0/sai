@@ -11868,16 +11868,30 @@ fn parse_inherent_method_record(
     type_decl: &ast::TypeDecl,
     inputs: &CurrentOwnerInputs,
 ) -> Option<ParsedMethodRecord> {
+    parse_inherent_method_record_with_generics(type_decl, inputs, false)
+}
+
+fn parse_inherent_method_record_with_generics(
+    type_decl: &ast::TypeDecl,
+    inputs: &CurrentOwnerInputs,
+    allow_generics: bool,
+) -> Option<ParsedMethodRecord> {
     let type_name_node = type_decl.name()?;
     let type_name = type_name_node.token()?.text().to_owned();
     let type_name_span =
         sai_diagnostics::Span::new(inputs.source.id(), type_name_node.syntax().text_range());
     let struct_def = type_decl.struct_def()?;
+    // Generic parameter lists still exclude the record for the
+    // inherent-method consumers, whose scan cannot substitute
+    // parameter-typed fields; the body-walk consumer opts in through
+    // `allow_generics` because it applies the body's unique
+    // instantiation when scanning the leaves.
     if type_decl.attrs().next().is_some()
-        || type_decl
-            .syntax()
-            .children()
-            .any(|child| ast::GenericParamList::can_cast(child.kind()))
+        || (!allow_generics
+            && type_decl
+                .syntax()
+                .children()
+                .any(|child| ast::GenericParamList::can_cast(child.kind())))
         || type_decl
             .syntax()
             .descendants()
@@ -15081,6 +15095,14 @@ fn check_function_body_primitive_local_block(
     let mut initial_bindings = HashMap::new();
     let mut composite_initial_bindings = HashMap::new();
     let mut nominal_initial_bindings = HashMap::new();
+    // Generic nominal instantiations mentioned by this body's
+    // signature, keyed by the nominal definition. The kernel compares
+    // nominal types by their bare definition, so every mention of one
+    // generic definition in a body must spell the same arguments —
+    // the per-body unique instantiation under which the bare-def
+    // comparison is sound. A conflicting second mention gates the
+    // body.
+    let mut generic_instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>> = HashMap::new();
     // Unannotated `if`/`match` initializers whose branches all yield
     // one record — inferred in the scan fixpoint and verified
     // branch-wise by the kernel.
@@ -15241,6 +15263,42 @@ fn check_function_body_primitive_local_block(
                     }
                     continue;
                 }
+                // Generic nominal parameters (`x: MyOpt<I32>`) seed
+                // the same opaque binding as bare nominal ones: the
+                // per-body unique-instantiation table keeps the
+                // kernel's bare-def comparison sound.
+                if let Some((def, instantiation)) = resolve_generic_nominal_instantiation(
+                    *parameter.ty,
+                    type_paths,
+                    symbols,
+                    inputs,
+                ) {
+                    match generic_instantiations.entry(def) {
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if *entry.get() != instantiation =>
+                        {
+                            return Ok(None);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(instantiation);
+                        }
+                    }
+                    nominal_initial_bindings.insert(body_parameter.binding, def);
+                    if let TyKind::Path(path) = parameter.ty.kind {
+                        if path.root == PathRoot::Plain && path.segments.len() == 1 {
+                            if let Ok(name) = symbols.resolve(path.segments[0].name.sym) {
+                                nominal_binding_record_names.insert(
+                                    body_parameter.binding,
+                                    sai_syntax::normalize_identifier(
+                                        (*name).strip_prefix("r#").unwrap_or(&*name),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some(shape) = resolve_composite_binding_shape(
                     *parameter.ty,
                     type_paths,
@@ -15261,6 +15319,28 @@ fn check_function_body_primitive_local_block(
         }
     }
 
+    // The return type's generic instantiation seeds before the scan:
+    // construction and pattern sites substitute param payload leaves
+    // through the table, so `-> MyOpt<I32> { MyOpt.Some(1) }` needs it
+    // populated ahead of the block walk. The pass-through return
+    // handling below repeats the extraction as a consistency check.
+    if let Some(return_ty) = sig.ret {
+        if let Some((def, instantiation)) =
+            resolve_generic_nominal_instantiation(*return_ty, type_paths, symbols, inputs)
+        {
+            match generic_instantiations.entry(def) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if *entry.get() != instantiation =>
+                {
+                    return Ok(None);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(instantiation);
+                }
+            }
+        }
+    }
     // Record field projections (IR-1234): a `field` access whose base
     // is a direct path to a record parameter resolves through the
     // same-file record declaration's primitive field types — merged
@@ -15321,6 +15401,49 @@ fn check_function_body_primitive_local_block(
     let mut receiver_augmented_signatures = direct_call_signatures.cloned().unwrap_or_default();
     if let ExprKind::Block(body_block) = body.value.kind {
         use sai_syntax::ast::AstNode as _;
+        // Let annotations pin the body's generic instantiations too:
+        // `let x: MyOpt<I32> = ..` seeds the same table the signature
+        // positions feed, so construction and pattern substitution work
+        // when only a local annotation mentions the type. Conflicting
+        // mentions gate the body under the unique-instantiation
+        // invariant, exactly like conflicting signature mentions. The
+        // scan must complete before the item walk below so constructor
+        // and pattern substitution see the seeded table.
+        let mut let_annotation_instantiations: Vec<(sai_hir::DefId, Vec<ConstLiteralType>)> =
+            Vec::new();
+        {
+            let mut collect_let_annotations = |block: &HirBlock<'_>| {
+                for stmt in block.stmts {
+                    if let StmtKind::Let { ty: Some(ty), .. } = stmt.kind {
+                        if let Some(pair) =
+                            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                        {
+                            let_annotation_instantiations.push(pair);
+                        }
+                    }
+                }
+            };
+            collect_let_annotations(body_block);
+            visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                ExprKind::Block(inner) => collect_let_annotations(inner),
+                ExprKind::If { then, .. } => collect_let_annotations(then),
+                ExprKind::Loop { body, .. } => collect_let_annotations(body),
+                _ => {}
+            });
+        }
+        for (def, instantiation) in let_annotation_instantiations {
+            match generic_instantiations.entry(def) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if *entry.get() != instantiation =>
+                {
+                    return Ok(None);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(instantiation);
+                }
+            }
+        }
         if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
             let mut records: HashMap<String, HashMap<String, sai_resolve::prelude::PrimTy>> =
                 HashMap::new();
@@ -15352,6 +15475,71 @@ fn check_function_body_primitive_local_block(
                         let normalized_enum = sai_syntax::normalize_identifier(
                             enum_name.strip_prefix("r#").unwrap_or(&enum_name),
                         );
+                        // Generic enums: the declaration's ordered type
+                        // parameter names plus this body's unique
+                        // instantiation for the enum, when the signature
+                        // mentions one. Payload leaves spelling a
+                        // parameter substitute through the instantiation
+                        // — the per-body monomorphization that keeps the
+                        // kernel's bare-def comparison sound. Without an
+                        // instantiation, param-payload variants stay
+                        // unregistered and their uses gate.
+                        let enum_param_names: Vec<String> = enumeration
+                            .generic_params()
+                            .map(|params| {
+                                params
+                                    .params()
+                                    .filter_map(|param| {
+                                        let sai_syntax::ast::GenericParam::Type(type_param) = param
+                                        else {
+                                            return None;
+                                        };
+                                        type_param.name().and_then(|name| name.token()).map(
+                                            |token| {
+                                                sai_syntax::normalize_identifier(
+                                                    token
+                                                        .text()
+                                                        .strip_prefix("r#")
+                                                        .unwrap_or(token.text()),
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let enum_instantiation: Option<Vec<ConstLiteralType>> =
+                            if enum_param_names.is_empty() {
+                                None
+                            } else {
+                                inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(normalized_enum.as_str()).copied())
+                                    .and_then(|def| generic_instantiations.get(&def).cloned())
+                            };
+                        let substitute_param_leaf = |trimmed: &str,
+                                                     enum_param_names: &[String],
+                                                     enum_instantiation: Option<
+                            &Vec<ConstLiteralType>,
+                        >| {
+                            let normalized = sai_syntax::normalize_identifier(
+                                trimmed.strip_prefix("r#").unwrap_or(trimmed),
+                            );
+                            let index = enum_param_names
+                                .iter()
+                                .position(|name| *name == normalized)?;
+                            let instantiation = enum_instantiation?;
+                            match instantiation.get(index) {
+                                Some(ConstLiteralType::Primitive(primitive)) => {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                        *primitive,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        };
                         let mut unit_variants = HashSet::new();
                         let mut tuple_variants: HashMap<
                             String,
@@ -15418,6 +15606,13 @@ fn check_function_body_primitive_local_block(
                                                         })
                                                         .map(sai_ty::typeck::body::ConstructorFieldType::Record)
                                                 })
+                                                .or_else(|| {
+                                                    substitute_param_leaf(
+                                                        &trimmed,
+                                                        &enum_param_names,
+                                                        enum_instantiation.as_ref(),
+                                                    )
+                                                })
                                         })
                                         .collect();
                                     if let Some(payload) = payload {
@@ -15465,6 +15660,13 @@ fn check_function_body_primitive_local_block(
                                                             defs.get(normalized.as_str()).copied()
                                                         })
                                                         .map(sai_ty::typeck::body::ConstructorFieldType::Record)
+                                                })
+                                                .or_else(|| {
+                                                    substitute_param_leaf(
+                                                        &trimmed,
+                                                        &enum_param_names,
+                                                        enum_instantiation.as_ref(),
+                                                    )
                                                 })?;
                                             Some((
                                                 sai_syntax::normalize_identifier(
@@ -15493,7 +15695,57 @@ fn check_function_body_primitive_local_block(
                     }
                 }
                 if let ast::Item::Type(type_decl) = item {
-                    if let Some(parsed) = parse_inherent_method_record(&type_decl, inputs) {
+                    if let Some(parsed) =
+                        parse_inherent_method_record_with_generics(&type_decl, inputs, true)
+                    {
+                        // Generic records substitute parameter-typed
+                        // fields through the body's unique instantiation,
+                        // exactly like enum payload leaves: `Box<T> { v:
+                        // T }` in a body mentioning `Box<I32>` scans `v`
+                        // as I32.
+                        let record_param_names: Vec<String> = type_decl
+                            .generic_params()
+                            .map(|params| {
+                                params
+                                    .params()
+                                    .filter_map(|param| {
+                                        let sai_syntax::ast::GenericParam::Type(type_param) = param
+                                        else {
+                                            return None;
+                                        };
+                                        type_param.name().and_then(|name| name.token()).map(
+                                            |token| {
+                                                sai_syntax::normalize_identifier(
+                                                    token
+                                                        .text()
+                                                        .strip_prefix("r#")
+                                                        .unwrap_or(token.text()),
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let record_key_for_instantiation = sai_syntax::normalize_identifier(
+                            parsed
+                                .type_name
+                                .strip_prefix("r#")
+                                .unwrap_or(&parsed.type_name),
+                        );
+                        let record_instantiation: Option<Vec<ConstLiteralType>> =
+                            if record_param_names.is_empty() {
+                                None
+                            } else {
+                                inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| {
+                                        defs.get(record_key_for_instantiation.as_str()).copied()
+                                    })
+                                    .and_then(|def| generic_instantiations.get(&def).cloned())
+                            };
                         let mut fields = HashMap::new();
                         let mut all_fields = HashSet::new();
                         let mut str_fields = HashSet::new();
@@ -15510,8 +15762,29 @@ fn check_function_body_primitive_local_block(
                                 let normalized_field_type = sai_syntax::normalize_identifier(
                                     type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
                                 );
-                                composite_type_texts
-                                    .insert(field_name.clone(), normalized_field_type);
+                                // A parameter leaf substitutes through
+                                // the instantiation when it resolves to
+                                // a primitive; other leaves keep the
+                                // composite/nominal path.
+                                let substituted = record_param_names
+                                    .iter()
+                                    .position(|name| *name == normalized_field_type)
+                                    .and_then(|index| {
+                                        record_instantiation.as_ref().and_then(|inst| {
+                                            match inst.get(index) {
+                                                Some(ConstLiteralType::Primitive(primitive)) => {
+                                                    Some(*primitive)
+                                                }
+                                                _ => None,
+                                            }
+                                        })
+                                    });
+                                if let Some(primitive) = substituted {
+                                    fields.insert(field_name.clone(), primitive);
+                                } else {
+                                    composite_type_texts
+                                        .insert(field_name.clone(), normalized_field_type);
+                                }
                             }
                         }
                         let key = sai_syntax::normalize_identifier(
@@ -17948,6 +18221,33 @@ fn check_function_body_primitive_local_block(
                     // the kernel accepts a path whose binding is the
                     // same record type; other tail shapes gate.
                     nominal_return_def = resolve_record_type_def(*return_ty, type_paths);
+                    None
+                }
+                _ if resolve_generic_nominal_instantiation(
+                    *return_ty, type_paths, symbols, inputs,
+                )
+                .is_some() =>
+                {
+                    // A generic nominal return type admits the same
+                    // pass-through tails, subject to the body-wide
+                    // unique instantiation.
+                    let Some((def, instantiation)) = resolve_generic_nominal_instantiation(
+                        *return_ty, type_paths, symbols, inputs,
+                    ) else {
+                        return Ok(None);
+                    };
+                    match generic_instantiations.entry(def) {
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if *entry.get() != instantiation =>
+                        {
+                            return Ok(None);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(instantiation);
+                        }
+                    }
+                    nominal_return_def = Some(def);
                     None
                 }
                 _ => {
@@ -20842,6 +21142,62 @@ fn resolve_record_type_def(
     }
 }
 
+/// A generic nominal instantiation extracted from an annotation:
+/// `MyOpt<I32>` resolves to the enum/record definition plus its leaf
+/// type arguments in order. Arguments are restricted to the scalar
+/// leaf types `resolve_const_literal_type` admits (primitives, `Str`,
+/// unit, transparent aliases of them) — nested nominal or composite
+/// arguments stay outside this slice. The definition's own parameter
+/// count is validated by the kernel's signature lowering, which every
+/// admitted body passes first; a mismatch therefore never reaches
+/// here.
+fn resolve_generic_nominal_instantiation(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<(sai_hir::DefId, Vec<ConstLiteralType>)> {
+    let TyKind::Path(path) = ty.kind else {
+        return None;
+    };
+    if path.root != PathRoot::Plain || path.segments.len() != 1 {
+        return None;
+    }
+    let args = path.segments[0].args?;
+    if args.args.is_empty() {
+        return None;
+    }
+    let type_paths = type_paths?;
+    let fully_resolved = |res: &PathRes| {
+        res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len()
+    };
+    let def = match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) if fully_resolved(res) => *def,
+        _ => return None,
+    };
+    let mut instantiation = Vec::with_capacity(args.args.len());
+    for arg in args.args.iter().copied() {
+        match arg {
+            GenericArg::Type(arg_ty) => {
+                instantiation.push(resolve_const_literal_type(
+                    *arg_ty,
+                    Some(type_paths),
+                    symbols,
+                    inputs,
+                )?);
+            }
+            _ => return None,
+        }
+    }
+    Some((def, instantiation))
+}
+
 /// Syntactic plausibility of a composite `let` annotation: a non-empty
 /// tuple type or an `Array<..>` path. The precise resolution — element
 /// types, array lengths — happens in the owner-aware collection pass;
@@ -21108,6 +21464,16 @@ fn collect_composite_let_annotations_in_block(
                     // kernel checks the initializer against the record
                     // type.
                     if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
+                        nominal_annotations.insert(ty.hir_id, def);
+                    }
+                    // Generic nominal annotations (`let x: MyOpt<I32> =
+                    // ..`) erase to the bare def like every other
+                    // position: the body's unique-instantiation table —
+                    // seeded from these annotations ahead of the scan —
+                    // keeps the kernel's bare-def comparison sound.
+                    if let Some((def, _)) =
+                        resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                    {
                         nominal_annotations.insert(ty.hir_id, def);
                     }
                 }
@@ -21852,6 +22218,13 @@ fn primitive_let_statement_shape_is_supported(
             // kernel checks the initializer against the nominal shapes
             // and gates what it cannot check.
             _ if record_annotation_type_def(ty, symbols, inputs).is_some() => {}
+            // Generic nominal annotations (`let x: MyOpt<I32> = ..`)
+            // admit the same way: the per-body unique-instantiation
+            // table — seeded from these annotations ahead of the scan —
+            // keeps the kernel's bare-def comparison sound, and the
+            // kernel checks the initializer against the nominal shapes.
+            _ if resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                .is_some() => {}
             // Composite annotations (`let t: (I32, I64) = ..`) admit
             // syntactically — the precise shape resolution happens in the
             // owner-aware pre-pass, and shapes the kernel cannot check
@@ -26348,6 +26721,14 @@ struct PrimitiveFunctionCallSignature {
     owner: OwnerId,
     parameters: Vec<FunctionDirectType>,
     output: FunctionDirectType,
+    /// Generic nominal instantiations this signature mentions, keyed by
+    /// the nominal definition. Nominal parameters and outputs sign as
+    /// bare `Record` types like non-generic ones — sound only when the
+    /// caller body mentions each of these definitions at the same
+    /// instantiation, which the call-site scan cross-checks against the
+    /// body-wide table before signing. A signature internally
+    /// conflicting on one definition never signs at all.
+    instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>>,
     /// Positions whose parameter type is a tuple or array, keyed by
     /// parameter index. The positional vec holds
     /// `FunctionDirectType::Unit` there — unambiguous because unit-typed
@@ -26425,6 +26806,68 @@ fn function_direct_type_name(ty: FunctionDirectType) -> &'static str {
         FunctionDirectType::Unit => "()",
         FunctionDirectType::Record(_) => "<record>",
     }
+}
+
+/// The generic nominal instantiations a body's own signature mentions
+/// (parameters and return type), merged under the unique-instantiation
+/// invariant: one definition spelling two different argument lists is
+/// a conflict the caller reports by erasing the entry, leaving the
+/// body gated downstream exactly like an unsupported shape.
+fn signature_generic_instantiations(
+    sig: &sai_hir::body::FnSig<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> HashMap<sai_hir::DefId, Vec<ConstLiteralType>> {
+    let mut table = HashMap::new();
+    let tys = sig
+        .params
+        .iter()
+        .map(|parameter| parameter.ty)
+        .chain(sig.ret.iter().map(|ret| *ret));
+    for ty in tys {
+        let Some((def, instantiation)) =
+            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+        else {
+            continue;
+        };
+        match table.entry(def) {
+            std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != instantiation => {
+                table.insert(def, instantiation);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(instantiation);
+            }
+        }
+    }
+    table
+}
+
+/// The callee signatures signable in a body with the given
+/// instantiation table: a callee mentioning generic nominal
+/// instantiations signs only when every one of them is covered by the
+/// body's own table at the same arguments. Then every bare-def
+/// comparison the kernel makes in the body refers to the body's one
+/// consistent instantiation per definition — values can never cross
+/// instantiations through a call. Callees whose instantiations reach
+/// beyond the table stay unsigned and their calls gate.
+fn signatures_covered_by_body(
+    signatures: &HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature>,
+    body_table: &HashMap<sai_hir::DefId, Vec<ConstLiteralType>>,
+) -> HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature> {
+    if signatures.values().all(|sig| sig.instantiations.is_empty()) {
+        return signatures.clone();
+    }
+    signatures
+        .iter()
+        .filter(|(_, sig)| {
+            sig.instantiations
+                .iter()
+                .all(|(def, instantiation)| body_table.get(def) == Some(instantiation))
+        })
+        .map(|(def, sig)| (*def, sig.clone()))
+        .collect()
 }
 
 fn direct_primitive_call_sites(
@@ -51125,6 +51568,8 @@ impl RootDatabase {
             let mut composite_parameters = HashMap::new();
             let mut parameters = Vec::with_capacity(sig.params.len());
             let mut params_resolve = true;
+            let mut instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>> = HashMap::new();
+            let mut signature_conflicting = false;
             for (param_index, parameter) in sig.params.iter().enumerate() {
                 if parameter.is_self || parameter.mutable {
                     params_resolve = false;
@@ -51150,7 +51595,28 @@ impl RootDatabase {
                     // identity so calls check arguments against the
                     // same record type.
                     None => resolve_record_type_def(*parameter.ty, Some(&type_paths))
-                        .map(FunctionDirectType::Record),
+                        .map(FunctionDirectType::Record)
+                        .or_else(|| {
+                            let (def, instantiation) = resolve_generic_nominal_instantiation(
+                                *parameter.ty,
+                                Some(&type_paths),
+                                &self.symbols,
+                                &inputs,
+                            )?;
+                            match instantiations.entry(def) {
+                                std::collections::hash_map::Entry::Occupied(entry)
+                                    if *entry.get() != instantiation =>
+                                {
+                                    signature_conflicting = true;
+                                    return None;
+                                }
+                                std::collections::hash_map::Entry::Occupied(_) => {}
+                                std::collections::hash_map::Entry::Vacant(slot) => {
+                                    slot.insert(instantiation);
+                                }
+                            }
+                            Some(FunctionDirectType::Record(def))
+                        }),
                 };
                 let Some(resolved) = resolved else {
                     // Tuple and array parameters sign through the
@@ -51179,7 +51645,7 @@ impl RootDatabase {
                 };
                 parameters.push(resolved);
             }
-            if !params_resolve {
+            if !params_resolve || signature_conflicting {
                 continue;
             }
             // No return annotation is the unit output — `pub fn take(x:
@@ -51206,23 +51672,44 @@ impl RootDatabase {
                     Some(FunctionDirectType::Unit) => FunctionDirectType::Unit,
                     None => match resolve_record_type_def(*return_ty, Some(&type_paths)) {
                         Some(def) => FunctionDirectType::Record(def),
-                        None => match resolve_composite_binding_shape(
+                        None => match resolve_generic_nominal_instantiation(
                             *return_ty,
                             Some(&type_paths),
                             &self.symbols,
                             &inputs,
-                            &collection.target_cfg,
                         ) {
-                            Some(
-                                shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                                | sai_ty::typeck::body::CompositeBindingShape::Array {
-                                    ..
-                                }),
-                            ) => {
-                                composite_output = Some(shape);
-                                FunctionDirectType::Unit
+                            Some((def, instantiation)) => {
+                                match instantiations.entry(def) {
+                                    std::collections::hash_map::Entry::Occupied(entry)
+                                        if *entry.get() != instantiation =>
+                                    {
+                                        continue;
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(_) => {}
+                                    std::collections::hash_map::Entry::Vacant(slot) => {
+                                        slot.insert(instantiation);
+                                    }
+                                }
+                                FunctionDirectType::Record(def)
                             }
-                            _ => continue,
+                            None => match resolve_composite_binding_shape(
+                                *return_ty,
+                                Some(&type_paths),
+                                &self.symbols,
+                                &inputs,
+                                &collection.target_cfg,
+                            ) {
+                                Some(
+                                    shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                    | sai_ty::typeck::body::CompositeBindingShape::Array {
+                                        ..
+                                    }),
+                                ) => {
+                                    composite_output = Some(shape);
+                                    FunctionDirectType::Unit
+                                }
+                                _ => continue,
+                            },
                         },
                     },
                     _ => continue,
@@ -51233,6 +51720,7 @@ impl RootDatabase {
                 owner: descriptor.owner,
                 parameters,
                 output,
+                instantiations,
                 composite_parameters,
                 composite_output,
             };
@@ -52576,12 +53064,30 @@ impl RootDatabase {
                                         )),
                                         Err(error) => Err(error.clone()),
                                     };
+                                    let body_generic_table = match hir_owner.node {
+                                        OwnerNode::Item(item) => match item.kind {
+                                            ItemKind::Fn { sig, .. } => {
+                                                signature_generic_instantiations(
+                                                    &sig,
+                                                    resolved_type_paths,
+                                                    &self.symbols,
+                                                    &inputs,
+                                                )
+                                            }
+                                            _ => HashMap::new(),
+                                        },
+                                        _ => HashMap::new(),
+                                    };
+                                    let covered_signatures = signatures_covered_by_body(
+                                        &primitive_function_call_signatures,
+                                        &body_generic_table,
+                                    );
                                     let direct_call_signatures =
                                         module_paths.as_ref().ok().map(|module_paths| {
                                             direct_primitive_call_sites(
                                                 body,
                                                 module_paths,
-                                                &primitive_function_call_signatures,
+                                                &covered_signatures,
                                                 collection.module_tree.package,
                                                 &inputs,
                                                 &module_members,
@@ -62951,11 +63457,32 @@ impl RootDatabase {
                                     // through the same module-path map
                                     // function bodies use, so field
                                     // arguments pass their declared type
-                                    // into a callee.
+                                    // into a callee. Generic-involving
+                                    // callees sign only when covered by
+                                    // the method body's own instantiation
+                                    // table, exactly like free functions.
+                                    let body_generic_table = match member_hir.node {
+                                        OwnerNode::Item(item) => match item.kind {
+                                            ItemKind::Fn { sig, .. } => {
+                                                signature_generic_instantiations(
+                                                    &sig,
+                                                    resolved_type_paths,
+                                                    &self.symbols,
+                                                    &inputs,
+                                                )
+                                            }
+                                            _ => HashMap::new(),
+                                        },
+                                        _ => HashMap::new(),
+                                    };
+                                    let covered_signatures = signatures_covered_by_body(
+                                        &primitive_function_call_signatures,
+                                        &body_generic_table,
+                                    );
                                     let direct_call_signatures = direct_primitive_call_sites(
                                         body,
                                         &module,
-                                        &primitive_function_call_signatures,
+                                        &covered_signatures,
                                         collection.module_tree.package,
                                         &inputs,
                                         &module_members,

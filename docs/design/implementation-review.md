@@ -398,6 +398,51 @@ remaining use-position frontier is precisely mapped by instrumentation:
   `local_nominals` at all — body resolution of nominal types is the
   driver-side scan machinery documented below, which is where
   instantiation tracking must land.
+- **Use-position slice one (implemented)**: the kernel compares
+  nominal types by bare `DefId` (`LocalType::Nominal(DefId)`), so the
+  driver monomorphizes per body instead of threading instantiations
+  end to end: every mention of one generic definition in a body must
+  spell the same leaf arguments (the *unique-instantiation
+  invariant*), making the bare comparison sound. Extraction reuses
+  `resolve_const_literal_type` for the arguments — primitives, `Str`,
+  unit, and their transparent aliases — while argument-count and
+  region-freeness validation rides on the kernel's signature lowering,
+  which every admitted body passes first. This unlocks opaque
+  parameters, pass-through returns, unit-variant construction at the
+  return position (`fn f() -> MyOpt<I32> { MyOpt.None }`), and copies
+  through `let` bindings — with confusion (`MyOpt<Bool>` where
+  `MyOpt<I32>` is meant) gating structurally. Payload
+  construction/match, calls through generic-typed signatures, generic
+  records, and `let` annotations all landed afterwards — see the
+  updates below.
+  **Update — substitution and calls landed**: the scan recognizes
+  parameter-typed payload leaves and substitutes them through the
+  body's unique instantiation before registration, so payload
+  construction and match check leaf-wise with no kernel changes
+  (`match m { MyOpt.Some(v) => v, MyOpt.None => default }` binds `v`
+  at the instantiated type; wrong payloads diagnose TYPE_MISMATCH
+  through the substitution). The return type's instantiation seeds
+  ahead of the block scan so construction at the return position
+  resolves. Calls through generic-typed signatures sign — as bare
+  record types — exactly when every instantiation the callee mentions
+  is covered by the caller body's own table at the same arguments,
+  so each bare-def comparison in the body still refers to one
+  consistent instantiation per definition.
+  **Update — generic records and let annotations landed**: the record
+  field scan substitutes parameter-typed leaves through the same
+  table, so `Box<T> { v: T }` constructs, projects, and returns in
+  bodies mentioning `Box<I32>` (the parse relaxation is scoped to the
+  body-walk consumer alone — inherent-method scans keep rejecting
+  generic records because they cannot substitute). Let annotations
+  are independent instantiation sources: a pre-pass seeds the table
+  from `let x: MyOpt<I32> = ..` annotations before the scan, the
+  admission mirror admits them like bare record annotations, and the
+  kernel's nominal-annotation map carries the erased def. The slice's
+  known boundaries: unannotated construction without any mention
+  gates (no inference), same-def-at-two-instantiations in one body
+  gates even when the values never interact (the invariant is
+  syntactic, not flow-based), and foreign-module generic types need
+  substitution at the consumption side.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
