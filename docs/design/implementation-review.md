@@ -411,11 +411,10 @@ remaining use-position frontier is precisely mapped by instrumentation:
   parameters, pass-through returns, unit-variant construction at the
   return position (`fn f() -> MyOpt<I32> { MyOpt.None }`), and copies
   through `let` bindings — with confusion (`MyOpt<Bool>` where
-  `MyOpt<I32>` is meant) gating structurally. Calls through
-  generic-typed signatures stay unsigned (conservative), payload
-  construction/match need the substitution of the body's unique
-  instantiation in the scan tables, and `let` annotations are the
-  next wiring step.
+  `MyOpt<I32>` is meant) gating structurally. Payload
+  construction/match, calls through generic-typed signatures, generic
+  records, and `let` annotations all landed afterwards — see the
+  updates below.
   **Update — substitution and calls landed**: the scan recognizes
   parameter-typed payload leaves and substitutes them through the
   body's unique instantiation before registration, so payload
@@ -428,13 +427,22 @@ remaining use-position frontier is precisely mapped by instrumentation:
   record types — exactly when every instantiation the callee mentions
   is covered by the caller body's own table at the same arguments,
   so each bare-def comparison in the body still refers to one
-  consistent instantiation per definition. The slice's known
-  boundaries: unannotated construction gates (no inference),
-  same-def-at-two-instantiations in one body gates even when the
-  values never interact (the invariant is syntactic, not
-  flow-based), foreign-module generic enums need substitution at the
-  consumption side, and generic record construction/projection is
-  the same scan substitution applied to the record tables.
+  consistent instantiation per definition.
+  **Update — generic records and let annotations landed**: the record
+  field scan substitutes parameter-typed leaves through the same
+  table, so `Box<T> { v: T }` constructs, projects, and returns in
+  bodies mentioning `Box<I32>` (the parse relaxation is scoped to the
+  body-walk consumer alone — inherent-method scans keep rejecting
+  generic records because they cannot substitute). Let annotations
+  are independent instantiation sources: a pre-pass seeds the table
+  from `let x: MyOpt<I32> = ..` annotations before the scan, the
+  admission mirror admits them like bare record annotations, and the
+  kernel's nominal-annotation map carries the erased def. The slice's
+  known boundaries: unannotated construction without any mention
+  gates (no inference), same-def-at-two-instantiations in one body
+  gates even when the values never interact (the invariant is
+  syntactic, not flow-based), and foreign-module generic types need
+  substitution at the consumption side.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
