@@ -7303,7 +7303,8 @@ fn foreign_nominal_payload_leaves_resolve_in_the_declaring_module() {
     let maker_util = "pub type Inner {\nn: I32,\n}\npub fn make() -> Inner { Inner(n: 1)\n}\n";
     for src in [
         "use acme:empty/util\npub fn f() -> I32 { var i = util.make()\ni.n\n}\n".to_string(),
-        "use acme:empty/util\npub fn f() -> I32 { var i = util.make()\nvar j = i\nj.n\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { var i = util.make()\nvar j = i\nj.n\n}\n"
+            .to_string(),
         "use acme:empty/util\npub fn f() -> I32 { util.make().n\n}\n".to_string(),
     ] {
         let output = run_check(&src, "", &[("src/util.sai", maker_util)], &[]);
