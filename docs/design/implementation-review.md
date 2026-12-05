@@ -993,6 +993,16 @@ exporting the same declared name resolve first-found rather than
 diagnosing ambiguity — the seeding side is stricter (skips
 ambiguous names), so a collision gates conservatively at worst.
 
+**Foreign constructor probe (next slice, confirmed live).**
+`util.Holder2(w: util.Color.Red, p: 1)` gates today while the
+primitive-only `util.Prim(p: 1)` passes — the foreign constructor
+scan's bail-out on any nonempty `composite_type_texts` (driver
+~line 13211) is the exact boundary. With foreign nominal keying
+now landed, the follow-up can validate composite initializers
+through the same declared-name resolution the projection keying
+uses, keyed as the base nominal with seed-consistency exactly
+like the local constructor scan.
+
 **Deeper trace (partial, next-step entry points).** The foreign
 merge machinery already exists and already carries composite
 fields: at driver line ~16882-16910 every foreign scan merges into
