@@ -628,6 +628,10 @@ them stay gated. Enum-typed *self-field* projections in method bodies
 remain gated: the method pipeline keys self fields in the
 primitive-only table and has no nominal self-field scan — a bounded
 follow-up.
+Foreign-typed fields (`v: util.Color`) likewise gate in both
+spellings: the composite-field scan keys plain type names only, so
+the qualified spelling never reaches the nominal table — the same
+pre-existing foreign-scan limitation, at exact parity.
 
 **Frontier discovered while probing: instantiation-aware field
 projection.** `type Holder { v: MyOpt<I32> }` — projecting `b.v`
@@ -642,6 +646,51 @@ projection scan to resolve the field's declared instantiation leaves
 (record definitions are in scope at scan time) and propagate them
 alongside the nominal key — a medium slice orthogonal to scrutinee
 admission.
+
+**Implementation analysis (pre-implementation).** The slice
+decomposes into three pieces, two structural:
+
+1. *Nominal keying is absent for generic field types.* The record
+   scan stores field types as raw source text (`"MyOpt<I32>"`) in
+   `record_composite_fields`; the projection scan's filter never
+   matches a parameterized text, so the projection does not even key
+   the bare enum def. Parsing the base name and keying
+   `merged_nominal_fields` is easy but alone only helps bodies that
+   independently seed the matching instantiation.
+2. *Use-driven seeding has an ordering conflict.* Seeding must be
+   use-driven — file-wide seeding from every record declaration would
+   impose unrelated instantiations on bodies that never touch the
+   record (accidental unannotated-construction admission one way,
+   conflict-driven regressions the other). But the projection scan
+   that knows the uses runs in the post-walk fixpoint, while local
+   enum variant tables substitute param leaves at declaration-scan
+   time and constructor/pattern scans consume them pre-fixpoint. The
+   qualified/foreign scans already use the consumption-merge pattern
+   (param-indexed leaves substituted post-fixpoint in the inputs
+   merge); migrating the *local* constructor/pattern scans to the
+   same param-indexed representation is the structural prerequisite,
+   after which a fixpoint-time seed reaches every consumer.
+   Conflict semantics follow the mention rule — a projection-derived
+   instantiation conflicting with the body table gates the body
+   (poison flag, since the scan closure cannot early-return).
+3. *Leaf extraction needs a small text parser* — angle-depth-aware
+   argument splitting plus recursive leaf resolution
+   (primitive/`Str`/nominal through `record_type_defs`), mirroring
+   `collect_generic_instantiations_recursively` at text level.
+
+Sizing: medium-large (the consumption-merge migration dominates).
+
+**Sample-corpus sweep (111 programs, post-generics binary).** Only
+the three primitive-only programs pass (`free-shipping-check`,
+`greenhouse-freeze-alert`, `temperature-converter`); 107 fail, of
+which 105 are blocked on `@derive` and 25 additionally on package
+`dependencies`. `@derive` is a *stage-2* feature in the spec's own
+staging (§05: generics, traits, impls, coherence, closures) — the
+sample corpus is written against the full spec, so the sweep measures
+the aspirational gap, not a stage-0 regression. The strategic
+implication: after the in-flight generics frontier closes, the
+traits/derive epic is the single largest blocker for real programs,
+ahead of bare-variant `Option`/`Result` in user-facing impact.
 
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
