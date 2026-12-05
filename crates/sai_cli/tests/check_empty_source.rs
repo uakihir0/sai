@@ -647,6 +647,46 @@ fn inherent_methods_check_with_enum_types_present() {
 }
 
 #[test]
+fn inherent_method_self_fields_survive_enum_siblings() {
+    // A record mixing enum-typed and primitive fields keeps its
+    // primitive `self` projections usable: the field scan records the
+    // enum-typed field as known-but-unprojectable instead of poisoning
+    // the whole impl. Uses of the enum-typed field itself gate
+    // conservatively — without an `UNKNOWN_FIELD` misdiagnosis — and
+    // genuinely unknown fields still diagnose.
+    let decl = "pub enum Color {\nRed,\nBlue,\n}\npub type Holder {\nv: Color,\nn: I32,\n}\n";
+    for method in [
+        "impl Holder {\npub fn check(self: borrow Self) -> I32 {\nself.n\n}\n}\n",
+        "impl Holder {\npub fn check(self: borrow Self) -> I32 {\nlet n = self.n\nn\n}\n}\n",
+    ] {
+        let source = format!("{decl}{method}pub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n");
+        assert_success_result(run_check(&source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    // `self.v` — a declared field the scan cannot project — gates
+    // without an `UNKNOWN_FIELD` misdiagnosis.
+    let gated = format!(
+        "{decl}impl Holder {{\npub fn check(self: borrow Self) -> I32 {{\nmatch self.v {{\nColor.Red => 1,\nColor.Blue => 0,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n"
+    );
+    let output = run_check(&gated, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\"")
+            && !stdout.contains("\"code\":\"UNKNOWN_FIELD\""),
+        "the enum-typed self field gates without an UNKNOWN_FIELD misdiagnosis:\n{stdout}"
+    );
+    // A genuinely unknown field still diagnoses `UNKNOWN_FIELD`.
+    let unknown = format!(
+        "{decl}impl Holder {{\npub fn check(self: borrow Self) -> I32 {{\nself.w\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.check()\n}}\n"
+    );
+    let output = run_check(&unknown, "", &[], &[]);
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"UNKNOWN_FIELD\""),
+        "a genuinely unknown self field still diagnoses UNKNOWN_FIELD:\n{stdout}"
+    );
+}
+
+#[test]
 fn check_reports_local_enum_call_diagnostics_without_claiming_full_coverage() {
     let source = concat!(
         "enum Payload { Pair(U8, Bool), Named(value: Bool), UnitPayload(()), CharPayload(Char) }\n",
