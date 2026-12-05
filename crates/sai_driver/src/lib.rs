@@ -15970,6 +15970,22 @@ fn check_function_body_primitive_local_block(
                 if let Some(return_ty) = sig.ret {
                     push_mention_roots(*return_ty, &mut transitive_pending);
                 }
+                // Unannotated call-return bindings mention the callee's
+                // record return type exactly like an annotated binding:
+                // `var h = make()` with `make() -> Holder` operates in
+                // a context where `Holder` exists, so its field
+                // instantiations seed transitively. The direct-call
+                // signatures already resolve the output record — no
+                // resolution of the body's own is needed.
+                if let Some(signatures) = direct_call_signatures {
+                    for signature in signatures.values() {
+                        if let sai_ty::typeck::body::PrimitiveCallOutput::Record(def) =
+                            signature.output
+                        {
+                            transitive_pending.push(def);
+                        }
+                    }
+                }
                 // Let annotations mention their types exactly like
                 // signature positions do: `var h: Holder = ..`
                 // transitively mentions everything `Holder`'s fields

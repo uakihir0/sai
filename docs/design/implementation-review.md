@@ -614,6 +614,60 @@ machinery:
   table; the `?` operator and `panic` integration are separate
   spec-level work.
 
+**Implementation investigation (pre-implementation, driver-level
+synthesis path).** The package-layer synthesis sketched above has a
+lighter alternative worth evaluating first, grounded in three
+structural facts established by reading the pipeline:
+
+1. *DefIds need no files.* `DefId` is `(PackageId, DefIndex,
+   scope)`; foreign defs intern as bare package+index pairs
+   (`DefId::from_foreign`). Nothing in the identity of `Option`
+   requires a `.sai` source file to exist — the index is an interner
+   slot in the `sai:core` package. What files actually feed is (a)
+   module scope construction in sai_resolve and (b) the foreign scans
+   the driver parses out of source text — both are downstream
+   representations that could in principle be synthesized directly.
+2. *Foreign scans are plain data.* `ForeignEnumScan` (variant order,
+   unit variants, tuple/record variants, param-indexed payload
+   variants) is a driver-side data structure normally parsed from
+   foreign source — for `Option<T>`/`Result<T, E>` its contents are
+   fixed and tiny, so direct construction is trivial once the DefIds
+   exist. The entire consumption machinery (substitution, qualified
+   construction/match, transitive seeding) then treats them exactly
+   like scanned foreign enums.
+3. *The canonical prelude is unwired.* Production resolves primitive
+   names through `build_primitive_prelude`; the full canonical
+   prelude (`build_prelude` with its `resolve_item` callback) exists
+   in sai_resolve but has no production caller, because there are no
+   core package contents to resolve against. Deferred single-segment
+   paths fall through locals → generics → module scope → prelude
+   lookup (owner.rs documents the chain), so the binding plug point
+   exists but the exact consumption path of non-primitive prelude
+   bindings in type resolution still needs tracing — this is the
+   next investigation step.
+
+The hard problems either path must answer: (a) where resolution
+binds `Option`/`Result`/`Some`/`None`/`Ok`/`Err` so type positions
+and constructor paths resolve — prelude vs module-scope injection,
+and how the DefIndex slots allocate without colliding with real
+interned defs if real sai:core files ever appear; (b) bare-variant
+resolution for `Some`/`None`/`Ok`/`Err` — constructor resolution is
+`Enum.Variant`-qualified throughout today, and the spec's ambiguity
+rule for unqualified variants needs designing (what happens when a
+user enum also declares `Some`); (c) diagnostic spans for synthetic
+items — every diagnostic path that attributes a foreign type's
+declaration span must tolerate absent spans; (d) the CLI coverage
+gates, which syntactically inspect user sources — the synthetic
+types must not require admission machinery to see through them in
+ways the coverage layer cannot.
+
+Open question for slicing: whether a first slice that wires ONLY
+`Enum.Variant`-qualified construction/match (`Option.Some(x)`,
+`match o { Option.Some(x) => .. }`) is meaningful — strictly less
+than the spec's bare-variant availability, but it unblocks the
+checked_* method family design work and validates the synthesis end
+to end before bare resolution is designed.
+
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier
 
 Enum-typed record projections now admit directly as match scrutinees
@@ -814,10 +868,27 @@ seed from the `let h: Holder` annotation itself, so no additional
 mention is needed; mistyped enum payloads diagnose TYPE_MISMATCH
 through the construction exactly like seeded constructor use. What
 genuinely remains open: the foreign-record, generic-record-base,
-composite-shaped-mention, and unannotated-call-return traversal
-limits above, plus construction where the record type is never
-mentioned anywhere (the constructor expression itself does not root
-the traversal — a possible but unanalyzed extension).
+and composite-shaped-mention traversal limits above, plus
+construction where the record type is never mentioned anywhere (the
+constructor expression itself does not root the traversal — a
+possible but unanalyzed extension).
+
+**Update — unannotated call-return bindings root the traversal.**
+`var h = make()` with `make() -> Holder` mentions the callee's
+record return type exactly like an annotated binding: the direct
+call signatures already resolve each call site's output record, so
+the transitive seeding pass additionally roots every
+`PrimitiveCallOutput::Record` in the body's direct-call signature
+table. No resolution work of the pass's own is needed — the scan
+input is pre-computed — and explicit mentions still win because
+insertion remains vacant-only. `match h.v` on such a binding checks
+end to end with full payload typing, and mistyped payload use
+diagnoses TYPE_MISMATCH exactly like the annotated shapes. What
+remains open narrows to: foreign-record traversal (a returned or
+parameter record declared in another module — the scan tables key
+local declarations only), substitution-aware traversal through
+generic record bases, composite-shaped mention roots, and
+constructor-rooted traversal.
 
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only

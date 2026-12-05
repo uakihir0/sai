@@ -36466,6 +36466,41 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn instantiated_field_call_return_binding_seeds_transitively() {
+    // An unannotated binding initialized from a direct call —
+    // `var h = make()` — mentions the callee's record return type
+    // exactly like an annotated binding, so the callee return type's
+    // transitive field instantiations seed the body table: the
+    // projection match checks at exact parity with seeded shapes.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub type Holder {\nv: MyOpt<I32>,\n}\npub fn make() -> Holder {\nHolder(v: MyOpt.Some(1))\n}\n";
+    let positive = format!(
+        "{prelude}pub fn f() -> I32 {{\nvar h = make()\nmatch h.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    let output = run_check(&positive, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "unannotated call-return binding should seed transitively: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A mistyped payload binding still surfaces the precise
+    // TYPE_MISMATCH — the seed is sound, not merely permissive.
+    let negative = format!(
+        "{prelude}pub fn f() -> I32 {{\nvar h = make()\nmatch h.v {{\nMyOpt.Some(x) => {{\nlet bad: Str = x\n0\n}},\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    let output = run_check(&negative, "", &[], &[]);
+    assert!(
+        !output.status.success(),
+        "mistyped payload use must not pass silently"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "expected TYPE_MISMATCH, got: {stdout}"
+    );
+}
+
+#[test]
 fn instantiated_field_constructor_validation_checks() {
     // Record construction validates instantiation-typed field
     // initializers as the base nominal: `Holder(v: MyOpt.Some(1))`
