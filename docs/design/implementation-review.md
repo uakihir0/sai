@@ -614,6 +614,35 @@ machinery:
   table; the `?` operator and `panic` integration are separate
   spec-level work.
 
+## Match-scrutinee projections — landed slice and the remaining generic-field frontier
+
+Enum-typed record projections now admit directly as match scrutinees
+(`match b.v { Color.Red => .. }`), at exact parity with the
+let-mediated shape: the scan already keyed each projection's nominal
+identity in `nominal_field_projections`, so the driver admission's
+field arm and the kernel's `enum_scrutinee_def` both resolve through
+that table. Exhaustiveness diagnoses normally and chained projections
+(`o.inner.v`) work. Record-typed projections keep conservative
+behavior — wildcard-only matches pass, enum-variant patterns against
+them stay gated. Enum-typed *self-field* projections in method bodies
+remain gated: the method pipeline keys self fields in the
+primitive-only table and has no nominal self-field scan — a bounded
+follow-up.
+
+**Frontier discovered while probing: instantiation-aware field
+projection.** `type Holder { v: MyOpt<I32> }` — projecting `b.v`
+yields a value that IS `MyOpt<I32>`, but the instantiation table
+never learns it: seeding is syntactic (signatures, let annotations,
+adopted callee returns) and never looks through record field types,
+and `nominal_field_projections` carries only the bare `DefId` with no
+leaves, so even with `MyOpt<I32>` otherwise seeded in the body the
+payload substitution cannot type the scrutinee. Both the direct and
+let-mediated spellings gate identically. Closing it needs the
+projection scan to resolve the field's declared instantiation leaves
+(record definitions are in scope at scan time) and propagate them
+alongside the nominal key — a medium slice orthogonal to scrutinee
+admission.
+
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
 Probe findings recorded for the next large slice. Although the stage-0
