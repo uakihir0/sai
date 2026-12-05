@@ -15305,6 +15305,28 @@ fn check_function_body_primitive_local_block(
         }
     }
 
+    // The return type's generic instantiation seeds before the scan:
+    // construction and pattern sites substitute param payload leaves
+    // through the table, so `-> MyOpt<I32> { MyOpt.Some(1) }` needs it
+    // populated ahead of the block walk. The pass-through return
+    // handling below repeats the extraction as a consistency check.
+    if let Some(return_ty) = sig.ret {
+        if let Some((def, instantiation)) =
+            resolve_generic_nominal_instantiation(*return_ty, type_paths, symbols, inputs)
+        {
+            match generic_instantiations.entry(def) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if *entry.get() != instantiation =>
+                {
+                    return Ok(None);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(instantiation);
+                }
+            }
+        }
+    }
     // Record field projections (IR-1234): a `field` access whose base
     // is a direct path to a record parameter resolves through the
     // same-file record declaration's primitive field types — merged
@@ -15396,6 +15418,71 @@ fn check_function_body_primitive_local_block(
                         let normalized_enum = sai_syntax::normalize_identifier(
                             enum_name.strip_prefix("r#").unwrap_or(&enum_name),
                         );
+                        // Generic enums: the declaration's ordered type
+                        // parameter names plus this body's unique
+                        // instantiation for the enum, when the signature
+                        // mentions one. Payload leaves spelling a
+                        // parameter substitute through the instantiation
+                        // — the per-body monomorphization that keeps the
+                        // kernel's bare-def comparison sound. Without an
+                        // instantiation, param-payload variants stay
+                        // unregistered and their uses gate.
+                        let enum_param_names: Vec<String> = enumeration
+                            .generic_params()
+                            .map(|params| {
+                                params
+                                    .params()
+                                    .filter_map(|param| {
+                                        let sai_syntax::ast::GenericParam::Type(type_param) = param
+                                        else {
+                                            return None;
+                                        };
+                                        type_param.name().and_then(|name| name.token()).map(
+                                            |token| {
+                                                sai_syntax::normalize_identifier(
+                                                    token
+                                                        .text()
+                                                        .strip_prefix("r#")
+                                                        .unwrap_or(token.text()),
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let enum_instantiation: Option<Vec<ConstLiteralType>> =
+                            if enum_param_names.is_empty() {
+                                None
+                            } else {
+                                inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(normalized_enum.as_str()).copied())
+                                    .and_then(|def| generic_instantiations.get(&def).cloned())
+                            };
+                        let substitute_param_leaf = |trimmed: &str,
+                                                     enum_param_names: &[String],
+                                                     enum_instantiation: Option<
+                            &Vec<ConstLiteralType>,
+                        >| {
+                            let normalized = sai_syntax::normalize_identifier(
+                                trimmed.strip_prefix("r#").unwrap_or(trimmed),
+                            );
+                            let index = enum_param_names
+                                .iter()
+                                .position(|name| *name == normalized)?;
+                            let instantiation = enum_instantiation?;
+                            match instantiation.get(index) {
+                                Some(ConstLiteralType::Primitive(primitive)) => {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                        *primitive,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        };
                         let mut unit_variants = HashSet::new();
                         let mut tuple_variants: HashMap<
                             String,
@@ -15462,6 +15549,13 @@ fn check_function_body_primitive_local_block(
                                                         })
                                                         .map(sai_ty::typeck::body::ConstructorFieldType::Record)
                                                 })
+                                                .or_else(|| {
+                                                    substitute_param_leaf(
+                                                        &trimmed,
+                                                        &enum_param_names,
+                                                        enum_instantiation.as_ref(),
+                                                    )
+                                                })
                                         })
                                         .collect();
                                     if let Some(payload) = payload {
@@ -15509,6 +15603,13 @@ fn check_function_body_primitive_local_block(
                                                             defs.get(normalized.as_str()).copied()
                                                         })
                                                         .map(sai_ty::typeck::body::ConstructorFieldType::Record)
+                                                })
+                                                .or_else(|| {
+                                                    substitute_param_leaf(
+                                                        &trimmed,
+                                                        &enum_param_names,
+                                                        enum_instantiation.as_ref(),
+                                                    )
                                                 })?;
                                             Some((
                                                 sai_syntax::normalize_identifier(

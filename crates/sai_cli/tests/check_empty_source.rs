@@ -6563,6 +6563,75 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_payload_construction_and_match_check() {
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    // Payload construction at the return position and match with
+    // substituted payload bindings check under the body's unique
+    // instantiation — the `unwrap_or` shape end to end.
+    for source in [
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(1)\n}}\n", decl),
+        format!(
+            "{}pub fn unwrap_or(m: MyOpt<I32>, default: I32) -> I32 {{ match m {{ MyOpt.Some(v) => v, MyOpt.None => default }}\n}}\n",
+            decl
+        ),
+        "pub enum Pair<T, U> {\nBoth(T, U),\nNothing,\n}\npub fn f() -> Pair<I32, Bool> { Pair.Both(1, true\n)\n}\n".to_owned(),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "generic payload construction/match checks: {}\n{}",
+            source,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Payload type errors diagnose leaf-wise through the substitution:
+    // `Some(true)` at `MyOpt<I32>` and a positionally swapped pair are
+    // both TYPE_MISMATCH, not gates.
+    for source in [
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.Some(true)\n}}\n", decl),
+        "pub enum Pair<T, U> {\nBoth(T, U),\nNothing,\n}\npub fn f() -> Pair<I32, Bool> { Pair.Both(true, 1\n)\n}\n".to_owned(),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+            "wrong payload type reports TYPE_MISMATCH: {}",
+            source
+        );
+    }
+    // Exhaustiveness checking applies to generic enums like any enum.
+    let output = run_check(
+        &format!(
+            "{}pub fn f(m: MyOpt<I32>) -> I32 {{ match m {{ MyOpt.Some(v) => v }}\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE"),
+        "missing arms on a generic enum report NON_EXHAUSTIVE_MATCH"
+    );
+    // Unannotated payload construction stays gated: the instantiation
+    // must come from a signature mention, never from inference.
+    let output = run_check(
+        &format!(
+            "{}pub fn f() -> I32 {{ let x = MyOpt.Some(1)\n0\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "unannotated payload construction gates conservatively"
+    );
+}
+
+#[test]
 fn generic_nominal_use_positions_check() {
     let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
     // Opaque parameters, pass-through returns, unit-variant
