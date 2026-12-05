@@ -44,6 +44,33 @@ larger half of the slice. Sizing: multi-session vein; the constructor
 half is the smaller, higher-value first step since construction is the
 more common shape.
 
+**Implementation path refined.** The constructor scan lives in
+`check_function_body_primitive_local_block` (≈ line 14433), which has
+`type_paths` in scope (param at ≈ line 14438). The scan closure keys
+everything — `records`, `record_meta`, `str_fields`, composite tables —
+by scope-visible NAME, with foreign scans merged in under their import
+names. The incremental implementation for qualified construction:
+
+1. In the callee-match closure (≈ line 15178), keep the single-segment
+   path untouched; for multi-segment plain paths, resolve the callee
+   hir_id through `type_paths.paths()` to
+   `Res::Def(DefKind::Struct, def)` — a qualified path's target is
+   always a FOREIGN record, since local records are accessed
+   unqualified, so the lookup can go straight to the DefId-keyed
+   foreign scan tables (`inputs.foreign_record_scans`) without needing
+   any scope-visible name at all.
+2. The foreign scan already carries every field table the merged
+   name-keyed tables do (IR-1367/1370 populate them). The constructor
+   site-building logic needs restructuring so its field validation
+   works off a scan-data reference rather than the merged name-keyed
+   maps — either by factoring the per-record validation into a helper
+   taking the scan entry, or by inserting the foreign entry into the
+   merged tables under the resolved DefId's declared name on demand.
+3. Empirically open: whether `type_paths` resolution entries exist for
+   module-qualified paths in expression position at all — probe this
+   first; if absent, the resolution layer needs the multi-segment
+   module walk, which is the larger half of the slice.
+
 **Adjacent frontier recorded this session.** The integer/float
 constants of spec §16.8.1 (`I32_MAX`, `F64_INFINITY`, …) are
 module-level const items of `sai:core/num` — not associated consts —

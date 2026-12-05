@@ -6412,6 +6412,27 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn probe_qualified_paths() {
+    let util = "pub type Point { x: I32, y: I32 }\n";
+    for (source, label) in [
+        ("pub fn f() -> I32 { let p = util.Point(x: 1, y: 2)\np.x\n}\npub const K: I32 = 1\n", "Q0: qualified construction"),
+        ("use acme:empty/util.{Point}\npub fn f() -> I32 { let p = Point(x: 1, y: 2)\np.x\n}\npub const K: I32 = 1\n", "Q1: imported control"),
+    ] {
+        let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("stdout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let state = if stdout.contains("FEATURE_NOT_IMPLEMENTED") { "GATED" } else { if output.status.success() { "pass" } else { "diag" } };
+        println!("=== {} => {}", label, state);
+        for line in stdout.lines().filter(|l| l.contains("\"message\"") || l.contains("\"code\"")).take(2) {
+            println!("   out: {}", &line[..line.len().min(120)]);
+        }
+        for line in stderr.lines().filter(|l| l.contains("error") || l.contains("unresolved")).take(2) {
+            println!("   err: {}", &line[..line.len().min(120)]);
+        }
+    }
+}
+
+#[test]
 fn str_body_record_parameter_projections_check() {
     for source in [
         "type Name { first: Str, age: I32 }
