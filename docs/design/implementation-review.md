@@ -653,6 +653,25 @@ be kept: a `Str` shadow in the impl file makes the string-method
 machinery unable to tell a shadow-typed projection from the core
 string (`self.s.is_empty()` on an enum named `Str` misadmits), so
 receiver seeding must stay off when `str_name_taken` holds.
+
+**Landed** (`devin/receiver-seeding`, PR #663): the seeding half is
+in with the ownership split the resume point called for — when the
+receiver seed is active the scan fixpoint owns `UNKNOWN_FIELD`
+emission and the method walk only records the field as unknown (the
+exact-count driver pins pass unchanged), and the deep-chain
+expectations all held without updates: bare record-receiver use
+still gates, non-record mid-chain unknowns still gate the
+projection, unknown leafs diagnose exactly once. One additional
+boundary the original experiment had not hit: **foreign self records
+must not be seeded** — the scan's foreign coverage does not back
+nested receiver chains, and seeding an imported record silently
+passed `self.inner.missing` wholesale (caught by the cross-file
+receiver tests before landing). The seeding decision therefore
+excludes receivers whose record resolves through a `use` import,
+exposed as `InherentMethodPrimitiveFields::self_is_foreign`; foreign
+receivers keep the pre-seeding behavior exactly, including their
+method-walk-owned diagnostics. The `Str`-shadow guard landed as
+specified.
 Foreign-typed fields (`v: util.Color`) likewise gate in both
 spellings: the composite-field scan keys plain type names only, so
 the qualified spelling never reaches the nominal table — the same
