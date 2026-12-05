@@ -36434,10 +36434,22 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
     // `TYPE_MISMATCH` with the initializer's span (IR-1146 parity).
     let util = "pub type Inner {\nn: I32,\n}\n";
     for (label, root) in [
-        ("both-qualified", "use acme:empty/util\npub fn f() -> I32 {\nvar i: util.Inner = util.Inner(n: true)\ni.n\n}\n"),
-        ("imported-annotation-qualified-construction", "use acme:empty/util\nuse acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: Inner = util.Inner(n: true)\ni.n\n}\n"),
-        ("qualified-annotation-imported-construction", "use acme:empty/util\nuse acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: util.Inner = Inner(n: true)\ni.n\n}\n"),
-        ("both-imported", "use acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: Inner = Inner(n: true)\ni.n\n}\n"),
+        (
+            "both-qualified",
+            "use acme:empty/util\npub fn f() -> I32 {\nvar i: util.Inner = util.Inner(n: true)\ni.n\n}\n",
+        ),
+        (
+            "imported-annotation-qualified-construction",
+            "use acme:empty/util\nuse acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: Inner = util.Inner(n: true)\ni.n\n}\n",
+        ),
+        (
+            "qualified-annotation-imported-construction",
+            "use acme:empty/util\nuse acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: util.Inner = Inner(n: true)\ni.n\n}\n",
+        ),
+        (
+            "both-imported",
+            "use acme:empty/util.{Inner}\npub fn f() -> I32 {\nvar i: Inner = Inner(n: true)\ni.n\n}\n",
+        ),
     ] {
         let output = run_check(root, "", &[("src/util.sai", util)], &[]);
         assert!(!output.status.success(), "{label}: a mismatch must fail");
