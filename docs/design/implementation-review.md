@@ -524,21 +524,27 @@ injection plus bare-variant resolution rather than new instantiation
 machinery:
 
 - **Injection**: no core-library `.sai` sources exist in-tree — the
-  compiler must synthesize the declarations. The architecturally
-  consistent route is a VFS-level virtual prelude file: `sai_vfs`
-  interns source files per workspace snapshot, and every scan
-  (variant scan, payload scan, consumption substitution) operates on
-  parsed file contents, so an injected in-memory file carrying
-  `pub enum Option<T> { Some(T), None }` and
-  `pub enum Result<T, E> { Ok(T), Err(E) }` rides the existing
-  machinery unchanged — multi-parameter substitution is already
-  proven (`Result<T, E>` is the two-parameter shape the record probes
-  exercised). Open questions before implementing: `DefId` stability
-  for the synthetic declarations across compilations, span/diagnostic
-  attribution for a file with no real path, and whether the injection
-  is per-package or per-workspace (the empty-package test harness
-  would suddenly see `Option` in scope — correct per spec, but every
-  fixture gains the types).
+  compiler must synthesize the declarations. **Post-investigation the
+  synthesis target is the package layer, not the VFS of the user's
+  own package**: `sai:core` and `sai:alloc` are already implicit
+  toolchain packages throughout the driver (`ImplicitToolchain`
+  graph projections, wit-unit special cases), and
+  `sai_resolve::prelude` already encodes the complete spec/16 §16.4
+  table — `Option`/`Some`/`None`/`Result`/`Ok`/`Err` as canonical
+  items in `sai:core` modules `option`/`result`, consumed by
+  `build_prelude` once package member tables exist. The entire
+  foreign-type machinery (scans, consumption-time substitution,
+  construction, match, qualified paths) is package-generic, so
+  synthesizing `sai:core` as a package with virtual module contents
+  (`option`/`result` carrying the two enum declarations) delivers the
+  types through proven machinery, including user imports
+  (`use sai:core/option.{Option}`) for free. The remaining pieces:
+  (a) the synthesis point where package contents materialize for an
+  implicit toolchain package — module tree, scopes, and file interning
+  for sources with no real paths; (b) `DefId` stability and
+  span/diagnostic attribution for synthetic files; (c) bare-variant
+  resolution (below) so `Some`/`None` resolve without imports —
+  the prelude table already expects exactly these bindings.
 - **Bare-variant resolution**: spec §16.5 lists `Some`, `None`, `Ok`,
   `Err` as available *variants* — unqualified constructor paths.
   Constructor resolution today is `Enum.Variant` qualified throughout
