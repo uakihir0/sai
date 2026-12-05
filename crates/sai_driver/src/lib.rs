@@ -16197,7 +16197,9 @@ fn check_function_body_primitive_local_block(
                         structural_copy_inits.push((init.hir_id, binding));
                     }
                     if let Some(ty) = ty {
-                        if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
+                        if let Some(def) =
+                            record_annotation_type_def(ty, type_paths, symbols, inputs)
+                        {
                             // Any scope name mapping to the def seeds
                             // the binding: receiver-method resolution
                             // round-trips the name through the same
@@ -21910,23 +21912,48 @@ fn composite_annotation_shape_is_plausible(
 /// precise resolution lives in this single recursive pass.
 fn record_annotation_type_def(
     ty: &Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
 ) -> Option<sai_hir::DefId> {
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
-    if path.root != PathRoot::Plain || path.segments.len() != 1 || path.segments[0].args.is_some() {
+    if path.root != PathRoot::Plain || path.segments.iter().any(|segment| segment.args.is_some()) {
         return None;
     }
-    let name = symbols.resolve(path.segments[0].name.sym).ok()?;
-    let normalized =
-        sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()));
-    inputs
-        .record_type_defs
-        .borrow()
-        .as_ref()
-        .and_then(|defs| defs.get(normalized.as_str()).copied())
+    if path.segments.len() == 1 {
+        let name = symbols.resolve(path.segments[0].name.sym).ok()?;
+        let normalized =
+            sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()));
+        if let Some(def) = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(normalized.as_str()).copied())
+        {
+            return Some(def);
+        }
+    }
+    // Qualified paths (`let i: util.Inner = ..`) resolve through the
+    // owner-aware path resolution like every other annotated position:
+    // the type means what the module qualifier chain names, no matter
+    // whether the owner's scope imports it. Generic arguments go
+    // through `resolve_generic_nominal_instantiation` instead.
+    let type_paths = type_paths?;
+    match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) if res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len() =>
+        {
+            Some(*def)
+        }
+        _ => None,
+    }
 }
 
 fn collect_composite_let_annotations(
@@ -22144,7 +22171,7 @@ fn collect_composite_let_annotations_in_block(
                     // by name through the scanned record table; the
                     // kernel checks the initializer against the record
                     // type.
-                    if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
+                    if let Some(def) = record_annotation_type_def(ty, type_paths, symbols, inputs) {
                         nominal_annotations.insert(ty.hir_id, def);
                     }
                     // Generic nominal annotations (`let x: MyOpt<I32> =
@@ -22898,7 +22925,7 @@ fn primitive_let_statement_shape_is_supported(
             // Record type annotations (`let n: N = ..`) admit — the
             // kernel checks the initializer against the nominal shapes
             // and gates what it cannot check.
-            _ if record_annotation_type_def(ty, symbols, inputs).is_some() => {}
+            _ if record_annotation_type_def(ty, type_paths, symbols, inputs).is_some() => {}
             // Generic nominal annotations (`let x: MyOpt<I32> = ..`)
             // admit the same way: the per-body unique-instantiation
             // table — seeded from these annotations ahead of the scan —

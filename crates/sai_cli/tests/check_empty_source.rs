@@ -7327,6 +7327,25 @@ fn foreign_nominal_payload_leaves_resolve_in_the_declaring_module() {
         "record-variant field bindings project through the declaring module: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+    // Qualified let annotations resolve through the owner-aware path
+    // resolution like signature positions do: `var i: util.Inner`
+    // means the module-qualified type whether or not the owner's
+    // scope imports it — annotation-only, projection, copy-chain, and
+    // enum-typed annotations all check.
+    let annot_util = "pub type Inner {\nn: I32,\n}\npub enum Color {\nRed,\nBlue,\n}\n";
+    for src in [
+        "use acme:empty/util\npub fn f() -> I32 { var i: util.Inner = util.Inner(n: 1)\n0\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { var i: util.Inner = util.Inner(n: 1)\ni.n\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { var i: util.Inner = util.Inner(n: 1)\nvar j = i\nj.n\n}\n".to_string(),
+        "use acme:empty/util\npub fn f() -> I32 { var c: util.Color = util.Color.Red\nmatch c {\nutil.Color.Red => 1,\nutil.Color.Blue => 0,\n}\n}\n".to_string(),
+    ] {
+        let output = run_check(&src, "", &[("src/util.sai", annot_util)], &[]);
+        assert!(
+            output.status.success(),
+            "qualified let annotations resolve through the module path: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     // Exhaustiveness still diagnoses through the same resolution.
     let output = run_check(
         "use acme:empty/util.{Wrap}\npub fn f(w: Wrap) -> I32 { match w { Wrap.V(c) => 1 }\n}\n",
