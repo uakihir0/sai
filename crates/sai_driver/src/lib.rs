@@ -13165,6 +13165,7 @@ fn scan_qualified_constructor_sites(
     module_paths: &ModuleResolution,
     members: &ModuleMemberIndex<'_>,
     foreign_records: &HashMap<DefId, ForeignRecordScan>,
+    foreign_enums: &HashMap<DefId, ForeignEnumScan>,
     requesting_package: PackageId,
     symbols: &Interner,
 ) -> HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> {
@@ -13207,10 +13208,6 @@ fn scan_qualified_constructor_sites(
         let Some(scan) = foreign_records.get(&record_def) else {
             return;
         };
-        // Composite-typed fields stay out of this slice.
-        if !scan.composite_type_texts.is_empty() {
-            return;
-        }
         let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
         let mut site_fields: Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)> =
             Vec::new();
@@ -13249,6 +13246,39 @@ fn scan_qualified_constructor_sites(
                 sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
             } else if scan.str_fields.contains(normalized.as_str()) {
                 sai_ty::typeck::body::ConstructorFieldType::Str
+            } else if let Some(type_text) = scan.composite_type_texts.get(normalized.as_str()) {
+                // Bare nominal composite fields validate nominally:
+                // the type text means what the declaring module means
+                // by the name, so resolution scans the foreign tables
+                // by declared name exactly like projection keying —
+                // the kernel then checks the constructor payload
+                // against the identical def. Instantiated generic
+                // field types stay out of this scan: their leaf
+                // consistency depends on the body's instantiation
+                // table, which does not exist yet at this scan point.
+                if split_generic_type_text(type_text).is_some() {
+                    valid = false;
+                    break;
+                }
+                let normalized_type = sai_syntax::normalize_identifier(
+                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
+                );
+                let resolved = foreign_records
+                    .iter()
+                    .find_map(|(def, scan)| {
+                        (scan.declared_name.as_str() == normalized_type.as_str()).then_some(*def)
+                    })
+                    .or_else(|| {
+                        foreign_enums.iter().find_map(|(def, scan)| {
+                            (scan.declared_name.as_str() == normalized_type.as_str())
+                                .then_some(*def)
+                        })
+                    });
+                let Some(nominal_def) = resolved else {
+                    valid = false;
+                    break;
+                };
+                sai_ty::typeck::body::ConstructorFieldType::Record(nominal_def)
             } else {
                 valid = false;
                 break;
@@ -54679,6 +54709,7 @@ impl RootDatabase {
                                             module_paths,
                                             &module_members,
                                             &foreign_records,
+                                            &foreign_enums,
                                             collection.module_tree.package,
                                             &self.symbols,
                                         ),

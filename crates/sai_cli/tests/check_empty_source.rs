@@ -36466,6 +36466,35 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn foreign_record_composite_constructor_fields_check() {
+    // Foreign record construction validates bare-nominal composite
+    // fields nominally: `util.Holder2(w: util.Color.Red, p: 1)` with
+    // `w: Color` in the declaring module resolves the field type
+    // through the foreign scan tables by declared name, so the
+    // constructor checks end to end and the projection matches.
+    let util = "pub enum Color {\nRed,\nGreen,\n}\npub type Holder2 {\nw: Color,\np: I32,\n}\n";
+    let correct = "use acme:empty/util\npub fn f() -> I32 {\nlet h = util.Holder2(w: util.Color.Red, p: 1)\nmatch h.w {\nutil.Color.Red => 1,\nutil.Color.Green => 0,\n}\n}\n";
+    let output = run_check(correct, "", &[("src/util.sai", util)], &[]);
+    assert!(
+        output.status.success(),
+        "foreign composite construction should check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // Soundness pin: a mistyped payload never passes silently —
+    // rejected as a coverage gate today, where the local parity is a
+    // TYPE_MISMATCH; closing that diagnostic-quality gap is a
+    // documented follow-up.
+    let wrong =
+        "use acme:empty/util\npub fn f() -> I32 {\nlet h = util.Holder2(w: 1, p: 1)\n0\n}\n";
+    assert!(
+        !run_check(wrong, "", &[("src/util.sai", util)], &[])
+            .status
+            .success(),
+        "a mistyped composite constructor payload must not pass silently"
+    );
+}
+
+#[test]
 fn foreign_record_nominal_field_projections_check() {
     // A foreign record's composite field type text means what the
     // declaring module means by the name: `w: Color` inside
