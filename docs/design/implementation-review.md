@@ -181,21 +181,28 @@ scope-visible name.
   instrumentation caught it — scan inserted, merge merged, kernel
   consumed, yet the verdict failed.)
 
-**V4 frontier re-probed — paradox inversion.** Enum variant
-expressions in `if` branch tails: the QUALIFIED/IMPORTED case now
-passes (`if c { util.Color.Red } else { util.Color.Green }` as a
-`-> util.Color` tail) — fixed incidentally by the qualified scan
-work — while the LOCAL case (`-> Color` with `Color.Red` branches)
-GATES. Scan coverage is not the cause: `visit_expression_tree`
-descends into `if` branches fully (cond, then-block, els). The gate
-is downstream — the local scan's name-keyed insertion path or the
-kernel/driver admission for nominal tails. Next probe: instrument
-whether the local scan inserts `enum_variant_sites` for branch-tail
-Field expressions, then whether the kernel's nominal-tail Field arm
-is reached.
-- Enum variant expressions in `if`/`else` branch tails gate even for
-  IMPORTED enums (control-probed: not qualified-specific) — a general
-  visitor-coverage frontier independent of IR-1369.
+**V4 frontier re-probed — does not exist; the real bug is same-name
+type collision.** Enum variant expressions in `if` branch tails check
+fine in every shape probed on main: local enums (`if c { Color.Red }
+else { Color.Green }` as a `-> Color` tail), qualified/imported enums,
+tuple-variant and record-variant branches all pass. The earlier
+"imported enums gate too" observation was probe pollution: the probe
+harness compiled an UNUSED sibling module declaring a same-named enum,
+and THAT is the real bug — a foreign module declaring `Color` breaks
+the compilation of a local unrelated `Color` even with no import.
+Mechanism hypothesis: the scan tables are keyed by normalized NAME
+(`enum_variant_order`, `records`, `record_type_defs`), foreign scans
+merge under declared names, and the collision resolves the local
+variant sites to the foreign enum's `DefId` — the kernel then compares
+`site.def != expected` (the local enum) and gates. The proper fix is
+the long-planned DefId-keying of the scan tables; a pragmatic stopgap
+must guarantee scope-visible local entries always win every merge
+(audit the foreign enum/record merge guards — the record merge has a
+`contains_key` guard but enum tables and insertion ORDER need
+verification). Repro: local `pub enum Color { Red, Green }` +
+`if c { Color.Red } else { Color.Green }` tail + an unused sibling
+`src/util.sai` declaring `pub enum Color` — gates; remove the sibling
+and it passes.
 
 ## IR-1375: Record parameters in `-> Str` bodies — the IR-1371 gap resolved
 
