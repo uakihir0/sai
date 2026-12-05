@@ -628,6 +628,10 @@ them stay gated. Enum-typed *self-field* projections in method bodies
 remain gated: the method pipeline keys self fields in the
 primitive-only table and has no nominal self-field scan — a bounded
 follow-up.
+Foreign-typed fields (`v: util.Color`) likewise gate in both
+spellings: the composite-field scan keys plain type names only, so
+the qualified spelling never reaches the nominal table — the same
+pre-existing foreign-scan limitation, at exact parity.
 
 **Frontier discovered while probing: instantiation-aware field
 projection.** `type Holder { v: MyOpt<I32> }` — projecting `b.v`
