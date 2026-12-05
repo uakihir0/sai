@@ -6563,6 +6563,66 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_let_annotations_check() {
+    // Let annotations are independent instantiation sources: `let x:
+    // MyOpt<I32> = ..` pins the body's instantiation even without any
+    // signature mention, so construction, match, and record projection
+    // all substitute through it. Conflicting annotations stay
+    // conservatively gated; wrong payload types surface as leaf type
+    // mismatches.
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            decl
+        ),
+        format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.None\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            decl
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    assert!(run_check(
+        "pub type Box<T> {\nv: T,\n}\npub fn f() -> I32 { let x: Box<I32> = Box(v: 1\n)\nx.v\n}\n",
+        "",
+        &[],
+        &[],
+    )
+    .status
+    .success());
+    // Conflicting instantiations in one body stay conservatively gated.
+    let conflict = run_check(
+        &format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nlet y: MyOpt<Bool> = MyOpt.None\n0\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    // A wrongly typed payload surfaces the leaf mismatch, not a gate.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(true)\n0\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+}
+
+#[test]
 fn generic_record_use_positions_check() {
     // Generic records construct, project, and return under a
     // consistent instantiation; construction without any mention stays

@@ -15401,6 +15401,49 @@ fn check_function_body_primitive_local_block(
     let mut receiver_augmented_signatures = direct_call_signatures.cloned().unwrap_or_default();
     if let ExprKind::Block(body_block) = body.value.kind {
         use sai_syntax::ast::AstNode as _;
+        // Let annotations pin the body's generic instantiations too:
+        // `let x: MyOpt<I32> = ..` seeds the same table the signature
+        // positions feed, so construction and pattern substitution work
+        // when only a local annotation mentions the type. Conflicting
+        // mentions gate the body under the unique-instantiation
+        // invariant, exactly like conflicting signature mentions. The
+        // scan must complete before the item walk below so constructor
+        // and pattern substitution see the seeded table.
+        let mut let_annotation_instantiations: Vec<(sai_hir::DefId, Vec<ConstLiteralType>)> =
+            Vec::new();
+        {
+            let mut collect_let_annotations = |block: &HirBlock<'_>| {
+                for stmt in block.stmts {
+                    if let StmtKind::Let { ty: Some(ty), .. } = stmt.kind {
+                        if let Some(pair) =
+                            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                        {
+                            let_annotation_instantiations.push(pair);
+                        }
+                    }
+                }
+            };
+            collect_let_annotations(body_block);
+            visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                ExprKind::Block(inner) => collect_let_annotations(inner),
+                ExprKind::If { then, .. } => collect_let_annotations(then),
+                ExprKind::Loop { body, .. } => collect_let_annotations(body),
+                _ => {}
+            });
+        }
+        for (def, instantiation) in let_annotation_instantiations {
+            match generic_instantiations.entry(def) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if *entry.get() != instantiation =>
+                {
+                    return Ok(None);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(instantiation);
+                }
+            }
+        }
         if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
             let mut records: HashMap<String, HashMap<String, sai_resolve::prelude::PrimTy>> =
                 HashMap::new();
@@ -21423,6 +21466,16 @@ fn collect_composite_let_annotations_in_block(
                     if let Some(def) = record_annotation_type_def(ty, symbols, inputs) {
                         nominal_annotations.insert(ty.hir_id, def);
                     }
+                    // Generic nominal annotations (`let x: MyOpt<I32> =
+                    // ..`) erase to the bare def like every other
+                    // position: the body's unique-instantiation table —
+                    // seeded from these annotations ahead of the scan —
+                    // keeps the kernel's bare-def comparison sound.
+                    if let Some((def, _)) =
+                        resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                    {
+                        nominal_annotations.insert(ty.hir_id, def);
+                    }
                 }
                 collect_composite_let_annotations(
                     init,
@@ -22165,6 +22218,13 @@ fn primitive_let_statement_shape_is_supported(
             // kernel checks the initializer against the nominal shapes
             // and gates what it cannot check.
             _ if record_annotation_type_def(ty, symbols, inputs).is_some() => {}
+            // Generic nominal annotations (`let x: MyOpt<I32> = ..`)
+            // admit the same way: the per-body unique-instantiation
+            // table — seeded from these annotations ahead of the scan —
+            // keeps the kernel's bare-def comparison sound, and the
+            // kernel checks the initializer against the nominal shapes.
+            _ if resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                .is_some() => {}
             // Composite annotations (`let t: (I32, I64) = ..`) admit
             // syntactically — the precise shape resolution happens in the
             // owner-aware pre-pass, and shapes the kernel cannot check
