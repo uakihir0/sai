@@ -169,13 +169,20 @@ scope-visible name.
 
 **Remaining gaps, precisely scoped:**
 
-- Record-shaped enum variants through qualified paths —
-  `util.E.V(x: 1)` construction and `util.E.V(x: r)` patterns —
-  both gate. The scope-visible tables
-  `enum_record_variants` / `enum_record_variant_sites` (≈ line 15069)
-  exist and work for imported enums; the slice needs a
-  `scan_qualified_record_variant_sites` following the
-  `scan_qualified_tuple_variant_sites` template — mechanical extension.
+- Record-shaped enum variant CONSTRUCTION through qualified paths
+  landed (`util.E.V(x: 1)` in tail, let, and statement positions,
+  leaf-wise `TYPE_MISMATCH` validation) — `scan_qualified_record_variant_sites`
+  follows the tuple-variant template with conservative structural
+  validation. PATTERNS (`util.E.V(x: r)` in match arms) remain gated:
+  a scan arm extending `scan_qualified_enum_pattern_sites` exists on
+  local branch `devin/wip-ir-1369-record-variant-patterns` (compiles,
+  populates `EnumPatternSite.record` conservatively) but probe still
+  gates — the foreign scan populates `record_variants` correctly, so
+  the failure is downstream: instrument the scan-arm hit and merged
+  `sites.len()` to bisect scan vs walk-merge vs kernel consumption
+  (the kernel's record-pattern verification of qualified paths is the
+  prime suspect — payload-binding seeding at ≈ line 16658 runs only in
+  the walk's own scan loop, not for merged qualified sites).
 - Enum variant expressions in `if`/`else` branch tails gate even for
   IMPORTED enums (control-probed: not qualified-specific) — a general
   visitor-coverage frontier independent of IR-1369.
