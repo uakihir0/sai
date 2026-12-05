@@ -2558,6 +2558,108 @@ fn check_enum_decl_variants_supported(
     })
 }
 
+// Split a field type text into an instantiation base and its argument
+// leaves — `MyOpt<I32>` yields `("MyOpt", ["I32"])`. Angle depth is
+// tracked so nested arguments split only at the outer level; anything
+// unbalanced or empty is not an instantiation.
+fn split_field_type_instantiation(text: &str) -> Option<(String, Vec<String>)> {
+    let open = text.find('<')?;
+    if !text.ends_with('>') {
+        return None;
+    }
+    let base = text[..open].trim();
+    if base.is_empty() {
+        return None;
+    }
+    let inner = &text[open + 1..text.len() - 1];
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' => {
+                depth = depth.checked_sub(1)?;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                let trimmed = current.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                args.push(trimmed.to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    args.push(trimmed.to_owned());
+    Some((base.to_owned(), args))
+}
+
+// One instantiation leaf as the record-field gate can verify it: a
+// primitive name, `Str`, a type parameter, or a bare declared/imported
+// type name. Nested instantiations stay unverifiable — the scan layer
+// cannot represent their leaves, and the coverage gate would pass them
+// silently.
+fn field_type_leaf_is_verifiable(
+    text: &str,
+    type_param_names: &HashSet<String>,
+    type_names: &HashSet<String>,
+    imported_names: &HashSet<String>,
+    str_shadowed: bool,
+) -> bool {
+    if text.contains('<') {
+        return false;
+    }
+    if matches!(
+        text,
+        "Bool"
+            | "Byte"
+            | "Char"
+            | "I8"
+            | "I16"
+            | "I32"
+            | "I64"
+            | "ISize"
+            | "U8"
+            | "U16"
+            | "U32"
+            | "U64"
+            | "USize"
+            | "F32"
+            | "F64"
+    ) {
+        return true;
+    }
+    if text == "Str" {
+        return !str_shadowed;
+    }
+    let normalized = normalize_type_name(text);
+    if type_param_names.contains(&normalized) {
+        return true;
+    }
+    if matches!(text, "Self" | "self" | "r#Self" | "r#self") {
+        return false;
+    }
+    type_names
+        .iter()
+        .any(|name| normalize_type_name(name) == normalized)
+        || imported_names
+            .iter()
+            .any(|name| normalize_type_name(name) == normalized)
+}
+
 fn check_type_decl_primitive_fields(
     type_decl: &sai_syntax::ast::TypeDecl,
     source: &[u8],
@@ -2683,6 +2785,50 @@ fn check_type_decl_primitive_fields(
                                         && !public_type_names
                                             .iter()
                                             .any(|name| normalize_type_name(name) == normalized))))
+                    }
+                    || {
+                        // Instantiated generic field types
+                        // (`v: MyOpt<I32>`): the base names a declared
+                        // or imported type under the same visibility
+                        // rule as the bare spelling, and every argument
+                        // leaf is verifiable — primitive, `Str`, a type
+                        // parameter, or a bare declared/imported name.
+                        // Arity and kind correctness belong to the type
+                        // owner's lowering, which rejects them through
+                        // the same projection the bare shapes use.
+                        let Ok(inst_text) = std::str::from_utf8(type_text) else {
+                            return false;
+                        };
+                        let Some((base, args)) = split_field_type_instantiation(inst_text) else {
+                            return false;
+                        };
+                        let normalized_base = normalize_type_name(&base);
+                        if matches!(base.as_str(), "Self" | "self" | "r#Self" | "r#self") {
+                            return false;
+                        }
+                        let base_declared = type_names
+                            .iter()
+                            .any(|name| normalize_type_name(name) == normalized_base);
+                        let base_imported = imported_names
+                            .iter()
+                            .any(|name| normalize_type_name(name) == normalized_base);
+                        (base_declared || base_imported)
+                            && !(decl_is_public
+                                && field.pub_token().is_some()
+                                && (base_imported
+                                    || (base_declared
+                                        && !public_type_names.iter().any(|name| {
+                                            normalize_type_name(name) == normalized_base
+                                        }))))
+                            && args.iter().all(|arg| {
+                                field_type_leaf_is_verifiable(
+                                    arg,
+                                    &type_param_names,
+                                    type_names,
+                                    imported_names,
+                                    str_shadowed,
+                                )
+                            })
                     }
             })
     })
@@ -3980,7 +4126,7 @@ fn check_public_function_body_coverage(
             resolutions
                 .owners()
                 .iter()
-                .all(|owner| owner.path_resolution().is_ok())
+                .all(|owner| owner.path_resolution().is_ok() && owner.record_field_types_validate())
         })
         && function_resolutions.owners().iter().all(|owner| {
             owner
@@ -4150,7 +4296,7 @@ fn check_mixed_public_item_coverage(
             resolutions
                 .owners()
                 .iter()
-                .all(|owner| owner.path_resolution().is_ok())
+                .all(|owner| owner.path_resolution().is_ok() && owner.record_field_types_validate())
         })
         && function_resolutions.owners().iter().all(|owner| {
             owner
