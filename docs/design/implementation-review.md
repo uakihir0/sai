@@ -755,7 +755,7 @@ tables are at their natural stage-0 maximum.
   `primitive_byte_char_inherent_methods_check`,
   `primitive_byte_char_method_scope_diagnoses`.
 
-## IR-1371: `Str` projection return frontier — probe map (not yet implemented)
+## IR-1371: `Str` projection return frontier — CLOSED in PR #644 (IR-1375), note retained for the record
 
 Probe findings for a future slice, recorded so the investigation does
 not need repeating. Local records with `Str` fields: construction with
@@ -791,12 +791,27 @@ Nested construction (`Outer(inner: Inner(n: 1), m: 2)`), construction
 through bindings, nested projection (`o.inner.n`), and nominal enum
 payloads (`Wrap.Box(i)`) all check.
 
-**Boundary.** A leaf type that is not visible in the owner's scope
-(e.g. not imported) leaves the variant/field unresolvable — the
-construction gates even when the value arrives already typed from a
-function call. Resolving leaves through the declaring module's own
-scope instead is a small follow-up that would cover the
- value-without-import shape.
+**Boundary — closed (foreign leaf resolution).** Nominal payload
+leaves now resolve through the declaring module first: the scan
+consults the foreign module's own declared types before the owner's
+scope, so matching `Wrap.V(c)` no longer requires importing the leaf
+type — the value-without-import shape checks, exhaustiveness
+included. Payload bindings project through the same resolution: the
+reverse lookup keys the leaf's DefId through the foreign scan's
+declared name (foreign records merge into the scan tables under
+declared names regardless of imports), so `match w { Wrap.V(i) =>
+i.leaf.v }` chains without any leaf import. Record-variant field
+bindings resolve identically. Call-return values seed the binding's
+record name through the same fallback, so `var i = util.make()`
+projects, copies propagate, and direct call-base projections
+(`util.make().n`) read the output record's fields. Imported types
+inside the foreign file itself remain outside the slice — a leaf the
+declaring module neither declares nor resolves conservatively stays
+unresolvable. **Adjacent frontier discovered while probing:**
+qualified *let annotations* (`var i: util.Inner = util.make()`)
+gate even without any projection — the let-annotation machinery
+resolves plain paths only; qualified signature annotations already
+work, so this is a small annotation-resolution follow-up.
 
 ## IR-1368: Cross-module enum variants in expressions and patterns
 

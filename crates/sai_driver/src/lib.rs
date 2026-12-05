@@ -13164,6 +13164,23 @@ fn scan_qualified_constructor_sites(
     sites
 }
 
+// A foreign record's declared name backs the scan tables regardless
+// of imports (IR-1369), so reverse lookups that key a record's DefId
+// back to its scan-table name fall back here when the owner's scope
+// cannot name the type — the value-without-import shape projects
+// exactly like the imported one.
+fn foreign_declared_record_name(
+    inputs: &CurrentOwnerInputs,
+    def: sai_hir::DefId,
+) -> Option<String> {
+    inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .and_then(|foreign| foreign.get(&def))
+        .map(|scan| scan.declared_name.clone())
+}
+
 fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
@@ -13322,9 +13339,26 @@ fn scan_foreign_record_fields(
                                             let normalized = sai_syntax::normalize_identifier(
                                                 trimmed.strip_prefix("r#").unwrap_or(&trimmed),
                                             );
-                                            record_type_defs
-                                                .and_then(|defs| {
-                                                    defs.get(normalized.as_str()).copied()
+                                            // A nominal leaf means what
+                                            // the *declaring* module means
+                                            // by the name — the enum's own
+                                            // file — so its declared types
+                                            // resolve first; the owner's
+                                            // scope is only a fallback for
+                                            // shapes outside this slice
+                                            // (spec 6.21).
+                                            declared_records
+                                                .get(normalized.as_str())
+                                                .copied()
+                                                .or_else(|| {
+                                                    declared_enums
+                                                        .get(normalized.as_str())
+                                                        .copied()
+                                                })
+                                                .or_else(|| {
+                                                    record_type_defs.and_then(|defs| {
+                                                        defs.get(normalized.as_str()).copied()
+                                                    })
                                                 })
                                                 .map(|def| {
                                                     ForeignPayloadLeaf::Resolved(
@@ -13401,8 +13435,19 @@ fn scan_foreign_record_fields(
                                             let normalized = sai_syntax::normalize_identifier(
                                                 trimmed.strip_prefix("r#").unwrap_or(&trimmed),
                                             );
-                                            record_type_defs
-                                                .and_then(|defs| defs.get(normalized.as_str()).copied())
+                                            declared_records
+                                                .get(normalized.as_str())
+                                                .copied()
+                                                .or_else(|| {
+                                                    declared_enums
+                                                        .get(normalized.as_str())
+                                                        .copied()
+                                                })
+                                                .or_else(|| {
+                                                    record_type_defs.and_then(|defs| {
+                                                        defs.get(normalized.as_str()).copied()
+                                                    })
+                                                })
                                                 .map(|def| {
                                                     ForeignPayloadLeaf::Resolved(
                                                         sai_ty::typeck::body::ConstructorFieldType::Record(
@@ -16214,8 +16259,11 @@ fn check_function_body_primitive_local_block(
                         }) = direct_call_signatures
                             .and_then(|signatures| signatures.get(&init.hir_id))
                         {
-                            if let Some(record_name) =
-                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                            if let Some(record_name) = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| {
                                     // Prefer the declared name — the
                                     // field-projection walk keys
                                     // `records` by it — so a transparent
@@ -16235,6 +16283,7 @@ fn check_function_body_primitive_local_block(
                                             })
                                         })
                                 })
+                                .or_else(|| foreign_declared_record_name(inputs, *output_def))
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
                             }
@@ -17468,8 +17517,19 @@ fn check_function_body_primitive_local_block(
                                     else {
                                         continue;
                                     };
-                                    if let Some(record_name) =
-                                        inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                    // The reverse lookup keys the
+                                    // leaf's DefId back to a scan-table
+                                    // name. Foreign records merge under
+                                    // their declared name regardless of
+                                    // imports, so a payload binding whose
+                                    // leaf type is not imported still
+                                    // projects — the scan tables key the
+                                    // record either way (IR-1369).
+                                    if let Some(record_name) = inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| {
                                             defs.iter()
                                                 .find_map(|(name, record_def)| {
                                                     (*record_def == leaf_def
@@ -17482,6 +17542,14 @@ fn check_function_body_primitive_local_block(
                                                             .then(|| name.clone())
                                                     })
                                                 })
+                                        })
+                                        .or_else(|| {
+                                            inputs
+                                                .foreign_record_scans
+                                                .borrow()
+                                                .as_ref()
+                                                .and_then(|foreign| foreign.get(&leaf_def))
+                                                .map(|scan| scan.declared_name.clone())
                                         })
                                     {
                                         nominal_binding_record_names.insert(binding, record_name);
@@ -18127,14 +18195,18 @@ fn check_function_body_primitive_local_block(
                                 else {
                                     return;
                                 };
-                                let Some(record_name) =
-                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                                let Some(record_name) = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| {
                                         defs.iter().find_map(|(name, def)| {
                                             (*def == output_def
                                                 && records.contains_key(name.as_str()))
                                             .then(|| name.clone())
                                         })
                                     })
+                                    .or_else(|| foreign_declared_record_name(inputs, output_def))
                                 else {
                                     return;
                                 };
@@ -18149,12 +18221,23 @@ fn check_function_body_primitive_local_block(
                             let Some(inner_def) = merged_nominal_fields.get(&base.hir_id) else {
                                 return;
                             };
-                            let Some(record_name) =
-                                inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                            let Some(record_name) = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| {
                                     defs.iter().find_map(|(name, def)| {
                                         (*def == *inner_def && records.contains_key(name.as_str()))
                                             .then(|| name.clone())
                                     })
+                                })
+                                .or_else(|| {
+                                    inputs
+                                        .foreign_record_scans
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|foreign| foreign.get(inner_def))
+                                        .map(|scan| scan.declared_name.clone())
                                 })
                             else {
                                 return;
@@ -18183,11 +18266,27 @@ fn check_function_body_primitive_local_block(
                                     || enum_variant_order.contains_key(ty.as_str())
                             })
                             .and_then(|ty| {
+                                // The field type text means what the
+                                // declaring module means by the name —
+                                // foreign scans merge under declared
+                                // names regardless of imports, so the
+                                // nominal key resolves through them
+                                // when the owner's scope cannot.
                                 inputs
                                     .record_type_defs
                                     .borrow()
                                     .as_ref()
                                     .and_then(|defs| defs.get(ty.as_str()).copied())
+                                    .or_else(|| {
+                                        inputs.foreign_record_scans.borrow().as_ref().and_then(
+                                            |foreign| {
+                                                foreign.iter().find_map(|(def, scan)| {
+                                                    (scan.declared_name.as_str() == ty.as_str())
+                                                        .then_some(*def)
+                                                })
+                                            },
+                                        )
+                                    })
                             })
                         {
                             // `b.color` — an enum/record-typed field reads
