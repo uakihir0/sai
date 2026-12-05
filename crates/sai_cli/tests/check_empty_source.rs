@@ -36494,6 +36494,11 @@ fn signature_transitive_instantiation_seeding_checks() {
             "pub fn f(h: Holder) -> I32 {\nvar g = h\nmatch g.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
         ),
         (
+            "receiver scrutinee match",
+            holder,
+            "impl Holder {\npub fn get(self: borrow Self) -> I32 {\nmatch self.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n}\npub fn f(h: Holder) -> I32 {\nh.get()\n}\n",
+        ),
+        (
             "nested chain through a bare nominal field",
             "pub type Inner {\nw: MyOpt<I32>,\n}\npub type Holder {\nv: Inner,\n}\n",
             "pub fn f(h: Holder) -> I32 {\nmatch h.v.w {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
@@ -36544,18 +36549,29 @@ fn signature_transitive_instantiation_seeding_checks() {
         !run_check(&src, "", &[], &[]).status.success(),
         "a projection conflicting with the explicit mention must gate"
     );
-    // Known boundaries: the receiver scrutinee (`match self.v`) keys
-    // through the self-field scan rather than the projection scan, so
-    // it does not yet key instantiation-typed fields; and record
-    // constructor validation does not yet validate instantiation-typed
-    // field initializers, so let-mediated construction gates. Both are
-    // follow-up slices over the same seeding.
+    // The receiver scrutinee types the payload exactly like the
+    // parameter shape, and mistyped uses diagnose TYPE_MISMATCH
+    // through it.
     let src = format!(
-        "{prelude}{holder}impl Holder {{\npub fn get(self) -> I32 {{\nmatch self.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.get()\n}}\n"
+        "{prelude}{holder}impl Holder {{\npub fn get(self: borrow Self) -> I32 {{\nmatch self.v {{\nMyOpt.Some(x) => {{\nvar s: Str = x\n0\n}},\nMyOpt.None => 0,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.get()\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped receiver-scrutinee payload use must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // Known boundary: record constructor validation does not yet
+    // validate instantiation-typed field initializers, so constructing
+    // a `Holder` gates — even with the initializer value annotated
+    // elsewhere. A follow-up slice over the same seeding.
+    let src = format!(
+        "{prelude}{holder}pub fn f() -> I32 {{\nvar h: Holder = Holder(v: MyOpt.Some(1))\nmatch h.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n"
     );
     assert!(!run_check(&src, "", &[], &[]).status.success());
     let src = format!(
-        "{prelude}{holder}pub fn f() -> I32 {{\nvar h: Holder = Holder(v: MyOpt.Some(1))\nmatch h.v {{\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}}\n}}\n"
+        "{prelude}{holder}pub fn f() -> I32 {{\nlet o: MyOpt<I32> = MyOpt.Some(1)\nlet h: Holder = Holder(v: o)\n0\n}}\n"
     );
     assert!(!run_check(&src, "", &[], &[]).status.success());
 }

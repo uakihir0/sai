@@ -12559,8 +12559,20 @@ fn inherent_method_primitive_field_types(
                 // at all keeps the conservative whole-impl gate.
                 let normalized_ty =
                     sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
+                // An instantiation-spelled field type (`v: MyOpt<I32>`)
+                // is a nominal-typed field exactly like a bare enum
+                // spelling: resolve the base name, since the whole text
+                // with its angle brackets is never a scope type name.
+                // The scan keys the projection through the composite
+                // field text — the walk only needs to keep the record's
+                // other projections usable rather than inhibiting the
+                // impl whole.
+                let nominal_lookup_name = match split_generic_type_text(normalized_ty.as_ref()) {
+                    Some((base, _)) => base,
+                    None => normalized_ty.clone(),
+                };
                 let resolves_to_nominal = symbols
-                    .intern(normalized_ty.as_ref())
+                    .intern(nominal_lookup_name.as_ref())
                     .ok()
                     .and_then(|symbol| module_scope.scope.get(&symbol))
                     .is_some_and(|binding| {

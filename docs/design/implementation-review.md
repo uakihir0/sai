@@ -789,6 +789,27 @@ root the traversal. Whether the param-indexed consumption-merge
 migration still carries its cost is now an open question — the
 shapes it was designed to unblock check without it.
 
+**Correction — the receiver boundary was a probe artifact; the real
+boundary list is shorter.** The initial verification pinned
+`match self.v` as gated because the probe spelled the receiver
+`self` rather than `self: borrow Self` — the file rejected for the
+syntax shape, not the scrutinee. With the correct receiver the shape
+checks end to end: the receiver seeds the transitive roots exactly
+like a parameter, the scan keys `self.v` through the same composite
+field text, and mistyped payload uses diagnose TYPE_MISMATCH. One
+driver-side fix was needed on the way: the inherent-method field
+classification interned the whole instantiation text (`MyOpt<I32>`)
+as a type name, failed resolution, and inhibited every method of the
+record whole — instantiation-spelled fields now resolve their base
+name and classify as known-but-unprojectable exactly like bare
+enum-typed fields. What genuinely remains open: record constructor
+validation does not yet validate instantiation-typed field
+initializers — `Holder(v: MyOpt.Some(1))` gates even with the
+initializer annotated elsewhere, whether or not the construction
+feeds a projection — plus the foreign-record, generic-record-base,
+composite-shaped-mention, and unannotated-call-return traversal
+limits above.
+
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
 the three primitive-only programs pass (`free-shipping-check`,
