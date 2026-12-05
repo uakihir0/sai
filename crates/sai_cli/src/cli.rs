@@ -4011,7 +4011,9 @@ fn check_mixed_public_item_coverage(
             .filter(|owner| owner.kind == sai_driver::TopLevelOwnerKind::Const)
             .count()
             != const_resolutions.owners().len()
-        || (method_resolutions.owners().is_empty() && const_resolutions.owners().is_empty())
+        || (method_resolutions.owners().is_empty()
+            && const_resolutions.owners().is_empty()
+            && function_resolutions.owners().is_empty())
     {
         return false;
     }
@@ -7934,14 +7936,24 @@ fn module_tree_workspace_check_diagnostics(
                 ok
             });
             // The mixed coverage gate requires at least one impl owner
-            // package-wide, a `pub fn`+`pub const` mix, or const items.
-            // Nominal type declarations are admissible with consts because
-            // their constructor slice is checked directly. The package-wide
-            // nominal dependency graph must be acyclic, including references
-            // through item imports and module-qualified paths.
+            // or const item package-wide — or, in multi-file packages,
+            // functions alone. Single-file function-only sources stay
+            // with their dedicated analysis paths; multi-file
+            // function-only packages previously fell through every
+            // coverage category even when the body checker fully
+            // supports them. The coverage check below verifies every
+            // owner resolved and supported before the slice reports
+            // covered, so an unanalyzable body still gates rather than
+            // passing silently. Nominal type declarations are
+            // admissible because their constructor slice is checked
+            // directly. The package-wide nominal dependency graph must
+            // be acyclic, including references through item imports and
+            // module-qualified paths.
             all_fragments
                 && package_types_are_acyclic
-                && (package_saw_impl || (package_saw_fn && package_saw_const) || package_saw_const)
+                && (package_saw_impl
+                    || (package_saw_fn && inputs[0].source_inputs.len() > 1)
+                    || package_saw_const)
         };
     let mut public_primitive_const_set_covered = false;
     let mut single_public_function_body_covered = false;
