@@ -504,6 +504,42 @@ remaining use-position frontier is precisely mapped by instrumentation:
   match patterns mirror (b). Builtin `Option`/`Result` then arrive as
   kernel-side identities over the same machinery.
 
+## IR-1373: `Option`/`Result` implementation design — post-nominal-instantiation investigation
+
+With nominal instantiation landed (`MyOpt<Point>` end to end), a
+user-defined `enum Option<T> { Some(T), None }` already works fully in
+scope today. The builtin-availability slice therefore decomposes into
+injection plus bare-variant resolution rather than new instantiation
+machinery:
+
+- **Injection**: no core-library `.sai` sources exist in-tree — the
+  compiler must synthesize the declarations. The architecturally
+  consistent route is a VFS-level virtual prelude file: `sai_vfs`
+  interns source files per workspace snapshot, and every scan
+  (variant scan, payload scan, consumption substitution) operates on
+  parsed file contents, so an injected in-memory file carrying
+  `pub enum Option<T> { Some(T), None }` and
+  `pub enum Result<T, E> { Ok(T), Err(E) }` rides the existing
+  machinery unchanged — multi-parameter substitution is already
+  proven (`Result<T, E>` is the two-parameter shape the record probes
+  exercised). Open questions before implementing: `DefId` stability
+  for the synthetic declarations across compilations, span/diagnostic
+  attribution for a file with no real path, and whether the injection
+  is per-package or per-workspace (the empty-package test harness
+  would suddenly see `Option` in scope — correct per spec, but every
+  fixture gains the types).
+- **Bare-variant resolution**: spec §16.5 lists `Some`, `None`, `Ok`,
+  `Err` as available *variants* — unqualified constructor paths.
+  Constructor resolution today is `Enum.Variant` qualified throughout
+  (`local_enum_variant_paths` machinery); bare single-segment
+  constructor resolution is an extension of that machinery with
+  ambiguity rules when multiple in-scope enums share a variant name.
+- **Follow-ons once the types exist**: the integer `checked_*`
+  family, `to_ascii_char`/`to_ascii_byte`, `Bool.then` — all of whose
+  signatures return `Option` — can then join the builtin method
+  table; the `?` operator and `panic` integration are separate
+  spec-level work.
+
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
 Probe findings recorded for the next large slice. Although the stage-0
