@@ -492,6 +492,40 @@ remaining use-position frontier is precisely mapped by instrumentation:
   and conflicting instantiations gate conservatively, and
   non-exhaustive qualified matches diagnose through the foreign
   scan's variant order.
+  **Update — nested distinct-definition instantiations landed**:
+  `Box<MyOpt<I32>>` seeds recursively — every mention collects the
+  outer instantiation plus, recursively, each type argument's own
+  instantiation into the per-body table, so construction
+  (`Box(v: MyOpt.Some(1))`), projection pass-through, and
+  let-mediated matches check leaf-wise across the nesting. Nested
+  nominal arguments yield the bare nominal leaf under the same
+  invariant. Same-definition nesting (`MyOpt<MyOpt<I32>>`) is
+  inherently multi-instantiation and stays gated by design — it
+  needs the end-to-end interned-types epic, not more seeding.
+  Match-arm bindings carry the substituted record leaf, so
+  `match m { Some(b) => b.v }` projects through the nesting too.
+  One residual gap is orthogonal: matching directly on a
+  projection (`match b.v`) gates exactly like the non-generic
+  shape — a scrutinee-position frontier, not a generics gap.
+  **Verified — multi-parameter instantiations**: `Either<L, R>`
+  with two type parameters works end to end without further
+  implementation — the vector-of-leaves table generalized
+  naturally. Construction, leaf-wise matches per parameter
+  position (including `Str` payloads), pass-through, and returns
+  all check; wrong payloads at either position surface
+  TYPE_MISMATCH. This is the `Result<T, E>` shape — user programs
+  can define Result-like types today, which shrinks the builtin
+  `sai:core` slice to injection plus bare-variant resolution.
+  **Frontier — call-return instantiation propagation**: probe
+  matrix (R1–R4) confirms non-generic returns propagate fully —
+  `var c = g()` / `match g()` / record projections all pass. The
+  generic shape `var x = g()` with `g() -> MyOpt<I32>` gates
+  because nothing seeds the caller's per-body table: instantiation
+  seeding is a pre-walk syntactic pass, while callee resolution
+  (`direct_call_signatures` keyed by hir-id) only exists after the
+  kernel walk. Closing it needs either driver-side pre-walk callee
+  resolution or a deferred seeding pass — bounded but genuinely
+  new infrastructure, distinct from more scan substitution.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,

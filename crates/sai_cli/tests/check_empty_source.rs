@@ -6682,6 +6682,152 @@ fn qualified_generic_constructions_check() {
 }
 
 #[test]
+fn nested_generic_instantiations_check() {
+    // Nested distinct-definition instantiations (`Box<MyOpt<I32>>`)
+    // seed recursively: the mention collects both definitions into
+    // the per-body table, so construction at the return position,
+    // projection pass-through, and let-mediated matches check — the
+    // inner payload leaf-wise; match-arm bindings carry the
+    // substituted record leaf, so `b.v` projects through the nesting.
+    // Same-definition nesting
+    // (`MyOpt<MyOpt<I32>>`) is inherently a multi-instantiation
+    // shape and stays gated; conflicting nested mentions gate
+    // identically. Matching directly on a projection (`match b.v`)
+    // remains gated exactly like the non-generic shape — a separate
+    // scrutinee-position frontier, not a generics gap.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub type Box<T> {\nv: T,\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f() -> Box<MyOpt<I32>> {{ Box(v: MyOpt.Some(1\n)\n)\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(b: Box<MyOpt<I32>>) -> MyOpt<I32> {{ b.v\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(b: Box<MyOpt<I32>>) -> I32 {{ let m = b.v\nmatch m {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(m: MyOpt<Box<I32>>) -> MyOpt<Box<I32>> {{ m\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(m: MyOpt<Box<I32>>) -> I32 {{ match m {{ MyOpt.Some(b) => b.v, MyOpt.None => 0 }}\n}}\n",
+            prelude
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // A wrongly typed inner payload surfaces the leaf mismatch.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f() -> Box<MyOpt<I32>> {{ Box(v: MyOpt.Some(true\n)\n)\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    assert!(
+        !wrong_stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "{wrong_stdout}"
+    );
+    // Same-definition nesting and conflicting nested mentions gate.
+    for src in [
+        format!(
+            "{}pub fn f(m: MyOpt<MyOpt<I32>>) -> I32 {{ 0\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(b: Box<MyOpt<I32>>, m: MyOpt<Bool>) -> I32 {{ 0\n}}\n",
+            prelude
+        ),
+    ] {
+        let output = run_check(&src, "", &[], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    }
+}
+
+#[test]
+fn multiparam_generic_instantiations_check() {
+    // Multi-parameter instantiations (`Either<I32, Bool>`) work end
+    // to end — the per-body table keys a vector of leaves per
+    // definition, so two-parameter enums construct, match leaf-wise
+    // per parameter position (including `Str` payloads), pass
+    // through, and return. This is the `Result<T, E>` shape user
+    // programs need.
+    let prelude = "pub enum Either<L, R> {\nLeft(L),\nRight(R),\n}\n";
+    for src in [
+        format!(
+            "{}pub fn f(e: Either<I32, Bool>) -> I32 {{ match e {{ Either.Left(v) => v, Either.Right(b) => if b {{ 1 }} else {{ 0 }} }}\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f() -> Either<I32, Bool> {{ Either.Left(1\n)\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(e: Either<I32, Str>) -> I32 {{ match e {{ Either.Left(v) => v, Either.Right(s) => 0 }}\n}}\n",
+            prelude
+        ),
+        format!(
+            "{}pub fn f(e: Either<I32, Bool>) -> Either<I32, Bool> {{ e\n}}\n",
+            prelude
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // A wrongly typed second-parameter payload surfaces the leaf
+    // mismatch at the right position.
+    let wrong = run_check(
+        &format!(
+            "{}pub fn f() -> Either<I32, Bool> {{ Either.Right(1\n)\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_stdout = String::from_utf8_lossy(&wrong.stdout);
+    assert!(wrong_stdout.contains("TYPE_MISMATCH"), "{wrong_stdout}");
+    // Conflicting multi-parameter mentions gate conservatively
+    // under the unique-instantiation invariant.
+    let conflict = run_check(
+        &format!(
+            "{}pub fn f(a: Either<I32, Bool>, b: Either<Bool, I32>) -> I32 {{ 0\n}}\n",
+            prelude
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    // Foreign multi-parameter instantiations substitute the same
+    // way — imported and module-qualified shapes both check.
+    let util = "pub enum Either<L, R> {\nLeft(L),\nRight(R),\n}\n";
+    let imp = "use acme:empty/util.{Either}\n";
+    for src in [
+        format!("{}pub fn f(e: Either<I32, Bool>) -> I32 {{ match e {{ Either.Left(v) => v, Either.Right(b) => 0 }}\n}}\n", imp),
+        format!("{}pub fn f() -> Either<I32, Bool> {{ Either.Left(1\n)\n}}\n", imp),
+        "use acme:empty/util\npub fn f(e: util.Either<I32, Bool>) -> I32 { match e { util.Either.Left(v) => v, util.Either.Right(b) => 0 }\n}\n".to_owned(),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
 fn nominal_generic_instantiations_check() {
     // Nominal instantiation arguments (`MyOpt<Point>`) substitute into
     // constructor leaves exactly like primitive ones: construction,
