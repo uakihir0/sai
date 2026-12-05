@@ -6379,6 +6379,39 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn str_body_record_multi_parameter_projections_check() {
+    for source in [
+        "type Name { first: Str, age: I32 }
+pub fn f(n: Name, x: Str) -> Str { x
+}
+pub const K: I32 = 1
+",
+        "type Name { first: Str, age: I32 }
+pub fn f(n: Name, x: Str) -> Str { n.first
+}
+pub const K: I32 = 1
+",
+        "type Name { first: Str, age: I32 }
+pub fn f(a: Str, n: Name, b: Str) -> Str { n.first
+}
+pub const K: I32 = 1
+",
+        "type Name { first: Str, age: I32 }
+pub fn f(a: Str, n: Name, b: Str) -> Str { b
+}
+pub const K: I32 = 1
+",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "multi-parameter record Str bodies must check, got {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn str_body_record_parameter_projections_check() {
     for source in [
         "type Name { first: Str, age: I32 }

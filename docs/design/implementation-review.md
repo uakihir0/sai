@@ -33,12 +33,12 @@
   existing design: a record value used directly as a `Str` (`n` as the
   tail) still gates — the kernel cannot yet display nominal types in
   mismatch positions (`LocalType::Nominal(_) => return Err(())` in the
-  Str tail checker); unknown fields gate rather than diagnose; and the
-  dual-/multi-parameter Str walks still reject record parameters (the
-  same one-line resolution wired here, left for a follow-up because the
-  multi-param seeding zips families positionally and needs a per-pair
-  `Option` restructure). Regression test
-  `str_body_record_parameter_projections_check`.
+  Str tail checker); unknown fields gate rather than diagnose; Regression tests
+  `str_body_record_parameter_projections_check` and
+  `str_body_record_multi_parameter_projections_check`. (The
+  dual-/multi-parameter walks admit record parameters through the same
+  resolution — the multi-param seeding restructures to a per-pair
+  `Option` so the zip stays aligned while records seed nothing.)
 
 ## IR-1374: Inherent method chains — `x.abs().signum()` at every position
 

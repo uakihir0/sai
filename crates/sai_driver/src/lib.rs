@@ -8826,17 +8826,22 @@ fn check_function_body_shape_dispatch(
             pairs.push((parameter, body_parameter));
         }
         if valid {
+            // Record parameters admit without a family like the
+            // single-parameter walk: the per-pair `Option` keeps the
+            // seeding zip aligned while records seed nothing.
             let mut families = Vec::with_capacity(pairs.len());
             let mut all_resolve = true;
             for (parameter, _) in &pairs {
-                match resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs)
-                    .and_then(str_parameter_family)
-                {
-                    Some(family) => families.push(family),
-                    None => {
-                        all_resolve = false;
-                        break;
-                    }
+                let family =
+                    resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs)
+                        .and_then(str_parameter_family);
+                if let Some(family) = family {
+                    families.push(Some(family));
+                } else if resolve_record_type_def(*parameter.ty, type_paths).is_some() {
+                    families.push(None);
+                } else {
+                    all_resolve = false;
+                    break;
                 }
             }
             if all_resolve
@@ -8849,13 +8854,15 @@ fn check_function_body_shape_dispatch(
             {
                 let mut str_bindings = StrLocalBindings::default();
                 for ((_, body_parameter), family) in pairs.iter().zip(families.iter()) {
-                    str_bindings.insert(
-                        body_parameter.binding,
-                        StrLocalEntry {
-                            family: *family,
-                            literal: None,
-                        },
-                    );
+                    if let Some(family) = family {
+                        str_bindings.insert(
+                            body_parameter.binding,
+                            StrLocalEntry {
+                                family,
+                                literal: None,
+                            },
+                        );
+                    }
                 }
                 let augmented_str_calls = str_method_call_signatures(
                     block,
@@ -9181,7 +9188,15 @@ fn check_function_body_shape_dispatch(
             .and_then(str_parameter_family);
         let second_family = resolve_function_direct_type(*second.ty, type_paths, symbols, inputs)
             .and_then(str_parameter_family);
-        if let (Some(first_family), Some(second_family)) = (first_family, second_family)
+        // Record parameters admit without a family exactly like the
+        // single-parameter walk — they seed nothing and their field
+        // projections resolve through the scan tables.
+        let first_admits =
+            first_family.is_some() || resolve_record_type_def(*first.ty, type_paths).is_some();
+        let second_admits =
+            second_family.is_some() || resolve_record_type_def(*second.ty, type_paths).is_some();
+        if first_admits
+            && second_admits
             && matches!(
                 sig.ret.and_then(|ty| {
                     resolve_function_direct_type(*ty, type_paths, symbols, inputs)
@@ -9189,23 +9204,27 @@ fn check_function_body_shape_dispatch(
                 Some(FunctionDirectType::Str)
             )
         {
-            // Two `Str`/scalar parameters seed the local group together.
-            let mut str_bindings = StrLocalBindings::from([
-                (
+            // Two `Str`/scalar parameters seed the local group together;
+            // record parameters seed nothing.
+            let mut str_bindings = StrLocalBindings::default();
+            if let Some(first_family) = first_family {
+                str_bindings.insert(
                     first_body.binding,
                     StrLocalEntry {
                         family: first_family,
                         literal: None,
                     },
-                ),
-                (
+                );
+            }
+            if let Some(second_family) = second_family {
+                str_bindings.insert(
                     second_body.binding,
                     StrLocalEntry {
                         family: second_family,
                         literal: None,
                     },
-                ),
-            ]);
+                );
+            }
             let augmented_str_calls = str_method_call_signatures(
                 block,
                 &str_bindings,
