@@ -12559,8 +12559,20 @@ fn inherent_method_primitive_field_types(
                 // at all keeps the conservative whole-impl gate.
                 let normalized_ty =
                     sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
+                // An instantiation-spelled field type (`v: MyOpt<I32>`)
+                // is a nominal-typed field exactly like a bare enum
+                // spelling: resolve the base name, since the whole text
+                // with its angle brackets is never a scope type name.
+                // The scan keys the projection through the composite
+                // field text — the walk only needs to keep the record's
+                // other projections usable rather than inhibiting the
+                // impl whole.
+                let nominal_lookup_name = match split_generic_type_text(normalized_ty.as_ref()) {
+                    Some((base, _)) => base,
+                    None => normalized_ty.clone(),
+                };
                 let resolves_to_nominal = symbols
-                    .intern(normalized_ty.as_ref())
+                    .intern(nominal_lookup_name.as_ref())
                     .ok()
                     .and_then(|symbol| module_scope.scope.get(&symbol))
                     .is_some_and(|binding| {
@@ -15899,6 +15911,174 @@ fn check_function_body_primitive_local_block(
                     HashSet<String>,
                 ),
             > = HashMap::new();
+            // Signature-transitive instantiation seeding: a parameter
+            // or return type mentioning a record transitively mentions
+            // every instantiation spelled in that record's field types
+            // — `fn f(h: Holder)` with `type Holder { v: MyOpt<I32> }`
+            // operates in a context where `MyOpt<I32>` exists, so the
+            // body table seeds it exactly like an explicit mention.
+            // Every explicit mention (signature, return, let
+            // annotations, adopted callee returns) already occupies
+            // the table at this point, so transitive seeds insert into
+            // vacant slots only: an explicit mention always wins, and
+            // among conflicting transitive seeds the first in
+            // traversal order wins while the loser's projections gate
+            // — the body genuinely cannot type both under the
+            // unique-instantiation invariant. The traversal recurses
+            // through bare nominal field types and nominal
+            // instantiation leaves, so chains like `Holder { v: Inner
+            // }`, `Inner { w: MyOpt<I32> }` seed from the one
+            // signature mention. Generic record bases do not traverse:
+            // their fields are parameter-typed, which needs
+            // substitution-aware traversal outside this slice.
+            {
+                let mut transitive_pending: Vec<sai_hir::DefId> = Vec::new();
+                // The record receiver is the most direct mention
+                // possible: `impl Holder { fn get(self) { .. self.v ..
+                // } }` transitively mentions everything `Holder`'s
+                // fields spell, exactly like a `h: Holder` parameter.
+                if let Some((_, receiver_def)) = record_receiver {
+                    transitive_pending.push(receiver_def);
+                }
+                let mut push_mention_roots = |ty: Ty<'_>, pending: &mut Vec<sai_hir::DefId>| {
+                    if let Some(def) = resolve_record_type_def(ty, type_paths) {
+                        pending.push(def);
+                    }
+                    let mut instantiations = Vec::new();
+                    collect_generic_instantiations_recursively(
+                        ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        &mut instantiations,
+                    );
+                    for (def, leaves) in instantiations {
+                        pending.push(def);
+                        for leaf in leaves {
+                            if let InstantiationLeaf::Nominal(leaf_def) = leaf {
+                                pending.push(leaf_def);
+                            }
+                        }
+                    }
+                };
+                for (parameter, _) in sig.params.iter().zip(body.params) {
+                    if parameter.is_self {
+                        continue;
+                    }
+                    push_mention_roots(*parameter.ty, &mut transitive_pending);
+                }
+                if let Some(return_ty) = sig.ret {
+                    push_mention_roots(*return_ty, &mut transitive_pending);
+                }
+                // Let annotations mention their types exactly like
+                // signature positions do: `var h: Holder = ..`
+                // transitively mentions everything `Holder`'s fields
+                // spell. The walk covers nested blocks exactly like
+                // the let-annotation seeding above.
+                {
+                    let mut collect_let_mention_roots =
+                        |block: &HirBlock<'_>, pending: &mut Vec<sai_hir::DefId>| {
+                            for stmt in block.stmts {
+                                if let StmtKind::Let { ty: Some(ty), .. } = stmt.kind {
+                                    push_mention_roots(*ty, pending);
+                                }
+                            }
+                        };
+                    collect_let_mention_roots(body_block, &mut transitive_pending);
+                    visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                        ExprKind::Block(inner) => {
+                            collect_let_mention_roots(inner, &mut transitive_pending)
+                        }
+                        ExprKind::If { then, .. } => {
+                            collect_let_mention_roots(then, &mut transitive_pending)
+                        }
+                        ExprKind::Loop { body, .. } => {
+                            collect_let_mention_roots(body, &mut transitive_pending)
+                        }
+                        _ => {}
+                    });
+                }
+                let mut transitive_visited: HashSet<sai_hir::DefId> = HashSet::new();
+                while let Some(def) = transitive_pending.pop() {
+                    if !transitive_visited.insert(def) {
+                        continue;
+                    }
+                    let Some(record_name) =
+                        inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                            defs.iter().find_map(|(name, record_def)| {
+                                (*record_def == def).then(|| name.clone())
+                            })
+                        })
+                    else {
+                        continue;
+                    };
+                    // Only records declared in this file traverse —
+                    // their field type texts parse from source. Foreign
+                    // records carry no local declaration here; their
+                    // transitive mentions are a follow-up.
+                    let declaration = source_file.items().find_map(|item| {
+                        let ast::Item::Type(type_decl) = item else {
+                            return None;
+                        };
+                        let parsed =
+                            parse_inherent_method_record_with_generics(&type_decl, inputs, true)?;
+                        let key = sai_syntax::normalize_identifier(
+                            parsed
+                                .type_name
+                                .strip_prefix("r#")
+                                .unwrap_or(&parsed.type_name),
+                        );
+                        (key == record_name).then_some(parsed)
+                    });
+                    let Some(parsed) = declaration else {
+                        continue;
+                    };
+                    for (_, type_text, _) in &parsed.fields {
+                        if let Some((base, arg_texts)) = split_generic_type_text(type_text) {
+                            let base_def = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(base.as_str()).copied());
+                            let Some(base_def) = base_def else {
+                                continue;
+                            };
+                            let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
+                                .iter()
+                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                .collect();
+                            if let Some(leaves) = leaves {
+                                for leaf in &leaves {
+                                    if let InstantiationLeaf::Nominal(leaf_def) = leaf {
+                                        transitive_pending.push(*leaf_def);
+                                    }
+                                }
+                                // Vacant-only insertion: explicit
+                                // mentions already occupy the table,
+                                // and an earlier transitive seed wins
+                                // over a conflicting later one.
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    generic_instantiations.entry(base_def)
+                                {
+                                    slot.insert(leaves);
+                                }
+                            }
+                        } else {
+                            let normalized = sai_syntax::normalize_identifier(
+                                type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
+                            );
+                            if let Some(field_def) = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(normalized.as_str()).copied())
+                            {
+                                transitive_pending.push(field_def);
+                            }
+                        }
+                    }
+                }
+            }
             for item in source_file.items() {
                 if let ast::Item::Enum(enumeration) = &item {
                     if let Some(enum_name) = enumeration
@@ -16772,16 +16952,51 @@ fn check_function_body_primitive_local_block(
                     };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
-                    // this slice.
+                    // this slice. An instantiation-spelled field type
+                    // (`v: MyOpt<I32>`) validates initializers as the
+                    // base nominal exactly like a bare one — sound
+                    // because the body's unique instantiation table
+                    // pins every value of the enum in this body to the
+                    // seeded instantiation. The field-declared leaves
+                    // must match the seed exactly: a conflicting seed
+                    // means the value the initializer produces is not
+                    // the field's instantiation, and without any seed
+                    // the initializer cannot type either — both gate.
+                    let composite_field_def = |ty: &String| {
+                        let (base, leaf_texts) = match split_generic_type_text(ty.as_str()) {
+                            Some((base, args)) => (base, Some(args)),
+                            None => (ty.clone(), None),
+                        };
+                        if !records.contains_key(base.as_str())
+                            && !enum_variant_order.contains_key(base.as_str())
+                        {
+                            return None;
+                        }
+                        let def = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(base.as_str()).copied())?;
+                        if let Some(leaf_texts) = leaf_texts {
+                            let leaves: Option<Vec<InstantiationLeaf>> = leaf_texts
+                                .iter()
+                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                .collect();
+                            match (leaves, generic_instantiations.get(&def)) {
+                                (Some(leaves), Some(seeded)) if *seeded == leaves => {}
+                                _ => return None,
+                            }
+                        }
+                        Some(def)
+                    };
                     let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
                             || composite_fields.is_some_and(|composite| {
-                                composite.get(field.as_str()).is_some_and(|ty| {
-                                    records.contains_key(ty.as_str())
-                                        || enum_variant_order.contains_key(ty.as_str())
-                                })
+                                composite
+                                    .get(field.as_str())
+                                    .is_some_and(|ty| composite_field_def(ty).is_some())
                             })
                     }) {
                         return;
@@ -16847,17 +17062,7 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorFieldType::Str
                             } else if let Some(field_def) = composite_fields
                                 .and_then(|composite| composite.get(normalized_field.as_str()))
-                                .filter(|ty| {
-                                    records.contains_key(ty.as_str())
-                                        || enum_variant_order.contains_key(ty.as_str())
-                                })
-                                .and_then(|ty| {
-                                    inputs
-                                        .record_type_defs
-                                        .borrow()
-                                        .as_ref()
-                                        .and_then(|defs| defs.get(ty.as_str()).copied())
-                                })
+                                .and_then(&composite_field_def)
                             {
                                 sai_ty::typeck::body::ConstructorFieldType::Record(field_def)
                             } else {

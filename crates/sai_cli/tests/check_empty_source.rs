@@ -36466,6 +36466,163 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn instantiated_field_constructor_validation_checks() {
+    // Record construction validates instantiation-typed field
+    // initializers as the base nominal: `Holder(v: MyOpt.Some(1))`
+    // with `type Holder { v: MyOpt<I32> }` checks end to end, sound
+    // because the body's unique instantiation table pins every value
+    // of the enum to the seeded instantiation — which the transitive
+    // seeding supplies from the `let h: Holder` annotation itself.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub type Holder {\nv: MyOpt<I32>,\n}\n";
+    for (label, body) in [
+        (
+            "direct construction then projection match",
+            "pub fn f() -> I32 {\nlet h: Holder = Holder(v: MyOpt.Some(1))\nmatch h.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "annotated initializer variable",
+            "pub fn f() -> I32 {\nlet o: MyOpt<I32> = MyOpt.Some(1)\nlet h: Holder = Holder(v: o)\nmatch h.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "parameter-mediated initializer",
+            "pub fn f(h: Holder, o: MyOpt<I32>) -> I32 {\nlet h2: Holder = Holder(v: o)\nmatch h2.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "copy-mediated projection after construction",
+            "pub fn f() -> I32 {\nlet h: Holder = Holder(v: MyOpt.Some(1))\nlet h2: Holder = h\nmatch h2.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+    ] {
+        let src = format!("{prelude}{body}");
+        let output = run_check(&src, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness pins: a mistyped enum payload diagnoses TYPE_MISMATCH
+    // through the construction, and an initializer annotated at a
+    // conflicting instantiation gates — never a silent pass, since
+    // the value genuinely is not the field's instantiation.
+    let src = format!(
+        "{prelude}pub fn f() -> I32 {{\nlet h: Holder = Holder(v: MyOpt.Some(\"s\"))\n0\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped constructor payload must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let src = format!(
+        "{prelude}pub fn f() -> I32 {{\nlet o: MyOpt<Str> = MyOpt.None\nlet h: Holder = Holder(v: o)\n0\n}}\n"
+    );
+    assert!(
+        !run_check(&src, "", &[], &[]).status.success(),
+        "a conflicting-instantiation initializer must gate"
+    );
+}
+
+#[test]
+fn signature_transitive_instantiation_seeding_checks() {
+    // A parameter, receiver, or return type mentioning a record
+    // transitively mentions every instantiation spelled in that
+    // record's field types: `fn f(h: Holder)` with
+    // `type Holder { v: MyOpt<I32> }` seeds the body table with
+    // `MyOpt<I32>` exactly like an explicit mention, so projecting
+    // `h.v` and matching it types the payload binding without any
+    // other mention of the enum. Explicit mentions always win —
+    // transitive seeds insert into vacant slots only — so a body
+    // annotating `MyOpt<Str>` keeps checking, with projections of the
+    // transitively conflicting field gating conservatively.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let holder = "pub type Holder {\nv: MyOpt<I32>,\n}\n";
+    // Opened shapes: the direct projection match, a copy-mediated
+    // projection, and a nested chain through a bare nominal field all
+    // check end to end.
+    for (label, decls, body) in [
+        (
+            "direct projection match",
+            holder,
+            "pub fn f(h: Holder) -> I32 {\nmatch h.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "copy-mediated projection match",
+            holder,
+            "pub fn f(h: Holder) -> I32 {\nvar g = h\nmatch g.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "receiver scrutinee match",
+            holder,
+            "impl Holder {\npub fn get(self: borrow Self) -> I32 {\nmatch self.v {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n}\npub fn f(h: Holder) -> I32 {\nh.get()\n}\n",
+        ),
+        (
+            "nested chain through a bare nominal field",
+            "pub type Inner {\nw: MyOpt<I32>,\n}\npub type Holder {\nv: Inner,\n}\n",
+            "pub fn f(h: Holder) -> I32 {\nmatch h.v.w {\nMyOpt.Some(x) => x,\nMyOpt.None => 0,\n}\n}\n",
+        ),
+        (
+            "explicit mention coexists when the field is never projected",
+            holder,
+            "pub fn f(h: Holder) -> I32 {\nvar x: MyOpt<Str> = MyOpt.None\n0\n}\n",
+        ),
+    ] {
+        let src = format!("{prelude}{decls}{body}");
+        let output = run_check(&src, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness pins: a mistyped payload binding use diagnoses
+    // TYPE_MISMATCH, a non-exhaustive match over the projection
+    // diagnoses NON_EXHAUSTIVE_MATCH, and projecting the field whose
+    // transitive instantiation conflicts with the body's explicit
+    // mention gates — never a silent pass.
+    let src = format!(
+        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nmatch h.v {{\nMyOpt.Some(x) => {{\nvar s: Str = x\n0\n}},\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped payload use must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let src = format!(
+        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nmatch h.v {{\nMyOpt.Some(x) => x,\n}}\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE"),
+        "non-exhaustive projection match must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let src = format!(
+        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nvar x: MyOpt<Str> = MyOpt.None\nmatch h.v {{\nMyOpt.Some(y) => y,\nMyOpt.None => 0,\n}}\n}}\n"
+    );
+    assert!(
+        !run_check(&src, "", &[], &[]).status.success(),
+        "a projection conflicting with the explicit mention must gate"
+    );
+    // The receiver scrutinee types the payload exactly like the
+    // parameter shape, and mistyped uses diagnose TYPE_MISMATCH
+    // through it.
+    let src = format!(
+        "{prelude}{holder}impl Holder {{\npub fn get(self: borrow Self) -> I32 {{\nmatch self.v {{\nMyOpt.Some(x) => {{\nvar s: Str = x\n0\n}},\nMyOpt.None => 0,\n}}\n}}\n}}\npub fn f(h: Holder) -> I32 {{\nh.get()\n}}\n"
+    );
+    let output = run_check(&src, "", &[], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped receiver-scrutinee payload use must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn instantiated_generic_field_types_check() {
     // A record field typed with a generic instantiation
     // (`type Holder { v: MyOpt<I32> }`) is verifiable: the base names a

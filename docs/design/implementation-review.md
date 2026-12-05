@@ -744,6 +744,81 @@ as pieces 2-3 above: *use-driven seeding* — a body that touches
 the instantiation — which is precisely what the consumption-merge
 migration unlocks.
 
+**Update — signature-transitive seeding landed, and the
+consumption-merge migration turned out unnecessary for the primary
+shapes.** The use-driven seeding problem decomposed differently than
+the analysis above projected. The key structural fact: every explicit
+mention — signature types, return types, let annotations, adopted
+callee returns — already occupies the body instantiation table
+*before* the declaration scans substitute variant payloads. That
+ordering guarantee makes vacant-only insertion safe: a transitive
+seed inserted after all explicit seeds can never conflict with one,
+so no eviction or substitution invalidation is ever needed. The
+seeding pass therefore walks the types the signature (parameters,
+return, record receiver) and let annotations mention, traverses the
+mentioned records' declarations, and seeds every instantiation
+spelled in their field types into vacant table slots — recursively
+through bare nominal field types and nominal instantiation leaves, so
+`Holder { v: Inner }` with `Inner { w: MyOpt<I32> }` seeds from the
+one signature mention. Among conflicting transitive seeds the first
+in traversal order wins and the loser's projections gate — correct
+under the unique-instantiation invariant, since the body genuinely
+cannot type both. Everything downstream is unchanged existing
+machinery: the declaration scans substitute with the now-populated
+table, the projection keying consistency-checks against the seed, and
+payload bindings type end to end. Opened shapes: direct and
+copy-mediated `match h.v` with payload bindings, nested chains, with
+TYPE_MISMATCH on mistyped uses and NON_EXHAUSTIVE_MATCH on partial
+matches diagnosing exactly like explicitly seeded bodies. A semantic
+consequence worth noting: the transitive seed also admits consistent
+unannotated construction (`var o = MyOpt.Some(1)`) in bodies whose
+signatures mention the record — sound, because the construction is
+genuinely well-typed at the body's unique instantiation and any
+conflicting context gates. Remaining boundaries, each an independent
+slice rather than consumption-merge fallout: the receiver scrutinee
+(`match self.v`) keys through the self-field scan, which does not yet
+key instantiation-typed fields; record constructor validation does
+not yet validate instantiation-typed field initializers, so
+let-mediated construction (`var h: Holder = Holder(v: ..)`) gates;
+foreign record declarations do not traverse (no local declaration to
+parse); generic record bases do not traverse (their fields are
+parameter-typed — substitution-aware traversal); composite-shaped
+mentions (tuples/arrays of records) are not traversal roots; and
+unannotated call-return bindings (`var h = make_holder()`) do not yet
+root the traversal. Whether the param-indexed consumption-merge
+migration still carries its cost is now an open question — the
+shapes it was designed to unblock check without it.
+
+**Correction — the receiver boundary was a probe artifact; the real
+boundary list is shorter.** The initial verification pinned
+`match self.v` as gated because the probe spelled the receiver
+`self` rather than `self: borrow Self` — the file rejected for the
+syntax shape, not the scrutinee. With the correct receiver the shape
+checks end to end: the receiver seeds the transitive roots exactly
+like a parameter, the scan keys `self.v` through the same composite
+field text, and mistyped payload uses diagnose TYPE_MISMATCH. One
+driver-side fix was needed on the way: the inherent-method field
+classification interned the whole instantiation text (`MyOpt<I32>`)
+as a type name, failed resolution, and inhibited every method of the
+record whole — instantiation-spelled fields now resolve their base
+name and classify as known-but-unprojectable exactly like bare
+enum-typed fields. Constructor validation then landed as the second
+consumer: `Holder(v: MyOpt.Some(1))` checks end to end. The record
+constructor scan validates instantiation-typed field initializers as
+the base nominal — sound because the body's unique instantiation
+table pins every value of the enum to the seeded instantiation, and
+the field-declared leaves must match the seed exactly, so a
+conflicting initializer (`MyOpt<Str>` into a `MyOpt<I32>` field)
+gates rather than mistyping. The transitive seeding supplies the
+seed from the `let h: Holder` annotation itself, so no additional
+mention is needed; mistyped enum payloads diagnose TYPE_MISMATCH
+through the construction exactly like seeded constructor use. What
+genuinely remains open: the foreign-record, generic-record-base,
+composite-shaped-mention, and unannotated-call-return traversal
+limits above, plus construction where the record type is never
+mentioned anywhere (the constructor expression itself does not root
+the traversal — a possible but unanalyzed extension).
+
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
 the three primitive-only programs pass (`free-shipping-check`,
