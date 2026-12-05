@@ -724,6 +724,27 @@ decomposes into three pieces, two structural:
 
 Sizing: medium-large (the consumption-merge migration dominates).
 
+**Progress update (partially landed).** The first slice — admitting
+and soundly covering instantiation-spelled field types — is
+implemented. The CLI's syntactic field-type admission now parses
+instantiation spellings depth-aware (verifiable base + verifiable
+leaves only), and the projection scan keys them by base nominal with
+mandatory consistency against any instantiation-table seed. A
+soundness hole surfaced and closed on the way: bare-text keying meant
+wrong-arity instantiations (`MyOpt<I32, I32>` on a one-parameter
+enum) or arguments on non-generic types lowered to errors nobody
+inspected — files passed silently. The coverage gate now closes on
+wrong-arity field lowering specifically: other lowering errors are
+routine for valid programs (bare nominal fields do not lower yet) and
+cannot gate. What already works end-to-end: declaration, projection,
+and match when the instantiation is otherwise seeded in the body (an
+annotation or an annotated constructor). What remains open, exactly
+as pieces 2-3 above: *use-driven seeding* — a body that touches
+`h.v` without otherwise mentioning `MyOpt<I32>` does not yet learn
+the instantiation — which is precisely what the consumption-merge
+migration unlocks.
+
+
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
 the three primitive-only programs pass (`free-shipping-check`,
 `greenhouse-freeze-alert`, `temperature-converter`); 107 fail, of
