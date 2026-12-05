@@ -963,6 +963,36 @@ scrutinee machinery (already nominal-keyed) and the seeding
 implementation on this branch should compose without further
 surgery.
 
+**Landed — the consumption-side fix was small and surgical.** The
+composite-field nominal keying in the projection scan (driver
+~line 18720) already fell back to foreign *record* scans by
+declared name, exactly per the design comment that the field type
+text means what the declaring module means — but (a) the guard
+only consulted `records`/`enum_variant_order` name tables, into
+which foreign enums never merge unless imported by name (the enum
+merge lacks the declared-name fallback loop records have — a
+deliberate visibility discipline, since those tables drive
+bare-name constructor resolution), and (b) the def resolution's
+fallback covered `foreign_record_scans` only, never
+`foreign_enum_scans`. Rather than touching the merge tables —
+which would have leaked foreign names into bare constructor
+resolution — the fix extends the keying path itself: the guard
+additionally accepts base names carried by either foreign scan
+table, and the resolution chains a foreign enum scan fallback
+using the `declared_name` field added to `ForeignEnumScan` for
+this slice. Combined with the seeding implementation, foreign
+instantiated projections now check end to end: `match h.v` with
+`h: util.Holder` where `type Holder { v: MyOpt<I32> }` passes,
+non-generic `match h.w` passes, let-mediated copies pass, and
+mistyped payloads / missing variants diagnose TYPE_MISMATCH /
+NON_EXHAUSTIVE exactly like local records. Regression coverage:
+`foreign_record_nominal_field_projections_check`. Known accepted
+limitation, consistent with the pre-existing record fallback:
+resolution iterates the scan tables, so two foreign modules
+exporting the same declared name resolve first-found rather than
+diagnosing ambiguity — the seeding side is stricter (skips
+ambiguous names), so a collision gates conservatively at worst.
+
 **Deeper trace (partial, next-step entry points).** The foreign
 merge machinery already exists and already carries composite
 fields: at driver line ~16882-16910 every foreign scan merges into

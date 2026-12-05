@@ -36466,25 +36466,60 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
-fn zzz_probe_foreign_traversal() {
+fn foreign_record_nominal_field_projections_check() {
+    // A foreign record's composite field type text means what the
+    // declaring module means by the name: `w: Color` inside
+    // `util.Holder2` keys the projection `h.w` as the foreign enum
+    // even though the owner's scope cannot name `Color` at all.
+    // Direct projection matches, let-mediated copies, and primitive
+    // projections of the same record all check end to end, with
+    // payload typing at exact parity with local records.
     let util = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub type Holder {\nv: MyOpt<I32>,\n}\npub enum Color {\nRed,\nGreen,\n}\npub type Holder2 {\nw: Color,\np: I32,\n}\n";
     for (label, source) in [
         (
-            "primitive-projection-control",
+            "primitive projection control",
             "use acme:empty/util\npub fn f(h: util.Holder2) -> I32 {\nlet x = h.p\nx\n}\n",
         ),
         (
-            "let-mediated-enum-copy",
+            "let-mediated enum copy then match",
             "use acme:empty/util\npub fn f(h: util.Holder2) -> I32 {\nlet w = h.w\nmatch w {\nutil.Color.Red => 1,\nutil.Color.Green => 0,\n}\n}\n",
         ),
         (
-            "let-mediated-use-as-value",
-            "use acme:empty/util\npub fn f(h: util.Holder2) -> I32 {\nlet w = h.w\n0\n}\n",
+            "direct non-generic projection match",
+            "use acme:empty/util\npub fn f(h: util.Holder2) -> I32 {\nmatch h.w {\nutil.Color.Red => 1,\nutil.Color.Green => 0,\n}\n}\n",
+        ),
+        (
+            "direct instantiated projection match",
+            "use acme:empty/util\npub fn f(h: util.Holder) -> I32 {\nmatch h.v {\nutil.MyOpt.Some(x) => x,\nutil.MyOpt.None => 0,\n}\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[("src/util.sai", util)], &[]);
-        println!("PROBE {label}: success={}", output.status.success());
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
+    // Soundness pins: a mistyped payload binding diagnoses
+    // TYPE_MISMATCH through the instantiated projection, and a match
+    // missing a variant diagnoses non-exhaustiveness — never silent
+    // passes.
+    let mismatch = "use acme:empty/util\npub fn f(h: util.Holder) -> I32 {\nmatch h.v {\nutil.MyOpt.Some(x) => {\nlet bad: Str = x\n0\n},\nutil.MyOpt.None => 0,\n}\n}\n";
+    let output = run_check(mismatch, "", &[("src/util.sai", util)], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "mistyped payload must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let nonexhaustive = "use acme:empty/util\npub fn f(h: util.Holder) -> I32 {\nmatch h.v {\nutil.MyOpt.Some(x) => x,\n}\n}\n";
+    let output = run_check(nonexhaustive, "", &[("src/util.sai", util)], &[]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE"),
+        "missing variant must diagnose: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]

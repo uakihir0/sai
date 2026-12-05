@@ -16026,14 +16026,20 @@ fn check_function_body_primitive_local_block(
                 let mut ambiguous_foreign_names: HashSet<String> = HashSet::new();
                 if let Some(foreign) = inputs.foreign_record_scans.borrow().as_ref() {
                     for (scan_def, scan) in foreign.iter() {
-                        if foreign_nominal_defs.insert(scan.declared_name.clone(), *scan_def).is_some() {
+                        if foreign_nominal_defs
+                            .insert(scan.declared_name.clone(), *scan_def)
+                            .is_some()
+                        {
                             ambiguous_foreign_names.insert(scan.declared_name.clone());
                         }
                     }
                 }
                 if let Some(foreign) = inputs.foreign_enum_scans.borrow().as_ref() {
                     for (scan_def, scan) in foreign.iter() {
-                        if foreign_nominal_defs.insert(scan.declared_name.clone(), *scan_def).is_some() {
+                        if foreign_nominal_defs
+                            .insert(scan.declared_name.clone(), *scan_def)
+                            .is_some()
+                        {
                             ambiguous_foreign_names.insert(scan.declared_name.clone());
                         }
                     }
@@ -16073,7 +16079,9 @@ fn check_function_body_primitive_local_block(
                                     .borrow()
                                     .as_ref()
                                     .and_then(|defs| defs.get(normalized_base.as_str()).copied())
-                                    .or_else(|| foreign_nominal_defs.get(normalized_base.as_str()).copied());
+                                    .or_else(|| {
+                                        foreign_nominal_defs.get(normalized_base.as_str()).copied()
+                                    });
                                 let Some(base_def) = base_def else {
                                     continue;
                                 };
@@ -16102,7 +16110,9 @@ fn check_function_body_primitive_local_block(
                                     .borrow()
                                     .as_ref()
                                     .and_then(|defs| defs.get(normalized.as_str()).copied())
-                                    .or_else(|| foreign_nominal_defs.get(normalized.as_str()).copied());
+                                    .or_else(|| {
+                                        foreign_nominal_defs.get(normalized.as_str()).copied()
+                                    });
                                 if let Some(field_def) = field_def {
                                     transitive_pending.push(field_def);
                                 }
@@ -18719,17 +18729,37 @@ fn check_function_body_primitive_local_block(
                                     Some((base, args)) => (base, Some(args)),
                                     None => (ty.clone(), None),
                                 };
+                                // The field type text means what the
+                                // declaring module means by the name —
+                                // foreign scans key under declared
+                                // names regardless of imports, so a
+                                // foreign record or enum the owner's
+                                // scope cannot name still admits the
+                                // projection here.
+                                let foreign_declared = |inputs: &CurrentOwnerInputs| {
+                                    let in_records =
+                                        inputs.foreign_record_scans.borrow().as_ref().is_some_and(
+                                            |foreign| {
+                                                foreign.iter().any(|(_, scan)| {
+                                                    scan.declared_name.as_str() == base.as_str()
+                                                })
+                                            },
+                                        );
+                                    in_records
+                                        || inputs.foreign_enum_scans.borrow().as_ref().is_some_and(
+                                            |foreign| {
+                                                foreign.iter().any(|(_, scan)| {
+                                                    scan.declared_name.as_str() == base.as_str()
+                                                })
+                                            },
+                                        )
+                                };
                                 if !records.contains_key(base.as_str())
                                     && !enum_variant_order.contains_key(base.as_str())
+                                    && !foreign_declared(inputs)
                                 {
                                     return None;
                                 }
-                                // The field type text means what the
-                                // declaring module means by the name —
-                                // foreign scans merge under declared
-                                // names regardless of imports, so the
-                                // nominal key resolves through them
-                                // when the owner's scope cannot.
                                 let def = inputs
                                     .record_type_defs
                                     .borrow()
@@ -18737,6 +18767,16 @@ fn check_function_body_primitive_local_block(
                                     .and_then(|defs| defs.get(base.as_str()).copied())
                                     .or_else(|| {
                                         inputs.foreign_record_scans.borrow().as_ref().and_then(
+                                            |foreign| {
+                                                foreign.iter().find_map(|(def, scan)| {
+                                                    (scan.declared_name.as_str() == base.as_str())
+                                                        .then_some(*def)
+                                                })
+                                            },
+                                        )
+                                    })
+                                    .or_else(|| {
+                                        inputs.foreign_enum_scans.borrow().as_ref().and_then(
                                             |foreign| {
                                                 foreign.iter().find_map(|(def, scan)| {
                                                     (scan.declared_name.as_str() == base.as_str())
