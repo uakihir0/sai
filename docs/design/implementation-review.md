@@ -624,10 +624,35 @@ field arm and the kernel's `enum_scrutinee_def` both resolve through
 that table. Exhaustiveness diagnoses normally and chained projections
 (`o.inner.v`) work. Record-typed projections keep conservative
 behavior — wildcard-only matches pass, enum-variant patterns against
-them stay gated. Enum-typed *self-field* projections in method bodies
-remain gated: the method pipeline keys self fields in the
-primitive-only table and has no nominal self-field scan — a bounded
-follow-up.
+them stay gated. Enum-typed *self-field* projections in method bodies:
+the scan-side half landed — enum-typed fields no longer poison the
+impl's primitive projections (they are recorded as
+known-but-unprojectable instead of failing the whole scan), and
+uses of the enum-typed field itself gate without an `UNKNOWN_FIELD`
+misdiagnosis. **Resume point for the scrutinee half** (explored in
+the reverted branch commits `05f5378b`/`b2d259dc` of
+`devin/self-field-scan`): seeding the record receiver into the
+nominal scan — `nominal_initial_bindings` plus the
+reverse-lookup-seeded record name, exactly like a record-typed
+parameter — makes `match self.v`, payload bindings, and copy chains
+(`let c = self`) all check in probing, because the general scan
+already runs for method bodies. Two blockers need a dedicated audit
+before it can land: (1) unknown self fields get double-diagnosed —
+the method walk (`collect_inherent_method_self_field`) and the scan
+fixpoint both own the `UNKNOWN_FIELD` emission once the receiver is
+seeded, and the scan's diagnosis point resolves bases through
+record names rather than binding identities, so ownership must be
+split deliberately (the driver's unit test
+`inherent_method_body_type_check_reports_unknown_primitive_self_fields`
+pins the count); (2) deep-chain behavior changes —
+`inherent_method_body_type_check_deep_self_field_chains` pins bare
+record-receiver uses (`self.inner` as a value) and mid-chain
+unknowns staying gated, and each case needs a keep-or-update
+decision. One soundness interaction is already understood and must
+be kept: a `Str` shadow in the impl file makes the string-method
+machinery unable to tell a shadow-typed projection from the core
+string (`self.s.is_empty()` on an enum named `Str` misadmits), so
+receiver seeding must stay off when `str_name_taken` holds.
 Foreign-typed fields (`v: util.Color`) likewise gate in both
 spellings: the composite-field scan keys plain type names only, so
 the qualified spelling never reaches the nominal table — the same
