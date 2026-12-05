@@ -6563,6 +6563,65 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn realistic_multifile_program_checks() {
+    // A realistic multi-file program inside the implemented subset
+    // passes end to end: cross-module generic enums with payload
+    // construction and match, records with inherent methods, recursion,
+    // while loops with mutable variables, arrays with indexing, and
+    // chained boolean logic.
+    let util = concat!("pub enum MyOpt<T> {\n", "Some(T),\n", "None,\n", "}\n",);
+    let model = concat!(
+        "pub type Point {\n",
+        "x: I32,\n",
+        "y: I32,\n",
+        "}\n",
+        "impl Point {\n",
+        "pub fn mag2(self: borrow Self) -> I32 {\n",
+        "self.x * self.x + self.y * self.y\n",
+        "}\n",
+        "}\n",
+        "pub fn origin() -> Point { Point(x: 0, y: 0\n)\n}\n",
+    );
+    let main_src = concat!(
+        "use acme:empty/util.{MyOpt}\n",
+        "use acme:empty/model.{Point}\n",
+        "fn fact(n: I32) -> I32 {\n",
+        "if n <= 1 { 1 } else { n * fact(n - 1) }\n",
+        "}\n",
+        "fn count_valid(points: Array<I32, 3>, threshold: I32) -> I32 {\n",
+        "var total = 0\n",
+        "var i = 0\n",
+        "while i < 3 {\n",
+        "if points[i] > threshold and points[i] < 100 {\n",
+        "total = total + 1\n",
+        "}\n",
+        "i = i + 1\n",
+        "}\n",
+        "total\n",
+        "}\n",
+        "pub fn run() -> I32 {\n",
+        "let p = Point(x: 3, y: 4\n)\n",
+        "let d = p.mag2()\n",
+        "let m: MyOpt<I32> = MyOpt.Some(d)\n",
+        "let v = match m { MyOpt.Some(x) => x, MyOpt.None => 0 }\n",
+        "let arr = [1, 50, 200]\n",
+        "let c = count_valid(arr, 10)\n",
+        "fact(5) + v + c\n",
+        "}\n",
+    );
+    assert!(
+        run_check(
+            main_src,
+            "",
+            &[("src/util.sai", util), ("src/model.sai", model)],
+            &[],
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
 fn foreign_generic_record_use_positions_check() {
     // Imported generic records substitute parameter-typed fields
     // through the importing body's unique instantiation at consumption
