@@ -949,6 +949,19 @@ into regression tests once the downstream blocker is fixed. The
 seeding implementation itself is conservative-additive (foreign
 defs were previously skipped entirely) and can either ride the
 downstream fix's PR or be validated independently first.
+**Bisect answer (decisive):** `let w = h.w` gates even when the
+copy is merely *used as a value* with no match at all, while a
+primitive projection of the same foreign record (`let x = h.p`)
+passes — so foreign composite-field projections never key in the
+scan at all, independent of match machinery. The fix belongs in
+the projection scan's foreign field-type resolution: foreign
+`composite_type_texts` need the same nominal keying path local
+composite fields already get, resolving the type text through the
+flattened foreign nominal table (or per-module scope). Once a
+foreign enum-typed projection keys as a nominal value, the match
+scrutinee machinery (already nominal-keyed) and the seeding
+implementation on this branch should compose without further
+surgery.
 
 
 **Sample-corpus sweep (111 programs, post-generics binary).** Only
