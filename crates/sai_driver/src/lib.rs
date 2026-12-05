@@ -12489,6 +12489,143 @@ fn primitive_method_field_type(ty: &str) -> Option<sai_resolve::prelude::PrimTy>
 // the owner's scope binds it to. Records with composite or
 // unresolvable fields, generics, attributes, or `where` clauses are
 // skipped — construction sites using them gate exactly as before.
+/// Qualified constructor sites (IR-1369): `util.Point(...)` — a call
+/// whose callee is a field expression whose base resolves to a module
+/// alias and whose member names a foreign record. The scan resolves the
+/// alias through the owner's module resolution and the member through
+/// the package member index, then validates the construction against
+/// the foreign record scan. Only fully valid constructions register a
+/// site: unknown, duplicate, missing, or composite-typed fields leave
+/// the expression unadmitted in this slice.
+fn scan_qualified_constructor_sites(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    members: &ModuleMemberIndex<'_>,
+    foreign_records: &HashMap<DefId, ForeignRecordScan>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> {
+    let mut sites = HashMap::new();
+    if module_paths.owner != body.owner {
+        return sites;
+    }
+    visit_expression_tree(&body.value, &mut |expression| {
+        let ExprKind::Call { callee, args, .. } = expression.kind else {
+            return;
+        };
+        let ExprKind::Field {
+            base: base_expression,
+            name,
+            args: None,
+        } = callee.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(base_path) = base_expression.kind else {
+            return;
+        };
+        if base_path.root != PathRoot::Plain
+            || base_path.segments.len() != 1
+            || base_path.segments[0].args.is_some()
+        {
+            return;
+        }
+        let Some(PathRes { base: base_res, .. }) = module_paths.paths.get(&base_path.hir_id) else {
+            return;
+        };
+        let ModuleMemberLookup::Found(binding) =
+            members.lookup(*base_res, name.sym, requesting_package)
+        else {
+            return;
+        };
+        let Res::Def(DefKind::Struct, record_def) = binding.res else {
+            return;
+        };
+        let Some(scan) = foreign_records.get(&record_def) else {
+            return;
+        };
+        // Composite-typed fields stay out of this slice.
+        if !scan.composite_type_texts.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+        let mut site_fields: Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)> =
+            Vec::new();
+        let mut valid = true;
+        for argument in args {
+            let field_sym = if let Some(arg_name) = argument.name {
+                Some(arg_name.sym)
+            } else if let ExprKind::Path(path) = argument.expr.kind {
+                if path.root == PathRoot::Plain
+                    && path.segments.len() == 1
+                    && path.segments[0].args.is_none()
+                {
+                    Some(path.segments[0].name.sym)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(field_sym) = field_sym else {
+                valid = false;
+                break;
+            };
+            if !seen.insert(field_sym) {
+                valid = false;
+                break;
+            }
+            let Ok(written) = symbols.resolve(field_sym) else {
+                valid = false;
+                break;
+            };
+            let normalized = sai_syntax::normalize_identifier(
+                written.strip_prefix("r#").unwrap_or(written.as_ref()),
+            );
+            let field_type = if let Some(primitive) = scan.fields.get(normalized.as_str()) {
+                sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+            } else if scan.str_fields.contains(normalized.as_str()) {
+                sai_ty::typeck::body::ConstructorFieldType::Str
+            } else {
+                valid = false;
+                break;
+            };
+            site_fields.push((field_sym, field_type));
+        }
+        if !valid {
+            return;
+        }
+        // Every declared field must be covered.
+        for spelling in &scan.candidates {
+            let normalized_spelling = sai_syntax::normalize_identifier(
+                spelling.strip_prefix("r#").unwrap_or(spelling.as_str()),
+            );
+            let covered = site_fields.iter().any(|(sym, _)| {
+                symbols.resolve(*sym).is_ok_and(|written| {
+                    sai_syntax::normalize_identifier(
+                        written.strip_prefix("r#").unwrap_or(written.as_ref()),
+                    ) == normalized_spelling
+                })
+            });
+            if !covered {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            return;
+        }
+        sites.insert(
+            expression.hir_id,
+            sai_ty::typeck::body::RecordConstructorSite {
+                def: record_def,
+                fields: site_fields,
+            },
+        );
+    });
+    sites
+}
+
 fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
@@ -17188,6 +17325,16 @@ fn check_function_body_primitive_local_block(
     };
     if !merged_str_fields.is_empty() {
         *inputs.str_self_field_projections.borrow_mut() = Some(merged_str_fields.clone());
+    }
+    // Merge qualified constructor sites (IR-1369): `util.Point(...)`
+    // constructions scanned at the pipeline stage where module
+    // resolution is available.
+    if let Some(qualified) = inputs.qualified_constructor_sites.borrow().as_ref() {
+        for (hir_id, site) in qualified {
+            constructor_sites
+                .entry(*hir_id)
+                .or_insert_with(|| site.clone());
+        }
     }
     *inputs.record_constructor_sites.borrow_mut() = if constructor_sites.is_empty() {
         None
@@ -42238,6 +42385,12 @@ struct CurrentOwnerInputs {
     // package. The constructor scan merges them into its scan tables
     // under the scope-visible name when the owner's scope binds one.
     foreign_record_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignRecordScan>>>,
+    // Qualified constructor sites (IR-1369): `util.Point(...)` — a call
+    // whose callee is a member access on a module alias. Scanned at the
+    // pipeline stage where module resolution and the member index are
+    // available, then merged into the walk's constructor table.
+    qualified_constructor_sites:
+        std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
     // Foreign enum declarations (IR-1368): variant scans keyed by the
     // enum's `DefId`, mirroring the record scan.
     foreign_enum_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignEnumScan>>>,
@@ -49661,6 +49814,7 @@ impl RootDatabase {
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
+            qualified_constructor_sites: std::cell::RefCell::new(None),
             foreign_enum_scans: std::cell::RefCell::new(None),
         })
     }
@@ -51888,6 +52042,23 @@ impl RootDatabase {
                                             &self.symbols,
                                             inputs.record_type_defs.borrow().as_ref(),
                                         );
+                                    let qualified_sites = match module_paths.as_ref() {
+                                        Ok(module_paths) => scan_qualified_constructor_sites(
+                                            body,
+                                            module_paths,
+                                            &module_members,
+                                            &foreign_records,
+                                            collection.module_tree.package,
+                                            &self.symbols,
+                                        ),
+                                        Err(_) => HashMap::new(),
+                                    };
+                                    *inputs.qualified_constructor_sites.borrow_mut() =
+                                        if qualified_sites.is_empty() {
+                                            None
+                                        } else {
+                                            Some(qualified_sites)
+                                        };
                                     *inputs.foreign_record_scans.borrow_mut() =
                                         Some(foreign_records);
                                     *inputs.foreign_enum_scans.borrow_mut() = Some(foreign_enums);

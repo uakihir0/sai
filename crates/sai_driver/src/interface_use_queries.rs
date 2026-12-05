@@ -7235,6 +7235,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         nominal_field_projections: std::cell::RefCell::new(None),
         receiver_method_signatures: std::cell::RefCell::new(None),
         foreign_record_scans: std::cell::RefCell::new(None),
+        qualified_constructor_sites: std::cell::RefCell::new(None),
         foreign_enum_scans: std::cell::RefCell::new(None),
     }
 }
