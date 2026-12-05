@@ -13253,6 +13253,13 @@ fn scan_foreign_record_fields(
                                             )
                                         })
                                         .or_else(|| {
+                                            (trimmed == "Str").then_some(
+                                                ForeignPayloadLeaf::Resolved(
+                                                    sai_ty::typeck::body::ConstructorFieldType::Str,
+                                                ),
+                                            )
+                                        })
+                                        .or_else(|| {
                                             let normalized = sai_syntax::normalize_identifier(
                                                 trimmed.strip_prefix("r#").unwrap_or(&trimmed),
                                             );
@@ -13321,6 +13328,13 @@ fn scan_foreign_record_fields(
                                             ForeignPayloadLeaf::Resolved(
                                                 sai_ty::typeck::body::ConstructorFieldType::Primitive(
                                                     primitive,
+                                                ),
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            (trimmed == "Str").then_some(
+                                                ForeignPayloadLeaf::Resolved(
+                                                    sai_ty::typeck::body::ConstructorFieldType::Str,
                                                 ),
                                             )
                                         })
@@ -15673,6 +15687,9 @@ fn check_function_body_primitive_local_block(
                                         *primitive,
                                     ))
                                 }
+                                Some(ConstLiteralType::Str) => {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Str)
+                                }
                                 _ => None,
                             }
                         };
@@ -15726,6 +15743,11 @@ fn check_function_body_primitive_local_block(
                                                 .collect();
                                             primitive_method_field_type(&trimmed)
                                                 .map(sai_ty::typeck::body::ConstructorFieldType::Primitive)
+                                                .or_else(|| {
+                                                    (trimmed == "Str").then_some(
+                                                        sai_ty::typeck::body::ConstructorFieldType::Str,
+                                                    )
+                                                })
                                                 .or_else(|| {
                                                     let normalized =
                                                         sai_syntax::normalize_identifier(
@@ -15781,6 +15803,11 @@ fn check_function_body_primitive_local_block(
                                                 .collect();
                                             let leaf = primitive_method_field_type(&trimmed)
                                                 .map(sai_ty::typeck::body::ConstructorFieldType::Primitive)
+                                                .or_else(|| {
+                                                    (trimmed == "Str").then_some(
+                                                        sai_ty::typeck::body::ConstructorFieldType::Str,
+                                                    )
+                                                })
                                                 .or_else(|| {
                                                     let normalized =
                                                         sai_syntax::normalize_identifier(
@@ -16287,6 +16314,9 @@ fn check_function_body_primitive_local_block(
                                                 *primitive,
                                             ),
                                         ),
+                                        Some(ConstLiteralType::Str) => {
+                                            Some(sai_ty::typeck::body::ConstructorFieldType::Str)
+                                        }
                                         _ => None,
                                     }
                                 }
