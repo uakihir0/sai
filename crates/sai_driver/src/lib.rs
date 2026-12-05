@@ -15664,7 +15664,32 @@ fn check_function_body_primitive_local_block(
                 _ => {}
             });
         }
-        for (def, instantiation) in let_annotation_instantiations {
+        // Call-return propagation merges the owner-level table the
+        // coverage filter signed against: it already carries callee
+        // instantiations adopted from the body's direct calls, so
+        // `var x = g()` with `g() -> MyOpt<I32>` seeds the scan table
+        // exactly like a mention — foreign callees included, since the
+        // adoption reads signature-carried instantiations rather than
+        // anything file-local. The entries are consistent with the
+        // signature-derived seeding by construction, so the merge
+        // below cannot conflict on them; let-annotation mentions still
+        // conflict-check on their own terms.
+        let call_return_instantiations: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> = inputs
+            .body_generic_instantiations
+            .borrow()
+            .as_ref()
+            .filter(|(entry_owner, _)| *entry_owner == owner.id)
+            .map(|(_, table)| {
+                table
+                    .iter()
+                    .map(|(def, instantiation)| (*def, instantiation.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (def, instantiation) in let_annotation_instantiations
+            .into_iter()
+            .chain(call_return_instantiations)
+        {
             match generic_instantiations.entry(def) {
                 std::collections::hash_map::Entry::Occupied(entry)
                     if *entry.get() != instantiation =>
@@ -21617,7 +21642,6 @@ fn resolve_nominal_instantiation_argument(
     inputs: &CurrentOwnerInputs,
 ) -> Option<InstantiationLeaf> {
     let _ = symbols;
-    let _ = inputs;
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
@@ -27400,6 +27424,109 @@ fn signature_generic_instantiations(
 /// consistent instantiation per definition — values can never cross
 /// instantiations through a call. Callees whose instantiations reach
 /// beyond the table stay unsigned and their calls gate.
+/// Adopt the instantiations of directly-called callees into the
+/// body table: `var x = g()` with `g() -> MyOpt<I32>` must cover the
+/// callee even when nothing in the body's own signature mentions the
+/// type. The scan resolves callees through the same module-path
+/// entries the call-site indexer uses; conflicting candidates skip
+/// rather than adopt, so the body gates exactly like a genuine
+/// multi-instantiation use. Only the callee's output-relevant
+/// coverage matters, but the signature table does not separate
+/// output from parameter mentions — in the unique-instantiation
+/// world a call site shares the callee's instantiation either way,
+/// so full adoption is the consistent semantics.
+fn adopt_called_signature_instantiations(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    body_table: &mut HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+) {
+    let ExprKind::Block(block) = body.value.kind else {
+        return;
+    };
+    let mut candidates: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> = Vec::new();
+    visit_block_expressions(block, &mut |expression| {
+        let ExprKind::Call {
+            callee, base: None, ..
+        } = expression.kind
+        else {
+            return;
+        };
+        let target = match callee.kind {
+            ExprKind::Path(path) => {
+                if path.root != PathRoot::Plain
+                    || path.segments.len() != 1
+                    || path.segments[0].args.is_some()
+                {
+                    return;
+                }
+                let Some(PathRes {
+                    base: Res::Def(DefKind::Fn, target),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = module_paths.paths.get(&path.hir_id)
+                else {
+                    return;
+                };
+                *target
+            }
+            // `util.g(..)` — a use-bound module alias followed by the
+            // member name resolves through the same module-member
+            // lookup the call-site indexer performs.
+            ExprKind::Field {
+                base,
+                name,
+                args: None,
+            } => {
+                let ExprKind::Path(base_path) = base.kind else {
+                    return;
+                };
+                if base_path.root != PathRoot::Plain
+                    || base_path.segments.len() != 1
+                    || base_path.segments[0].args.is_some()
+                {
+                    return;
+                }
+                let Some(PathRes {
+                    base: base_res,
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = module_paths.paths.get(&base_path.hir_id)
+                else {
+                    return;
+                };
+                let ModuleMemberLookup::Found(binding) =
+                    members.lookup(*base_res, name.sym, requesting_package)
+                else {
+                    return;
+                };
+                let Res::Def(DefKind::Fn, target) = binding.res else {
+                    return;
+                };
+                target
+            }
+            _ => return,
+        };
+        if let Some(signature) = signatures.get(&target) {
+            for (def, instantiation) in &signature.instantiations {
+                candidates.push((*def, instantiation.clone()));
+            }
+        }
+    });
+    for (def, instantiation) in candidates {
+        match body_table.entry(def) {
+            std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != instantiation => {
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(instantiation);
+            }
+        }
+    }
+}
+
 fn signatures_covered_by_body(
     signatures: &HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature>,
     body_table: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
@@ -43921,6 +44048,21 @@ struct CurrentOwnerInputs {
     record_constructor_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
+    // The owner-level body instantiation table — signature mentions
+    // plus instantiations adopted from directly-called callees — set
+    // before the body walk so the in-body scan seeding sees exactly
+    // the table the coverage filter signed against. Sibling-function
+    // HIR is outside the owner's reach, so the scan seeding cannot
+    // re-derive callee returns on its own. The inputs instance is
+    // shared across a file's owners, so the entry keys its owner —
+    // a body reads it only when the owner matches, and stale entries
+    // from previously walked owners stay inert otherwise.
+    body_generic_instantiations: std::cell::RefCell<
+        Option<(
+            sai_hir::OwnerId,
+            HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+        )>,
+    >,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<
@@ -51478,6 +51620,7 @@ impl RootDatabase {
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
+            body_generic_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
@@ -53670,7 +53813,7 @@ impl RootDatabase {
                                         )),
                                         Err(error) => Err(error.clone()),
                                     };
-                                    let body_generic_table = match hir_owner.node {
+                                    let mut body_generic_table = match hir_owner.node {
                                         OwnerNode::Item(item) => match item.kind {
                                             ItemKind::Fn { sig, .. } => {
                                                 signature_generic_instantiations(
@@ -53684,6 +53827,18 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    if let Ok(module_paths) = module_paths.as_ref() {
+                                        adopt_called_signature_instantiations(
+                                            body,
+                                            module_paths,
+                                            &primitive_function_call_signatures,
+                                            &module_members,
+                                            collection.module_tree.package,
+                                            &mut body_generic_table,
+                                        );
+                                    }
+                                    *inputs.body_generic_instantiations.borrow_mut() =
+                                        Some((hir_owner.id, body_generic_table.clone()));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
@@ -64067,7 +64222,7 @@ impl RootDatabase {
                                     // callees sign only when covered by
                                     // the method body's own instantiation
                                     // table, exactly like free functions.
-                                    let body_generic_table = match member_hir.node {
+                                    let mut body_generic_table = match member_hir.node {
                                         OwnerNode::Item(item) => match item.kind {
                                             ItemKind::Fn { sig, .. } => {
                                                 signature_generic_instantiations(
@@ -64081,6 +64236,16 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    adopt_called_signature_instantiations(
+                                        body,
+                                        &module,
+                                        &primitive_function_call_signatures,
+                                        &module_members,
+                                        collection.module_tree.package,
+                                        &mut body_generic_table,
+                                    );
+                                    *inputs.body_generic_instantiations.borrow_mut() =
+                                        Some((member_hir.id, body_generic_table.clone()));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,

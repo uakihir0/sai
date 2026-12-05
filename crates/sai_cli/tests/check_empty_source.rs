@@ -6828,6 +6828,78 @@ fn multiparam_generic_instantiations_check() {
 }
 
 #[test]
+fn call_return_instantiation_propagation_check() {
+    // `var x = g()` with `g() -> MyOpt<I32>` seeds the caller's
+    // instantiation table from the callee's declared return — the
+    // coverage filter at owner level adopts the instantiations of
+    // directly-called callees, so calls sign and the value flowing
+    // in matches and projects exactly like a signature mention.
+    // Conflicting adoptions gate under the unique-instantiation
+    // invariant; uncalled functions never interfere.
+    let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    let mk_g = "pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\n";
+    for src in [
+        format!(
+            "{}{}pub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+        format!(
+            "{}{}pub fn f() -> I32 {{ match g() {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+        format!(
+            "{}{}pub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v + 1, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+        // An uncalled function at a conflicting instantiation does
+        // not interfere — adoption keys off actual call sites.
+        format!(
+            "{}{}pub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+    ] {
+        assert!(run_check(&src, "", &[], &[]).status.success());
+    }
+    // Foreign callees propagate the same way — imported and
+    // module-qualified shapes both check, since the adoption reads
+    // signature-carried instantiations rather than anything
+    // file-local.
+    let util =
+        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn g() -> MyOpt<I32> { MyOpt.Some(1\n)\n}\n";
+    let imp = "use acme:empty/util.{g, MyOpt}\n";
+    for src in [
+        format!("{}pub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", imp),
+        "use acme:empty/util\npub fn f() -> I32 { var x = util.g()\nmatch x { util.MyOpt.Some(v) => v, util.MyOpt.None => 0 }\n}\n".to_owned(),
+    ] {
+        assert!(
+            run_check(&src, "", &[("src/util.sai", util)], &[])
+                .status
+                .success()
+        );
+    }
+    // Method bodies propagate identically — the inherent-method
+    // pipeline runs the same adoption keyed by the member owner.
+    let method_src = format!(
+        "{}{}pub type Worker {{\nv: I32,\n}}\nimpl Worker {{\npub fn run(self: borrow Self) -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n}}\npub fn f() -> I32 {{ 0\n}}\n",
+        prelude, mk_g
+    );
+    assert!(run_check(&method_src, "", &[], &[]).status.success());
+    // Calling two callees at conflicting instantiations of the same
+    // definition gates the body conservatively.
+    let conflict = run_check(
+        &format!(
+            "{}{}pub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nvar y = h()\n0\n}}\n",
+            prelude, mk_g
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+}
+
+#[test]
 fn nominal_generic_instantiations_check() {
     // Nominal instantiation arguments (`MyOpt<Point>`) substitute into
     // constructor leaves exactly like primitive ones: construction,
