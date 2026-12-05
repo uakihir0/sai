@@ -319,6 +319,21 @@ session's apparent frontiers were probe-syntax artifacts; every
 frontier claim should now require a same-shape control probe with
 known-good syntax before being recorded.
 
+**IR-1373 admission-layer probe (post-#649).** User-defined generic
+syntax does not even enter analysis today: `pub enum MyOpt<T> {
+Some(T), None }` gates at the declaration alone — no construction,
+match, generic record, or generic function shape is admitted. The
+first blocker is the coverage/admission layer, not the kernel: the
+mixed-fragment checker requires `generic_params().is_none()` on type
+declarations, so any file spelling a generic parameter is not a
+candidate fragment at all. The implementation order is therefore:
+(1) admit generic declarations syntactically in the fragment
+checkers, (2) wire the kernel's existing `TyKind::Adt`/`Param`
+instantiation into owner resolution, (3) construction and match
+surfaces, and only then (4) the builtin `Option`/`Result` identities
+themselves. Each layer will gate independently until wired — the
+same slice-by-slice pattern as the qualified-module-path vein.
+
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 
 Probe findings recorded for the next large slice. Although the stage-0
