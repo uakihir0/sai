@@ -318,23 +318,19 @@ correctly reported METHOD_NOT_FOUND; valid self-returning chains
 (`p.inc().inc()`, including on temporaries and in tail position) all
 check. Nested records declare, construct, and project (`o.inner.x`),
 enum variants with record payloads construct and match, `Str` literals
-bind and pass as parameters, and nested direct calls all check. The
-boolean-operator matrix is the genuine remaining bread-and-butter
-slice: `if x < 2` checks, but pure-literal comparisons (`1 < 2`) and
-logical operators over literals or comparisons (`true && true`, `1 < 2
-&& 3 < 4`, `!false`) gate — mostly the ambiguous-literal-inference
-shapes the stage-0 operator slice deliberately excludes, plus logical
-operators not yet admitting comparison operands. The logical-operator
-matrix is sharper than that, though: `!a` on a boolean variable, `a &&
-b` over boolean variables, and `x < 2 && y > 2` over fully typed
-comparison operands all gate in `if` conditions, while `!`/`&&` are
-implemented in narrower positions (unary-not arguments to direct calls
-check, per the operator test matrix). Equality (`x == 1`) and ordering
-comparisons over typed operands check. **Compound conditions are
-therefore the top bread-and-butter frontier** — ahead of generic use
-positions for everyday-program impact — and the implementation shape
-is scan/admission extension of an operator matrix that already exists
-in narrower positions, not new kernel machinery.
+bind and pass as parameters, nested direct calls check, and **the
+boolean operators work in full**: sai's logical operators are the
+keywords `and`/`or`/`not` (not `&&`/`||`/`!` — an earlier version of
+this note probed the wrong spellings and reported a phantom frontier),
+and typed comparisons compound freely (`x < 2 and y > 2`, `not a`,
+`(x < 2 and x > 0) or x == 5` all check, including pure-literal
+operands). The only genuine operator-matrix gate left is the
+pure-literal comparison (`1 < 2`), the ambiguous-literal-inference
+shape the stage-0 slice deliberately excludes. Bread-and-butter
+program shapes are therefore essentially complete; the remaining
+structural frontiers are generic use positions (IR-1373 below), the
+core-library module consts, and the spec-level `for`/operator-trait
+machinery.
 
 Cautionary note for future probes, learned again this session:
 receiver syntax is `self: borrow Self` (not bare `self`), record
