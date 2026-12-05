@@ -812,6 +812,28 @@ qualified *let annotations* (`var i: util.Inner = util.make()`)
 gate even without any projection — the let-annotation machinery
 resolves plain paths only; qualified signature annotations already
 work, so this is a small annotation-resolution follow-up.
+**Confirmed by harness probe** (the imported control
+`use ...{Inner}; var i: Inner = ..` passes while the qualified
+spelling gates, both with and without a projection use).
+Implementation entry points: `record_annotation_type_def` in the
+driver admits single-segment plain paths only, resolving through the
+owner's `record_type_defs` by name; the admission flow lives in
+`collect_composite_let_annotations_in_block`, which keys
+`nominal_annotations` by the annotation type's `HirId` — the kernel
+is entirely table-driven, so the fix is driver-side resolution of
+multi-segment paths through the same owner-aware `type_paths`
+machinery qualified signature annotations already use. Whether the
+*generic* qualified spelling (`var x: util.MyOpt<I32> = ..`)
+already resolves through `resolve_generic_nominal_instantiation`'s
+`type_paths` parameter is unprobed — check first, since a positive
+answer shrinks the slice to the non-generic path alone. Probe
+harness note: ad-hoc CLI probing misleads twice over — `sai check`
+without the test harness's exact package layout reports a fallback
+`FEATURE_NOT_IMPLEMENTED` for the whole command, and piping the
+cargo invocation makes `$?` the pipe tail's exit status. Probe
+through a small purpose-built integration test file instead (the
+`run_check` setup is ~60 lines and compiles far faster than
+amending `check_empty_source.rs`).
 
 ## IR-1368: Cross-module enum variants in expressions and patterns
 
