@@ -15081,6 +15081,14 @@ fn check_function_body_primitive_local_block(
     let mut initial_bindings = HashMap::new();
     let mut composite_initial_bindings = HashMap::new();
     let mut nominal_initial_bindings = HashMap::new();
+    // Generic nominal instantiations mentioned by this body's
+    // signature, keyed by the nominal definition. The kernel compares
+    // nominal types by their bare definition, so every mention of one
+    // generic definition in a body must spell the same arguments —
+    // the per-body unique instantiation under which the bare-def
+    // comparison is sound. A conflicting second mention gates the
+    // body.
+    let mut generic_instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>> = HashMap::new();
     // Unannotated `if`/`match` initializers whose branches all yield
     // one record — inferred in the scan fixpoint and verified
     // branch-wise by the kernel.
@@ -15236,6 +15244,42 @@ fn check_function_body_primitive_local_block(
                             {
                                 nominal_binding_record_names
                                     .insert(body_parameter.binding, scan.declared_name.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Generic nominal parameters (`x: MyOpt<I32>`) seed
+                // the same opaque binding as bare nominal ones: the
+                // per-body unique-instantiation table keeps the
+                // kernel's bare-def comparison sound.
+                if let Some((def, instantiation)) = resolve_generic_nominal_instantiation(
+                    *parameter.ty,
+                    type_paths,
+                    symbols,
+                    inputs,
+                ) {
+                    match generic_instantiations.entry(def) {
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if *entry.get() != instantiation =>
+                        {
+                            return Ok(None);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(instantiation);
+                        }
+                    }
+                    nominal_initial_bindings.insert(body_parameter.binding, def);
+                    if let TyKind::Path(path) = parameter.ty.kind {
+                        if path.root == PathRoot::Plain && path.segments.len() == 1 {
+                            if let Ok(name) = symbols.resolve(path.segments[0].name.sym) {
+                                nominal_binding_record_names.insert(
+                                    body_parameter.binding,
+                                    sai_syntax::normalize_identifier(
+                                        (*name).strip_prefix("r#").unwrap_or(&*name),
+                                    ),
+                                );
                             }
                         }
                     }
@@ -17948,6 +17992,33 @@ fn check_function_body_primitive_local_block(
                     // the kernel accepts a path whose binding is the
                     // same record type; other tail shapes gate.
                     nominal_return_def = resolve_record_type_def(*return_ty, type_paths);
+                    None
+                }
+                _ if resolve_generic_nominal_instantiation(
+                    *return_ty, type_paths, symbols, inputs,
+                )
+                .is_some() =>
+                {
+                    // A generic nominal return type admits the same
+                    // pass-through tails, subject to the body-wide
+                    // unique instantiation.
+                    let Some((def, instantiation)) = resolve_generic_nominal_instantiation(
+                        *return_ty, type_paths, symbols, inputs,
+                    ) else {
+                        return Ok(None);
+                    };
+                    match generic_instantiations.entry(def) {
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if *entry.get() != instantiation =>
+                        {
+                            return Ok(None);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(instantiation);
+                        }
+                    }
+                    nominal_return_def = Some(def);
                     None
                 }
                 _ => {
@@ -20840,6 +20911,62 @@ fn resolve_record_type_def(
         }
         _ => None,
     }
+}
+
+/// A generic nominal instantiation extracted from an annotation:
+/// `MyOpt<I32>` resolves to the enum/record definition plus its leaf
+/// type arguments in order. Arguments are restricted to the scalar
+/// leaf types `resolve_const_literal_type` admits (primitives, `Str`,
+/// unit, transparent aliases of them) — nested nominal or composite
+/// arguments stay outside this slice. The definition's own parameter
+/// count is validated by the kernel's signature lowering, which every
+/// admitted body passes first; a mismatch therefore never reaches
+/// here.
+fn resolve_generic_nominal_instantiation(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<(sai_hir::DefId, Vec<ConstLiteralType>)> {
+    let TyKind::Path(path) = ty.kind else {
+        return None;
+    };
+    if path.root != PathRoot::Plain || path.segments.len() != 1 {
+        return None;
+    }
+    let args = path.segments[0].args?;
+    if args.args.is_empty() {
+        return None;
+    }
+    let type_paths = type_paths?;
+    let fully_resolved = |res: &PathRes| {
+        res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len()
+    };
+    let def = match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) if fully_resolved(res) => *def,
+        _ => return None,
+    };
+    let mut instantiation = Vec::with_capacity(args.args.len());
+    for arg in args.args.iter().copied() {
+        match arg {
+            GenericArg::Type(arg_ty) => {
+                instantiation.push(resolve_const_literal_type(
+                    *arg_ty,
+                    Some(type_paths),
+                    symbols,
+                    inputs,
+                )?);
+            }
+            _ => return None,
+        }
+    }
+    Some((def, instantiation))
 }
 
 /// Syntactic plausibility of a composite `let` annotation: a non-empty

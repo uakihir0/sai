@@ -398,6 +398,24 @@ remaining use-position frontier is precisely mapped by instrumentation:
   `local_nominals` at all — body resolution of nominal types is the
   driver-side scan machinery documented below, which is where
   instantiation tracking must land.
+- **Use-position slice one (implemented)**: the kernel compares
+  nominal types by bare `DefId` (`LocalType::Nominal(DefId)`), so the
+  driver monomorphizes per body instead of threading instantiations
+  end to end: every mention of one generic definition in a body must
+  spell the same leaf arguments (the *unique-instantiation
+  invariant*), making the bare comparison sound. Extraction reuses
+  `resolve_const_literal_type` for the arguments — primitives, `Str`,
+  unit, and their transparent aliases — while argument-count and
+  region-freeness validation rides on the kernel's signature lowering,
+  which every admitted body passes first. This unlocks opaque
+  parameters, pass-through returns, unit-variant construction at the
+  return position (`fn f() -> MyOpt<I32> { MyOpt.None }`), and copies
+  through `let` bindings — with confusion (`MyOpt<Bool>` where
+  `MyOpt<I32>` is meant) gating structurally. Calls through
+  generic-typed signatures stay unsigned (conservative), payload
+  construction/match need the substitution of the body's unique
+  instantiation in the scan tables, and `let` annotations are the
+  next wiring step.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,

@@ -6563,6 +6563,96 @@ fn probe_gen_diag() {
 }
 
 #[test]
+fn generic_nominal_use_positions_check() {
+    let decl = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
+    // Opaque parameters, pass-through returns, unit-variant
+    // construction at the return position, and copies through `let`
+    // bindings all check under one consistent instantiation.
+    for source in [
+        format!("{}pub fn f(x: MyOpt<I32>) -> I32 {{ 0\n}}\n", decl),
+        format!("{}pub fn f(x: MyOpt<I32>) -> MyOpt<I32> {{ x\n}}\n", decl),
+        format!("{}pub fn f() -> MyOpt<I32> {{ MyOpt.None\n}}\n", decl),
+        format!(
+            "{}pub fn f(x: MyOpt<I32>) -> MyOpt<I32> {{ let y = x\ny\n}}\n",
+            decl
+        ),
+        format!(
+            "{}pub fn f(x: MyOpt<I32>, y: MyOpt<I32>) -> MyOpt<I32> {{ x\n}}\n",
+            decl
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "generic use position checks: {}\n{}",
+            source,
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // A body mentioning one generic definition at two different
+    // instantiations is unsound under the kernel's bare-definition
+    // comparison, so it gates — pass-through confusion as well as
+    // conflicting-but-unused parameter pairs.
+    for source in [
+        format!("{}pub fn f(x: MyOpt<Bool>) -> MyOpt<I32> {{ x\n}}\n", decl),
+        format!(
+            "{}pub fn f(x: MyOpt<I32>, y: MyOpt<Bool>) -> I32 {{ 0\n}}\n",
+            decl
+        ),
+    ] {
+        let output = run_check(&source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "conflicting instantiations gate: {}",
+            source
+        );
+    }
+    // Return-position checking is genuine: a wrong tail type reports
+    // TYPE_MISMATCH, and so does another enum's variant.
+    let output = run_check(
+        &format!("{}pub fn f() -> MyOpt<I32> {{ 0\n}}\n", decl),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "wrong tail type against a generic return reports TYPE_MISMATCH"
+    );
+    let output = run_check(
+        &format!(
+            "{}pub enum Other {{\nA,\n}}\npub fn f() -> MyOpt<I32> {{ Other.A\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("TYPE_MISMATCH"),
+        "a foreign enum's variant against the generic return reports TYPE_MISMATCH"
+    );
+    // Calls through generic-typed signatures stay conservatively
+    // unsigned — passing an opaque value to a callee gates rather than
+    // comparing bare definitions across instantiations.
+    let output = run_check(
+        &format!(
+            "{}pub fn take(x: MyOpt<I32>) -> I32 {{ 0\n}}\npub fn f(m: MyOpt<I32>) -> I32 {{ take(m)\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "calls through generic-typed signatures gate conservatively"
+    );
+}
+
+#[test]
 fn generic_record_declarations_check() {
     // A record whose only generic parameters are plain type parameters
     // declares like a non-generic record: parameter-typed fields are
@@ -6657,8 +6747,9 @@ fn generic_enum_declarations_check() {
         "generic enum declaration in root with sibling module checks: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    // Uses of generic types in signatures, construction, and match are
-    // the next slices and remain gated for now.
+    // Signature annotations check under the unique-instantiation
+    // slice; payload construction, match, and calls through
+    // generic-typed signatures remain gated for now.
     let output = run_check(
         "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f(x: MyOpt<I32>) -> I32 { 0\n}\n",
         "",
@@ -6666,8 +6757,9 @@ fn generic_enum_declarations_check() {
         &[],
     );
     assert!(
-        !output.status.success(),
-        "generic type annotations remain gated pending the instantiation slice"
+        output.status.success(),
+        "generic type annotations check under the unique-instantiation slice: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
