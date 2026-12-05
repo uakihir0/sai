@@ -13336,6 +13336,26 @@ fn foreign_declared_record_name(
         .map(|scan| scan.declared_name.clone())
 }
 
+/// Inject the synthesized `sai:core` availability types into a
+/// scope-keyed nominal def table — `Option` and `Result` resolve in
+/// type and constructor positions exactly like the prelude design
+/// expects. Vacant-only insertion: a user declaration or import of
+/// either name shadows the prelude, matching spec shadowing rules.
+fn inject_core_prelude_defs(packages: &PackageInterner, defs: &mut HashMap<String, DefId>) {
+    use sai_intern::Idx as _;
+    let Ok(core_package) = packages.intern("sai:core") else {
+        return;
+    };
+    for (name, index) in [
+        ("Option", sai_resolve::prelude::CORE_OPTION_DEF_INDEX),
+        ("Result", sai_resolve::prelude::CORE_RESULT_DEF_INDEX),
+    ] {
+        defs.entry(name.to_owned()).or_insert_with(|| {
+            DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index))
+        });
+    }
+}
+
 fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
@@ -16219,6 +16239,77 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                 }
+            }
+            // Synthesized `sai:core` enums join the scan tables exactly
+            // like declared enums. Payload leaves substitute through
+            // the body's unique instantiation with the same discipline
+            // scanned generics use: a body that never mentions the
+            // instantiation leaves payload-carrying variants
+            // unregistered, and their uses gate. Entries insert before
+            // the source scan so user declarations of either name
+            // overwrite them — prelude shadowing.
+            let substitute_core_param_leaf =
+                |leaf: &str,
+                 param_names: &[&str],
+                 instantiation: Option<&Vec<InstantiationLeaf>>| {
+                    let index = param_names.iter().position(|name| *name == leaf)?;
+                    let instantiation = instantiation?;
+                    match instantiation.get(index) {
+                        Some(InstantiationLeaf::Primitive(primitive)) => Some(
+                            sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive),
+                        ),
+                        Some(InstantiationLeaf::Str) => {
+                            Some(sai_ty::typeck::body::ConstructorFieldType::Str)
+                        }
+                        Some(InstantiationLeaf::Nominal(def)) => {
+                            Some(sai_ty::typeck::body::ConstructorFieldType::Record(*def))
+                        }
+                        _ => None,
+                    }
+                };
+            if let Some(option_def) = inputs
+                .record_type_defs
+                .borrow()
+                .as_ref()
+                .and_then(|defs| defs.get("Option").copied())
+            {
+                let instantiation = generic_instantiations.get(&option_def);
+                enum_variant_order.insert(
+                    "Option".to_owned(),
+                    vec!["Some".to_owned(), "None".to_owned()],
+                );
+                enum_unit_variants.insert("Option".to_owned(), HashSet::from(["None".to_owned()]));
+                if let Some(payload) = substitute_core_param_leaf("T", &["T"], instantiation) {
+                    enum_tuple_variants.insert(
+                        "Option".to_owned(),
+                        HashMap::from([("Some".to_owned(), vec![payload])]),
+                    );
+                }
+                enum_variant_counts.insert(option_def, 2);
+            }
+            if let Some(result_def) = inputs
+                .record_type_defs
+                .borrow()
+                .as_ref()
+                .and_then(|defs| defs.get("Result").copied())
+            {
+                let instantiation = generic_instantiations.get(&result_def);
+                enum_variant_order
+                    .insert("Result".to_owned(), vec!["Ok".to_owned(), "Err".to_owned()]);
+                let mut result_tuple_variants: HashMap<
+                    String,
+                    Vec<sai_ty::typeck::body::ConstructorFieldType>,
+                > = HashMap::new();
+                if let Some(payload) = substitute_core_param_leaf("T", &["T", "E"], instantiation) {
+                    result_tuple_variants.insert("Ok".to_owned(), vec![payload]);
+                }
+                if let Some(payload) = substitute_core_param_leaf("E", &["T", "E"], instantiation) {
+                    result_tuple_variants.insert("Err".to_owned(), vec![payload]);
+                }
+                if !result_tuple_variants.is_empty() {
+                    enum_tuple_variants.insert("Result".to_owned(), result_tuple_variants);
+                }
+                enum_variant_counts.insert(result_def, 2);
             }
             for item in source_file.items() {
                 if let ast::Item::Enum(enumeration) = &item {
@@ -48743,10 +48834,15 @@ fn resolve_type_owner_module_paths(
             Res::Err
         } else if let Some(binding) = module_scope.scope.get(&candidate.name) {
             binding.res
-        } else if let Some(PreludeBinding::Primitive(primitive)) =
-            primitive_prelude.get(candidate.name)
-        {
-            Res::PrimTy(*primitive)
+        } else if let Some(binding) = primitive_prelude.get(candidate.name) {
+            match binding {
+                PreludeBinding::Primitive(primitive) => Res::PrimTy(*primitive),
+                // Synthesized core items (`Option`, `Result`) resolve
+                // to their stable defs exactly like the canonical
+                // prelude design expects — user module-scope bindings
+                // shadow them because scope lookup precedes this step.
+                PreludeBinding::Item(res) => *res,
+            }
         } else {
             deferred_paths.push(DeferredPath {
                 hir_id: candidate.hir_id,
@@ -50919,7 +51015,31 @@ impl RootDatabase {
         let packages = Arc::new(PackageInterner::new());
         let symbols = Arc::new(Interner::new());
         let semantic_types = sai_ty::ty::TyInterner::new();
-        let primitive_prelude = build_primitive_prelude(&symbols);
+        let primitive_prelude = build_primitive_prelude(&symbols).map(|mut prelude| {
+            // Synthesize the sai:core availability types: `Option` and
+            // `Result` bind as prelude items exactly like the canonical
+            // prelude table expects. The package has no source
+            // definitions, so fixed raw DefIndexes are stable identities
+            // — nothing else assigns meaning to its index space. User
+            // declarations shadow the prelude through vacant-only
+            // insertion at the consumption chain's module-scope step.
+            use sai_intern::Idx as _;
+            if let Ok(core_package) = packages.intern("sai:core") {
+                for (name, index) in [
+                    ("Option", sai_resolve::prelude::CORE_OPTION_DEF_INDEX),
+                    ("Result", sai_resolve::prelude::CORE_RESULT_DEF_INDEX),
+                ] {
+                    let def = DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index));
+                    if let Ok(symbol) = symbols.intern(name) {
+                        prelude.insert_vacant(
+                            symbol,
+                            PreludeBinding::Item(Res::Def(DefKind::Enum, def)),
+                        );
+                    }
+                }
+            }
+            prelude
+        });
         let package_scopes =
             Phase1PackageScopesQueries::new(Arc::clone(&packages), Arc::clone(&symbols))?;
         let package_wit_names = PackageWitNamesQueries::new(
@@ -54696,6 +54816,11 @@ impl RootDatabase {
                                         ),
                                         Err(_) => None,
                                     };
+                                    if let Some(defs) =
+                                        inputs.record_type_defs.borrow_mut().as_mut()
+                                    {
+                                        inject_core_prelude_defs(&self.packages, defs);
+                                    }
                                     let (foreign_records, foreign_enums) =
                                         scan_foreign_record_fields(
                                             collection,
@@ -65102,6 +65227,11 @@ impl RootDatabase {
                                             })
                                             .collect(),
                                     );
+                                    if let Some(defs) =
+                                        inputs.record_type_defs.borrow_mut().as_mut()
+                                    {
+                                        inject_core_prelude_defs(&self.packages, defs);
+                                    }
                                     body_type_check = if descriptor.kind == TopLevelOwnerKind::Impl
                                     {
                                         check_inherent_method_body_type(
@@ -114955,7 +115085,7 @@ property "shared"() {}
         let root = concat!(
             "use acme:phase1/child as child_alias\n",
             "type Array<T> = T\n",
-            "fn typed<T, const Count: U32>(value: T, optional: Option<T>, ",
+            "fn typed<T, const Count: U32>(value: T, optional: Vec<T>, ",
             "qualified: child_alias.Widget, ",
             "interface_member: child_alias.api.Request.Associated, ",
             "missing_member: child_alias.MissingType) -> U32 { let local: U32 = 0; child_alias }\n",
@@ -115142,7 +115272,7 @@ property "shared"() {}
             type_paths.deferred_paths().iter().any(|path| {
                 database
                     .resolve_symbol(path.name)
-                    .is_ok_and(|name| name.as_ref() == "Option")
+                    .is_ok_and(|name| name.as_ref() == "Vec")
             }),
             "non-primitive Prelude candidates remain deferred"
         );
@@ -115964,7 +116094,7 @@ property "shared"() {}
             "const VALUE: Bool = true\n",
             "const MODULE: Array<U32> = VALUE\n",
             "const PRIMITIVE: U32 = 0\n",
-            "const DEFERRED: Option<U32> = 0\n",
+            "const DEFERRED: Vec<U32> = 0\n",
             "const QUALIFIED: child_alias.Widget = 0\n",
             "const NESTED: child_alias.api.Request.Associated = 0\n",
             "const MISSING: child_alias.MissingType = 0\n",
@@ -116103,7 +116233,7 @@ property "shared"() {}
             deferred.deferred_paths().iter().any(|path| {
                 database
                     .resolve_symbol(path.name)
-                    .is_ok_and(|name| name.as_ref() == "Option")
+                    .is_ok_and(|name| name.as_ref() == "Vec")
             }),
             "canonical non-primitive names remain deferred without standard package scopes"
         );
@@ -118955,7 +119085,7 @@ property "shared"() {}
         let child = concat!(
             "type LocalType = Bool\n",
             "invariant LocalType { { let local: U32 = 0; VALUE } }\n",
-            "invariant RootOnly { { let local: Option<U32> = 0; VALUE } }\n",
+            "invariant RootOnly { { let local: Vec<U32> = 0; VALUE } }\n",
         );
         let (mut database, module_tree, snapshot, _) =
             phase1_fixture(root.as_bytes(), child.as_bytes());
@@ -119046,7 +119176,7 @@ property "shared"() {}
             "the root-only alias remains deferred"
         );
         assert!(
-            deferred_names.iter().any(|name| name.as_ref() == "Option"),
+            deferred_names.iter().any(|name| name.as_ref() == "Vec"),
             "unavailable canonical items remain deferred"
         );
         assert!(
@@ -119237,12 +119367,12 @@ property "shared"() {}
             "type Shared<T> = T\n",
             "type RootOnly<T> = T\n",
             "type T = Bool\n",
-            "type Positive<T> = T where { let typed: Option<T> = true; ",
+            "type Positive<T> = T where { let typed: Vec<T> = true; ",
             "let primitive: U32 = 0; true }\n",
             "type RootScope = Shared<U32> where { let local: RootOnly<U32> = true; ",
             "let qualified: child_alias.Widget = true; true }\n",
             "distinct Age<T: Bound, const Count: U32> = Array<T> where { ",
-            "let typed: Option<T> = true; let count: Count = 0; true }\n",
+            "let typed: Vec<T> = true; let count: Count = 0; true }\n",
         );
         let child = concat!(
             "pub type Widget = U32\n",
@@ -119344,7 +119474,7 @@ property "shared"() {}
             positive_types.deferred_paths().iter().any(|path| {
                 database
                     .resolve_symbol(path.name)
-                    .is_ok_and(|name| name.as_ref() == "Option")
+                    .is_ok_and(|name| name.as_ref() == "Vec")
             }),
             "canonical non-primitive types remain deferred in refined bodies"
         );
@@ -119439,7 +119569,7 @@ property "shared"() {}
             age_types.deferred_paths().iter().any(|path| {
                 database
                     .resolve_symbol(path.name)
-                    .is_ok_and(|name| name.as_ref() == "Option")
+                    .is_ok_and(|name| name.as_ref() == "Vec")
             }),
             "canonical non-primitive types in distinct bodies remain deferred"
         );
@@ -123567,7 +123697,7 @@ property "shared"() {}
             "type RootOnly<T> = T\n",
             "unsafe extern \"wasm\" module \"env\" {\n",
             "  fn typed<T, const Count: U32>(value: Array<T>, shared: Shared<T>, ",
-            "size: Count, optional: Option<T>, qualified: child_alias.Widget, ",
+            "size: Count, optional: Vec<T>, qualified: child_alias.Widget, ",
             "nested: child_alias.api.Request.Associated, ",
             "missing: child_alias.MissingType) -> U32;\n",
             "  fn contracted(value: Bool) requires { let typed: U32 = true; typed } ",
@@ -123782,7 +123912,7 @@ property "shared"() {}
             typed_paths.deferred_paths().iter().any(|path| {
                 database
                     .resolve_symbol(path.name)
-                    .is_ok_and(|name| name.as_ref() == "Option")
+                    .is_ok_and(|name| name.as_ref() == "Vec")
             }),
             "non-primitive Prelude candidates remain deferred"
         );
@@ -123937,7 +124067,7 @@ property "shared"() {}
             "fn real_definition() {}\n",
             "trait Api<Fixture, const ParentN: U32> where ParentN: ParentBound {\n",
             "  type Associated: fixture.AssociatedBound\n",
-            "  fn trait_method<M: fixture.MethodBound, const MethodN: U32>(value: M, option: Option<M>, array: Array<U32>, other: Container<fixture.NestedParam>, qualified: child_alias.Widget) -> fixture.Returned where M: fixture.WhereBound, MethodN: MethodWhere effects { fs.read, fixture.method_effect }\n",
+            "  fn trait_method<M: fixture.MethodBound, const MethodN: U32>(value: M, option: Vec<M>, array: Array<U32>, other: Container<fixture.NestedParam>, qualified: child_alias.Widget) -> fixture.Returned where M: fixture.WhereBound, MethodN: MethodWhere effects { fs.read, fixture.method_effect }\n",
             "  fn shadowed<M>(value: M, parent: ParentN) -> Fixture where ParentN: ParentBound\n",
             "  fn method_shadows_parent<Fixture>(value: Fixture) -> Fixture\n",
             "}\n",
@@ -124179,7 +124309,7 @@ property "shared"() {}
             method_types.deferred_paths().iter().any(|path| {
                 database
                     .resolve_symbol(path.name)
-                    .is_ok_and(|name| name.as_ref() == "Option")
+                    .is_ok_and(|name| name.as_ref() == "Vec")
             }),
             "non-primitive Prelude names remain deferred"
         );
@@ -128268,7 +128398,7 @@ property "shared"() {}
             "  include common\n",
             "  include fixture\n",
             "  import acme:test-support/fixtures\n",
-            "  import fn lookup(value: fixture.Request, primitive: U32, nested: Option<U32>) -> fixture.Response\n",
+            "  import fn lookup(value: fixture.Request, primitive: U32, nested: Vec<U32>) -> fixture.Response\n",
             "  export fn render(value: plain.Request, primitive: U32) -> fixture.Response\n",
             "  import filtered.hidden\n",
             "  export fn steady() -> U32\n",
@@ -128437,7 +128567,7 @@ property "shared"() {}
                 .collect::<Vec<_>>(),
             [
                 head_span(
-                    "import fn lookup(value: fixture.Request, primitive: U32, nested: Option<U32>) -> fixture.Response",
+                    "import fn lookup(value: fixture.Request, primitive: U32, nested: Vec<U32>) -> fixture.Response",
                     "fixture",
                 ),
                 head_span("-> fixture.Response", "fixture"),
@@ -128491,8 +128621,8 @@ property "shared"() {}
         );
         let option_symbol = database
             .symbols
-            .intern("Option")
-            .expect("Option name is interned");
+            .intern("Vec")
+            .expect("Vec name is interned");
         assert!(
             import_types
                 .deferred_paths()
@@ -139371,7 +139501,7 @@ world retained-exports { export preserved: func() -> (first: u32, second: u32); 
             "  qualified: fixture.Widget\n",
             "  imported: Fixture\n",
             "  standard: String\n",
-            "  option: Option\n",
+            "  option: Vec\n",
             "  missing: MissingType\n",
             "}\n",
             "enum Choice<T> {\n",
@@ -139620,7 +139750,7 @@ world retained-exports { export preserved: func() -> (first: u32, second: u32); 
             }),
             "an ordinary miss remains available for later Prelude or unresolved-name handling"
         );
-        for name in ["Option", "String"] {
+        for name in ["Vec", "String"] {
             assert!(
                 record.deferred_paths().iter().any(|path| {
                     database
@@ -139793,7 +139923,7 @@ world retained-exports { export preserved: func() -> (first: u32, second: u32); 
             "type Array<T> = T\n",
             "interface api {\n",
             "  type Record<T: fixture.RecordBound, const N: U32> { direct: Fixture, nested: Box<fixture.FieldType>, generic: T, array: Array<U32>, count: N, callback: fn() effects { fs.read, fixture.field_effect } }\n",
-            "  type Alias<T: fixture.AliasBound> = Option<Box<fixture.AliasType>>\n",
+            "  type Alias<T: fixture.AliasBound> = Vec<Box<fixture.AliasType>>\n",
             "  enum Choice<T: fixture.EnumBound> { Item(T, fixture.VariantType) }\n",
             "  type Shadow<Fixture> = Fixture\n",
             "  fn call(value: U32, array: Array<U32>) -> fixture.Returned\n",
@@ -140055,8 +140185,8 @@ world retained-exports { export preserved: func() -> (first: u32, second: u32); 
             .expect("alias type heads resolve independently");
         let option_symbol = database
             .symbols
-            .intern("Option")
-            .expect("Option name is interned");
+            .intern("Vec")
+            .expect("Vec name is interned");
         assert!(
             alias_types
                 .deferred_paths()

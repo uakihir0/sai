@@ -668,7 +668,115 @@ than the spec's bare-variant availability, but it unblocks the
 checked_* method family design work and validates the synthesis end
 to end before bare resolution is designed.
 
+**Resolution-chain trace (the missing investigation step, now
+done).** Type-position resolution in the driver is
+`resolve_type_owner_module_paths` (~line 48730): each deferred
+single-segment type path falls through generic resolutions →
+rejected test-only → module scope → `primitive_prelude.get(name)`
+— the plug point. `PreludeBinding` already has an `Item(Res)`
+variant beside `Primitive(PrimTy)`, so the table type needs no
+extension; what the consumption point lacks is any handling of
+`Item` bindings (they fall through to deferred today). Note
+though that the check slice does not even use the primitive
+prelude path for `Str`: `Str` stays deferred and is recognized
+downstream by `is_deferred_canonical_str_path` — a
+driver-special-cased name. This suggests the check-slice slice of
+Option/Result synthesis can likewise live in driver-side
+resolution-adjacent machinery rather than deep sai_resolve
+integration: bind `Option`/`Result` (and eventually the variants)
+to synthesized DefIds at the same deferral layer, with the
+synthesized foreign scans feeding construction/match exactly like
+scanned foreign enums. The sai:core PackageId already interns as
+an implicit toolchain package (`phase1_package_graph_projection`
+special-cases it), so synthetic DefIds are `(core_package,
+fresh_index)` pairs — the remaining allocation question is how
+DefIndex values are assigned per package and whether the driver
+can reserve a range without colliding with the interner's own
+counter. Expression-position constructor resolution (for
+`Option.Some(x)` and eventually bare `Some`) is a separate chain
+in sai_resolve's owner.rs and needs the same tracing before the
+constructor half can be designed.
+
+DefIndex allocation is trivially free for synthesis: `DefIndex`
+is a raw u32 newtype with `from_raw` and no central allocator —
+meaning attaches per package, and since sai:core has no real
+definitions nothing collides. The synthesis can simply designate
+fixed indexes (`from_raw(0)` for `Option`, `from_raw(1)` for
+`Result`, …). **Feasibility of the driver-level synthesis path is
+now fully established**; remaining design work before
+implementation: (a) the exact deferral-layer binding point where
+`Option`/`Result` type paths become the synthetic defs, mirroring
+the `Str` special case but carrying a real DefId; (b) foreign
+scan synthesis — constructing `ForeignEnumScan` values
+(option: variants Some/None with param tuple leaf for Some;
+result: Ok/Err likewise) and injecting them into
+`inputs.foreign_enum_scans` alongside the scanned ones, which the
+population site in `resolve_function_owner_analyses_inner` can do
+unconditionally since the table is per-body anyway; (c) the
+construction/match consumption — qualified `Option.Some(x)`
+resolution needs module-member lookup to answer for the synthetic
+package, the piece most likely to resist the driver-level path
+and possibly require synthesis at the package-scopes layer after
+all; (d) expression-position resolution chain trace.
+
+**Key simplification candidate — scan-table injection rather than
+foreign machinery.** If `Option` binds in resolution the way a
+*local* enum name does, construction/match resolution can use the
+local scan tables (`enum_variant_order` etc.) instead of module
+member lookup — `Option.Some(x)` then resolves exactly like a
+same-file enum, bypassing the riskiest piece (c) entirely. Under
+this path the synthesis injects: the name binding at the deferral
+layer, the scan-table entries (`enum_variant_order`,
+unit/tuple variant tables, param-indexed leaves with the type
+parameter names `T`/`T, E`), and the instantiation machinery
+compatibility comes free because that machinery is already
+def-keyed and body-local. Bare variants `Some`/`None` are a
+further extension of the same tables with the spec's ambiguity
+rules — notably this path makes them *easier* to experiment with,
+since single-segment constructor resolution is exactly what the
+scan tables already key.
+
+### Implementation landed (constructor + match synthesis)
+
+The qualified-first slice is implemented and verified. The synthesis
+has four pieces, each small:
+
+1. **Prelude synthesis** (`RootDatabase::new`): `Option`/`Result`
+   intern as `PreludeBinding::Item` with synthetic enum DefIds in the
+   implicit `sai:core` package — `DefIndex::from_raw` values from
+   dedicated constants (`CORE_OPTION_DEF_INDEX`/`CORE_RESULT_DEF_INDEX`
+   in `sai_resolve::prelude`), following the precedent that file-free
+   foreign DefIds are viable. A new `Prelude::insert_vacant` keeps
+   user shadowing intact.
+2. **Type-position consumption** (`resolve_type_owner_module_paths`):
+   `PreludeBinding::Item` bindings resolve through the same nominal
+   type-path machinery — `Option`/`Result` are valid types in
+   signatures and let annotations everywhere.
+3. **`record_type_defs` injection**: both population sites insert
+   `"Option"`/`"Result"` → synthetic DefId vacant-only, so constructor
+   identity resolution treats them exactly like scope-visible enums.
+4. **Scan-table injection** (body scan, before the source scan loop):
+   variant order, unit variants, and tuple variant payloads substitute
+   through the body's unique instantiation with *the same discipline
+   scanned generics use* — a body that never mentions `Option<I32>`
+   leaves `Some` unregistered and uses gate. Entries insert before the
+   source scan so user declarations of either name overwrite them
+   (spec shadowing). `enum_variant_counts` seeds both at 2 so
+   exhaustiveness checking works unchanged.
+
+**Verified end-to-end** (`core_option_result_resolve_and_check`):
+parameter matches, annotated `Some`/`None`/`Ok` construction, Result
+match + construction, return-position types all pass. Diagnostic
+parity is exact: mistyped payloads diagnose TYPE_MISMATCH, partial
+matches NON_EXHAUSTIVE_MATCH — no silent passes.
+
+**Exact parity frontier**: `let x = Option.Some(1)` unannotated gates
+— but the identical shape with a user-declared `MyOpt<T>` gates too.
+The unannotated-construction inference frontier is unchanged by this
+synthesis; closing it (interned-types epic) opens both at once.
+
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier
+
 
 Enum-typed record projections now admit directly as match scrutinees
 (`match b.v { Color.Red => .. }`), at exact parity with the

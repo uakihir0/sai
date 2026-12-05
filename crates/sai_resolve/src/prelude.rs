@@ -112,6 +112,19 @@ impl Prelude {
         self.by_symbol.get(&name)
     }
 
+    /// Insert a binding unless the name is already taken — the
+    /// prelude is shadowable, so user-visible names never get
+    /// displaced, and synthesis only fills vacant slots.
+    pub fn insert_vacant(&mut self, symbol: Symbol, binding: PreludeBinding) {
+        if self.by_symbol.contains_key(&symbol) {
+            return;
+        }
+        self.by_symbol.insert(symbol, binding);
+        // `Symbol` is not `Ord` — fixed-order synthesis keeps the
+        // iteration deterministic without re-sorting.
+        self.entries.push((symbol, binding));
+    }
+
     /// Return entries sorted by their source-level spelling.
     pub fn entries(&self) -> &[(Symbol, PreludeBinding)] {
         &self.entries
@@ -125,6 +138,14 @@ impl Prelude {
         self.entries.is_empty()
     }
 }
+
+/// Fixed `DefIndex` values for the synthesized `sai:core` items.
+///
+/// The `sai:core` package has no source definitions, so nothing else
+/// assigns meaning to its index space — these raw indexes are stable
+/// identities for the duration of every session.
+pub const CORE_OPTION_DEF_INDEX: u32 = 0;
+pub const CORE_RESULT_DEF_INDEX: u32 = 1;
 
 /// Build the primitive aliases and constructors without requiring standard
 /// package scopes.
