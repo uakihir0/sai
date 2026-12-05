@@ -19933,6 +19933,16 @@ fn primitive_match_scrutinee_shape_is_supported(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&scrutinee.hir_id))
+                // `match b.color { .. }` — an enum-typed record field
+                // projection admits exactly like the let-mediated
+                // shape: the scan keys the projection's nominal
+                // identity either way, so the direct spelling checks
+                // through the same kernel path the binding does.
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&scrutinee.hir_id))
         }
         // Tuple field projections and built-in indexing read composite
         // locals like any value position — `match t.0 { .. }` drives

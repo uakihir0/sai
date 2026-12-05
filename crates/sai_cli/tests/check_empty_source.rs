@@ -282,6 +282,55 @@ fn empty_root_package_index() -> sai_semantic::EncodedSymbolIndex {
 }
 
 #[test]
+fn enum_typed_record_projection_admits_as_match_scrutinee() {
+    // `match b.v { Color.Red => .. }` — an enum-typed record field
+    // projection in scrutinee position admits exactly like the
+    // let-mediated shape, exhaustiveness included; chained
+    // projections reach the enum identity through the same scan.
+    let decl = "pub enum Color {\nRed,\nBlue,\n}\npub type Holder {\nv: Color,\n}\n";
+    let output = run_check(
+        &format!(
+            "{}pub fn f(b: Holder) -> I32 {{ match b.v {{ Color.Red => 1, Color.Blue => 0 }}\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "match on an enum-typed record projection checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = run_check(
+        "pub enum Color {\nRed,\nBlue,\n}\npub type Inner {\nv: Color,\n}\npub type Outer {\ninner: Inner,\n}\npub fn f(o: Outer) -> I32 { match o.inner.v { Color.Red => 1, Color.Blue => 0 }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "match on a chained enum-typed projection checks: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // A non-exhaustive projection-scrutinee match still diagnoses.
+    let output = run_check(
+        &format!(
+            "{}pub fn f(b: Holder) -> I32 {{ match b.v {{ Color.Red => 1 }}\n}}\n",
+            decl
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("NON_EXHAUSTIVE_MATCH"),
+        "a non-exhaustive projection-scrutinee match reports NON_EXHAUSTIVE_MATCH: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+#[test]
 fn enum_impl_self_receiver_calls_check() {
     for source in [
         "enum E { A(I32), B }\nimpl E {\n    pub fn value(self: borrow Self) -> I32 {\n        match self {\n            E.A(x) => x,\n            E.B => 0,\n        }\n    }\n    pub fn other(self: borrow Self) -> I32 {\n        self.value()\n    }\n}\npub fn f(e: E) -> I32 {\n    e.other()\n}\n\n",
