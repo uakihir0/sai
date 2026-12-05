@@ -6509,6 +6509,41 @@ pub const K: I32 = 1
 }
 
 #[test]
+fn qualified_record_variant_patterns_check() {
+    // Record-shaped enum variant patterns through module-alias
+    // qualified paths — `util.E.V(x: r)` — extract payload bindings
+    // in match arms, named and punned, with wildcards; coverage
+    // counts toward exhaustiveness through the foreign scan's
+    // variant order (IR-1369).
+    let util = "pub enum E {\nV(x: I32),\nW,\n}\n";
+    for source in [
+        "use acme:empty/util\npub fn f(e: util.E) -> I32 { match e { util.E.V(x: r) => r, util.E.W => 0,\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f(e: util.E) -> I32 { match e { util.E.V(x) => x, util.E.W => 0,\n}\n}\npub const K: I32 = 1\n",
+        "use acme:empty/util\npub fn f(e: util.E) -> I32 { match e { util.E.V(x: _) => 1, util.E.W => 0,\n}\n}\npub const K: I32 = 1\n",
+    ] {
+        assert_success_result(
+            run_check(source, "", &[("src/util.sai", util)], &[]),
+            "wasm32-core",
+            "dev",
+        );
+    }
+    // Coverage accounting still diagnoses genuinely non-exhaustive
+    // matches: omitting the record variant is an error, not a pass.
+    let output = run_check(
+        "use acme:empty/util\npub fn f(e: util.E) -> I32 { match e { util.E.W => 0,\n}\n}\npub const K: I32 = 1\n",
+        "",
+        &[("src/util.sai", util)],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+    assert!(
+        stdout.contains("\"code\":\"NON_EXHAUSTIVE_MATCH\""),
+        "incomplete match must diagnose NON_EXHAUSTIVE_MATCH:\n{stdout}"
+    );
+}
+
+#[test]
 fn qualified_record_variant_constructions_check() {
     // Record-shaped enum variants through module-alias qualified
     // paths — `util.E.V(x: 1)` — construct in tail, let, and

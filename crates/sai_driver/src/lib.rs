@@ -12740,21 +12740,30 @@ fn scan_qualified_enum_pattern_sites(
             return;
         };
         for arm in arms {
-            let mut patterns: Vec<(sai_hir::HirId, _)> = Vec::new();
+            let mut patterns: Vec<(sai_hir::HirId, _, _, _)> = Vec::new();
             match arm.pat.kind {
-                sai_hir::patterns::PatKind::Ctor { path, .. } => {
-                    patterns.push((arm.pat.hir_id, path))
-                }
+                sai_hir::patterns::PatKind::Ctor {
+                    path,
+                    args,
+                    has_rest,
+                    ..
+                } => patterns.push((arm.pat.hir_id, path, args, has_rest)),
                 sai_hir::patterns::PatKind::Or(alternatives) => {
                     for alternative in alternatives {
-                        if let sai_hir::patterns::PatKind::Ctor { path, .. } = alternative.kind {
-                            patterns.push((alternative.hir_id, path));
+                        if let sai_hir::patterns::PatKind::Ctor {
+                            path,
+                            args,
+                            has_rest,
+                            ..
+                        } = alternative.kind
+                        {
+                            patterns.push((alternative.hir_id, path, args, has_rest));
                         }
                     }
                 }
                 _ => {}
             }
-            for (pattern_hir_id, path) in patterns {
+            for (pattern_hir_id, path, ctor_args, ctor_has_rest) in patterns {
                 if path.root != PathRoot::Plain
                     || path.segments.len() != 3
                     || path.segments.iter().any(|segment| segment.args.is_some())
@@ -12809,6 +12818,78 @@ fn scan_qualified_enum_pattern_sites(
                             record: None,
                         },
                     );
+                } else if let Some(fields) = scan.record_variants.get(normalized_variant.as_str()) {
+                    // Record-variant patterns validate conservatively:
+                    // every written field resolves to a declared field
+                    // with no duplicates, and partial coverage needs the
+                    // `..` rest — otherwise no site.
+                    let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
+                    let mut site_fields: Vec<(
+                        sai_hir::Symbol,
+                        sai_ty::typeck::body::ConstructorFieldType,
+                    )> = Vec::new();
+                    let mut valid = true;
+                    for argument in ctor_args.unwrap_or_default() {
+                        let field_sym = if let Some(name) = argument.name {
+                            Some(name.sym)
+                        } else if let sai_hir::patterns::PatKind::Binding { name, .. } =
+                            argument.pat.kind
+                        {
+                            Some(name.sym)
+                        } else {
+                            None
+                        };
+                        let Some(field_sym) = field_sym else {
+                            valid = false;
+                            break;
+                        };
+                        if !seen.insert(field_sym) {
+                            valid = false;
+                            break;
+                        }
+                        let Ok(written) = symbols.resolve(field_sym) else {
+                            valid = false;
+                            break;
+                        };
+                        let normalized = sai_syntax::normalize_identifier(
+                            written.strip_prefix("r#").unwrap_or(written.as_ref()),
+                        );
+                        if let Some((_, leaf)) = fields
+                            .iter()
+                            .find(|(field_name, _)| *field_name == normalized)
+                        {
+                            site_fields.push((field_sym, *leaf));
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid && !ctor_has_rest {
+                        for (field_name, _) in fields {
+                            let covered = site_fields.iter().any(|(sym, _)| {
+                                symbols.resolve(*sym).is_ok_and(|written| {
+                                    sai_syntax::normalize_identifier(
+                                        written.strip_prefix("r#").unwrap_or(written.as_ref()),
+                                    ) == *field_name
+                                })
+                            });
+                            if !covered {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid {
+                        sites.insert(
+                            pattern_hir_id,
+                            sai_ty::typeck::body::EnumPatternSite {
+                                def: enum_def,
+                                variant: variant_index,
+                                payload: Vec::new(),
+                                record: Some(site_fields),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -17784,6 +17865,20 @@ fn check_function_body_primitive_local_block(
             enum_pattern_sites
                 .entry(*hir_id)
                 .or_insert_with(|| site.clone());
+            // Exhaustiveness verdicts compare coverage against the
+            // enum's variant count — qualified-only matches never
+            // populate the counts in the walk's own scan, so seed them
+            // from the foreign scan here (IR-1369).
+            if !enum_variant_counts.contains_key(&site.def) {
+                if let Some(scan) = inputs
+                    .foreign_enum_scans
+                    .borrow()
+                    .as_ref()
+                    .and_then(|foreign| foreign.get(&site.def))
+                {
+                    enum_variant_counts.insert(site.def, scan.variant_order.len());
+                }
+            }
         }
     }
     *inputs.enum_pattern_sites.borrow_mut() = if enum_pattern_sites.is_empty() {
