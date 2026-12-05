@@ -453,19 +453,39 @@ remaining use-position frontier is precisely mapped by instrumentation:
   unique instantiation. Soundness boundaries are identical to the
   local shapes: wrong payloads surface TYPE_MISMATCH, conflicting or
   absent mentions gate conservatively. Remaining gaps: qualified type
-  references (`util.MyOpt<I32>` — multi-segment type paths), `Str`/
-  unit instantiations of parameter leaves, unannotated construction
+  references (`util.MyOpt<I32>` — multi-segment type paths), unit
+  instantiations of parameter leaves, unannotated construction
   inference, multiple instantiations per body, generic functions and
   methods.
-  **Qualified type references are a separate pre-generics frontier**:
-  probe controls showed `pub fn f(p: util.Point) -> I32` gates even
-  for non-generic records — qualified type paths in signature and
-  annotation positions are outside the body-walk admission entirely
-  (IR-1369 covered qualified constructor expressions and patterns, not
-  type positions). `util.MyOpt<I32>` therefore cannot resolve until
-  qualified type references in general land — a slice spanning the
-  signature-lowering and body-walk type resolution rather than the
-  instantiation machinery.
+  **Update — `Str` and nominal instantiation leaves landed**: `Str`
+  instantiations substitute through the same machinery (scans admit
+  `Str` leaves exactly like directly spelled `Str` payloads), and
+  nominal type arguments (`MyOpt<Point>`, `Box<Point>`) instantiate
+  end to end: instantiation arguments resolve to a dedicated
+  `InstantiationLeaf` (primitive/`Str`/nominal — deliberately not the
+  const-literal type, so unit or future literal kinds can never leak
+  into the instantiation table), and nominal leaves map onto
+  `ConstructorFieldType::Record` exactly like non-generic nominal
+  payloads. Record fields substitute nominal instantiations through
+  the composite-field mechanism by the type's scope-visible name —
+  sound because scope resolution round-trips the name back to the
+  identical `DefId`. All shapes work across module boundaries through
+  the consumption-time substitution, wrong nominal payloads surface
+  TYPE_MISMATCH, and conflicting instantiations gate as before.
+  **Correction — qualified type references already work; the frontier
+  is qualified *generic* instantiation only**: the earlier probe
+  control omitted the `use acme:empty/util` module-alias import, so
+  its `util.Point` mentions were meaningless and gated — another
+  probe artifact of the classic shape. With the alias present,
+  qualified non-generic type references pass in parameter, return,
+  and construction positions (the IR-1369 regression tests cover
+  them). The genuine residual frontier is narrower: payload
+  construction and match through qualified generic constructors
+  (`util.MyOpt.Some(1)`), since the construction scan's substitution
+  covers imported and declared forms so far. Qualified generic
+  *signature* positions instantiate end to end — the extraction's
+  single-segment requirement was an early return only, and relaxing
+  it to read arguments off the last segment opened them.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
@@ -488,6 +508,42 @@ remaining use-position frontier is precisely mapped by instrumentation:
   `Param`-indexed leaves substituted at the site's instantiation); (c)
   match patterns mirror (b). Builtin `Option`/`Result` then arrive as
   kernel-side identities over the same machinery.
+
+## IR-1373: `Option`/`Result` implementation design — post-nominal-instantiation investigation
+
+With nominal instantiation landed (`MyOpt<Point>` end to end), a
+user-defined `enum Option<T> { Some(T), None }` already works fully in
+scope today. The builtin-availability slice therefore decomposes into
+injection plus bare-variant resolution rather than new instantiation
+machinery:
+
+- **Injection**: no core-library `.sai` sources exist in-tree — the
+  compiler must synthesize the declarations. The architecturally
+  consistent route is a VFS-level virtual prelude file: `sai_vfs`
+  interns source files per workspace snapshot, and every scan
+  (variant scan, payload scan, consumption substitution) operates on
+  parsed file contents, so an injected in-memory file carrying
+  `pub enum Option<T> { Some(T), None }` and
+  `pub enum Result<T, E> { Ok(T), Err(E) }` rides the existing
+  machinery unchanged — multi-parameter substitution is already
+  proven (`Result<T, E>` is the two-parameter shape the record probes
+  exercised). Open questions before implementing: `DefId` stability
+  for the synthetic declarations across compilations, span/diagnostic
+  attribution for a file with no real path, and whether the injection
+  is per-package or per-workspace (the empty-package test harness
+  would suddenly see `Option` in scope — correct per spec, but every
+  fixture gains the types).
+- **Bare-variant resolution**: spec §16.5 lists `Some`, `None`, `Ok`,
+  `Err` as available *variants* — unqualified constructor paths.
+  Constructor resolution today is `Enum.Variant` qualified throughout
+  (`local_enum_variant_paths` machinery); bare single-segment
+  constructor resolution is an extension of that machinery with
+  ambiguity rules when multiple in-scope enums share a variant name.
+- **Follow-ons once the types exist**: the integer `checked_*`
+  family, `to_ascii_char`/`to_ascii_byte`, `Bool.then` — all of whose
+  signatures return `Option` — can then join the builtin method
+  table; the `?` operator and `panic` integration are separate
+  spec-level work.
 
 ## IR-1373: `Option`/`Result` availability frontier — probe map (not yet implemented)
 

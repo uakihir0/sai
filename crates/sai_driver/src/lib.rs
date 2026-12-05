@@ -8105,6 +8105,19 @@ enum ConstLiteralType {
     Unit,
 }
 
+/// A leaf argument of a generic instantiation (`MyOpt<Point>`): every
+/// leaf kind the constructor scans can represent. Nominal leaves map
+/// onto `ConstructorFieldType::Record` exactly like non-generic
+/// nominal payloads. Unlike const literals this table never carries
+/// `Unit` — a unit instantiation argument fails the extraction and the
+/// body gates conservatively.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstantiationLeaf {
+    Primitive(sai_resolve::prelude::PrimTy),
+    Str,
+    Nominal(sai_hir::DefId),
+}
+
 fn resolve_const_literal_type(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
@@ -15252,7 +15265,8 @@ fn check_function_body_primitive_local_block(
     // the per-body unique instantiation under which the bare-def
     // comparison is sound. A conflicting second mention gates the
     // body.
-    let mut generic_instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>> = HashMap::new();
+    let mut generic_instantiations: HashMap<sai_hir::DefId, Vec<InstantiationLeaf>> =
+        HashMap::new();
     // Unannotated `if`/`match` initializers whose branches all yield
     // one record — inferred in the scan fixpoint and verified
     // branch-wise by the kernel.
@@ -15559,7 +15573,7 @@ fn check_function_body_primitive_local_block(
         // invariant, exactly like conflicting signature mentions. The
         // scan must complete before the item walk below so constructor
         // and pattern substitution see the seeded table.
-        let mut let_annotation_instantiations: Vec<(sai_hir::DefId, Vec<ConstLiteralType>)> =
+        let mut let_annotation_instantiations: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> =
             Vec::new();
         {
             let mut collect_let_annotations = |block: &HirBlock<'_>| {
@@ -15658,7 +15672,7 @@ fn check_function_body_primitive_local_block(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let enum_instantiation: Option<Vec<ConstLiteralType>> =
+                        let enum_instantiation: Option<Vec<InstantiationLeaf>> =
                             if enum_param_names.is_empty() {
                                 None
                             } else {
@@ -15672,7 +15686,7 @@ fn check_function_body_primitive_local_block(
                         let substitute_param_leaf = |trimmed: &str,
                                                      enum_param_names: &[String],
                                                      enum_instantiation: Option<
-                            &Vec<ConstLiteralType>,
+                            &Vec<InstantiationLeaf>,
                         >| {
                             let normalized = sai_syntax::normalize_identifier(
                                 trimmed.strip_prefix("r#").unwrap_or(trimmed),
@@ -15682,13 +15696,16 @@ fn check_function_body_primitive_local_block(
                                 .position(|name| *name == normalized)?;
                             let instantiation = enum_instantiation?;
                             match instantiation.get(index) {
-                                Some(ConstLiteralType::Primitive(primitive)) => {
+                                Some(InstantiationLeaf::Primitive(primitive)) => {
                                     Some(sai_ty::typeck::body::ConstructorFieldType::Primitive(
                                         *primitive,
                                     ))
                                 }
-                                Some(ConstLiteralType::Str) => {
+                                Some(InstantiationLeaf::Str) => {
                                     Some(sai_ty::typeck::body::ConstructorFieldType::Str)
+                                }
+                                Some(InstantiationLeaf::Nominal(def)) => {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Record(*def))
                                 }
                                 _ => None,
                             }
@@ -15896,7 +15913,7 @@ fn check_function_body_primitive_local_block(
                                 .strip_prefix("r#")
                                 .unwrap_or(&parsed.type_name),
                         );
-                        let record_instantiation: Option<Vec<ConstLiteralType>> =
+                        let record_instantiation: Option<Vec<InstantiationLeaf>> =
                             if record_param_names.is_empty() {
                                 None
                             } else {
@@ -15929,24 +15946,52 @@ fn check_function_body_primitive_local_block(
                                 // the instantiation when it resolves to
                                 // a primitive; other leaves keep the
                                 // composite/nominal path.
-                                let substituted = record_param_names
+                                let param_index = record_param_names
                                     .iter()
-                                    .position(|name| *name == normalized_field_type)
-                                    .and_then(|index| {
-                                        record_instantiation.as_ref().and_then(|inst| {
-                                            match inst.get(index) {
-                                                Some(ConstLiteralType::Primitive(primitive)) => {
-                                                    Some(*primitive)
-                                                }
-                                                _ => None,
-                                            }
-                                        })
-                                    });
-                                if let Some(primitive) = substituted {
-                                    fields.insert(field_name.clone(), primitive);
-                                } else {
-                                    composite_type_texts
-                                        .insert(field_name.clone(), normalized_field_type);
+                                    .position(|name| *name == normalized_field_type);
+                                let substitution = param_index.and_then(|index| {
+                                    record_instantiation
+                                        .as_ref()
+                                        .and_then(|inst| inst.get(index).copied())
+                                });
+                                match substitution {
+                                    Some(InstantiationLeaf::Primitive(primitive)) => {
+                                        fields.insert(field_name.clone(), primitive);
+                                    }
+                                    // A nominal instantiation substitutes
+                                    // through the composite-field mechanism:
+                                    // the type's scope-visible name keys the
+                                    // leaf exactly like a directly spelled
+                                    // record field type, since scope
+                                    // resolution round-trips the name back
+                                    // to the identical DefId.
+                                    Some(InstantiationLeaf::Nominal(def)) => {
+                                        let nominal_name =
+                                            inputs.record_type_defs.borrow().as_ref().and_then(
+                                                |defs| {
+                                                    defs.iter().find_map(|(name, record_def)| {
+                                                        (*record_def == def).then(|| name.clone())
+                                                    })
+                                                },
+                                            );
+                                        if let Some(nominal_name) = nominal_name {
+                                            composite_type_texts
+                                                .insert(field_name.clone(), nominal_name);
+                                        } else {
+                                            composite_type_texts
+                                                .insert(field_name.clone(), normalized_field_type);
+                                        }
+                                    }
+                                    // `Str` instantiations record in the
+                                    // scan's `Str` set exactly like directly
+                                    // spelled `Str` fields.
+                                    Some(InstantiationLeaf::Str) => {
+                                        str_fields.insert(field_name.clone());
+                                    }
+                                    _ => {
+                                        composite_type_texts
+                                            .insert(field_name.clone(), normalized_field_type);
+                                    }
                                 }
                             }
                         }
@@ -16198,24 +16243,53 @@ fn check_function_body_primitive_local_block(
                 // exactly like foreign enum payload leaves: without a
                 // mention the parameter fields stay absent and their
                 // construction/projection gates.
-                let merged_scan_fields =
-                    |def: &sai_hir::DefId,
-                     scan: &ForeignRecordScan|
-                     -> HashMap<String, sai_resolve::prelude::PrimTy> {
-                        let mut fields = scan.fields.clone();
-                        if !scan.param_fields.is_empty() {
-                            if let Some(instantiation) = generic_instantiations.get(def) {
-                                for (field, index) in &scan.param_fields {
-                                    if let Some(ConstLiteralType::Primitive(primitive)) =
-                                        instantiation.get(*index)
-                                    {
+                // The merged scan triple: primitive fields plus the
+                // composite-text and `Str` additions parameter
+                // substitution produces. Nominal instantiations route
+                // through the composite mechanism by the type's
+                // scope-visible name exactly like the local scan, and
+                // `Str` instantiations join the scan's `Str` set.
+                let merged_scan_fields = |def: &sai_hir::DefId,
+                                          scan: &ForeignRecordScan|
+                 -> (
+                    HashMap<String, sai_resolve::prelude::PrimTy>,
+                    HashMap<String, String>,
+                    HashSet<String>,
+                ) {
+                    let mut fields = scan.fields.clone();
+                    let mut composite_additions: HashMap<String, String> = HashMap::new();
+                    let mut str_additions: HashSet<String> = HashSet::new();
+                    if !scan.param_fields.is_empty() {
+                        if let Some(instantiation) = generic_instantiations.get(def) {
+                            for (field, index) in &scan.param_fields {
+                                match instantiation.get(*index) {
+                                    Some(InstantiationLeaf::Primitive(primitive)) => {
                                         fields.insert(field.clone(), *primitive);
                                     }
+                                    Some(InstantiationLeaf::Nominal(nominal_def)) => {
+                                        let nominal_name =
+                                            inputs.record_type_defs.borrow().as_ref().and_then(
+                                                |defs| {
+                                                    defs.iter().find_map(|(name, record_def)| {
+                                                        (*record_def == *nominal_def)
+                                                            .then(|| name.clone())
+                                                    })
+                                                },
+                                            );
+                                        if let Some(nominal_name) = nominal_name {
+                                            composite_additions.insert(field.clone(), nominal_name);
+                                        }
+                                    }
+                                    Some(InstantiationLeaf::Str) => {
+                                        str_additions.insert(field.clone());
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
-                        fields
-                    };
+                    }
+                    (fields, composite_additions, str_additions)
+                };
                 let defs = inputs.record_type_defs.borrow();
                 if let Some(defs) = defs.as_ref() {
                     for (name, def) in defs.iter() {
@@ -16225,19 +16299,24 @@ fn check_function_body_primitive_local_block(
                         let Some(scan) = foreign.get(def) else {
                             continue;
                         };
-                        records.insert(name.clone(), merged_scan_fields(def, scan));
+                        let (merged_fields, composite_additions, str_additions) =
+                            merged_scan_fields(def, scan);
+                        records.insert(name.clone(), merged_fields);
+                        let mut merged_str_fields = scan.str_fields.clone();
+                        merged_str_fields.extend(str_additions);
                         record_meta.insert(
                             name.clone(),
                             (
                                 scan.type_name_span,
                                 scan.candidates.clone(),
                                 scan.all_fields.clone(),
-                                scan.str_fields.clone(),
+                                merged_str_fields,
                             ),
                         );
-                        if !scan.composite_type_texts.is_empty() {
-                            record_composite_fields
-                                .insert(name.clone(), scan.composite_type_texts.clone());
+                        let mut merged_composite = scan.composite_type_texts.clone();
+                        merged_composite.extend(composite_additions);
+                        if !merged_composite.is_empty() {
+                            record_composite_fields.insert(name.clone(), merged_composite);
                         }
                     }
                 }
@@ -16251,21 +16330,25 @@ fn check_function_body_primitive_local_block(
                         if records.contains_key(scan.declared_name.as_str()) {
                             continue;
                         }
-                        records.insert(scan.declared_name.clone(), merged_scan_fields(def, scan));
+                        let (merged_fields, composite_additions, str_additions) =
+                            merged_scan_fields(def, scan);
+                        records.insert(scan.declared_name.clone(), merged_fields);
+                        let mut merged_str_fields = scan.str_fields.clone();
+                        merged_str_fields.extend(str_additions);
                         record_meta.insert(
                             scan.declared_name.clone(),
                             (
                                 scan.type_name_span,
                                 scan.candidates.clone(),
                                 scan.all_fields.clone(),
-                                scan.str_fields.clone(),
+                                merged_str_fields,
                             ),
                         );
-                        if !scan.composite_type_texts.is_empty() {
-                            record_composite_fields.insert(
-                                scan.declared_name.clone(),
-                                scan.composite_type_texts.clone(),
-                            );
+                        let mut merged_composite = scan.composite_type_texts.clone();
+                        merged_composite.extend(composite_additions);
+                        if !merged_composite.is_empty() {
+                            record_composite_fields
+                                .insert(scan.declared_name.clone(), merged_composite);
                         }
                     }
                 }
@@ -16300,7 +16383,7 @@ fn check_function_body_primitive_local_block(
                         // stays unregistered and its uses gate.
                         let substitute_foreign_leaf = |leaf: &ForeignPayloadLeaf,
                                                        instantiation: Option<
-                            &Vec<ConstLiteralType>,
+                            &Vec<InstantiationLeaf>,
                         >|
                          -> Option<
                             sai_ty::typeck::body::ConstructorFieldType,
@@ -16309,14 +16392,19 @@ fn check_function_body_primitive_local_block(
                                 ForeignPayloadLeaf::Resolved(leaf) => Some(*leaf),
                                 ForeignPayloadLeaf::Param(index) => {
                                     match instantiation.and_then(|inst| inst.get(*index)) {
-                                        Some(ConstLiteralType::Primitive(primitive)) => Some(
+                                        Some(InstantiationLeaf::Primitive(primitive)) => Some(
                                             sai_ty::typeck::body::ConstructorFieldType::Primitive(
                                                 *primitive,
                                             ),
                                         ),
-                                        Some(ConstLiteralType::Str) => {
+                                        Some(InstantiationLeaf::Str) => {
                                             Some(sai_ty::typeck::body::ConstructorFieldType::Str)
                                         }
+                                        Some(InstantiationLeaf::Nominal(def)) => Some(
+                                            sai_ty::typeck::body::ConstructorFieldType::Record(
+                                                *def,
+                                            ),
+                                        ),
                                         _ => None,
                                     }
                                 }
@@ -21416,19 +21504,56 @@ fn resolve_record_type_def(
 /// count is validated by the kernel's signature lowering, which every
 /// admitted body passes first; a mismatch therefore never reaches
 /// here.
+/// A nominal instantiation argument (`MyOpt<Point>`): a single-segment
+/// plain type path resolving fully to a struct or enum definition.
+/// Transparent aliases, nested paths, and parameterized heads stay
+/// outside the slice — the mention simply fails to seed, and the
+/// body's uses gate exactly like other unsupported arguments.
+fn resolve_nominal_instantiation_argument(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<InstantiationLeaf> {
+    let _ = symbols;
+    let _ = inputs;
+    let TyKind::Path(path) = ty.kind else {
+        return None;
+    };
+    if path.root != PathRoot::Plain || path.segments.len() != 1 || path.segments[0].args.is_some() {
+        return None;
+    }
+    let type_paths = type_paths?;
+    match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) if res.resolved_segments == res.segment_count && res.segment_count == 1 => {
+            Some(InstantiationLeaf::Nominal(*def))
+        }
+        _ => None,
+    }
+}
+
 fn resolve_generic_nominal_instantiation(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
-) -> Option<(sai_hir::DefId, Vec<ConstLiteralType>)> {
+) -> Option<(sai_hir::DefId, Vec<InstantiationLeaf>)> {
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
-    if path.root != PathRoot::Plain || path.segments.len() != 1 {
+    // Multi-segment qualified paths (`util.MyOpt<I32>`) instantiate
+    // exactly like single-segment ones: the generic arguments sit on
+    // the last segment, and the path resolution already validates the
+    // qualifier chain through the module-alias machinery (IR-1369).
+    if path.root != PathRoot::Plain {
         return None;
     }
-    let args = path.segments[0].args?;
+    let args = path.segments.last()?.args?;
     if args.args.is_empty() {
         return None;
     }
@@ -21450,12 +21575,24 @@ fn resolve_generic_nominal_instantiation(
     for arg in args.args.iter().copied() {
         match arg {
             GenericArg::Type(arg_ty) => {
-                instantiation.push(resolve_const_literal_type(
-                    *arg_ty,
-                    Some(type_paths),
-                    symbols,
-                    inputs,
-                )?);
+                instantiation.push(
+                    resolve_const_literal_type(*arg_ty, Some(type_paths), symbols, inputs)
+                        .and_then(|literal| match literal {
+                            ConstLiteralType::Primitive(primitive) => {
+                                Some(InstantiationLeaf::Primitive(primitive))
+                            }
+                            ConstLiteralType::Str => Some(InstantiationLeaf::Str),
+                            ConstLiteralType::Unit => None,
+                        })
+                        .or_else(|| {
+                            resolve_nominal_instantiation_argument(
+                                *arg_ty,
+                                Some(type_paths),
+                                symbols,
+                                inputs,
+                            )
+                        })?,
+                );
             }
             _ => return None,
         }
@@ -26993,7 +27130,7 @@ struct PrimitiveFunctionCallSignature {
     /// instantiation, which the call-site scan cross-checks against the
     /// body-wide table before signing. A signature internally
     /// conflicting on one definition never signs at all.
-    instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>>,
+    instantiations: HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
     /// Positions whose parameter type is a tuple or array, keyed by
     /// parameter index. The positional vec holds
     /// `FunctionDirectType::Unit` there — unambiguous because unit-typed
@@ -27083,7 +27220,7 @@ fn signature_generic_instantiations(
     type_paths: Option<&TypeOwnerPathResolution>,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
-) -> HashMap<sai_hir::DefId, Vec<ConstLiteralType>> {
+) -> HashMap<sai_hir::DefId, Vec<InstantiationLeaf>> {
     let mut table = HashMap::new();
     let tys = sig
         .params
@@ -27119,7 +27256,7 @@ fn signature_generic_instantiations(
 /// beyond the table stay unsigned and their calls gate.
 fn signatures_covered_by_body(
     signatures: &HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature>,
-    body_table: &HashMap<sai_hir::DefId, Vec<ConstLiteralType>>,
+    body_table: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
 ) -> HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature> {
     if signatures.values().all(|sig| sig.instantiations.is_empty()) {
         return signatures.clone();
@@ -51857,7 +51994,8 @@ impl RootDatabase {
             let mut composite_parameters = HashMap::new();
             let mut parameters = Vec::with_capacity(sig.params.len());
             let mut params_resolve = true;
-            let mut instantiations: HashMap<sai_hir::DefId, Vec<ConstLiteralType>> = HashMap::new();
+            let mut instantiations: HashMap<sai_hir::DefId, Vec<InstantiationLeaf>> =
+                HashMap::new();
             let mut signature_conflicting = false;
             for (param_index, parameter) in sig.params.iter().enumerate() {
                 if parameter.is_self || parameter.mutable {
