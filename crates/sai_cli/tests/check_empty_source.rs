@@ -6828,20 +6828,51 @@ fn multiparam_generic_instantiations_check() {
 }
 
 #[test]
-fn probe_cr() {
+fn call_return_instantiation_propagation_check() {
+    // `var x = g()` with `g() -> MyOpt<I32>` seeds the caller's
+    // instantiation table from the callee's declared return — the
+    // coverage filter at owner level adopts the instantiations of
+    // directly-called callees, so calls sign and the value flowing
+    // in matches and projects exactly like a signature mention.
+    // Conflicting adoptions gate under the unique-instantiation
+    // invariant; uncalled functions never interfere.
     let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
-    for (label, src) in [
-        ("U1 unannotated var construct+match", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", prelude)),
-        ("U2 direct match on call", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn f() -> I32 {{ match g() {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", prelude)),
-        ("U3 construct from call payload", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v + 1, MyOpt.None => 0 }}\n}}\n", prelude)),
-        ("U4 conflicting calls gate", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nvar y = h()\n0\n}}\n", prelude)),
-        ("U5 non-called function no interference", format!("{}pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\npub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n", prelude)),
+    let mk_g = "pub fn g() -> MyOpt<I32> {{ MyOpt.Some(1\n)\n}}\n";
+    for src in [
+        format!(
+            "{}{}pub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+        format!(
+            "{}{}pub fn f() -> I32 {{ match g() {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+        format!(
+            "{}{}pub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v + 1, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
+        // An uncalled function at a conflicting instantiation does
+        // not interfere — adoption keys off actual call sites.
+        format!(
+            "{}{}pub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nmatch x {{ MyOpt.Some(v) => v, MyOpt.None => 0 }}\n}}\n",
+            prelude, mk_g
+        ),
     ] {
-        let output = run_check(&src, "", &[], &[]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let status = if output.status.success() { "pass".to_owned() } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") { "GATED[fni]".to_owned() } else { "GATED[other]".to_owned() };
-        println!("=== {}: {}", label, status);
+        assert!(run_check(&src, "", &[], &[]).status.success());
     }
+    // Calling two callees at conflicting instantiations of the same
+    // definition gates the body conservatively.
+    let conflict = run_check(
+        &format!(
+            "{}{}pub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nvar y = h()\n0\n}}\n",
+            prelude, mk_g
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
 }
 
 #[test]

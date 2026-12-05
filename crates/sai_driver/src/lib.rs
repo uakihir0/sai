@@ -15692,9 +15692,6 @@ fn check_function_body_primitive_local_block(
                     }
                 }
             }
-            if std::env::var("CR_DEBUG").is_ok() {
-                eprintln!("cr-debug: function_returns len {}", function_returns.len());
-            }
             if !function_returns.is_empty() {
                 let mut collect_call_returns = |block: &HirBlock<'_>| {
                     visit_block_expressions(block, &mut |expression| {
@@ -15710,30 +15707,22 @@ fn check_function_body_primitive_local_block(
                         {
                             return;
                         }
-                        if std::env::var("CR_DEBUG").is_ok() {
-                            eprintln!("cr-debug: saw plain call expr");
-                        }
                         let Ok(callee_name) = symbols.resolve(callee_path.segments[0].name.sym)
                         else {
                             return;
                         };
                         let normalized = sai_syntax::normalize_identifier(
-                            callee_name.strip_prefix("r#").unwrap_or(callee_name.as_ref()),
+                            callee_name
+                                .strip_prefix("r#")
+                                .unwrap_or(callee_name.as_ref()),
                         );
-                        if std::env::var("CR_DEBUG").is_ok() {
-                            eprintln!("cr-debug: call {} returns-map {:?}", normalized, function_returns.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
-                        }
                         for (function_name, ret_ty) in &function_returns {
                             if *function_name == normalized {
-                                let before = call_return_instantiations.len();
                                 collect_ast_generic_instantiations(
                                     ret_ty,
                                     inputs,
                                     &mut call_return_instantiations,
                                 );
-                                if std::env::var("CR_DEBUG").is_ok() {
-                                    eprintln!("cr-debug: extracted {} entries", call_return_instantiations.len() - before);
-                                }
                             }
                         }
                     });
@@ -15756,9 +15745,6 @@ fn check_function_body_primitive_local_block(
                     slot.insert(instantiation);
                 }
             }
-        }
-        if std::env::var("CR_DEBUG").is_ok() {
-            eprintln!("cr-debug: table now {} entries", generic_instantiations.len());
         }
         if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
             let mut records: HashMap<String, HashMap<String, sai_resolve::prelude::PrimTy>> =
@@ -21892,9 +21878,8 @@ fn collect_ast_generic_instantiations(
     else {
         return;
     };
-    let normalized_type = sai_syntax::normalize_identifier(
-        name_text.strip_prefix("r#").unwrap_or(name_text),
-    );
+    let normalized_type =
+        sai_syntax::normalize_identifier(name_text.strip_prefix("r#").unwrap_or(name_text));
     let def = inputs
         .record_type_defs
         .borrow()
@@ -27584,6 +27569,71 @@ fn signature_generic_instantiations(
 /// consistent instantiation per definition — values can never cross
 /// instantiations through a call. Callees whose instantiations reach
 /// beyond the table stay unsigned and their calls gate.
+/// Adopt the instantiations of directly-called callees into the
+/// body table: `var x = g()` with `g() -> MyOpt<I32>` must cover the
+/// callee even when nothing in the body's own signature mentions the
+/// type. The scan resolves callees through the same module-path
+/// entries the call-site indexer uses; conflicting candidates skip
+/// rather than adopt, so the body gates exactly like a genuine
+/// multi-instantiation use. Only the callee's output-relevant
+/// coverage matters, but the signature table does not separate
+/// output from parameter mentions — in the unique-instantiation
+/// world a call site shares the callee's instantiation either way,
+/// so full adoption is the consistent semantics.
+fn adopt_called_signature_instantiations(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    inputs: &CurrentOwnerInputs,
+    body_table: &mut HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+) {
+    let ExprKind::Block(block) = body.value.kind else {
+        return;
+    };
+    let mut candidates: Vec<(sai_hir::DefId, Vec<InstantiationLeaf>)> = Vec::new();
+    visit_block_expressions(block, &mut |expression| {
+        let ExprKind::Call {
+            callee, base: None, ..
+        } = expression.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(path) = callee.kind else {
+            return;
+        };
+        if path.root != PathRoot::Plain
+            || path.segments.len() != 1
+            || path.segments[0].args.is_some()
+        {
+            return;
+        }
+        let Some(PathRes {
+            base: Res::Def(DefKind::Fn, target),
+            resolved_segments: 1,
+            segment_count: 1,
+        }) = module_paths.paths.get(&path.hir_id)
+        else {
+            return;
+        };
+        if let Some(signature) = signatures.get(target) {
+            for (def, instantiation) in &signature.instantiations {
+                candidates.push((*def, instantiation.clone()));
+            }
+        }
+    });
+    for (def, instantiation) in candidates {
+        match body_table.entry(def) {
+            std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != instantiation => {
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(instantiation);
+            }
+        }
+    }
+    let _ = inputs;
+}
+
 fn signatures_covered_by_body(
     signatures: &HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature>,
     body_table: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
@@ -53854,7 +53904,7 @@ impl RootDatabase {
                                         )),
                                         Err(error) => Err(error.clone()),
                                     };
-                                    let body_generic_table = match hir_owner.node {
+                                    let mut body_generic_table = match hir_owner.node {
                                         OwnerNode::Item(item) => match item.kind {
                                             ItemKind::Fn { sig, .. } => {
                                                 signature_generic_instantiations(
@@ -53868,6 +53918,15 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    if let Ok(module_paths) = module_paths.as_ref() {
+                                        adopt_called_signature_instantiations(
+                                            body,
+                                            module_paths,
+                                            &primitive_function_call_signatures,
+                                            &inputs,
+                                            &mut body_generic_table,
+                                        );
+                                    }
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,

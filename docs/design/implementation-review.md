@@ -526,6 +526,22 @@ remaining use-position frontier is precisely mapped by instrumentation:
   kernel walk. Closing it needs either driver-side pre-walk callee
   resolution or a deferred seeding pass — bounded but genuinely
   new infrastructure, distinct from more scan substitution.
+  **Update — root cause pinned by probe**: the in-body scan table
+  is not the bottleneck. `signatures_covered_by_body` filters
+  which callees sign at all, and it runs at owner level with a
+  `body_generic_table` derived ONLY from the signature
+  (`signature_generic_instantiations`) — before the body checker
+  runs, so no in-body seeding can ever reach it. Even
+  `var x = g(); 0` gates because the call itself never signs.
+  When the signature mentions the instantiation the same call
+  passes end to end, so the fix is architectural: compute the
+  full body table at owner level — signature + let annotations +
+  return-instantiation adoption from directly-called callees —
+  keyed off the callee signature's own `instantiations` map
+  (careful: it merges parameter and return mentions, so adoption
+  must key off the OUTPUT type only), and thread it into both
+  the coverage filter and the body checker so the two tables
+  cannot diverge.
 - Construction-scan findings (post-#650 probes): unit variants of
   generic enums already register in the variant scan unconditionally,
   so `let x = MyOpt.None` checks without any new machinery — correct,
