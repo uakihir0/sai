@@ -2372,6 +2372,7 @@ fn scanner_payload_type_is_supported(
     imported_names: &HashSet<String>,
     str_shadowed: bool,
     pub_exposed: bool,
+    generic_names: &HashSet<String>,
 ) -> bool {
     matches!(
         type_text,
@@ -2391,6 +2392,9 @@ fn scanner_payload_type_is_supported(
             | b"F32"
             | b"F64"
     ) || (type_text == b"Str" && !str_shadowed)
+        || std::str::from_utf8(type_text)
+            .ok()
+            .is_some_and(|text| generic_names.contains(&normalize_type_name(text)))
         || {
             let Ok(text) = std::str::from_utf8(type_text) else {
                 return false;
@@ -2425,6 +2429,7 @@ fn scanner_type_text_is_supported(
     imported_names: &HashSet<String>,
     str_shadowed: bool,
     pub_exposed: bool,
+    generic_names: &HashSet<String>,
 ) -> bool {
     use sai_syntax::ast::AstNode as _;
 
@@ -2439,7 +2444,40 @@ fn scanner_type_text_is_supported(
         imported_names,
         str_shadowed,
         pub_exposed,
+        generic_names,
     )
+}
+
+// Type parameters of a nominal declaration admit when every parameter
+// is a plain type parameter — no const parameters, no bounds — with
+// unique names. Returns the normalized parameter names so payload and
+// field validation can recognize them as in-scope type names. The
+// kernel revalidates binder structure during lowering; this is only
+// the syntactic admission gate.
+fn generic_type_param_names(
+    params: Option<sai_syntax::ast::GenericParamList>,
+) -> Option<HashSet<String>> {
+    use sai_syntax::ast::AstNode as _;
+
+    let params = params?;
+    let mut names = HashSet::new();
+    let mut count = 0usize;
+    let all_plain = params.params().all(|param| {
+        count += 1;
+        let sai_syntax::ast::GenericParam::Type(type_param) = param else {
+            return false;
+        };
+        let has_bounds = type_param
+            .syntax()
+            .children()
+            .any(|child| sai_syntax::ast::BoundList::can_cast(child.kind()));
+        !has_bounds
+            && type_param
+                .name()
+                .and_then(|name| name.token())
+                .is_some_and(|token| names.insert(normalize_type_name(token.text())))
+    });
+    (all_plain && count > 0).then_some(names)
 }
 
 // Enum declarations admit like records: no attributes, generics,
@@ -2457,11 +2495,19 @@ fn check_enum_decl_variants_supported(
 ) -> bool {
     use sai_syntax::ast::AstNode as _;
 
+    let has_generic_list = enumeration
+        .syntax()
+        .children()
+        .any(|child| sai_syntax::ast::GenericParamList::can_cast(child.kind()));
+    let generic_names = if has_generic_list {
+        let Some(names) = generic_type_param_names(enumeration.generic_params()) else {
+            return false;
+        };
+        names
+    } else {
+        HashSet::new()
+    };
     if enumeration.attrs().next().is_some()
-        || enumeration
-            .syntax()
-            .children()
-            .any(|child| sai_syntax::ast::GenericParamList::can_cast(child.kind()))
         || enumeration
             .syntax()
             .descendants()
@@ -2492,6 +2538,7 @@ fn check_enum_decl_variants_supported(
                 imported_names,
                 str_shadowed,
                 decl_is_public,
+                &generic_names,
             )
         };
         let tuple_ok = variant

@@ -6544,6 +6544,70 @@ fn qualified_record_variant_patterns_check() {
 }
 
 #[test]
+fn probe_gen_diag() {
+    let output = run_check(
+        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for l in stdout.lines() {
+        if l.contains("\"code\"") {
+            println!("=== {}", &l[..l.len().min(260)]);
+        }
+    }
+    if !stdout.contains("\"code\"") {
+        println!("=== no diagnostics, success: {}", output.status.success());
+    }
+}
+
+#[test]
+fn generic_enum_declarations_check() {
+    // Type-parameter-only generic enum declarations check: the kernel's
+    // payload-template machinery validates binders, and unused type
+    // parameters are explicitly legal (spec 05 §5.2.1 — no diagnostic).
+    for source in [
+        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
+        "enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
+        "pub enum MyRes<T, E> {\nOk(T),\nErr(E),\n}\npub fn f() -> I32 { 1\n}\n",
+        "pub enum MyOpt<T> {\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "generic enum declaration checks: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Bounded, const, and duplicate parameters stay conservatively gated:
+    // the admission layer admits only plain type parameters.
+    for source in [
+        "pub enum MyOpt<T: Copy> {\nSome(T),\n}\npub fn f() -> I32 { 1\n}\n",
+        "pub enum MyOpt<const N: USize> {\nNone,\n}\npub fn f() -> I32 { 1\n}\n",
+        "pub enum MyOpt<T, T> {\nSome(T),\n}\npub fn f() -> I32 { 1\n}\n",
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "unsupported generic shapes stay gated: {source}"
+        );
+    }
+    // Uses of generic types in signatures, construction, and match are
+    // the next slices and remain gated for now.
+    let output = run_check(
+        "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\npub fn f(x: MyOpt<I32>) -> I32 { 0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "generic type annotations remain gated pending the instantiation slice"
+    );
+}
+
+#[test]
 fn fn_only_multi_module_packages_check() {
     let other_mod = "pub enum Other {\nA,\n}\n";
     // A lone function body in the root module checks even when sibling
