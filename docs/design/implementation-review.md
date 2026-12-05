@@ -311,6 +311,21 @@ remaining frontier is exactly:
   builtin-type instantiation and the constructor/match surface, not
   a from-scratch generics implementation.
 
+Follow-up probe refinements (post-layer-1): chained method calls were
+never a frontier — the original probe chained `double() -> I32`, which
+is ill-typed in any language (no `double` on `I32`), and the compiler
+correctly reported METHOD_NOT_FOUND; valid self-returning chains
+(`p.inc().inc()`, including on temporaries and in tail position) all
+check. Nested records declare, construct, and project (`o.inner.x`),
+enum variants with record payloads construct and match, `Str` literals
+bind and pass as parameters, and nested direct calls all check. The
+boolean-operator matrix is the genuine remaining bread-and-butter
+slice: `if x < 2` checks, but pure-literal comparisons (`1 < 2`) and
+logical operators over literals or comparisons (`true && true`, `1 < 2
+&& 3 < 4`, `!false`) gate — mostly the ambiguous-literal-inference
+shapes the stage-0 operator slice deliberately excludes, plus logical
+operators not yet admitting comparison operands.
+
 Cautionary note for future probes, learned again this session:
 receiver syntax is `self: borrow Self` (not bare `self`), record
 declarations are `type X { ... }` (not `pub record X`), and string
