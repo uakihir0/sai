@@ -2682,6 +2682,51 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1335 — derive architecture deep-dive (implementation map)
+
+**Status: analysis.** The derive infrastructure is substantially
+pre-built; the remaining work is wiring, not construction:
+
+**Existing infrastructure:**
+- `ValidatedAttrs.derives: Vec<(LangItem, Span)>` (attrs.rs:686) —
+  derive parsing/validation is complete
+- HIR lowering synthesizes derived impls: `validated_derive_sources`
+  (lower.rs:4533) validates at stage 2 internally and lower.rs:1172
+  installs `DefPathData::DerivedImpl` child definitions — derived
+  impls are first-class HIR defs
+- The stage gate does not hard-fail: `validate_attrs_at_stage` pushes
+  `FEATURE_NOT_IMPLEMENTED` into `validated.diagnostics` and
+  continues — so derived impls likely already exist in HIR today,
+  blocked only by the unsuppressed diagnostic
+
+**The export_name pattern (the established partial-stage mechanism):**
+- `IMPLEMENTED_ATTRIBUTE_STAGE = 0` (attrs.rs:473) stays fixed;
+  higher-stage attributes ship via narrow APIs
+- `validate_export_name` validates the attribute separately at its
+  real schema stage
+- package_scopes.rs (~4612/9948/10053+) **suppresses** the generic
+  feature diagnostic by matching `feature == "attribute @export_name"`
+  and the attribute span, once the attribute is actually implemented
+- Derive follows the same pattern: suppress the `@derive` diagnostic
+  only where the derive is genuinely wired end-to-end
+
+**Remaining implementation (the actual work):**
+1. Equality without general trait resolution: derived `PartialEq` on
+   fieldless enums is semantically structural discriminant comparison
+   — the derived impl IS compiler-generated structural comparison per
+   spec, so admitting `==`/`!=` as a builtin structural operation
+   *conditional on the type deriving PartialEq* is spec-conformant
+   without a general trait solver. The HIR derived-impl records
+   provide the condition.
+2. Kernel scan admission for `Binary(Eq|Ne)` with same-enum operands
+   + derive check, typed as `Bool` — kernel internals are intricate
+   (body.rs admission chains); the driver scan mirroring is the bulk
+   of the work
+3. Diagnostic parity: equality on non-derived enums must error
+   (missing bound), not silently pass
+4. `for` loops need *real* trait method resolution — the structural
+   shortcut does not extend there; `for` waits for the general solver
+
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
 **Status: analysis.** Probes and spec pins for the derive slice:
