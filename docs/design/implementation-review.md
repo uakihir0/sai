@@ -2682,6 +2682,41 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1334 — equality/derive implementation requirements (spec-derived)
+
+**Status: analysis.** Probes and spec pins for the derive slice:
+
+- Primitive equality (`1 == 2`) passes today; enum equality
+  (`e == f`) gates. The gap is enum dispatch only.
+- **spec 06 §6.8 (line 464):** `a == b` requires `A : PartialEq` and
+  means `PartialEq.eq(borrow a, borrow b)` — implicit shared borrows,
+  operands never move/copy. Comparison is trait-dispatched, never
+  structural-by-default.
+- **spec 05 line 228:** enums normally get `PartialEq` by
+  `@derive(PartialEq)` — so equality without the derive must error
+  (trait-bound failure), not silently succeed.
+- **spec 05 lines 726-731:** primitives, `()`, `Never` have
+  compiler-provided `Copy`/`Clone`; tuples/references get conditional
+  impls. These are the lang-item synthesis targets.
+- **Attribute rejection mechanism:** `validate_attrs_at_stage` in
+  `crates/sai_hir/src/attrs.rs` (~line 781) rejects any attribute
+  whose schema stage exceeds `implemented_stage` — `@derive` is
+  schema-tagged stage 2. The acceptance path is therefore not a stage
+  bump but recording the derive as an implemented slice: the schema
+  validation must learn which derivations the current build actually
+  lowers (the same staged-item pattern the library uses).
+
+**Minimal corpus slice ordering (refined):**
+1. `@derive` acceptance for exactly `Copy, Clone, PartialEq, Eq` on
+   fieldless enums — recorded on the type's HIR/scope entry
+2. Kernel equality admission: `==`/`!=` on fieldless enum operands of
+   the same type checks as `Bool` when the type derives `PartialEq`;
+   without the derive the mismatch/bound error surfaces, not a silent
+   pass
+3. Copy/Clone/Eq need no operational machinery until ownership lands
+   — they are vacuous in the current checker — but the derive must
+   still record them for future coherence
+
 ### IR-1333 — the traits arc is the next epic (corpus-critical path)
 
 **Status: analysis.** Every remaining corpus blocker resolves to
