@@ -37587,14 +37587,20 @@ fn bare_none_primitive_mismatch_parity_check() {
 #[test]
 fn zzz_probe_generic_fns() {
     for (label, source) in [
-        // identity — the canonical generic function
-        ("identity-def", "pub fn identity<T>(x: T) -> T {\nx\n}\n"),
-        // identity + call with concrete type
-        ("identity-call", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity(1)\n}\n"),
+        // identity — definition only
+        ("identity-def", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\n1\n}\n"),
+        // identity + explicit-instantiation call
+        ("identity-call", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<I32>(1)\n}\n"),
+        // identity + bare call (inference — should still gate)
+        ("identity-bare-call", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity(1)\n}\n"),
+        // two distinct instantiations — should still gate in v1
+        ("identity-two-inst", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nlet a = identity<I32>(1)\nlet b = identity<I64>(2)\na\n}\n"),
+        // wrong arg type against the substitution — should be TYPE_MISMATCH
+        ("identity-wrong-arg", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<I32>(true)\n}\n"),
+        // same-type repeated instantiation — should pass (dedup to one)
+        ("identity-repeat", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nlet a = identity<I32>(1)\nidentity<I32>(a)\n}\n"),
         // non-generic control
         ("ctrl-plain", "pub fn g(x: I32) -> I32 {\nx\n}\npub fn f() -> I32 {\ng(1)\n}\n"),
-        // generic record already works?
-        ("ctrl-generic-record", "pub enum E<T> { A(T) }\npub fn f() -> I32 {\n1\n}\n"),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -37602,6 +37608,8 @@ fn zzz_probe_generic_fns() {
             "GATE"
         } else if stdout.contains("TYPE_MISMATCH") {
             "TYPE_MISMATCH"
+        } else if stdout.contains("WRONG_ARGUMENT_COUNT") {
+            "ARITY"
         } else if stdout.contains("UNRESOLVED") {
             "UNRESOLVED"
         } else if !output.status.success() {
@@ -37609,7 +37617,11 @@ fn zzz_probe_generic_fns() {
         } else {
             "-"
         };
+        let stderr = String::from_utf8_lossy(&output.stderr);
         println!("PROBE {label}: success={} code={code}", output.status.success());
+        for line in stderr.lines().filter(|l| l.contains("GENDEBUG")).take(6) {
+            println!("  {line}");
+        }
     }
 }
 
