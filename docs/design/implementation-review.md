@@ -2746,6 +2746,27 @@ frontier the composite type display slices track).
      (def → leaves) with the unique-instantiation invariant, seeded by
      `signature_generic_instantiations` (28498): the per-instantiation
      body re-check reuses it with the substitution leaves installed.
+- **Implementation step plan (ordered):** (1) resolution transform
+  `TypeOwnerPathResolution::with_typaram_substitution` — landed,
+  rewrites single-segment `TyParam` resolutions to the substituted
+  primitive. (2) Scan-side signing in `direct_primitive_call_site`:
+  admit callee paths whose single segment carries type arguments when
+  the target is in the transparent generic table; read the
+  substitution off the syntactic arguments (primitive names resolved
+  through the primitive prelude — no resolution-table dependency),
+  substitute the transparent positions, emit the ordinary kernel
+  `PrimitiveCallSignature`. (3) Instantiation collection: a pre-pass
+  lowering all bodies per package gathering (generic target, argument
+  vector) pairs, deduplicated — the same scan walk as (2) keyed off
+  the generic table. (4) Body admission: the master gate in
+  `check_function_body_type` admits transparent generic owners that
+  have at least one collected instantiation;
+  `check_function_body_primitive_local_block` (~15507) rebuilds once
+  per substitution with the transformed resolution table, and the
+  owner check merges the per-instantiation results. (5) Inference
+  from argument types — the spec's actual model (05 line 1113) — is a
+  later kernel-adjacent slice; explicit arguments stay valid either
+  way.
 - **Substitution implementation insight (surveyed):** body inputs
   seed parameter bindings through `initial_bindings` /
   `nominal_initial_bindings` built from `sig.params` (~15526), and

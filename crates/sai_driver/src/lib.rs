@@ -3110,6 +3110,34 @@ impl TypeOwnerPathResolution {
         self
     }
 
+    /// Apply a type-parameter substitution for one transparent generic
+    /// instantiation: every path resolving to one of the function's own
+    /// type parameters resolves to the substituted primitive instead.
+    /// Signature extraction, binding seeds, scan admissions, and kernel
+    /// inputs all consume this table, so the rewrite alone makes the
+    /// whole downstream pipeline see the instantiated concrete types.
+    /// Only complete single-segment resolutions rewrite — a bare type
+    /// parameter is the only shape the transparent form admits.
+    pub(crate) fn with_typaram_substitution(
+        mut self,
+        substitution: &HashMap<DefId, sai_resolve::prelude::PrimTy>,
+    ) -> Self {
+        if substitution.is_empty() {
+            return self;
+        }
+        for resolution in self.paths.values_mut() {
+            if let Res::Def(DefKind::TyParam, def) = resolution.base {
+                if resolution.resolved_segments == 1
+                    && resolution.segment_count == 1
+                    && substitution.contains_key(&def)
+                {
+                    resolution.base = Res::PrimTy(substitution[&def]);
+                }
+            }
+        }
+        self
+    }
+
     pub fn deferred_paths(&self) -> &[DeferredPath] {
         &self.deferred_paths
     }
