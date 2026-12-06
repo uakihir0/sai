@@ -28921,6 +28921,8 @@ fn direct_primitive_call_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    transparent_generics: &HashMap<DefId, TransparentGenericSignature>,
+    primitive_prelude: Option<&sai_resolve::prelude::Prelude>,
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
@@ -28941,6 +28943,8 @@ fn direct_primitive_call_sites(
         block,
         module_paths,
         signatures,
+        transparent_generics,
+        primitive_prelude,
         requesting_package,
         inputs,
         members,
@@ -29313,6 +29317,8 @@ fn index_direct_call_sites_in_block(
     block: &HirBlock<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    transparent_generics: &HashMap<DefId, TransparentGenericSignature>,
+    primitive_prelude: Option<&sai_resolve::prelude::Prelude>,
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
@@ -29328,6 +29334,8 @@ fn index_direct_call_sites_in_block(
             expression,
             module_paths,
             signatures,
+            transparent_generics,
+            primitive_prelude,
             requesting_package,
             inputs,
             members,
@@ -29339,10 +29347,85 @@ fn index_direct_call_sites_in_block(
     });
 }
 
+/// Sign a call to a transparent generic function whose callee carries
+/// explicit type arguments: the substitution comes straight from the
+/// syntactic arguments, each a bare primitive type name. Any other
+/// shape — inference-needed bare callees, non-primitive arguments,
+/// arity mismatches — signs nothing and the call gates as before.
+fn explicit_generic_call_signature(
+    callee: &HirExpr<'_>,
+    generic: &TransparentGenericSignature,
+    prelude: Option<&sai_resolve::prelude::Prelude>,
+) -> Option<sai_ty::typeck::body::PrimitiveCallSignature> {
+    let prelude = prelude?;
+    let ExprKind::Path(path) = callee.kind else {
+        return None;
+    };
+    let args = path.segments[0].args?;
+    if args.args.len() != generic.type_params.len() {
+        return None;
+    }
+    let mut substitution = HashMap::new();
+    for (param, arg) in generic.type_params.iter().zip(args.args) {
+        let GenericArg::Type(ty) = arg else {
+            return None;
+        };
+        let TyKind::Path(arg_path) = ty.kind else {
+            return None;
+        };
+        if arg_path.root != sai_hir::types::PathRoot::Plain
+            || arg_path.segments.len() != 1
+            || arg_path.segments[0].args.is_some()
+        {
+            return None;
+        }
+        let Some(sai_resolve::prelude::PreludeBinding::Primitive(primitive)) =
+            prelude.get(arg_path.segments[0].name.sym)
+        else {
+            return None;
+        };
+        substitution.insert(*param, *primitive);
+    }
+    let position = |position: &TransparentGenericType| {
+        match position {
+            TransparentGenericType::TypeParam(def) => substitution
+                .get(def)
+                .map(|primitive| sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive)),
+            TransparentGenericType::Primitive(primitive) => {
+                Some(sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive))
+            }
+            TransparentGenericType::Str => Some(sai_ty::typeck::body::PrimitiveCallParameter::Str),
+            TransparentGenericType::Unit => None,
+        }
+    };
+    let parameters = generic
+        .parameters
+        .iter()
+        .map(position)
+        .collect::<Option<Vec<_>>>()?;
+    let output = match &generic.output {
+        TransparentGenericType::TypeParam(def) => substitution.get(def).map(|primitive| {
+            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
+        })?,
+        TransparentGenericType::Primitive(primitive) => {
+            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
+        }
+        TransparentGenericType::Str => sai_ty::typeck::body::PrimitiveCallOutput::Str,
+        TransparentGenericType::Unit => sai_ty::typeck::body::PrimitiveCallOutput::Unit,
+    };
+    Some(sai_ty::typeck::body::PrimitiveCallSignature {
+        callee: callee.hir_id,
+        parameters,
+        output,
+    })
+}
+
 fn direct_primitive_call_site(
     expression: &HirExpr<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    transparent_generics: &HashMap<DefId, TransparentGenericSignature>,
+    primitive_prelude: Option<&sai_resolve::prelude::Prelude>,
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
@@ -29362,11 +29445,14 @@ fn direct_primitive_call_site(
         ExprKind::Path(path) => {
             if path.root != PathRoot::Plain
                 || path.segments.len() != 1
-                || path.segments[0].args.is_some()
                 || !is_plain_ascii_identifier(path.segments[0].name, inputs)
             {
                 return None;
             }
+            // A callee carrying explicit type arguments never signs
+            // against the primitive table — the generic fallback below
+            // reads the substitution off them instead. Bare callees
+            // keep the primitive path exactly as before.
             let Some(PathRes {
                 base: Res::Def(DefKind::Fn, target),
                 resolved_segments: 1,
@@ -29500,7 +29586,16 @@ fn direct_primitive_call_site(
     if target.package != requesting_package {
         return None;
     }
-    let signature = signatures.get(&target)?;
+    let Some(signature) = signatures.get(&target) else {
+        // Not a primitive-signed function: a transparent generic whose
+        // callee carries explicit primitive type arguments signs by
+        // substitution. Anything else gates exactly as before.
+        return explicit_generic_call_signature(
+            callee,
+            transparent_generics.get(&target)?,
+            primitive_prelude,
+        );
+    };
     (signature.owner.def_id.to_def_id() == target
         && signature.owner.def_id.package() == requesting_package)
         .then(|| {
@@ -55372,6 +55467,8 @@ impl RootDatabase {
                                                 body,
                                                 module_paths,
                                                 &covered_signatures,
+                                                &transparent_generic_signatures,
+                                                self.primitive_prelude.as_ref().ok(),
                                                 collection.module_tree.package,
                                                 &inputs,
                                                 &module_members,
@@ -65801,6 +65898,8 @@ impl RootDatabase {
                                         body,
                                         &module,
                                         &covered_signatures,
+                                        &transparent_generic_signatures,
+                                        self.primitive_prelude.as_ref().ok(),
                                         collection.module_tree.package,
                                         &inputs,
                                         &module_members,
