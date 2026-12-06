@@ -17489,6 +17489,45 @@ fn check_function_body_primitive_local_block(
                             return;
                         }
                     }
+                    // Bare `None` as a value path — a unit variant, so
+                    // the path itself is the construction. The kernel
+                    // keys unit variants purely by hir id, so the scan
+                    // keys the path's own id exactly like the qualified
+                    // `Option.None` field expression. Shadowing uses the
+                    // same discipline as the call shape; `Some`/`Ok`/
+                    // `Err` are tuple variants — a bare path naming one
+                    // is a constructor-as-value, which is stage 2.
+                    if let ExprKind::Path(bare_path) = expression.kind
+                        && bare_path.root == PathRoot::Plain
+                        && bare_path.segments.len() == 1
+                        && bare_path.segments[0].args.is_none()
+                        && let Ok(raw_bare) = symbols.resolve(bare_path.segments[0].name.sym)
+                    {
+                        let bare = sai_syntax::normalize_identifier(
+                            raw_bare.strip_prefix("r#").unwrap_or(raw_bare.as_ref()),
+                        );
+                        if bare == "None" {
+                            let shadowed = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|defs| defs.contains_key(bare.as_str()))
+                                || locals.paths.contains_key(&bare_path.hir_id);
+                            let is_registered_unit = enum_unit_variants
+                                .get("Option")
+                                .is_some_and(|variants| variants.contains("None"));
+                            if !shadowed && is_registered_unit
+                                && let Some(def) = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get("Option").copied())
+                            {
+                                enum_variant_sites.insert(expression.hir_id, def);
+                            }
+                            return;
+                        }
+                    }
                     // Tuple variant constructions are calls whose callee
                     // is the `Enum.Variant` field path — `Shape.Circle(1)`.
                     let (base, name, site_hir_id) = match expression.kind {

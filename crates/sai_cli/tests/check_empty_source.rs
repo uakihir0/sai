@@ -36467,6 +36467,29 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn zzz_probe_none_value() {
+    for (label, source) in [
+        (
+            "let-none",
+            "pub fn f() -> I32 {\nlet x: Option<I32> = None\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "return-none",
+            "pub fn f() -> Option<I32> {\nNone\n}\n",
+        ),
+        (
+            "arg-none",
+            "pub fn g(x: Option<I32>) -> I32 {\n0\n}\npub fn f() -> I32 {\ng(None)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let codes: Vec<String> = stdout.split("\"code\":\"").skip(1).filter_map(|s| s.split('\"').next().map(|c| c.to_owned())).collect();
+        println!("PROBE {label}: success={} codes={:?}", output.status.success(), codes);
+    }
+}
+
+#[test]
 fn bare_prelude_variant_patterns_check() {
     // Bare prelude variants in match patterns — `Some(v) => ..`,
     // `None => ..` — resolve to the synthesized `sai:core` enums at
