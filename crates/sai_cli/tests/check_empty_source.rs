@@ -36467,37 +36467,97 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
-fn zzz_probe_checked_methods() {
-    // Frontier probe for the integer checked_* family: the methods
-    // return Option<Self>, so the kernel's builtin-method table (today
-    // primitive-only outputs) must learn nominal outputs first.
+fn integer_checked_methods_check() {
+    // The integer `checked_*` family (spec §16.8.2) yields
+    // `Option<Self>` — the first builtin methods with nominal outputs.
+    // Annotated constructions check end to end: the annotation seeds
+    // the body-wide unique instantiation, so payload typing in the
+    // match needs no new machinery. Covers the `Self`-arity methods
+    // (`checked_add`/`sub`/`mul`/`div`/`rem`), the `U32`-arity ones
+    // (`checked_shl`/`shr`/`pow`), and the nullary ones
+    // (`checked_neg` everywhere, `checked_abs` signed-only,
+    // `checked_next_power_of_two` unsigned-only).
     for (label, source) in [
         (
-            "checked_add-let",
+            "self-arity",
             "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
         ),
         (
-            "checked_add-unannotated",
-            "pub fn f(x: I32) -> I32 {\nlet r = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+            "unsigned receiver",
+            "pub fn f(x: U32) -> I32 {\nlet r: Option<U32> = x.checked_sub(1)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
         ),
         (
-            "wrapping_add-control",
-            "pub fn f(x: I32) -> I32 {\nx.wrapping_add(1)\n}\n",
+            "u32-arity",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_shl(2)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "nullary",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_neg()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "signed-only nullary",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_abs()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "unsigned-only nullary",
+            "pub fn f(x: U32) -> I32 {\nlet r: Option<U32> = x.checked_next_power_of_two()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Diagnostics: wrong argument types report TYPE_MISMATCH, wrong
+    // arity WRONG_ARGUMENT_COUNT, and a signed-only method on an
+    // unsigned receiver METHOD_NOT_FOUND — exactly like the primitive
+    // method table.
+    for (label, source, code) in [
+        (
+            "wrong argument type",
+            "pub fn f(x: I32, y: I64) -> I32 {\nlet r: Option<I32> = x.checked_add(y)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "wrong arity",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_add()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "signed-only on unsigned",
+            "pub fn f(x: U32) -> I32 {\nlet r: Option<U32> = x.checked_abs()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+            "METHOD_NOT_FOUND",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut codes: Vec<String> = stdout
-            .lines()
-            .filter(|l| l.contains("\"code\""))
-            .take(2)
-            .map(|l| l.chars().take(200).collect())
-            .collect();
-        codes.dedup();
-        println!(
-            "PROBE {label}: success={} codes={:?}",
-            output.status.success(),
-            codes
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+    // Instantiation consistency: the output is `Option<Self>` with
+    // `Self` the receiver's type, so an annotation disagreeing with
+    // the receiver can never type — it gates conservatively (sound;
+    // the instantiation-level diagnostic is a documented frontier).
+    // Unannotated construction gates like every unannotated generic
+    // construction does.
+    for (label, source) in [
+        (
+            "instantiation mismatch",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I64> = x.checked_add(1)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "unannotated",
+            "pub fn f(x: I32) -> I32 {\nlet r = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should stay gated in this slice"
         );
     }
 }
