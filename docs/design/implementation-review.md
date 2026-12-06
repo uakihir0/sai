@@ -2621,6 +2621,31 @@ frontier the composite type display slices track).
   inference resolution), and composite leaf positions still gate;
   each is a follow-up on the same infrastructure.
 
+### IR-1328 — `-> Never` return annotations: layered frontier analysis (preparatory)
+
+- **Probe:** `pub fn f() -> Never { loop {} }` and even `-> Never { 1
+  }` gate outright — the annotation itself is unsupported territory,
+  independent of panic/unreachable (surveyed on `devin/never-return`).
+- **Layered gates identified:**
+  1. *Driver resolution:* `resolve_const_literal_type` admits
+     primitive annotations only when `is_supported_const_literal_primitive`
+     — an alias for the kernel's `supports_primitive_literal` — which
+     covers integers/floats/Bool/Byte/Char but not `Never`. `Never`
+     *does* resolve as `Res::PrimTy(Never)` in type positions (it is a
+     listed primitive type name), so the resolution arm itself needs
+     only the admission widened.
+  2. *Kernel entry:* `check_primitive_local_block_body` rejects
+     returns failing `supports_primitive_literal` — same funnel.
+  3. *Semantics inversion:* a `Never` body must diverge rather than
+     produce the type — `check_concrete_tail_type`'s C-Never coercion
+     is already correct directionally (`found I32, expected Never` is a
+     genuine mismatch; a `Never` tail passes), but statement-only-block
+     divergence (currently optional pass-through) becomes a hard
+     requirement, and `loop {}` tail typing needs verification.
+- **Value assessment:** correct-but-low-frequency — divergence
+  wrappers around `panic`. Land after the higher-frequency method and
+  generics slices unless a sample-corpus need surfaces.
+
 ### IR-1325 — enum tuple variants construct and match with nominal payloads
 
 - **Slice:** tuple variant payloads whose leaves are nominal types —

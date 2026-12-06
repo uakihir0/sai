@@ -37399,3 +37399,31 @@ fn instantiated_generic_field_types_check() {
     );
     assert!(!run_check(&src, "", &[], &[]).status.success());
 }
+
+#[test]
+fn zzz_probe_never_return() {
+    for (label, source) in [
+        // the annotation itself, minimal diverging bodies
+        ("never-loop", "pub fn f() -> Never {\nloop {}\n}\n"),
+        ("never-annot-fn", "pub fn f() -> Never {\n1\n}\n"),
+        // baseline: primitive returns work
+        ("ctrl-i32", "pub fn f() -> I32 {\n1\n}\n"),
+        // unit-body control
+        ("ctrl-unit", "pub fn f() {\n}\n"),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let code = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATE"
+        } else if stdout.contains("TYPE_MISMATCH") {
+            "TYPE_MISMATCH"
+        } else if stdout.contains("UNRESOLVED") {
+            "UNRESOLVED"
+        } else if !output.status.success() {
+            "OTHER-FAIL"
+        } else {
+            "-"
+        };
+        println!("PROBE {label}: success={} code={code}", output.status.success());
+    }
+}
