@@ -2727,6 +2727,24 @@ pre-built; the remaining work is wiring, not construction:
 4. `for` loops need *real* trait method resolution — the structural
    shortcut does not extend there; `for` waits for the general solver
 
+**Probe-verified gate behavior (implementation-critical):**
+- `@derive` + enum + non-equality use: exactly 2 errors (banner +
+  derive diagnostic) — the pipeline is otherwise healthy; suppression
+  of the derive diagnostic is genuinely the only blocker there
+- enum equality `e == f` NEVER produces its own diagnostic, with or
+  without the derive — it silently gates (banner only). The unification
+  logic at driver ~10044 (`BinOp::Eq | BinOp::Ne` → unify operands →
+  Bool) is already type-generic; the gate is upstream in scan
+  admission, where operand types must both be
+  `FunctionDirectType::Primitive` in the specialized shapes
+  (~8509/~9382: `first == second` on primitives only)
+- The driver scan is a collection of *specialized shapes* (if-condition
+  forms, discard positions, tail forms), not a general walker — the
+  tail-position admission locus for `fn -> Bool { e == f }` still
+  needs exact identification before editing; candidates cluster around
+  the binary tail shapes near driver ~10405 and the comparison chains
+  at ~8505-8560/~9340-9440
+
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
 **Status: analysis.** Probes and spec pins for the derive slice:
