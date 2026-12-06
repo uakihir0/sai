@@ -2682,6 +2682,36 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1332 — sample-corpus frontier analysis (110 packages measured)
+
+**Status: survey.** The full sample corpus was measured against the
+post-generics compiler: 3 pass, 107 fail. Every failure reports
+`FEATURE_NOT_IMPLEMENTED`; the specific blockers:
+
+- **82 packages: `@derive`** — the corpus uses exactly one spelling,
+  `@derive(Copy, Clone, PartialEq, Eq)` on fieldless enums (875
+  occurrences). The samples need it for `==` comparisons and copy
+  semantics on C-like enums.
+- **25 packages: stage-3 dependency resolution** (`sai:process`) —
+  package-system infrastructure, not a type-system feature.
+
+**Critical corrections to earlier assumptions:** multi-module packages
+type-check end-to-end already — a two-module probe with cross-module
+calls passes completely and cross-module argument mismatches diagnose
+`TYPE_MISMATCH` correctly. Match on enum-typed parameters with bare or
+qualified variant patterns passes. The banner-only failure mode (no
+specific diagnostic, just the stage-0 summary) means some body
+construct silently gated — the corpus blockers beyond `@derive` are
+ordinary expression forms:
+
+- **`for` loops do not even parse** (`EXPECTED_TOKEN`) — the largest
+  single corpus-relevant gap; range iteration is ubiquitous in the
+  samples.
+- **Unannotated enum construction in let** (`let o = Option.Some(1)`)
+  gates — the known unannotated-construction inference slice.
+- **Enum equality** (`role == expected`) — needs the `PartialEq`
+  machinery `@derive` implies.
+
 ### IR-1331 — transparent generic functions check end-to-end under explicit instantiation
 
 **Status: implemented.** The first vertical slice of the IR-1330 plan:
