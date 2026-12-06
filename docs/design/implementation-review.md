@@ -2704,9 +2704,20 @@ specific diagnostic, just the stage-0 summary) means some body
 construct silently gated — the corpus blockers beyond `@derive` are
 ordinary expression forms:
 
-- **`for` loops do not even parse** (`EXPECTED_TOKEN`) — the largest
-  single corpus-relevant gap; range iteration is ubiquitous in the
-  samples.
+- **`for` loops parse and desugar but gate in checking** — the
+  earlier parse failure was probe syntax error (`let mut` instead of
+  `var`). Corrected probe results: `while`, `loop`+`break`, mutable
+  `var` assignment, and `match` on enum-typed parameters with bare or
+  qualified variant patterns all pass end-to-end; `for i in 0..n`
+  alone gates (banner only). HIR already carries the desugar
+  (`LoopSource::ForLoop`/`MatchSource::ForLoop`/
+  `DesugaringKind::ForLoop`). **The blocker is structural:** spec
+  06 §6.16.3 defines `for` by desugaring to
+  `IntoIterator.into_iter`/`Iterator.next` trait method calls, and
+  trait method resolution does not exist — `for` is therefore a
+  traits-epic-dependent feature, not an isolated slice. A range-only
+  builtin shortcut would diverge from the spec desugaring and need
+  rework; the honest path is the traits arc first.
 - **Unannotated enum construction in let** (`let o = Option.Some(1)`)
   gates — the known unannotated-construction inference slice.
 - **Enum equality** (`role == expected`) — needs the `PartialEq`
