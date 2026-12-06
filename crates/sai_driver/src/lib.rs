@@ -17516,7 +17516,8 @@ fn check_function_body_primitive_local_block(
                             let is_registered_unit = enum_unit_variants
                                 .get("Option")
                                 .is_some_and(|variants| variants.contains("None"));
-                            if !shadowed && is_registered_unit
+                            if !shadowed
+                                && is_registered_unit
                                 && let Some(def) = inputs
                                     .record_type_defs
                                     .borrow()
@@ -19936,11 +19937,24 @@ fn check_function_body_primitive_local_block(
     });
     let tail_binding = match tail_kind {
         Some(ExprKind::Path(tail_path)) => {
-            let Some(tail_binding) = resolved_plain_local_path_binding(tail_path, locals, inputs)
-            else {
-                return Ok(None);
-            };
-            Some(tail_binding)
+            // A keyed bare unit variant tail — `-> Option<I32> { None }`
+            // — is no local binding: the kernel validates its nominal
+            // identity against the return type through the scan table.
+            let keyed_variant = inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| tail.is_some_and(|tail| sites.contains_key(&tail.hir_id)));
+            if keyed_variant {
+                None
+            } else {
+                let Some(tail_binding) =
+                    resolved_plain_local_path_binding(tail_path, locals, inputs)
+                else {
+                    return Ok(None);
+                };
+                Some(tail_binding)
+            }
         }
         Some(ExprKind::Unary(_, operand)) if is_supported_unary_tail => {
             // A `self.f` operand desugars to `let t = self.f` like a field
@@ -19983,9 +19997,21 @@ fn check_function_body_primitive_local_block(
     };
     // A tailless body never depends on tail admission: the kernel types
     // the statements and diagnoses the missing primitive tail itself.
+    // A keyed bare unit variant tail — `-> Option<I32> { None }` —
+    // carries intrinsic admission evidence exactly like the qualified
+    // field spelling keyed in the same scan table.
+    let keyed_bare_variant_tail = tail.is_some_and(|tail| {
+        matches!(tail.kind, ExprKind::Path(_))
+            && inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+    });
     if block.stmts.is_empty()
         && tail.is_some()
         && tail_binding.is_none()
+        && !keyed_bare_variant_tail
         && !is_supported_field_tail
         && !is_supported_call_tail
         && !is_supported_unary_tail
@@ -20998,8 +21024,18 @@ fn is_supported_direct_call_argument_shape(
     }
     match expression.kind {
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
-        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
-            .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        ExprKind::Path(path) => {
+            // A keyed bare `None` argument admits exactly like the
+            // qualified field spelling — the kernel checks it against
+            // the parameter type through the scan table.
+            inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || resolved_plain_local_path_binding(path, locals, inputs)
+                    .is_some_and(|binding| preceding_bindings.contains(&binding))
+        }
         // A nested primitive inherent method call — `x.wrapping_add(y.abs())`
         // — types through the same builtin kernel table the outer call
         // uses: the admission mirrors the operand-position method shape,
@@ -22270,12 +22306,23 @@ fn primitive_value_expression_shape_is_supported(
                     })
             }) => {}
         ExprKind::Path(path) => {
-            let Some(source_binding) = resolved_plain_local_path_binding(path, locals, inputs)
-            else {
-                return false;
-            };
-            if !preceding_bindings.contains(&source_binding) {
-                return false;
+            // A bare `None` path keys the scan's unit-variant table by
+            // its own hir id — admit exactly like the qualified field
+            // spelling does in the arm above; the kernel validates the
+            // nominal identity against the expectation.
+            let keyed_variant = inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&init.hir_id));
+            if !keyed_variant {
+                let Some(source_binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                else {
+                    return false;
+                };
+                if !preceding_bindings.contains(&source_binding) {
+                    return false;
+                }
             }
         }
         ExprKind::Unary(UnOp::Not, operand) => {
