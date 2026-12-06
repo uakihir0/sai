@@ -2746,6 +2746,23 @@ frontier the composite type display slices track).
      (def → leaves) with the unique-instantiation invariant, seeded by
      `signature_generic_instantiations` (28498): the per-instantiation
      body re-check reuses it with the substitution leaves installed.
+- **Substitution implementation insight (surveyed):** body inputs
+  seed parameter bindings through `initial_bindings` /
+  `nominal_initial_bindings` built from `sig.params` (~15526), and
+  every other type mention in the body — local annotations, the
+  output, scan admissions — resolves through the same
+  `TypeOwnerPathResolution` table. Substitution therefore does not
+  belong in the seed loop or the scan: implement it as a resolution-
+  table transform `with_typaram_substitution(map)` that rewrites every
+  path resolution whose base is a `DefKind::TyParam` in the map to the
+  substituted primitive resolution. Signature extraction, seeding,
+  scanning, and kernel inputs then all see concrete types with zero
+  downstream changes. Remaining orchestration: collect explicit-arg
+  instantiations in a pre-pass over all bodies, then build and check
+  the generic owner's inputs once per substitution, merging
+  diagnostics. The scan-side signing simplification: primitive type
+  arguments resolve by name against the primitive prelude — no
+  resolution-table dependency for `identity<I32>(..)` spellings.
 - **Inference design constraint (surveyed):** at scan time the driver
   cannot type call arguments — integer literals are still inference
   variables and local binding types live in the kernel-side fixpoint —
