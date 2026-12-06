@@ -2682,6 +2682,29 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1327 — statement-position method calls check like value positions
+
+- **Slice:** primitive inherent method calls in statement position —
+  `x.abs()` / `x.wrapping_add(1)` discarded in unit-returning and
+  primitive-returning bodies (spec 6.11.1: the value is discarded, so
+  no representation of the result is needed).
+- **Driver:** `primitive_if_branch_tail_shape_is_supported` — the
+  admission funnel expression statements route through — lacked the
+  method arm that `primitive_value_expression_shape_is_supported` has
+  carried since the builtin-method slices: primitive receiver root
+  path, preceding local binding, and shared argument shapes. Mirrored
+  verbatim; the kernel needed no change because statement-position
+  synthesis already flows through `check_initializer_value`.
+- **Frontier correction:** the earlier note that "statement-position
+  calls gate for every call shape" was an artifact of semicolon-
+  terminated probe spellings — sai statements are newline-terminated.
+  User direct calls in statement position already checked in every
+  body/output combination; only method-shaped calls and the
+  panic/unreachable injection coverage were genuinely missing.
+- **Verification:** `statement_position_method_calls_check` — five
+  positive shapes check clean; misuse (unknown method, wrong arity,
+  wrong argument type) diagnoses exactly as in value positions.
+
 ### IR-1325 — enum tuple variants construct and match with nominal payloads
 
 - **Slice:** tuple variant payloads whose leaves are nominal types —
