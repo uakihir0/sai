@@ -37465,3 +37465,32 @@ fn instantiated_generic_field_types_check() {
     );
     assert!(!run_check(&src, "", &[], &[]).status.success());
 }
+
+#[test]
+fn zzz_probe_none_parity() {
+    for (label, source) in [
+        // the parity gap: bare None against primitive let annotation
+        ("bare-none-i32-let", "pub fn f() -> I32 {\nlet x: I32 = None\n1\n}\n"),
+        // qualified control — TYPE_MISMATCH expected
+        ("qual-none-i32-let", "pub fn f() -> I32 {\nlet x: I32 = Option.None\n1\n}\n"),
+        // correct-type control — should pass
+        ("bare-none-option-let", "pub fn f() -> I32 {\nlet x: Option<I32> = None\n1\n}\n"),
+        // mismatch inside correct enum — qualified wrong-type arg
+        ("qual-none-i64-let", "pub fn f() -> I32 {\nlet x: I64 = Option.None\n1\n}\n"),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let code = if stdout.contains("TYPE_MISMATCH") {
+            "TYPE_MISMATCH"
+        } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATE"
+        } else if stdout.contains("UNRESOLVED") {
+            "UNRESOLVED"
+        } else if !output.status.success() {
+            "OTHER-FAIL"
+        } else {
+            "-"
+        };
+        println!("PROBE {label}: success={} code={code}", output.status.success());
+    }
+}
