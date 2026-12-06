@@ -9260,6 +9260,9 @@ fn check_function_body_shape_dispatch(
             }
         }
     } else if let Some((first, first_body, second, second_body)) = parameter_pair {
+        if std::env::var("SAI_DEBUG_SCAN").is_ok() {
+            eprintln!("SCANDBG pair-mainline entered");
+        }
         let first_family = resolve_function_direct_type(*first.ty, type_paths, symbols, inputs)
             .and_then(str_parameter_family);
         let second_family = resolve_function_direct_type(*second.ty, type_paths, symbols, inputs)
