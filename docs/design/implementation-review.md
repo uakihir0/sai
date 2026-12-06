@@ -2828,6 +2828,20 @@ pre-built; the remaining work is wiring, not construction:
   The remaining unknown is the derive-condition query path (HIR
   DerivedImpl visibility from the scan context) and kernel behavior
   for `LocalType::Nominal` operands in comparison
+- **PROGRESS:** the structural slice landed — same-type enum Eq/Ne
+  in if-conditions passes, shard 793/793 green
+- **Derive-enforcement channel found:** `CurrentOwnerInputs.
+  validated_attrs: BTreeMap<ErasedAstId, ValidatedAttrs>` already
+  threads attribute validation into every scan site — and
+  `ValidatedAttrs.derives` is the parsed derive list. Currently
+  EMPTY because the stage-0 validation skips stage-2 attributes
+  wholesale (`continue` before parsing). The enforcement path:
+  (1) parse/record derives during validation even at stage 0 while
+  keeping the feature diagnostic until acceptance lands, (2) map
+  enum DefId → declaration ErasedAstId (reverse of
+  retained_item_kinds — needs a small index built where the item
+  tree is filtered), (3) admission additionally requires
+  PartialEq in the enum's derives
 - Implementation sequence: (1) extend the param-pair comparison
   admission to same-enum operands, (2) derive condition from HIR
   DerivedImpl records, (3) kernel comparison fast-path for
