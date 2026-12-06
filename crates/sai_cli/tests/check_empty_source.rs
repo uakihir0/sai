@@ -36467,6 +36467,42 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn zzz_probe_checked_methods() {
+    // Frontier probe for the integer checked_* family: the methods
+    // return Option<Self>, so the kernel's builtin-method table (today
+    // primitive-only outputs) must learn nominal outputs first.
+    for (label, source) in [
+        (
+            "checked_add-let",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "checked_add-unannotated",
+            "pub fn f(x: I32) -> I32 {\nlet r = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "wrapping_add-control",
+            "pub fn f(x: I32) -> I32 {\nx.wrapping_add(1)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut codes: Vec<String> = stdout
+            .lines()
+            .filter(|l| l.contains("\"code\""))
+            .take(2)
+            .map(|l| l.chars().take(200).collect())
+            .collect();
+        codes.dedup();
+        println!(
+            "PROBE {label}: success={} codes={:?}",
+            output.status.success(),
+            codes
+        );
+    }
+}
+
+#[test]
 fn bare_none_value_paths_check() {
     // Bare `None` as a value — keyed by the scan into the same
     // unit-variant table the qualified `Option.None` spelling uses —
