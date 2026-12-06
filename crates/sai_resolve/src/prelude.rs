@@ -147,6 +147,11 @@ impl Prelude {
 pub const CORE_OPTION_DEF_INDEX: u32 = 0;
 pub const CORE_RESULT_DEF_INDEX: u32 = 1;
 
+/// Fixed `DefIndex` values for the synthesized intrinsic functions of
+/// `sai:core/panic` (spec 16.7.3) — both are prelude functions.
+pub const CORE_PANIC_DEF_INDEX: u32 = 200;
+pub const CORE_UNREACHABLE_DEF_INDEX: u32 = 201;
+
 /// Fixed `DefIndex` values for the synthesized integer constants of
 /// `sai:core/num` (spec 16.8.1).
 ///

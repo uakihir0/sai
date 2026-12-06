@@ -28655,6 +28655,109 @@ fn signatures_covered_by_body(
         .collect()
 }
 
+/// Sign direct calls to the synthesized `sai:core/panic` intrinsics.
+///
+/// `panic` and `unreachable` are prelude functions (spec 16.4) with no
+/// source declaration, so the owner-keyed signature index can never
+/// cover them — the call-site scan here matches their fixed synthetic
+/// identities directly and signs the exact spec shapes (16.7.3):
+/// `panic(msg: Str) -> Never` and `unreachable() -> Never`.
+/// Resolve remaining deferred expression paths against the prelude.
+///
+/// The prelude is the last implicit scope (spec 04 §4.2.6), so this
+/// pass runs after lexical locals and module scope have claimed their
+/// paths. Only function items are claimed: the other prelude bindings
+/// are types, traits, or variants with no meaning as a bare
+/// single-segment expression path, and variant constructions resolve
+/// through the enum scan tables instead. Unclaimed paths stay
+/// deferred for unresolved-name diagnostics.
+fn apply_prelude_expression_paths(
+    module_paths: &mut ModuleResolution,
+    primitive_prelude: &sai_resolve::prelude::Prelude,
+) {
+    let mut claimed = Vec::new();
+    for candidate in &module_paths.deferred_paths {
+        let Some(PreludeBinding::Item(res @ Res::Def(DefKind::Fn, _))) =
+            primitive_prelude.get(candidate.name)
+        else {
+            continue;
+        };
+        let res = *res;
+        module_paths.paths.insert(
+            candidate.hir_id,
+            PathRes {
+                base: res,
+                resolved_segments: 1,
+                segment_count: 1,
+            },
+        );
+        claimed.push(candidate.hir_id);
+    }
+    module_paths
+        .deferred_paths
+        .retain(|candidate| !claimed.contains(&candidate.hir_id));
+}
+
+fn inject_core_panic_call_sites(
+    body: &sai_hir::body::Body<'_>,
+    module_paths: &ModuleResolution,
+    packages: &PackageInterner,
+    calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
+) {
+    use sai_intern::Idx as _;
+    let ExprKind::Block(block) = body.value.kind else {
+        return;
+    };
+    let Ok(core_package) = packages.intern("sai:core") else {
+        return;
+    };
+    let panic_def = DefId::from_foreign(
+        core_package,
+        sai_hir::DefIndex::from_raw(sai_resolve::prelude::CORE_PANIC_DEF_INDEX),
+    );
+    let unreachable_def = DefId::from_foreign(
+        core_package,
+        sai_hir::DefIndex::from_raw(sai_resolve::prelude::CORE_UNREACHABLE_DEF_INDEX),
+    );
+    visit_block_expressions(block, &mut |expression| {
+        let ExprKind::Call {
+            callee, base: None, ..
+        } = expression.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(path) = callee.kind else {
+            return;
+        };
+        let res = module_paths.paths.get(&path.hir_id);
+        let Some(PathRes {
+            base: Res::Def(DefKind::Fn, target),
+            resolved_segments: 1,
+            segment_count: 1,
+        }) = res
+        else {
+            return;
+        };
+        let parameters = if *target == panic_def {
+            vec![sai_ty::typeck::body::PrimitiveCallParameter::Str]
+        } else if *target == unreachable_def {
+            Vec::new()
+        } else {
+            return;
+        };
+        calls.insert(
+            expression.hir_id,
+            sai_ty::typeck::body::PrimitiveCallSignature {
+                callee: callee.hir_id,
+                parameters,
+                output: sai_ty::typeck::body::PrimitiveCallOutput::Primitive(
+                    sai_resolve::prelude::PrimTy::Never,
+                ),
+            },
+        );
+    });
+}
+
 fn direct_primitive_call_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
@@ -51278,15 +51381,33 @@ impl RootDatabase {
             // insertion at the consumption chain's module-scope step.
             use sai_intern::Idx as _;
             if let Ok(core_package) = packages.intern("sai:core") {
-                for (name, index) in [
-                    ("Option", sai_resolve::prelude::CORE_OPTION_DEF_INDEX),
-                    ("Result", sai_resolve::prelude::CORE_RESULT_DEF_INDEX),
+                for (name, index, kind) in [
+                    (
+                        "Option",
+                        sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+                        DefKind::Enum,
+                    ),
+                    (
+                        "Result",
+                        sai_resolve::prelude::CORE_RESULT_DEF_INDEX,
+                        DefKind::Enum,
+                    ),
+                    (
+                        "panic",
+                        sai_resolve::prelude::CORE_PANIC_DEF_INDEX,
+                        DefKind::Fn,
+                    ),
+                    (
+                        "unreachable",
+                        sai_resolve::prelude::CORE_UNREACHABLE_DEF_INDEX,
+                        DefKind::Fn,
+                    ),
                 ] {
                     let def = DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index));
                     if let Ok(symbol) = symbols.intern(name) {
                         prelude.insert_vacant(
                             symbol,
-                            PreludeBinding::Item(Res::Def(DefKind::Enum, def)),
+                            PreludeBinding::Item(Res::Def(kind, def)),
                         );
                     }
                 }
@@ -55032,6 +55153,11 @@ impl RootDatabase {
                                         )),
                                         Err(error) => Err(error.clone()),
                                     };
+                                    if let (Ok(module_paths), Ok(prelude)) =
+                                        (module_paths.as_mut(), &self.primitive_prelude)
+                                    {
+                                        apply_prelude_expression_paths(module_paths, prelude);
+                                    }
                                     let mut body_generic_table = match hir_owner.node {
                                         OwnerNode::Item(item) => match item.kind {
                                             ItemKind::Fn { sig, .. } => {
@@ -55064,7 +55190,7 @@ impl RootDatabase {
                                     );
                                     let direct_call_signatures =
                                         module_paths.as_ref().ok().map(|module_paths| {
-                                            direct_primitive_call_sites(
+                                            let mut sites = direct_primitive_call_sites(
                                                 body,
                                                 module_paths,
                                                 &covered_signatures,
@@ -55073,7 +55199,14 @@ impl RootDatabase {
                                                 &module_members,
                                                 &assoc_impl_signatures,
                                                 None,
-                                            )
+                                            );
+                                            inject_core_panic_call_sites(
+                                                body,
+                                                module_paths,
+                                                &self.packages,
+                                                &mut sites,
+                                            );
+                                            sites
                                         });
                                     let const_path_sites =
                                         match (&module_scope, module_paths.as_ref()) {
@@ -65484,7 +65617,7 @@ impl RootDatabase {
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
                                     );
-                                    let direct_call_signatures = direct_primitive_call_sites(
+                                    let mut direct_call_signatures = direct_primitive_call_sites(
                                         body,
                                         &module,
                                         &covered_signatures,
@@ -65493,6 +65626,12 @@ impl RootDatabase {
                                         &module_members,
                                         &assoc_impl_signatures,
                                         self_type_def,
+                                    );
+                                    inject_core_panic_call_sites(
+                                        body,
+                                        &module,
+                                        &self.packages,
+                                        &mut direct_call_signatures,
                                     );
                                     let const_path_sites = const_literal_path_sites(
                                         body,
