@@ -2757,6 +2757,15 @@ pre-built; the remaining work is wiring, not construction:
   both sites need the same-enum-with-PartialEq-derive relaxation plus
   derive-plumbing from HIR scope resolution into those gates, then
   kernel mirroring in sai_ty
+- **Kernel-side blocker confirmed:** the kernel comparison path
+  (typeck/body.rs ~14853) represents operands as `PrimTy` only —
+  `primitive_comparison_result(operator, left_type, right_type)`
+  returns `Unsupported` for anything outside the primitive table and
+  the body gates. Nominal types cannot even be represented in that
+  operand type, so enum equality is NOT a scan-only change: the
+  kernel needs a nominal-aware operand representation in comparison
+  checking (or a structural-equality fast path for derived
+  fieldless enums) before the driver scan relaxation can pass
 
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
