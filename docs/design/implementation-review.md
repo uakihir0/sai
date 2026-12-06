@@ -2654,6 +2654,33 @@ frontier the composite type display slices track).
 - **Verification:** `panic_unreachable_prelude_check` — five positive
   shapes (primitive/nominal/branch tails) check clean; four misuse
   shapes diagnose exactly.
+### IR-1329 — bare/qualified `None` primitive-mismatch parity
+
+- **Slice:** diagnostic parity for `None` against primitive
+  expectations in every value position — `let x: I32 = None` (bare)
+  and `-> I32 { Option.None }` (qualified) were the two remaining
+  conservative gates in a matrix whose other six cells already
+  diagnosed `TYPE_MISMATCH`.
+- **Probe geometry:** the matrix came out inverted per position —
+  bare diagnosed in return/argument positions but gated in let-init,
+  while the qualified spelling diagnosed everywhere except return —
+  because the primitive tail admission flags and the let-init checker
+  each carried only one spelling's mirror.
+- **Kernel (two mirrors, no new mechanism):**
+  1. `check_block_expected`'s `is_supported_field_tail` now admits
+     keyed unit-variant `Field` tails — synthesis already typed them as
+     the enum's nominal identity, so the expectation comparison reports
+     `NominalValueTypeMismatch` exactly like the bare path.
+  2. `check_initializer_value`'s Path arm consults the scan table when
+     annotated: a keyed bare `None` synthesizes the nominal identity so
+     `check_annotated_path` diagnoses the mismatch. The arm is gated on
+     `annotation.is_some()` — unannotated `let x = None` keeps gating
+     because inferring the nominal instantiation is the
+     unannotated-construction slice's own work.
+- **Verification:** `bare_none_primitive_mismatch_parity_check` —
+  seven mismatch cells all diagnose `TYPE_MISMATCH`; the correctly
+  typed `let x: Option<I32> = None` still checks; unannotated binding
+  stays gated.
 
 ### IR-1325 — enum tuple variants construct and match with nominal payloads
 

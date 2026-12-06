@@ -2375,7 +2375,16 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 && self
                     .input
                     .unknown_self_fields
-                    .is_some_and(|fields| fields.contains(&tail.hir_id));
+                    .is_some_and(|fields| fields.contains(&tail.hir_id))
+            // A keyed unit-variant tail (`Option.None`) synthesizes its
+            // enum's nominal identity in value positions — the primitive
+            // expectation then diagnoses the mismatch exactly like a
+            // keyed bare `None` path does.
+            || matches!(tail.kind, ExprKind::Field { .. })
+                && self
+                    .input
+                    .enum_unit_variant_sites
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id));
         let is_supported_call_tail = matches!(tail.kind, ExprKind::Call { base: None, .. })
             && self
                 .input
@@ -10121,7 +10130,28 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     }
                 }
                 ExprKind::Path(_) => {
-                    let source_type = self.check_local_path(init)?;
+                    // A keyed bare `None` against a primitive annotation
+                    // types as its enum's nominal identity exactly like
+                    // the qualified spelling, so the comparison diagnoses
+                    // the mismatch instead of gating. Unannotated binding
+                    // keeps gating — inferring the nominal instantiation
+                    // is the unannotated-construction slice's own work.
+                    let keyed_variant = annotation.is_some()
+                        && self
+                            .input
+                            .enum_unit_variant_sites
+                            .is_some_and(|sites| sites.contains_key(&init.hir_id));
+                    let source_type = if keyed_variant {
+                        LocalType::Nominal(
+                            *self
+                                .input
+                                .enum_unit_variant_sites
+                                .and_then(|sites| sites.get(&init.hir_id))
+                                .expect("keyed variant checked above"),
+                        )
+                    } else {
+                        self.check_local_path(init)?
+                    };
                     if let Some(expected) = annotation {
                         self.check_annotated_path(source_type, expected, init.hir_id)?;
                         LocalType::Concrete(expected)
