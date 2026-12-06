@@ -161,6 +161,13 @@ enum PendingItemTarget {
         source_interface: Option<DefId>,
     },
     LocalInterface(DefId),
+    /// A module of an implicit toolchain package (`sai:core`) that has
+    /// no source tree. Member lookup resolves against the synthesized
+    /// item tables instead of package scopes.
+    ImplicitCoreModule {
+        /// The synthesized module name, such as `num`.
+        module_name: Symbol,
+    },
     Deferred,
     Inactive,
     Unavailable,
@@ -1832,7 +1839,26 @@ pub fn collect_module_alias_bindings_with_foreign_wit_views_unavailable_and_sour
                             PendingItemTarget::LocalModule(target),
                         )
                     }
-                    Ok(UseTarget::ForeignPackage(_)) => (None, PendingItemTarget::Deferred),
+                    Ok(UseTarget::ForeignPackage(_)) => {
+                        // The implicit toolchain packages have no source
+                        // tree, so no foreign scope ever materializes for
+                        // them. Intercept the known synthesized modules of
+                        // `sai:core` here: their items resolve through the
+                        // synthesized tables rather than package scopes.
+                        if parsed.package_identity == "sai:core"
+                            && let [segment] = parsed.segments.as_slice()
+                            && &*symbols.resolve(*segment)? == "num"
+                        {
+                            (
+                                None,
+                                PendingItemTarget::ImplicitCoreModule {
+                                    module_name: *segment,
+                                },
+                            )
+                        } else {
+                            (None, PendingItemTarget::Deferred)
+                        }
+                    }
                     Err(UseTargetError::Path(UsePathError::Intern(error))) => {
                         return Err(PackageScopesError::Interner(error));
                     }
@@ -2570,6 +2596,9 @@ impl LocalModuleMemberResolver<'_> {
                 item.source_name,
                 item.binding_span,
             )?,
+            PendingItemTarget::ImplicitCoreModule { module_name } => {
+                self.lookup_core_module_member(module_name, item.source_name, item.binding_span)?
+            }
             PendingItemTarget::LocalInterface(interface) => {
                 self.lookup_interface_member(interface, item.source_name)?
             }
@@ -2734,6 +2763,46 @@ impl LocalModuleMemberResolver<'_> {
             .cloned()
             .map(LocalMemberLookup::Found)
             .unwrap_or(LocalMemberLookup::Missing))
+    }
+
+    /// Resolve an item of a synthesized implicit `sai:core` module.
+    ///
+    /// The implicit toolchain packages have no source tree, so member
+    /// lookup reads the synthesized item tables instead of package
+    /// scopes. Only `num` with its integer constants (spec 16.8.1)
+    /// exists so far; the binding's span is the importing use site
+    /// because there is no declaration source to point at.
+    fn lookup_core_module_member(
+        &self,
+        module_name: Symbol,
+        name: Symbol,
+        name_span: Span,
+    ) -> Result<LocalMemberLookup, PackageScopesError> {
+        if &*self.symbols.resolve(module_name)? != "num" {
+            return Ok(LocalMemberLookup::Missing);
+        }
+        let item = self.symbols.resolve(name)?;
+        let Some((_, index, _)) = crate::prelude::CORE_NUM_INTEGER_CONSTANTS
+            .iter()
+            .chain(crate::prelude::CORE_NUM_FLOAT_CONSTANTS.iter())
+            .find(|(constant, _, _)| *constant == &*item)
+        else {
+            return Ok(LocalMemberLookup::Missing);
+        };
+        let package = self
+            .packages
+            .intern("sai:core")
+            .map_err(PackageScopesError::Package)?;
+        let def = sai_hir::DefId::from_foreign(
+            package,
+            <sai_hir::DefIndex as sai_intern::Idx>::from_raw(*index),
+        );
+        Ok(LocalMemberLookup::Found(Binding {
+            res: Res::Def(DefKind::Const, def),
+            name_span,
+            origin: BindingOrigin::Decl,
+            visibility: Visibility::Pub,
+        }))
     }
 
     fn lookup_foreign_module_member(
@@ -2972,6 +3041,8 @@ impl LocalModuleMemberResolver<'_> {
                     module,
                     edge.source_name,
                 )?,
+                PendingItemTarget::ImplicitCoreModule { module_name } => self
+                    .lookup_core_module_member(module_name, edge.source_name, edge.binding_span)?,
                 PendingItemTarget::WitInterface {
                     view_index,
                     interface,
@@ -3192,7 +3263,8 @@ impl LocalModuleMemberResolver<'_> {
                 interface,
                 ..
             } => self.suggested_wit_interface_member_names(view_index, interface, &name)?,
-            PendingItemTarget::Deferred
+            PendingItemTarget::ImplicitCoreModule { .. }
+            | PendingItemTarget::Deferred
             | PendingItemTarget::Inactive
             | PendingItemTarget::Unavailable
             | PendingItemTarget::UnknownPackage

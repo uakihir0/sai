@@ -36467,6 +36467,125 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn core_numeric_constants_check() {
+    // The integer constants of `sai:core/num` (spec §16.8.1) import
+    // through `use sai:core/num.{...}` and type as their integer
+    // family — MIN/MAX as the type itself, BITS as `U32` — with
+    // `ISize`/`USize` following the target pointer width.
+    for (label, source) in [
+        (
+            "return-position",
+            "use sai:core/num.{I32_MAX}\npub fn f() -> I32 {\nI32_MAX\n}\n",
+        ),
+        (
+            "typed-let",
+            "use sai:core/num.{I32_MAX}\npub fn f() -> I32 {\nlet x: I32 = I32_MAX\nx\n}\n",
+        ),
+        (
+            "bits-is-u32",
+            "use sai:core/num.{I32_BITS}\npub fn f() -> U32 {\nI32_BITS\n}\n",
+        ),
+        (
+            "usize-bits",
+            "use sai:core/num.{USIZE_BITS}\npub fn f() -> U32 {\nUSIZE_BITS\n}\n",
+        ),
+        (
+            "usize-max",
+            "use sai:core/num.{USIZE_MAX}\npub fn f() -> USize {\nUSIZE_MAX\n}\n",
+        ),
+        (
+            "isize-min",
+            "use sai:core/num.{ISIZE_MIN}\npub fn f() -> ISize {\nISIZE_MIN\n}\n",
+        ),
+        (
+            "multi-import",
+            "use sai:core/num.{I8_MIN, U64_MAX}\npub fn f() -> I8 {\nlet a: I8 = I8_MIN\nlet b: U64 = U64_MAX\na\n}\n",
+        ),
+        (
+            "aliased-import",
+            "use sai:core/num.{I32_MAX as MAX32}\npub fn f() -> I32 {\nMAX32\n}\n",
+        ),
+        (
+            "float-pi",
+            "use sai:core/num.{F64_PI}\npub fn f() -> F64 {\nF64_PI\n}\n",
+        ),
+        (
+            "float-infinity",
+            "use sai:core/num.{F32_INFINITY}\npub fn f() -> F32 {\nF32_INFINITY\n}\n",
+        ),
+        (
+            "float-neg-infinity",
+            "use sai:core/num.{F32_NEG_INFINITY}\npub fn f() -> F32 {\nF32_NEG_INFINITY\n}\n",
+        ),
+        (
+            "float-min-positive",
+            "use sai:core/num.{F64_MIN_POSITIVE}\npub fn f() -> F64 {\nF64_MIN_POSITIVE\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Float constants mistyped against the other width or an integer
+    // type diagnose exactly.
+    for (label, source) in [
+        (
+            "float-width-mismatch",
+            "use sai:core/num.{F32_PI}\npub fn f() -> F64 {\nF32_PI\n}\n",
+        ),
+        (
+            "float-int-mismatch",
+            "use sai:core/num.{F64_E}\npub fn f() -> I32 {\nF64_E\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+    }
+    // Misuse produces exact diagnostics rather than gates: the
+    // constants carry their declared types end to end.
+    for (label, source) in [
+        (
+            "typed-let-mismatch",
+            "use sai:core/num.{I32_MAX}\npub fn f() -> I64 {\nlet x: I64 = I32_MAX\nx\n}\n",
+        ),
+        (
+            "bits-mismatch",
+            "use sai:core/num.{I32_BITS}\npub fn f() -> I32 {\nI32_BITS\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+    }
+    // Unknown item names in the synthesized module are ordinary
+    // unresolved imports.
+    let output = run_check(
+        "use sai:core/num.{I32_NOPE}\npub fn f() -> I32 {\nI32_NOPE\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("UNRESOLVED"),
+        "unknown items should diagnose as unresolved: {stdout}"
+    );
+}
+
+#[test]
 fn integer_primitive_method_stragglers_check() {
     // The remaining primitive-output integer methods (spec §16.8.2):
     // `unsigned_abs`/`abs_diff` yield the unsigned peer of the same

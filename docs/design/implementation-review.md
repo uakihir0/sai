@@ -841,6 +841,176 @@ qualified parity.
   off-spec (the prelude `Some` binding is independent of the `Option`
   type binding) but conservative; documented not enforced.
 
+## Core numeric constants — investigation baseline (epic sizing)
+
+
+`I32_MIN`/`MAX`/`BITS` etc. are module-level `const` items of
+`core.num` (spec §16.8.1), accessed as `use sai:core/num.{USIZE_BITS}`
+or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
+(`zzz_probe_core_consts`, branch devin/core-consts):
+
+- **Consumption side is complete**: same-package cross-module consts
+  resolve and type end to end in both forms — `use acme:empty/util` +
+  `util.C` and `use acme:empty/util.{C}` + bare `C`. Local consts work
+  too. Every `sai:core` form gates today.
+- The entire remaining epic is therefore resolution synthesis: making
+  the implicit package's `num` module resolvable through the
+  use-declaration machinery with the const items hanging off it —
+  the same shape of work the Option/Result synthesis did for type
+  items, but at module+const granularity instead of prelude type
+  items. Existing foundation: `prelude_item_path` already models
+  canonical sai:core module paths (`core/option`, `core/cmp`, …) as
+  metadata, and `sai:core` is a known toolchain package identity in
+  the scope machinery.
+- For the `sai check` pipeline the const *types* suffice — values
+  matter only for codegen. `USIZE`/`ISIZE` constants are
+  target-dependent (pointer width), everything else is fixed per the
+  spec table.
+
+**Resolution architecture trace** (the implementation map):
+
+- `use sai:core/num` parses in `use_target.rs` —
+  `resolve_parsed_use_target` returns `UseTarget::ForeignPackage`
+  because the package identity differs from the current one (the
+  `sai:core`/`sai:alloc` spellings pass `versionless_sai_identity`
+  unchanged).
+- The package-selection stage in `package_scopes.rs` (~1594) resolves
+  foreign targets by finding the identity in `foreign_scopes` and
+  calling `resolve_foreign_module_target` on the scope's module tree.
+  `sai:core` has no foreign scope — it is implicit and sourceless — so
+  the lookup simply never matches and the binding lands Unavailable.
+- Two candidate implementations:
+  (a) synthesize a full `ForeignPackageScope` for `sai:core` — the
+  principled shape, but `Phase1PackageScopes` is a deep source-backed
+  structure (per-module declared/members/scope/imports, owner
+  descriptors keyed by AstIds, interface scopes), so wholesale
+  synthesis is a large project of its own;
+  (b) targeted interception: where the foreign-identity lookup fails,
+  a dedicated `sai:core` branch resolves the module segments against
+  the known core module layout (just `num` for this slice) and binds
+  the const items directly with synthetic file-less DefIds (the
+  `CORE_OPTION_DEF_INDEX` precedent — `DefId::from_foreign` against
+  the interned `sai:core` package). The binding then flows through the
+  ordinary import machinery.
+- Consumption injection is the cheap half and already mapped: the
+  driver keys const value types through `inputs.const_path_sites` (a
+  scan table keyed by HirId, populated ~15505), exactly the
+  scan-table-injection discipline the enum synthesis used. Whatever
+  resolution synthesis is chosen, the scan keys each const reference's
+  hir id with its primitive type and the kernel consumes it through
+  the existing `ConstPathType` machinery.
+
+**Exact entry points for the implementation** (branch
+`devin/core-consts`):
+
+- The fall-through: in `package_scopes.rs` the foreign-target chain
+  ends with `dependency_feature_not_implemented_diagnostic` (~1785)
+  for any known-but-unavailable package — that is where every
+  `sai:core` use lands today, and where the interception branch lives.
+  `is_known_toolchain_package` (~1386) already whitelists the
+  identity, so `foreign_classification` is `None` for it and control
+  reaches the `StageGated` chain.
+- Item resolution for `use pkg/mod.{Item}` runs through
+  `use_item_binding::derive_use_item_binding` (imported at line 20,
+  consumed ~2007) with `PendingLocalUseItem` (~135) — the item-level
+  stage after module resolution. The interception must produce
+  whatever the foreign-module item path produces for the const names.
+- Consumption is def-keyed, not just hir-keyed:
+  `Res::Def(DefKind::Const, def) => const_types.get(&def)` (~28714) —
+  `const_types: HashMap<DefId, FunctionDirectType>` is built by
+  `index_const_literal_types` (~53992) from source descriptors;
+  synthetic entries inject vacant-only after the scan loop, exactly
+  the enum-table discipline. `const_values`/`ConstScalarValue` exist
+  for values. `DefKind::Const` already exists in the enum.
+- Synthetic DefIds follow the `CORE_OPTION_DEF_INDEX` precedent:
+  `DefId::from_foreign(packages.intern("sai:core"), DefIndex::from_raw(N))`
+  with fresh constant indices (Option/Result occupy 0/1 — allocate
+  from e.g. 100 up to leave room for further type synthesis).
+- Target-dependent values: `USIZE_BITS`/`ISIZE_*` read
+  `target_cfg.pointer_width()` — already threaded through the driver.
+
+**Architecture decision — narrow interception, not scope synthesis**:
+
+- Full `ForeignPackageScope` synthesis was rejected: `ModuleTree` is
+  simple (package + modules + namespaces), but `Phase1PackageScopes`
+  is a deep source-backed structure whose invariants (owner
+  descriptors keyed by AstIds, per-module declared/scope/imports
+  coherence) are enforced across the whole pipeline. Reproducing it
+  blind invites subtle corruption.
+- Chosen shape: a dedicated `PendingItemTarget` variant for
+  implicit-core modules (working name `ImplicitCoreModule`) plus one
+  resolution arm in `LocalModuleMemberResolver::resolve_item_import`
+  (~2556) that reads a static table of module → const-name →
+  synthetic DefId and returns `LocalMemberLookup::Found` with a
+  synthetic `Binding`. The use-target classification chain
+  (~1405-1785) gains a branch before the
+  `dependency_feature_not_implemented` fall-through: when the
+  identity is `sai:core` and the segments name a known synthetic
+  module (`num` for this slice), produce the new target. Rust's
+  exhaustive match checking enumerates every arm needing attention.
+- Item flow recap: use items are pushed with `Res::Err` placeholders
+  (~2048) and resolved later in `resolve_item_import` — the single
+  funnel for all item resolution, which is why one arm suffices.
+- **Open question to resolve first**: synthetic `Binding` spans need
+  a `FileId`; generated-WIT interface bindings are the existing
+  file-less precedent flowing through this exact machinery — copy
+  whatever file/span they use (investigate `lookup_wit_interface_member`
+  and the WitInterface arm's binding construction).
+- Driver-side synthesis (independent of the resolution choice):
+  `index_const_literal_types` (~53992) gains vacant-only injected
+  entries after its source scan loop — `const_types` (DefId →
+  FunctionDirectType::Primitive) and `const_values` (DefId →
+  ConstScalarValue) for each constant, with `USIZE`/`ISIZE` values
+  computed from `target_cfg.pointer_width()`.
+- Constant inventory comes from spec §16.8.1 (integer MIN/MAX/BITS
+  per width family; float constants in §16.8.1's float tables are a
+  follow-up slice — start with the integer family end to end).
+
+**Landed** (branch `devin/core-consts`): the integer constants of
+`sai:core/num` import through `use sai:core/num.{...}` and type end
+to end — correct typing across all ten integer families, exact
+`TYPE_MISMATCH` on misuse, `UNRESOLVED` for unknown items, target
+pointer width for `ISize`/`USize`. Regression:
+`core_numeric_constants_check`. Remaining documented gaps: the
+module-qualified form (`use sai:core/num` + `num.X`) needs the module
+binding slice — binding `num` itself plus member-access resolution —
+and bare `I32_MAX` without import conservatively gates rather than
+diagnosing unresolved, matching how bare unknown paths already behave
+in primitive bodies. Float constants (spec §16.8.1's second table)
+are the natural next slice: same machinery, `ConstScalarValue`'s
+float variants.
+
+**Progress checkpoint** (branch `devin/core-consts`, head `16ca6bed`):
+
+- DONE: `CORE_NUM_INTEGER_CONSTANTS` in `prelude.rs` — all 30 integer
+  constants (10 types × MIN/MAX/BITS) with fixed DefIndex 100-129;
+  third tuple field is the constant's TYPE (BITS → `U32`).
+- DONE: `PendingItemTarget::ImplicitCoreModule { module_name }` +
+  `LocalModuleMemberResolver::lookup_core_module_member` — resolves
+  `num`-module items to `Res::Def(DefKind::Const, synthetic)` with
+  `BindingOrigin::Decl`/`Visibility::Pub` and the use-site span as
+  name_span. All three match sites wired (item resolution ~2561,
+  pub-use chain ~2963, suggestions ~3188 — the last currently yields
+  no candidates, a polish follow-up).
+- REMAINING (in order):
+  1. The use-target classification branch: in the foreign-target
+     chain, before the final `dependency_feature_not_implemented`
+     else (~1785 pre-edit), add — when `parsed.package_identity` is
+     `sai:core` and segments are exactly `[num]` — produce
+     `Some((None, PendingItemTarget::ImplicitCoreModule { module_name:
+     segments[0] }))`. Unknown module names keep the fall-through.
+     Open detail: what `target_res` module-qualified `use
+     sai:core/num` needs (module binding without braces); item
+     imports are the primary slice.
+  2. Driver `index_const_literal_types` (~53992): vacant-only inject
+     `const_types` (DefId → Primitive; ISize/USize as themselves) and
+     `const_values` (ConstScalarValue::SignedInt/UnsignedInt; widths
+     from `target_cfg.pointer_width()` for ISize/USize) for all 30
+     contract constants.
+  3. Probe `zzz_probe_core_consts` (already in the test file) goes
+     green; then regression conversion + full validation.
+
+
 ## Builtin nominal-output methods — the integer `checked_*` family
 
 

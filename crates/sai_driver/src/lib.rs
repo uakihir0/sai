@@ -54372,6 +54372,81 @@ impl RootDatabase {
             }
         }
 
+        // Synthesize the integer constants of `sai:core/num` (spec
+        // 16.8.1) into the const tables. The implicit core package has
+        // no source declarations, so nothing else ever inserts these
+        // DefIds and no user item can duplicate them. `ISize`/`USize`
+        // values follow the target pointer width.
+        {
+            use sai_intern::Idx as _;
+            if let Ok(core_package) = self.packages.intern("sai:core") {
+                let pointer_width = u32::from(collection.target_cfg.pointer_width());
+                for &(name, index, primitive) in sai_resolve::prelude::CORE_NUM_INTEGER_CONSTANTS {
+                    let Some((family, kind)) = name.rsplit_once('_') else {
+                        continue;
+                    };
+                    let signed = matches!(family, "I8" | "I16" | "I32" | "I64" | "ISIZE");
+                    let width = match family {
+                        "I8" | "U8" => 8,
+                        "I16" | "U16" => 16,
+                        "I32" | "U32" => 32,
+                        "I64" | "U64" => 64,
+                        "ISIZE" | "USIZE" => pointer_width,
+                        _ => continue,
+                    };
+                    let value = match kind {
+                        "BITS" => ConstScalarValue::UnsignedInt(u128::from(width)),
+                        "MIN" if signed => ConstScalarValue::SignedInt(-(1i128 << (width - 1))),
+                        "MIN" => ConstScalarValue::UnsignedInt(0),
+                        "MAX" if signed => ConstScalarValue::SignedInt((1i128 << (width - 1)) - 1),
+                        "MAX" => ConstScalarValue::UnsignedInt((1u128 << width) - 1),
+                        _ => continue,
+                    };
+                    let def = DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index));
+                    const_types.insert(def, FunctionDirectType::Primitive(primitive));
+                    const_values.insert(def, value);
+                }
+                for &(name, index, primitive) in sai_resolve::prelude::CORE_NUM_FLOAT_CONSTANTS {
+                    // `split_once` takes the first underscore so
+                    // multi-word suffixes (`NEG_INFINITY`,
+                    // `MIN_POSITIVE`) stay intact.
+                    let Some((family, kind)) = name.split_once('_') else {
+                        continue;
+                    };
+                    // Rust's float constants match the spec 16.8.1
+                    // definitions exactly: MIN/MAX are the extreme
+                    // finite values, NAN the canonical quiet NaN.
+                    let value = match (family, kind) {
+                        (f, "INFINITY") if f == "F32" => ConstScalarValue::Float32(f32::INFINITY),
+                        (f, "INFINITY") => ConstScalarValue::Float64(f64::INFINITY),
+                        (f, "NEG_INFINITY") if f == "F32" => {
+                            ConstScalarValue::Float32(f32::NEG_INFINITY)
+                        }
+                        (f, "NEG_INFINITY") => ConstScalarValue::Float64(f64::NEG_INFINITY),
+                        (f, "MIN_POSITIVE") if f == "F32" => {
+                            ConstScalarValue::Float32(f32::MIN_POSITIVE)
+                        }
+                        (f, "MIN_POSITIVE") => ConstScalarValue::Float64(f64::MIN_POSITIVE),
+                        (f, "NAN") if f == "F32" => ConstScalarValue::Float32(f32::NAN),
+                        (f, "NAN") => ConstScalarValue::Float64(f64::NAN),
+                        (f, "MIN") if f == "F32" => ConstScalarValue::Float32(f32::MIN),
+                        (f, "MIN") => ConstScalarValue::Float64(f64::MIN),
+                        (f, "MAX") if f == "F32" => ConstScalarValue::Float32(f32::MAX),
+                        (f, "MAX") => ConstScalarValue::Float64(f64::MAX),
+                        (f, "EPSILON") if f == "F32" => ConstScalarValue::Float32(f32::EPSILON),
+                        (f, "EPSILON") => ConstScalarValue::Float64(f64::EPSILON),
+                        (f, "PI") if f == "F32" => ConstScalarValue::Float32(std::f32::consts::PI),
+                        (f, "PI") => ConstScalarValue::Float64(std::f64::consts::PI),
+                        (f, "E") if f == "F32" => ConstScalarValue::Float32(std::f32::consts::E),
+                        (f, "E") => ConstScalarValue::Float64(std::f64::consts::E),
+                        _ => continue,
+                    };
+                    let def = DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index));
+                    const_types.insert(def, FunctionDirectType::Primitive(primitive));
+                    const_values.insert(def, value);
+                }
+            }
+        }
         (const_types, const_aggregate_types, const_values, cyclic)
     }
 
