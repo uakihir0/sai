@@ -867,6 +867,39 @@ or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
   target-dependent (pointer width), everything else is fixed per the
   spec table.
 
+**Resolution architecture trace** (the implementation map):
+
+- `use sai:core/num` parses in `use_target.rs` —
+  `resolve_parsed_use_target` returns `UseTarget::ForeignPackage`
+  because the package identity differs from the current one (the
+  `sai:core`/`sai:alloc` spellings pass `versionless_sai_identity`
+  unchanged).
+- The package-selection stage in `package_scopes.rs` (~1594) resolves
+  foreign targets by finding the identity in `foreign_scopes` and
+  calling `resolve_foreign_module_target` on the scope's module tree.
+  `sai:core` has no foreign scope — it is implicit and sourceless — so
+  the lookup simply never matches and the binding lands Unavailable.
+- Two candidate implementations:
+  (a) synthesize a full `ForeignPackageScope` for `sai:core` — the
+  principled shape, but `Phase1PackageScopes` is a deep source-backed
+  structure (per-module declared/members/scope/imports, owner
+  descriptors keyed by AstIds, interface scopes), so wholesale
+  synthesis is a large project of its own;
+  (b) targeted interception: where the foreign-identity lookup fails,
+  a dedicated `sai:core` branch resolves the module segments against
+  the known core module layout (just `num` for this slice) and binds
+  the const items directly with synthetic file-less DefIds (the
+  `CORE_OPTION_DEF_INDEX` precedent — `DefId::from_foreign` against
+  the interned `sai:core` package). The binding then flows through the
+  ordinary import machinery.
+- Consumption injection is the cheap half and already mapped: the
+  driver keys const value types through `inputs.const_path_sites` (a
+  scan table keyed by HirId, populated ~15505), exactly the
+  scan-table-injection discipline the enum synthesis used. Whatever
+  resolution synthesis is chosen, the scan keys each const reference's
+  hir id with its primitive type and the kernel consumes it through
+  the existing `ConstPathType` machinery.
+
 
 ## Builtin nominal-output methods — the integer `checked_*` family
 
