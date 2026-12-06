@@ -1288,6 +1288,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.record_expression_type(tail.hir_id, found);
                     return Ok(());
                 }
+                // C-Never: a diverging call — `panic(msg)` or
+                // `unreachable()` — coerces to the nominal expectation
+                // exactly as it does to primitive ones.
+                if found == LocalType::Concrete(PrimTy::Never) {
+                    self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                    return Ok(());
+                }
                 let operand = match found {
                     // An error-typed call — `x.nosuch()` — already
                     // pushed its own diagnostic inside the call check;
@@ -15362,7 +15369,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     fn check_concrete_tail_type(&mut self, found: PrimTy, expected: PrimTy, node: HirId) {
-        if found != expected {
+        // C-Never: a diverging expression types as `Never` and coerces
+        // to every expectation — `panic()`/`unreachable()` or a
+        // `return`/`break` in tail position satisfy any return type.
+        if found != expected && found != PrimTy::Never {
             self.errors.push(PrimitiveBodyError {
                 node,
                 kind: PrimitiveBodyErrorKind::TypeMismatch { expected, found },

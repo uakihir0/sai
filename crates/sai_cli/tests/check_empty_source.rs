@@ -36466,6 +36466,72 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+fn panic_unreachable_prelude_check() {
+    // `panic(msg: Str)` and `unreachable()` (spec 16.7.3) resolve
+    // through the expression-position prelude and type as `Never`:
+    // the diverging call coerces to any expectation — primitive,
+    // nominal, or branch-wise — exactly like a `return` tail.
+    for (label, source) in [
+        (
+            "unreachable-primitive-tail",
+            "pub fn f() -> I32 {\nunreachable()\n}\n",
+        ),
+        (
+            "panic-str-tail",
+            "pub fn f() -> I32 {\npanic(\"boom\")\n}\n",
+        ),
+        (
+            "panic-if-branch",
+            "pub fn f(c: Bool) -> I32 {\nif c { 1 } else { panic(\"no\") }\n}\n",
+        ),
+        (
+            "panic-nominal-tail",
+            "pub enum E { A }\npub fn f() -> E {\npanic(\"boom\")\n}\n",
+        ),
+        (
+            "unreachable-nominal-tail",
+            "pub enum E { A }\npub fn f() -> E {\nunreachable()\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Misuse produces exact diagnostics rather than gates: arity
+    // errors count against the declared signature, and the message
+    // argument checks as `Str`.
+    for (label, source, code) in [
+        (
+            "panic-nullary",
+            "pub fn f() -> I32 {\npanic()\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "panic-integer-message",
+            "pub fn f() -> I32 {\npanic(1)\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "panic-two-args",
+            "pub fn f() -> I32 {\npanic(\"a\", \"b\")\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "unreachable-with-arg",
+            "pub fn f() -> I32 {\nunreachable(1)\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+}
+
 #[test]
 fn core_numeric_constants_check() {
     // The integer constants of `sai:core/num` (spec §16.8.1) import

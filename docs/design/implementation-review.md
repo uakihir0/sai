@@ -2621,6 +2621,40 @@ frontier the composite type display slices track).
   inference resolution), and composite leaf positions still gate;
   each is a follow-up on the same infrastructure.
 
+### IR-1326 — `panic`/`unreachable` type as diverging prelude calls
+
+- **Slice:** the `sai:core/panic` intrinsics (spec 16.7.3) in
+  expression position — `panic(msg)`/`unreachable()` as the tail of a
+  primitive or nominal body, or as an `if`/`else` branch — plus exact
+  misuse diagnostics (`WRONG_ARGUMENT_COUNT` for arity, `TYPE_MISMATCH`
+  for a non-`Str` message).
+- **Resolution:** `apply_prelude_expression_paths` — a conservative
+  driver pass after `resolve_owner_module_paths` that resolves still-
+  deferred owner-scope expression paths against the primitive prelude,
+  restricted to `DefKind::Fn` items (type positions already had their
+  own prelude resolution; expression positions had none — paths that
+  missed module scope stayed deferred forever).
+- **Driver:** `inject_prelude_panic_signatures` synthesizes
+  `PrimitiveCallSignature` entries — `panic(msg: Str) -> Never`,
+  `unreachable() -> Never` — into the direct-call signature table at
+  both assembly points, keyed off the resolved foreign `sai:core/panic`
+  defs, so the ordinary signature-driven call path validates arity and
+  argument types end to end.
+- **Kernel:** C-Never coercion — `check_concrete_tail_type` accepts a
+  `Never` found type against any primitive expectation, and the nominal
+  tail fallback accepts `Concrete(Never)` against the nominal
+  expectation, mirroring the long-standing treatment of diverging
+  `return` tails and statement-only blocks.
+- **Boundaries:** statement-position calls gate for *every* call shape
+  today (even user `g();` — a general expression-statement frontier,
+  not panic-specific); user-written `-> Never` return annotations gate
+  as their own slice (`-> Never { loop {} }` gates without any panic
+  involvement); Never coercion in composite/scrutinee/argument
+  positions lands with those positions' own slices.
+- **Verification:** `panic_unreachable_prelude_check` — five positive
+  shapes (primitive/nominal/branch tails) check clean; four misuse
+  shapes diagnose exactly.
+
 ### IR-1325 — enum tuple variants construct and match with nominal payloads
 
 - **Slice:** tuple variant payloads whose leaves are nominal types —
