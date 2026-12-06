@@ -28443,6 +28443,114 @@ struct PrimitiveFunctionCallSignature {
     composite_output: Option<sai_ty::typeck::body::CompositeBindingShape>,
 }
 
+/// One type position in a transparent generic signature (first slice):
+/// either a bare type parameter of the function itself or a concrete
+/// type the non-generic machinery already carries. Nominal, composite,
+/// and applied positions stay outside the slice — a signature spelling
+/// any of them does not sign at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransparentGenericType {
+    /// A bare type parameter (`T` in `fn identity<T>(x: T) -> T`),
+    /// keyed by the parameter's own definition so the substitution map
+    /// needs no positional bookkeeping.
+    TypeParam(DefId),
+    Primitive(sai_resolve::prelude::PrimTy),
+    Str,
+    Unit,
+}
+
+/// The signature of a type-parameter-only, bound-free generic function
+/// whose every parameter and output position is transparent — type
+/// parameters only flow through the body. Calls instantiate it by
+/// substituting concrete types for the parameters, and the body checks
+/// once per substitution exactly like a non-generic function.
+#[derive(Clone, Debug)]
+struct TransparentGenericSignature {
+    owner: OwnerId,
+    /// The function's own type parameters in declaration order.
+    type_params: Vec<DefId>,
+    parameters: Vec<TransparentGenericType>,
+    output: TransparentGenericType,
+}
+
+/// Extract the transparent form of a generic signature: every type
+/// parameter bound-free, every parameter and output position either a
+/// bare type parameter or a concrete type the non-generic machinery
+/// carries. Any other shape — bounds, const parameters, nominal or
+/// composite or applied positions — yields no signature at all, and
+/// the function gates exactly as before.
+fn transparent_generic_signature(
+    owner: OwnerId,
+    sig: sai_hir::body::FnSig<'_>,
+    generics: sai_hir::types::Generics<'_>,
+    type_paths: &TypeOwnerPathResolution,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<TransparentGenericSignature> {
+    if !generics.where_preds.is_empty() || generics.params.is_empty() {
+        return None;
+    }
+    let mut type_params = Vec::with_capacity(generics.params.len());
+    for param in generics.params {
+        let GenericParamKind::Type { bounds } = param.kind else {
+            return None;
+        };
+        if !bounds.is_empty() {
+            return None;
+        }
+        type_params.push(param.def_id.to_def_id());
+    }
+    let position = |ty: Ty<'_>| -> Option<TransparentGenericType> {
+        // A bare type parameter of this function signs as itself —
+        // substitution replaces it at instantiation time. Everything
+        // else falls through to the ordinary direct-type resolution,
+        // so concrete positions behave exactly as in non-generic
+        // signatures.
+        if let TyKind::Path(path) = ty.kind {
+            if path.root == sai_hir::types::PathRoot::Plain
+                && path.segments.len() == 1
+                && path.segments[0].args.is_none()
+            {
+                if let Some(PathRes {
+                    base: Res::Def(DefKind::TyParam, def),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = type_paths.paths().get(&path.hir_id)
+                {
+                    if type_params.contains(def) {
+                        return Some(TransparentGenericType::TypeParam(*def));
+                    }
+                }
+            }
+        }
+        match resolve_function_direct_type(ty, Some(type_paths), symbols, inputs)? {
+            FunctionDirectType::Primitive(primitive) => {
+                Some(TransparentGenericType::Primitive(primitive))
+            }
+            FunctionDirectType::Str => Some(TransparentGenericType::Str),
+            FunctionDirectType::Unit => Some(TransparentGenericType::Unit),
+            FunctionDirectType::Record(_) => None,
+        }
+    };
+    let mut parameters = Vec::with_capacity(sig.params.len());
+    for param in sig.params {
+        if param.is_self || param.mutable {
+            return None;
+        }
+        parameters.push(position(*param.ty)?);
+    }
+    let output = match sig.ret {
+        None => TransparentGenericType::Unit,
+        Some(ret) => position(*ret)?,
+    };
+    Some(TransparentGenericSignature {
+        owner,
+        type_params,
+        parameters,
+        output,
+    })
+}
+
 /// Resolve a parameter type into the kernel's composite binding shape:
 /// primitive leaves resolve through the direct fragment, tuple elements
 /// and array element types recurse (spec 6.5.1/5.4.2). `Str` and nominal
@@ -53494,6 +53602,7 @@ impl RootDatabase {
         module_members: &ModuleMemberIndex<'_>,
         source_graph_packages: &HashSet<PackageId>,
         const_type_aliases: &Arc<HashMap<DefId, ConstConstructorType>>,
+        transparent_generics: &mut HashMap<DefId, TransparentGenericSignature>,
     ) -> HashMap<DefId, PrimitiveFunctionCallSignature> {
         let Ok(primitive_prelude) = self.primitive_prelude.clone() else {
             return HashMap::new();
@@ -53578,8 +53687,6 @@ impl RootDatabase {
                 || sig.effects.is_some()
                 || !sig.requires.is_empty()
                 || !sig.ensures.is_empty()
-                || !generics.params.is_empty()
-                || !generics.where_preds.is_empty()
                 || hir_owner.body.is_none()
             {
                 continue;
@@ -53598,6 +53705,27 @@ impl RootDatabase {
                 Some(source_graph_packages),
             )
             .with_const_aliases(Arc::clone(const_type_aliases));
+            // Generic functions never enter the primitive table — the
+            // positions do not resolve to concrete types. Bound-free,
+            // type-parameter-only signatures whose positions are all
+            // transparent sign into the parallel generic table instead:
+            // calls instantiate them by substitution, and the body
+            // checks once per instantiation like a non-generic function.
+            if !generics.params.is_empty() || !generics.where_preds.is_empty() {
+                if let Some(signature) = transparent_generic_signature(
+                    descriptor.owner,
+                    sig,
+                    generics,
+                    &type_paths,
+                    &self.symbols,
+                    &inputs,
+                ) {
+                    transparent_generics
+                        .entry(def_id)
+                        .or_insert(signature);
+                }
+                continue;
+            }
             let mut composite_parameters = HashMap::new();
             let mut parameters = Vec::with_capacity(sig.params.len());
             let mut params_resolve = true;
@@ -54799,6 +54927,7 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
         );
+        let mut transparent_generic_signatures = HashMap::new();
         let primitive_function_call_signatures = self.index_direct_primitive_function_signatures(
             collection,
             snapshot,
@@ -54806,6 +54935,7 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
             &primitive_function_call_signature_aliases,
+            &mut transparent_generic_signatures,
         );
         let (assoc_impl_signatures, receiver_method_signatures_inner) = self
             .index_assoc_impl_method_signatures(
@@ -64951,6 +65081,7 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
         );
+        let mut transparent_generic_signatures = HashMap::new();
         let primitive_function_call_signatures = self.index_direct_primitive_function_signatures(
             collection,
             snapshot,
@@ -64958,6 +65089,7 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
             &primitive_function_call_signature_aliases,
+            &mut transparent_generic_signatures,
         );
         let (assoc_impl_signatures, receiver_method_signatures_inner) = self
             .index_assoc_impl_method_signatures(
