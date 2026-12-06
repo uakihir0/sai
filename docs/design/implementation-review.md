@@ -2746,6 +2746,21 @@ frontier the composite type display slices track).
      (def → leaves) with the unique-instantiation invariant, seeded by
      `signature_generic_instantiations` (28498): the per-instantiation
      body re-check reuses it with the substitution leaves installed.
+- **Inference design constraint (surveyed):** at scan time the driver
+  cannot type call arguments — integer literals are still inference
+  variables and local binding types live in the kernel-side fixpoint —
+  so scan-side substitution inference from argument types is not
+  available. Spec 05 line 1113 defines the proper model (fresh
+  variables per parameter, expected-type unification in a snapshot),
+  which is a kernel-level inference slice of its own. **First-slice
+  decision: explicit expression-path type arguments** — spec 05 line
+  97 confirms the grammar carries arguments on expression paths, so
+  `identity<I32>(1)` parses today; the scan currently rejects arg-
+  carrying callee paths by choice, not by grammar. The substitution
+  then comes from syntax and the entire pipeline — instantiation
+  collection, substitution-aware body input construction, per-
+  instantiation checking — is identical to what inference would feed,
+  so inference lands later as an additive slice without rework.
 - **Strategy decision (tentative):** per-instantiation body re-check —
   substitute `T := concrete` in the signature before input
   construction, so the body checks through the *entire existing*
