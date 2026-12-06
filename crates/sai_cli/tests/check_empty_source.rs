@@ -37543,20 +37543,11 @@ fn panic_unreachable_statement_position_check() {
             "panic-in-if-branch",
             "pub fn f(c: Bool) -> I32 {\nif c {\npanic(\"x\")\n}\n1\n}\n",
         ),
-        (
-            "panic-only-body",
-            "pub fn f() -> I32 {\npanic(\"x\")\n}\n",
-        ),
-        (
-            "panic-in-unit-body",
-            "pub fn f() {\npanic(\"x\")\n}\n",
-        ),
+        ("panic-only-body", "pub fn f() -> I32 {\npanic(\"x\")\n}\n"),
+        ("panic-in-unit-body", "pub fn f() {\npanic(\"x\")\n}\n"),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{label} should check: {stdout}"
-        );
+        assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
