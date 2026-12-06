@@ -37583,3 +37583,31 @@ fn bare_none_primitive_mismatch_parity_check() {
         "unannotated None should stay gated: {stdout}"
     );
 }
+
+#[test]
+fn panic_unreachable_statement_position_check() {
+    // `panic`/`unreachable` in statement position check through the
+    // same signature-driven admission value positions use: the
+    // diverging statement satisfies any following control flow, and a
+    // body of only the diverging statement needs no tail at all.
+    for (label, source) in [
+        (
+            "panic-in-primitive-body",
+            "pub fn f() -> I32 {\npanic(\"x\")\n1\n}\n",
+        ),
+        (
+            "unreachable-in-primitive-body",
+            "pub fn f() -> I32 {\nunreachable()\n1\n}\n",
+        ),
+        (
+            "panic-in-if-branch",
+            "pub fn f(c: Bool) -> I32 {\nif c {\npanic(\"x\")\n}\n1\n}\n",
+        ),
+        ("panic-only-body", "pub fn f() -> I32 {\npanic(\"x\")\n}\n"),
+        ("panic-in-unit-body", "pub fn f() {\npanic(\"x\")\n}\n"),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
