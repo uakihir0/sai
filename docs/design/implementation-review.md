@@ -869,6 +869,19 @@ frontier. Wrong-arity/argument-type/name errors diagnose through the
 shared primitive machinery (WRONG_ARGUMENT_COUNT, TYPE_MISMATCH,
 METHOD_NOT_FOUND) at full parity with the primitive method table.
 
+`overflowing_add`/`sub`/`mul` followed the same table extension with
+the first *composite* builtin output: `(Self, Bool)` is a concrete
+tuple, so no instantiation machinery is needed at all — the shape
+interns through the shared composite arena and destructuring, tuple
+projections, and leaf-wise use compose through the existing composite
+machinery with zero additional wiring. Remaining method-output
+frontiers: `to_le_bytes`/`to_be_bytes` (`Array<Byte, W>` — the same
+composite shape, blocked only on the width computation), the generic
+conversions (`wrapping_to<T>` — needs generic methods), `parse`
+(`Result` output with a real error type), and `Bool.then`/`Char`
+conversions (nominal outputs through the same door `checked_*`
+opened).
+
 
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier
 

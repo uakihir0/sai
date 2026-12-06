@@ -13254,6 +13254,39 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 return Ok(LocalType::Nominal(option_def));
             }
         }
+        // `overflowing_add`/`sub`/`mul` yield `(Self, Bool)` (spec
+        // §16.8.2) — a concrete composite output needing no
+        // instantiation machinery: the tuple interns through the
+        // shared composite arena like any tuple construction.
+        if is_integer
+            && matches!(
+                &*method_name,
+                "overflowing_add" | "overflowing_sub" | "overflowing_mul"
+            )
+        {
+            if args.len() != 1 {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                        expected: 1,
+                        found: args.len(),
+                    },
+                });
+            }
+            for argument in args.iter().take(1) {
+                if argument.name.is_some() {
+                    return Err(());
+                }
+                self.check_expr_expected(argument.expr, prim)?;
+            }
+            let shape = CompositeBindingShape::Tuple(vec![
+                CompositeBindingShape::Primitive(prim),
+                CompositeBindingShape::Primitive(PrimTy::Bool),
+            ]);
+            let local_type = intern_composite_shape(&shape, &mut self.composite_types);
+            self.record_expression_type(expression.hir_id, local_type);
+            return Ok(local_type);
+        }
         let signature = Self::integer_method_signature(prim, &method_name)
             .or_else(|| Self::float_method_signature(prim, &method_name))
             .or_else(|| Self::byte_char_method_signature(prim, &method_name));

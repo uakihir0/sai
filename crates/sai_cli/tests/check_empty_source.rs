@@ -36467,6 +36467,57 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn integer_overflowing_methods_check() {
+    // `overflowing_add`/`sub`/`mul` (spec §16.8.2) yield
+    // `(Self, Bool)` — the first builtin methods with composite
+    // outputs. The concrete tuple interns through the shared
+    // composite arena, so destructuring, tuple projections, and
+    // leaf-wise use of both elements need no new machinery.
+    for (label, source) in [
+        (
+            "destructure",
+            "pub fn f(x: I32) -> I32 {\nlet (v, of) = x.overflowing_add(1)\nif of {\n0\n} else {\nv\n}\n}\n",
+        ),
+        (
+            "tuple projection",
+            "pub fn f(x: I32) -> I32 {\nlet r = x.overflowing_add(1)\nr.0\n}\n",
+        ),
+        (
+            "unsigned receiver",
+            "pub fn f(x: U64) -> U64 {\nlet (v, of) = x.overflowing_sub(1)\nv\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Wrong argument types and arity diagnose through the shared
+    // primitive machinery exactly like the rest of the method table.
+    for (label, source, code) in [
+        (
+            "wrong argument type",
+            "pub fn f(x: I32, y: I64) -> I32 {\nlet (v, of) = x.overflowing_add(y)\nv\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "wrong arity",
+            "pub fn f(x: I32) -> I32 {\nlet (v, of) = x.overflowing_add()\nv\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn integer_checked_methods_check() {
     // The integer `checked_*` family (spec §16.8.2) yields
     // `Option<Self>` — the first builtin methods with nominal outputs.
