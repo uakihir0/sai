@@ -37582,7 +37582,9 @@ fn bare_none_primitive_mismatch_parity_check() {
         stdout.contains("FEATURE_NOT_IMPLEMENTED") || !output.status.success(),
         "unannotated None should stay gated: {stdout}"
     );
+}
 
+#[test]
 fn zzz_probe_generic_fns() {
     for (label, source) in [
         // identity — the canonical generic function
