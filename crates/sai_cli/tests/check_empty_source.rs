@@ -37582,6 +37582,33 @@ fn bare_none_primitive_mismatch_parity_check() {
         stdout.contains("FEATURE_NOT_IMPLEMENTED") || !output.status.success(),
         "unannotated None should stay gated: {stdout}"
     );
+
+fn zzz_probe_generic_fns() {
+    for (label, source) in [
+        // identity — the canonical generic function
+        ("identity-def", "pub fn identity<T>(x: T) -> T {\nx\n}\n"),
+        // identity + call with concrete type
+        ("identity-call", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity(1)\n}\n"),
+        // non-generic control
+        ("ctrl-plain", "pub fn g(x: I32) -> I32 {\nx\n}\npub fn f() -> I32 {\ng(1)\n}\n"),
+        // generic record already works?
+        ("ctrl-generic-record", "pub enum E<T> { A(T) }\npub fn f() -> I32 {\n1\n}\n"),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let code = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATE"
+        } else if stdout.contains("TYPE_MISMATCH") {
+            "TYPE_MISMATCH"
+        } else if stdout.contains("UNRESOLVED") {
+            "UNRESOLVED"
+        } else if !output.status.success() {
+            "OTHER-FAIL"
+        } else {
+            "-"
+        };
+        println!("PROBE {label}: success={} code={code}", output.status.success());
+    }
 }
 
 #[test]

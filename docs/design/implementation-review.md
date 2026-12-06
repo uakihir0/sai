@@ -2682,6 +2682,53 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1330 — generic functions: epic architecture analysis (preparatory)
+
+- **Spec position:** generics are stage 2 (spec 05 line 4: type
+  checking of non-generic programs is stage 0; generics/traits/impls/
+  coherence/closures/`@derive` are stage 2). With the stage-1 library
+  surface complete at #676, this is the language-completeness main
+  line. Surveyed on `devin/generic-fns`.
+- **Probe baseline:** `pub fn identity<T>(x: T) -> T { x }` gates at
+  the *definition* already; the call site never gets a chance.
+  Non-generic equivalents and generic *type* declarations pass.
+- **The master gate:** `check_function_body` (driver ~8230) rejects
+  any fn with non-empty `generics.params` or `where_preds` — one of
+  several identical gates (8253, 11228 impls, 11298, 14172) guarding
+  their own slices.
+- **Existing machinery the epic builds on:**
+  - HIR already carries `generics` on fn/struct/enum/alias items and
+    parses type-parameterized paths; resolution handles generic type
+    *declarations* end to end (the nested/multi-param epic).
+  - The driver holds `generic_instantiations` (def → instantiation
+    leaves) with the body-wide unique-instantiation invariant, and
+    `signature_generic_instantiations` seeds it from signatures.
+  - The kernel types nominal constructions leaf-wise and validates
+    instantiation consistency against seeded leaves (the checked_*
+    soundness gate).
+- **Epic shape — two candidate checking strategies:**
+  1. *Polymorphic body check* (true generics): type parameters are
+     opaque types inside the body; only transparent flows (bind,
+     return, pass to same-instantiation callees) are legal without
+     trait bounds. Correct long-term, needs a type-variable
+     representation in `LocalType` and variance-aware comparisons.
+  2. *Per-instantiation check* (monomorphization-flavored): collect
+     call-site instantiations, check the body once per concrete
+     argument set. Closer to the existing instantiation machinery,
+     but errors multiply and recursion/implicit instantiation is
+     ill-defined without the polymorphic core anyway.
+- **Proposed first slice (transparent generics):** single type
+  parameter, no bounds, primitive instantiations at call sites —
+  `identity`/`first`/`swap`-shaped functions where the body only
+  moves `T` values. Requires: (a) admitting single-param
+  bound-free generics past the master gate, (b) a `LocalType` type-
+  variable form or an opaque-nominal representation, (c) call-site
+  inference mapping `identity(1)` to `T=I32` through the existing
+  signature machinery, (d) exact diagnostics for misuse.
+- **Explicitly out of first slice:** trait bounds (needs the trait
+  solver), multiple parameters, inference of instantiation at
+  unannotated bindings, methods on type parameters.
+
 ### IR-1327 — statement-position method calls check like value positions
 
 - **Slice:** primitive inherent method calls in statement position —
