@@ -929,6 +929,43 @@ or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
 - Target-dependent values: `USIZE_BITS`/`ISIZE_*` read
   `target_cfg.pointer_width()` — already threaded through the driver.
 
+**Architecture decision — narrow interception, not scope synthesis**:
+
+- Full `ForeignPackageScope` synthesis was rejected: `ModuleTree` is
+  simple (package + modules + namespaces), but `Phase1PackageScopes`
+  is a deep source-backed structure whose invariants (owner
+  descriptors keyed by AstIds, per-module declared/scope/imports
+  coherence) are enforced across the whole pipeline. Reproducing it
+  blind invites subtle corruption.
+- Chosen shape: a dedicated `PendingItemTarget` variant for
+  implicit-core modules (working name `ImplicitCoreModule`) plus one
+  resolution arm in `LocalModuleMemberResolver::resolve_item_import`
+  (~2556) that reads a static table of module → const-name →
+  synthetic DefId and returns `LocalMemberLookup::Found` with a
+  synthetic `Binding`. The use-target classification chain
+  (~1405-1785) gains a branch before the
+  `dependency_feature_not_implemented` fall-through: when the
+  identity is `sai:core` and the segments name a known synthetic
+  module (`num` for this slice), produce the new target. Rust's
+  exhaustive match checking enumerates every arm needing attention.
+- Item flow recap: use items are pushed with `Res::Err` placeholders
+  (~2048) and resolved later in `resolve_item_import` — the single
+  funnel for all item resolution, which is why one arm suffices.
+- **Open question to resolve first**: synthetic `Binding` spans need
+  a `FileId`; generated-WIT interface bindings are the existing
+  file-less precedent flowing through this exact machinery — copy
+  whatever file/span they use (investigate `lookup_wit_interface_member`
+  and the WitInterface arm's binding construction).
+- Driver-side synthesis (independent of the resolution choice):
+  `index_const_literal_types` (~53992) gains vacant-only injected
+  entries after its source scan loop — `const_types` (DefId →
+  FunctionDirectType::Primitive) and `const_values` (DefId →
+  ConstScalarValue) for each constant, with `USIZE`/`ISIZE` values
+  computed from `target_cfg.pointer_width()`.
+- Constant inventory comes from spec §16.8.1 (integer MIN/MAX/BITS
+  per width family; float constants in §16.8.1's float tables are a
+  follow-up slice — start with the integer family end to end).
+
 
 ## Builtin nominal-output methods — the integer `checked_*` family
 
