@@ -8518,15 +8518,20 @@ fn check_multi_param_unit_if_chain(
                     ),
                     _ => false,
                 };
-                if types_supported
-                    && function_if_binary_condition_uses_parameter_bindings(
-                        comparison_condition,
-                        &body.params[0],
-                        &body.params[1],
-                        locals,
-                        inputs,
-                    )
-                {
+                let bindings_ok = function_if_binary_condition_uses_parameter_bindings(
+                    comparison_condition,
+                    &body.params[0],
+                    &body.params[1],
+                    locals,
+                    inputs,
+                );
+                if std::env::var("SAI_DEBUG_SCAN").is_ok() {
+                    eprintln!(
+                        "SCANDBG two-param: types_supported={} bindings_ok={} first_type={:?} second_type={:?}",
+                        types_supported, bindings_ok, first_type, second_type
+                    );
+                }
+                if types_supported && bindings_ok {
                     found = Some(Vec::new());
                 }
             }

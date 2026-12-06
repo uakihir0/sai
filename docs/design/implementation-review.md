@@ -2774,6 +2774,15 @@ pre-built; the remaining work is wiring, not construction:
   involved. The implementation is definitively multi-site; treat it
   as a dedicated epic with instrumentation-first debugging (printf
   the admission cascade) rather than further static reading
+- **Instrumentation result (SAI_DEBUG_SCAN):** the two-param
+  comparison block at driver ~8485-8535 is NEVER reached — not for
+  enum equality AND NOT EVEN for the passing primitive control
+  `if a == b` on I32 params. The mainline primitive-comparison
+  admission is a DIFFERENT path; the ~8509/~9364 cluster is a
+  specialized/recovery shape, not the primary gate. The real
+  mainline admission must be located first (instrument the shape
+  cascade entry points, not individual gates) — candidate: wherever
+  `validate_parameterized_if_condition` succeeds for primitives
 
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
