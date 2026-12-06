@@ -2682,6 +2682,39 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1333 — the traits arc is the next epic (corpus-critical path)
+
+**Status: analysis.** Every remaining corpus blocker resolves to
+trait machinery:
+
+- **`for` loops are normatively stage-2** — spec 16 §16.1.6 (line 51):
+  "a `for` loop before Stage 2 is `FEATURE_NOT_IMPLEMENTED` with the
+  feature `sai:core/iter.IntoIterator`". The §6.16.3 desugaring calls
+  `IntoIterator.into_iter`/`Iterator.next` — no trait method
+  resolution, no `for`.
+- **`@derive(Copy, Clone, PartialEq, Eq)`** (82/107 corpus failures,
+  one uniform spelling on fieldless enums) generates trait impls;
+  `==` on enum values is trait-dispatched equality.
+- **Generic bounds** (`Bool.then` and friends) need trait solving.
+
+**Existing infrastructure:** HIR already represents trait items
+(`ItemKind::Trait`, items.rs:91/145) and impl blocks; `LangItem`
+exists in package_scopes; the transparent-generics machinery
+(IR-1331) is the natural host for impl instantiation later.
+
+**Candidate slicing (in dependency order):**
+1. Lang-item-driven builtin traits: `sai:core` synthesis of
+   `PartialEq`/`Copy`/`Clone`/`Iterator`/`IntoIterator` trait
+   declarations, mirroring the builtin `Option`/`Result` synthesis
+2. `impl Trait for Type` resolution sufficient for fieldless-enum
+   derives: structural equality lowering of `==`/`!=` for derived
+   types (no user-defined method bodies needed yet)
+3. `@derive` attribute acceptance and expansion for the four
+   corpus traits on fieldless enums
+4. Range `IntoIterator`/`Iterator` impls + the `for` desugaring's
+   method calls — unlocks the corpus's dominant loop shape
+5. Provided methods, coherence, bounds solving — the long tail
+
 ### IR-1332 — sample-corpus frontier analysis (110 packages measured)
 
 **Status: survey.** The full sample corpus was measured against the
