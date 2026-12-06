@@ -2766,6 +2766,14 @@ pre-built; the remaining work is wiring, not construction:
   kernel needs a nominal-aware operand representation in comparison
   checking (or a structural-equality fast path for derived
   fieldless enums) before the driver scan relaxation can pass
+- **Experiment (reverted):** relaxing the if-condition operand gate
+  (~8509) to accept Eq/Ne unconditionally did NOT admit
+  `if e == f` on same-type fieldless enums — the shape still gated
+  silently. So even beyond type extraction and the kernel
+  representation, additional downstream scan admission sites are
+  involved. The implementation is definitively multi-site; treat it
+  as a dedicated epic with instrumentation-first debugging (printf
+  the admission cascade) rather than further static reading
 
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
