@@ -2725,6 +2725,36 @@ frontier the composite type display slices track).
   variable form or an opaque-nominal representation, (c) call-site
   inference mapping `identity(1)` to `T=I32` through the existing
   signature machinery, (d) exact diagnostics for misuse.
+- **Implementation entry points pinned** (line numbers approximate,
+  drift expected):
+  1. *Master gate* — `check_function_body` driver ~8253:
+     `!generics.params.is_empty()` (sibling gates at 11228 impls,
+     11298, 14172 guard their own slices — leave them).
+  2. *Signature type funnel* — `resolve_function_direct_type` /
+     `resolve_const_literal_type` ~44800: type-parameter paths fail
+     here today; the substitution-aware variant maps them through the
+     per-instantiation substitution map.
+  3. *Parameter input construction* — `initial_bindings` loop ~15560:
+     primitive bindings seed here; with substitution the loop needs no
+     change because the funnel already returns the concrete type.
+  4. *Call signing* — `direct_primitive_call_sites` (28761) and the
+     panic-injection precedent (`inject_core_panic_call_sites`,
+     `apply_prelude_expression_paths` adjacent): user-generic call
+     sites need an instantiation-inference pass producing the
+     substituted `PrimitiveCallSignature`.
+  5. *Existing instantiation machinery* — `generic_instantiations`
+     (def → leaves) with the unique-instantiation invariant, seeded by
+     `signature_generic_instantiations` (28498): the per-instantiation
+     body re-check reuses it with the substitution leaves installed.
+- **Strategy decision (tentative):** per-instantiation body re-check —
+  substitute `T := concrete` in the signature before input
+  construction, so the body checks through the *entire existing*
+  non-generic machinery unchanged. Polymorphic checking is the correct
+  long-term form but requires a type-variable representation in
+  `LocalType`; the substitution form unblocks user code now and its
+  diagnostics land at the instantiation, matching template-body
+  behavior users already know. Unchecked bodies of never-instantiated
+  functions are the accepted cost (documented).
 - **Explicitly out of first slice:** trait bounds (needs the trait
   solver), multiple parameters, inference of instantiation at
   unannotated bindings, methods on type parameters.
