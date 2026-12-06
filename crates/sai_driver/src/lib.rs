@@ -25411,6 +25411,29 @@ fn primitive_if_branch_tail_shape_is_supported(
                                     )
                                 })
                         }))
+                // Statement positions discard the value (§6.11.1), so a
+                // primitive inherent method call admits exactly as in
+                // value positions — the receiver is a preceding local
+                // path and the kernel's builtin table validates the
+                // method and argument leaves. Result-discarding needs no
+                // representation of its own.
+                || (base.is_none()
+                    && matches!(tail.kind, ExprKind::Call { callee, .. } if matches!(callee.kind, ExprKind::Field { base, .. } if primitive_method_receiver_root_path(base).and_then(|path| resolved_plain_local_path_binding(path, locals, inputs)).is_some_and(|binding| preceding_bindings.contains(&binding))))
+                    && args.iter().all(|argument| {
+                        argument.name.is_none()
+                            && is_supported_direct_call_argument_shape(
+                                argument.expr,
+                                preceding_bindings,
+                                locals,
+                                inputs,
+                                symbols,
+                                type_paths,
+                                self_field_projections,
+                                unknown_self_fields,
+                                direct_call_signatures,
+                                primitive_types,
+                            )
+                    }))
         }
         ExprKind::Unary(operator, operand)
             if matches!(operator, UnOp::Neg | UnOp::BitNot | UnOp::Not) =>

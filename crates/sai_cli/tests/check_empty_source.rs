@@ -37467,6 +37467,66 @@ fn instantiated_generic_field_types_check() {
 }
 
 #[test]
+fn statement_position_method_calls_check() {
+    // Statement positions discard the value (spec 6.11.1): a primitive
+    // inherent method call — `x.abs()` — checks in statement position
+    // exactly as in value positions, in unit-returning and primitive-
+    // returning bodies alike. The kernel's builtin table validates the
+    // receiver, the method, and every argument leaf.
+    for (label, source) in [
+        (
+            "nullary-in-primitive-body",
+            "pub fn f(x: I32) -> I32 {\nx.abs()\n1\n}\n",
+        ),
+        ("nullary-in-unit-body", "pub fn f(x: I32) {\nx.abs()\n}\n"),
+        (
+            "literal-argument",
+            "pub fn f(x: I32) -> I32 {\nx.wrapping_add(1)\nx\n}\n",
+        ),
+        (
+            "path-argument",
+            "pub fn f(x: I32) -> I32 {\nlet y = 1\nx.wrapping_add(y)\nx\n}\n",
+        ),
+        (
+            "checked-method-discard",
+            "pub fn f(x: I32) -> I32 {\nx.checked_add(1)\nx\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Misuse in statement position diagnoses exactly as in value
+    // positions — discarding the result never suppresses the call's
+    // own errors.
+    for (label, source, code) in [
+        (
+            "unknown-method",
+            "pub fn f(x: I32) -> I32 {\nx.nosuch()\n1\n}\n",
+            "METHOD_NOT_FOUND",
+        ),
+        (
+            "wrong-arity",
+            "pub fn f(x: I32) -> I32 {\nx.abs(1)\n1\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "wrong-argument-type",
+            "pub fn f(x: I32) -> I32 {\nx.wrapping_add(true)\n1\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn bare_none_primitive_mismatch_parity_check() {
     // A bare or qualified `None` against a primitive expectation is a
     // certain mismatch — never a gate: the scan keys both spellings
