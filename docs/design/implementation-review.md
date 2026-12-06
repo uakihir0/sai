@@ -966,6 +966,20 @@ or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
   per width family; float constants in §16.8.1's float tables are a
   follow-up slice — start with the integer family end to end).
 
+**Landed** (branch `devin/core-consts`): the integer constants of
+`sai:core/num` import through `use sai:core/num.{...}` and type end
+to end — correct typing across all ten integer families, exact
+`TYPE_MISMATCH` on misuse, `UNRESOLVED` for unknown items, target
+pointer width for `ISize`/`USize`. Regression:
+`core_numeric_constants_check`. Remaining documented gaps: the
+module-qualified form (`use sai:core/num` + `num.X`) needs the module
+binding slice — binding `num` itself plus member-access resolution —
+and bare `I32_MAX` without import conservatively gates rather than
+diagnosing unresolved, matching how bare unknown paths already behave
+in primitive bodies. Float constants (spec §16.8.1's second table)
+are the natural next slice: same machinery, `ConstScalarValue`'s
+float variants.
+
 **Progress checkpoint** (branch `devin/core-consts`, head `16ca6bed`):
 
 - DONE: `CORE_NUM_INTEGER_CONSTANTS` in `prelude.rs` — all 30 integer

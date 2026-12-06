@@ -36467,58 +36467,122 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
-fn zzz_probe_core_consts() {
+fn core_numeric_constants_check() {
+    // The integer constants of `sai:core/num` (spec §16.8.1) import
+    // through `use sai:core/num.{...}` and type as their integer
+    // family — MIN/MAX as the type itself, BITS as `U32` — with
+    // `ISize`/`USize` following the target pointer width.
     for (label, source) in [
         (
-            "local-const-use",
-            "pub const X: I32 = 5\npub fn f() -> I32 {\nX\n}\n",
-        ),
-        (
-            "core-const-direct",
-            "pub fn f() -> I32 {\nI32_MAX\n}\n",
-        ),
-        (
-            "core-const-qualified",
-            "pub fn f() -> I32 {\nnum.I32_MAX\n}\n",
-        ),
-        (
-            "use-core-num-binding",
+            "return-position",
             "use sai:core/num.{I32_MAX}\npub fn f() -> I32 {\nI32_MAX\n}\n",
         ),
         (
-            "use-core-module",
-            "use sai:core/num\npub fn f() -> I32 {\nnum.I32_MAX\n}\n",
+            "typed-let",
+            "use sai:core/num.{I32_MAX}\npub fn f() -> I32 {\nlet x: I32 = I32_MAX\nx\n}\n",
+        ),
+        (
+            "bits-is-u32",
+            "use sai:core/num.{I32_BITS}\npub fn f() -> U32 {\nI32_BITS\n}\n",
+        ),
+        (
+            "usize-bits",
+            "use sai:core/num.{USIZE_BITS}\npub fn f() -> U32 {\nUSIZE_BITS\n}\n",
+        ),
+        (
+            "usize-max",
+            "use sai:core/num.{USIZE_MAX}\npub fn f() -> USize {\nUSIZE_MAX\n}\n",
+        ),
+        (
+            "isize-min",
+            "use sai:core/num.{ISIZE_MIN}\npub fn f() -> ISize {\nISIZE_MIN\n}\n",
+        ),
+        (
+            "multi-import",
+            "use sai:core/num.{I8_MIN, U64_MAX}\npub fn f() -> I8 {\nlet a: I8 = I8_MIN\nlet b: U64 = U64_MAX\na\n}\n",
+        ),
+        (
+            "aliased-import",
+            "use sai:core/num.{I32_MAX as MAX32}\npub fn f() -> I32 {\nMAX32\n}\n",
+        ),
+        (
+            "float-pi",
+            "use sai:core/num.{F64_PI}\npub fn f() -> F64 {\nF64_PI\n}\n",
+        ),
+        (
+            "float-infinity",
+            "use sai:core/num.{F32_INFINITY}\npub fn f() -> F32 {\nF32_INFINITY\n}\n",
+        ),
+        (
+            "float-neg-infinity",
+            "use sai:core/num.{F32_NEG_INFINITY}\npub fn f() -> F32 {\nF32_NEG_INFINITY\n}\n",
+        ),
+        (
+            "float-min-positive",
+            "use sai:core/num.{F64_MIN_POSITIVE}\npub fn f() -> F64 {\nF64_MIN_POSITIVE\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let code = if stdout.contains("UNRESOLVED") {
-            "UNRESOLVED"
-        } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATE"
-        } else {
-            "-"
-        };
-        println!("PROBE {label}: success={} code={code}", output.status.success());
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
-    // Cross-module const in the same package: the closest existing
-    // consumption analogue for the core constants.
-    let util = "pub const C: I32 = 5\n";
+    // Float constants mistyped against the other width or an integer
+    // type diagnose exactly.
     for (label, source) in [
         (
-            "crossmod-const-qualified",
-            "use acme:empty/util\npub fn f() -> I32 {\nutil.C\n}\n",
+            "float-width-mismatch",
+            "use sai:core/num.{F32_PI}\npub fn f() -> F64 {\nF32_PI\n}\n",
         ),
         (
-            "crossmod-const-bound",
-            "use acme:empty/util.{C}\npub fn f() -> I32 {\nC\n}\n",
+            "float-int-mismatch",
+            "use sai:core/num.{F64_E}\npub fn f() -> I32 {\nF64_E\n}\n",
         ),
     ] {
-        let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let code = if stdout.contains("UNRESOLVED") { "UNRESOLVED" } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") { "GATE" } else { "-" };
-        println!("PROBE {label}: success={} code={code}", output.status.success());
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
     }
+    // Misuse produces exact diagnostics rather than gates: the
+    // constants carry their declared types end to end.
+    for (label, source) in [
+        (
+            "typed-let-mismatch",
+            "use sai:core/num.{I32_MAX}\npub fn f() -> I64 {\nlet x: I64 = I32_MAX\nx\n}\n",
+        ),
+        (
+            "bits-mismatch",
+            "use sai:core/num.{I32_BITS}\npub fn f() -> I32 {\nI32_BITS\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+    }
+    // Unknown item names in the synthesized module are ordinary
+    // unresolved imports.
+    let output = run_check(
+        "use sai:core/num.{I32_NOPE}\npub fn f() -> I32 {\nI32_NOPE\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("UNRESOLVED"),
+        "unknown items should diagnose as unresolved: {stdout}"
+    );
 }
 
 #[test]

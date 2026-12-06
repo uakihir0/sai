@@ -1839,7 +1839,26 @@ pub fn collect_module_alias_bindings_with_foreign_wit_views_unavailable_and_sour
                             PendingItemTarget::LocalModule(target),
                         )
                     }
-                    Ok(UseTarget::ForeignPackage(_)) => (None, PendingItemTarget::Deferred),
+                    Ok(UseTarget::ForeignPackage(_)) => {
+                        // The implicit toolchain packages have no source
+                        // tree, so no foreign scope ever materializes for
+                        // them. Intercept the known synthesized modules of
+                        // `sai:core` here: their items resolve through the
+                        // synthesized tables rather than package scopes.
+                        if parsed.package_identity == "sai:core"
+                            && let [segment] = parsed.segments.as_slice()
+                            && &*symbols.resolve(*segment)? == "num"
+                        {
+                            (
+                                None,
+                                PendingItemTarget::ImplicitCoreModule {
+                                    module_name: *segment,
+                                },
+                            )
+                        } else {
+                            (None, PendingItemTarget::Deferred)
+                        }
+                    }
                     Err(UseTargetError::Path(UsePathError::Intern(error))) => {
                         return Err(PackageScopesError::Interner(error));
                     }
@@ -2577,8 +2596,9 @@ impl LocalModuleMemberResolver<'_> {
                 item.source_name,
                 item.binding_span,
             )?,
-            PendingItemTarget::ImplicitCoreModule { module_name } => self
-                .lookup_core_module_member(module_name, item.source_name, item.binding_span)?,
+            PendingItemTarget::ImplicitCoreModule { module_name } => {
+                self.lookup_core_module_member(module_name, item.source_name, item.binding_span)?
+            }
             PendingItemTarget::LocalInterface(interface) => {
                 self.lookup_interface_member(interface, item.source_name)?
             }
@@ -2764,6 +2784,7 @@ impl LocalModuleMemberResolver<'_> {
         let item = self.symbols.resolve(name)?;
         let Some((_, index, _)) = crate::prelude::CORE_NUM_INTEGER_CONSTANTS
             .iter()
+            .chain(crate::prelude::CORE_NUM_FLOAT_CONSTANTS.iter())
             .find(|(constant, _, _)| *constant == &*item)
         else {
             return Ok(LocalMemberLookup::Missing);
@@ -3020,9 +3041,8 @@ impl LocalModuleMemberResolver<'_> {
                     module,
                     edge.source_name,
                 )?,
-                PendingItemTarget::ImplicitCoreModule { module_name } => {
-                    self.lookup_core_module_member(module_name, edge.source_name, edge.binding_span)?
-                }
+                PendingItemTarget::ImplicitCoreModule { module_name } => self
+                    .lookup_core_module_member(module_name, edge.source_name, edge.binding_span)?,
                 PendingItemTarget::WitInterface {
                     view_index,
                     interface,

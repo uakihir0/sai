@@ -196,6 +196,29 @@ pub const CORE_NUM_INTEGER_CONSTANTS: &[(&str, u32, PrimTy)] = &[
     ("USIZE_BITS", 129, PrimTy::U32),
 ];
 
+/// Fixed `DefIndex` values for the synthesized float constants of
+/// `sai:core/num` (spec 16.8.1), continuing the integer index space.
+pub const CORE_NUM_FLOAT_CONSTANTS: &[(&str, u32, PrimTy)] = &[
+    ("F32_INFINITY", 130, PrimTy::F32),
+    ("F32_NEG_INFINITY", 131, PrimTy::F32),
+    ("F32_NAN", 132, PrimTy::F32),
+    ("F32_MIN", 133, PrimTy::F32),
+    ("F32_MAX", 134, PrimTy::F32),
+    ("F32_MIN_POSITIVE", 135, PrimTy::F32),
+    ("F32_EPSILON", 136, PrimTy::F32),
+    ("F32_PI", 137, PrimTy::F32),
+    ("F32_E", 138, PrimTy::F32),
+    ("F64_INFINITY", 139, PrimTy::F64),
+    ("F64_NEG_INFINITY", 140, PrimTy::F64),
+    ("F64_NAN", 141, PrimTy::F64),
+    ("F64_MIN", 142, PrimTy::F64),
+    ("F64_MAX", 143, PrimTy::F64),
+    ("F64_MIN_POSITIVE", 144, PrimTy::F64),
+    ("F64_EPSILON", 145, PrimTy::F64),
+    ("F64_PI", 146, PrimTy::F64),
+    ("F64_E", 147, PrimTy::F64),
+];
+
 /// Build the primitive aliases and constructors without requiring standard
 /// package scopes.
 ///
