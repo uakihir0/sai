@@ -9273,7 +9273,16 @@ fn check_function_body_shape_dispatch(
         let first_admits =
             first_family.is_some() || resolve_record_type_def(*first.ty, type_paths).is_some();
         let second_admits =
-            second_family.is_some() || resolve_record_type_def(*second.ty, type_paths).is_some();
+            second_family.is_some() || resolve_record_type_def(*second.ty, type_paths).is_some
+        if std::env::var("SAI_DEBUG_SCAN").is_ok() {
+            eprintln!(
+                "SCANDBG pair-detail: first_admits={} second_admits={} first_enum={:?} second_enum={:?}",
+                first_admits,
+                second_admits,
+                resolve_record_type_def(*first.ty, type_paths),
+                resolve_record_type_def(*second.ty, type_paths)
+            );
+        }();
         if first_admits
             && second_admits
             && matches!(
