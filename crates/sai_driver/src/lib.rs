@@ -9273,8 +9273,7 @@ fn check_function_body_shape_dispatch(
         let first_admits =
             first_family.is_some() || resolve_record_type_def(*first.ty, type_paths).is_some();
         let second_admits =
-            second_family.is_some() || resolve_record_type_def(*second.ty, type_paths).is_some
-);
+            second_family.is_some() || resolve_record_type_def(*second.ty, type_paths).is_some();
         if first_admits
             && second_admits
             && matches!(
@@ -9391,13 +9390,24 @@ fn check_function_body_shape_dispatch(
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
                     _,
                     _,
-                ) => matches!(
-                    (first_parameter_type, second_parameter_type),
-                    (
-                        Some(FunctionDirectType::Primitive(first)),
-                        Some(FunctionDirectType::Primitive(second))
-                    ) if first == second
-                ),
+                ) => {
+                    matches!(
+                        (first_parameter_type, second_parameter_type),
+                        (
+                            Some(FunctionDirectType::Primitive(first)),
+                            Some(FunctionDirectType::Primitive(second))
+                        ) if first == second
+                    ) || (matches!(
+                        comparison_condition.kind,
+                        ExprKind::Binary(BinOp::Eq | BinOp::Ne, _, _)
+                    ) && match (
+                        resolve_record_type_def(*first.ty, type_paths),
+                        resolve_record_type_def(*second.ty, type_paths),
+                    ) {
+                        (Some(first_def), Some(second_def)) => first_def == second_def,
+                        _ => false,
+                    })
+                }
                 _ => false,
             };
             let mixed_condition_diagnostics = check_function_if_mixed_logical_comparison_condition(
