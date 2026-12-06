@@ -874,13 +874,18 @@ the first *composite* builtin output: `(Self, Bool)` is a concrete
 tuple, so no instantiation machinery is needed at all — the shape
 interns through the shared composite arena and destructuring, tuple
 projections, and leaf-wise use compose through the existing composite
-machinery with zero additional wiring. Remaining method-output
-frontiers: `to_le_bytes`/`to_be_bytes` (`Array<Byte, W>` — the same
-composite shape, blocked only on the width computation), the generic
-conversions (`wrapping_to<T>` — needs generic methods), `parse`
-(`Result` output with a real error type), and `Bool.then`/`Char`
-conversions (nominal outputs through the same door `checked_*`
-opened).
+machinery with zero additional wiring. The `Byte`/`Char` conversion
+methods (`to_ascii_char`, `to_ascii_byte`, `to_digit`, spec §16.9.1)
+followed through the nominal door — their leaves are fixed per method
+rather than the receiver type, but the same consistency gate applies.
+Remaining method-output frontiers: `to_le_bytes`/`to_be_bytes`
+(`Array<Byte, W>` — the same composite shape, blocked only on the
+width computation), the small primitive-output stragglers
+(`is_power_of_two`, `unsigned_abs`, `abs_diff`, `wrapping_abs` —
+trivial table entries), the generic conversions (`wrapping_to<T>` —
+needs generic methods), `parse` (`Result` output with a real error
+type), `Bool.then`/`then_some` (generic), and the associated
+functions (`Char.from_u32` — a different call machinery).
 
 
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier

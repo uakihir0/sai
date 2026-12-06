@@ -36467,6 +36467,86 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn integer_primitive_method_stragglers_check() {
+    // The remaining primitive-output integer methods (spec §16.8.2):
+    // `unsigned_abs`/`abs_diff` yield the unsigned peer of the same
+    // width, `wrapping_abs` the receiver type, and `is_power_of_two`
+    // is unsigned-only.
+    for (label, source) in [
+        (
+            "unsigned_abs",
+            "pub fn f(x: I32) -> U32 {\nx.unsigned_abs()\n}\n",
+        ),
+        (
+            "abs_diff",
+            "pub fn f(x: I32, y: I32) -> U32 {\nx.abs_diff(y)\n}\n",
+        ),
+        (
+            "wrapping_abs",
+            "pub fn f(x: I32) -> I32 {\nx.wrapping_abs()\n}\n",
+        ),
+        (
+            "is_power_of_two",
+            "pub fn f(x: U32) -> Bool {\nx.is_power_of_two()\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // `is_power_of_two` is unsigned-only — a signed receiver reports
+    // METHOD_NOT_FOUND exactly like any missing method.
+    let signed = "pub fn f(x: I32) -> Bool {\nx.is_power_of_two()\n}\n";
+    let signed_output = run_check(signed, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&signed_output.stdout);
+    assert!(
+        stdout.contains("METHOD_NOT_FOUND"),
+        "is_power_of_two on a signed receiver should diagnose METHOD_NOT_FOUND: {stdout}"
+    );
+}
+
+#[test]
+fn byte_char_option_methods_check() {
+    // The `Byte`/`Char` conversion methods yield `Option` of a fixed
+    // leaf type (spec §16.9.1) through the same nominal-output door
+    // the integer `checked_*` family opened: `to_ascii_char` is
+    // `Option<Char>` on `Byte`, `to_ascii_byte` `Option<Byte>` on
+    // `Char`, `to_digit` `Option<U32>` with a `U32` radix argument.
+    for (label, source) in [
+        (
+            "to_ascii_char",
+            "pub fn f(b: Byte) -> I32 {\nlet r: Option<Char> = b.to_ascii_char()\nmatch r {\nSome(c) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "to_ascii_byte",
+            "pub fn f(c: Char) -> I32 {\nlet r: Option<Byte> = c.to_ascii_byte()\nmatch r {\nSome(b) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "to_digit",
+            "pub fn f(c: Char) -> I32 {\nlet r: Option<U32> = c.to_digit(16)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // A disagreeing leaf annotation can never type — the conversion
+    // leaf is fixed per method, so the body gates conservatively like
+    // the `checked_*` instantiation mismatch does.
+    let mismatch = "pub fn f(b: Byte) -> I32 {\nlet r: Option<I32> = b.to_ascii_char()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n";
+    assert!(
+        !run_check(mismatch, "", &[], &[]).status.success(),
+        "a disagreeing leaf annotation stays gated in this slice"
+    );
+}
+
+#[test]
 fn integer_overflowing_methods_check() {
     // `overflowing_add`/`sub`/`mul` (spec §16.8.2) yield
     // `(Self, Bool)` — the first builtin methods with composite

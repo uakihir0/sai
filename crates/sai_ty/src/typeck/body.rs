@@ -13023,8 +13023,32 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
                 Some((vec![], PrimTy::U32))
             }
-            "abs" | "signum" if signed => Some((vec![], prim)),
+            "abs" | "signum" | "wrapping_abs" if signed => Some((vec![], prim)),
+            // `unsigned_abs`/`abs_diff` yield the unsigned peer of the
+            // same width — `U32` for `I32`, `USize` for `ISize` (spec
+            // §16.8.2).
+            "unsigned_abs" if signed => Some((
+                vec![],
+                match prim {
+                    PrimTy::I8 => PrimTy::U8,
+                    PrimTy::I16 => PrimTy::U16,
+                    PrimTy::I32 => PrimTy::U32,
+                    PrimTy::I64 => PrimTy::U64,
+                    _ => PrimTy::USize,
+                },
+            )),
+            "abs_diff" if signed => Some((
+                vec![prim],
+                match prim {
+                    PrimTy::I8 => PrimTy::U8,
+                    PrimTy::I16 => PrimTy::U16,
+                    PrimTy::I32 => PrimTy::U32,
+                    PrimTy::I64 => PrimTy::U64,
+                    _ => PrimTy::USize,
+                },
+            )),
             "is_negative" | "is_positive" if signed => Some((vec![], PrimTy::Bool)),
+            "is_power_of_two" if !signed => Some((vec![], PrimTy::Bool)),
             _ => None,
         }
     }
@@ -13253,6 +13277,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(expression.hir_id, LocalType::Nominal(option_def));
                 return Ok(LocalType::Nominal(option_def));
             }
+        }
+        // The `Byte`/`Char` conversion methods yield `Option` of a
+        // fixed leaf type (spec §16.9.1): `to_ascii_char` is
+        // `Option<Char>` on `Byte`, `to_ascii_byte` `Option<Byte>` on
+        // `Char`, and `to_digit` `Option<U32>` — the leaf is fixed per
+        // method rather than the receiver type, but the consistency
+        // discipline is the same one `checked_*` uses.
+        let byte_char_option: Option<(Vec<PrimTy>, PrimTy)> = match (prim, &*method_name) {
+            (PrimTy::Byte, "to_ascii_char") => Some((vec![], PrimTy::Char)),
+            (PrimTy::Char, "to_ascii_byte") => Some((vec![], PrimTy::Byte)),
+            (PrimTy::Char, "to_digit") => Some((vec![PrimTy::U32], PrimTy::U32)),
+            _ => None,
+        };
+        if let Some((parameters, leaf)) = byte_char_option {
+            let Some(option_def) = self.input.core_option_def else {
+                return Err(());
+            };
+            if let Some(body_leaf) = self.input.core_option_primitive_leaf
+                && body_leaf != Some(leaf)
+            {
+                return Err(());
+            }
+            if args.len() != parameters.len() {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                        expected: parameters.len(),
+                        found: args.len(),
+                    },
+                });
+            }
+            for (argument, expected) in args.iter().zip(parameters.iter()) {
+                if argument.name.is_some() {
+                    return Err(());
+                }
+                self.check_expr_expected(argument.expr, *expected)?;
+            }
+            self.record_expression_type(expression.hir_id, LocalType::Nominal(option_def));
+            return Ok(LocalType::Nominal(option_def));
         }
         // `overflowing_add`/`sub`/`mul` yield `(Self, Bool)` (spec
         // §16.8.2) — a concrete composite output needing no
