@@ -36466,6 +36466,86 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+
+fn core_option_result_resolve_and_check() {
+    // The synthesized `sai:core` availability types resolve in type
+    // position, construct through qualified variant paths, and match
+    // with payload typing and exhaustiveness at exact parity with
+    // user-declared generic enums.
+    for (label, source) in [
+        (
+            "match on parameter",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nOption.Some(v) => v,\nOption.None => 0,\n}\n}\n",
+        ),
+        (
+            "annotated Some construction",
+            "pub fn f() -> I32 {\nlet x: Option<I32> = Option.Some(1)\nmatch x {\nOption.Some(v) => v,\nOption.None => 0,\n}\n}\n",
+        ),
+        (
+            "annotated None construction",
+            "pub fn f() -> I32 {\nlet x: Option<I32> = Option.None\nmatch x {\nOption.Some(v) => v,\nOption.None => 0,\n}\n}\n",
+        ),
+        (
+            "Result match",
+            "pub fn f(x: Result<I32, Str>) -> I32 {\nmatch x {\nResult.Ok(v) => v,\nResult.Err(e) => 0,\n}\n}\n",
+        ),
+        (
+            "Result construction",
+            "pub fn f() -> I32 {\nlet x: Result<I32, Str> = Result.Ok(1)\nmatch x {\nResult.Ok(v) => v,\nResult.Err(e) => 0,\n}\n}\n",
+        ),
+        (
+            "return position",
+            "pub fn f(x: Option<I32>) -> Option<I32> {\nx\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Diagnostic parity: a mistyped constructor payload is a
+    // TYPE_MISMATCH and a partial match is NON_EXHAUSTIVE_MATCH —
+    // exactly the diagnostics user-declared generic enums produce.
+    let mistyped = "pub fn f() -> I32 {\nlet x: Option<I32> = Option.Some(\"s\")\n0\n}\n";
+    let mistyped_output = run_check(mistyped, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&mistyped_output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "mistyped payload should diagnose TYPE_MISMATCH: {stdout}"
+    );
+    let partial = "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nOption.Some(v) => v,\n}\n}\n";
+    let partial_output = run_check(partial, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&partial_output.stdout);
+    assert!(
+        stdout.contains("NON_EXHAUSTIVE_MATCH"),
+        "partial match should diagnose NON_EXHAUSTIVE_MATCH: {stdout}"
+    );
+    // Shadowing: a user-declared enum of the same name overwrites the
+    // synthetic entirely — the user's variants match and synthetic
+    // variants no longer resolve.
+    let shadow = "pub enum Option {\nYes,\nNo,\n}\npub fn f(x: Option) -> I32 {\nmatch x {\nOption.Yes => 1,\nOption.No => 0,\n}\n}\n";
+    assert!(
+        run_check(shadow, "", &[], &[]).status.success(),
+        "a user-declared Option shadows the synthetic"
+    );
+    let shadowed_variant = "pub enum Option {\nYes,\nNo,\n}\npub fn f(x: Option) -> I32 {\nmatch x {\nOption.Yes => 1,\nOption.No => 0,\nOption.None => 2,\n}\n}\n";
+    assert!(
+        !run_check(shadowed_variant, "", &[], &[]).status.success(),
+        "synthetic variants must not resolve through a shadowing enum"
+    );
+    // Unannotated constructor bindings gate — at exact parity with
+    // user-declared generic enums, where the same shape gates. This
+    // pins the documented inference frontier, not a synthesis gap.
+    let unannotated = "pub fn f() -> I32 {\nlet x = Option.Some(1)\nmatch x {\nOption.Some(v) => v,\nOption.None => 0,\n}\n}\n";
+    assert!(
+        !run_check(unannotated, "", &[], &[]).status.success(),
+        "unannotated constructor binding gates at user-enum parity"
+    );
+}
+
+#[test]
 fn foreign_record_composite_constructor_fields_check() {
     // Foreign record construction validates bare-nominal composite
     // fields nominally: `util.Holder2(w: util.Color.Red, p: 1)` with
