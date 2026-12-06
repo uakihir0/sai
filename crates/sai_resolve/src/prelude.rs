@@ -147,6 +147,55 @@ impl Prelude {
 pub const CORE_OPTION_DEF_INDEX: u32 = 0;
 pub const CORE_RESULT_DEF_INDEX: u32 = 1;
 
+/// Fixed `DefIndex` values for the synthesized integer constants of
+/// `sai:core/num` (spec 16.8.1).
+///
+/// The numeric constants are module-level `const` items, so they live
+/// outside the prelude — they resolve through explicit
+/// `use sai:core/num.{...}` imports or module-qualified paths. The
+/// index space starts at 100 to leave room for further synthesized
+/// type items below it. `MIN`/`MAX` are typed as their integer type;
+/// `BITS` is always `U32`. `ISize`/`USize` widths — and therefore
+/// their `MIN`/`MAX`/`BITS` values — follow the target pointer width.
+///
+/// The table is the shared contract between the resolution
+/// interception (which binds these names to their `DefId`s) and the
+/// driver (which injects their declared types and values into the
+/// const tables): `DefId::from_foreign` of the interned `sai:core`
+/// package at each raw index.
+pub const CORE_NUM_INTEGER_CONSTANTS: &[(&str, u32, PrimTy)] = &[
+    ("I8_MIN", 100, PrimTy::I8),
+    ("I8_MAX", 101, PrimTy::I8),
+    ("I8_BITS", 102, PrimTy::U32),
+    ("I16_MIN", 103, PrimTy::I16),
+    ("I16_MAX", 104, PrimTy::I16),
+    ("I16_BITS", 105, PrimTy::U32),
+    ("I32_MIN", 106, PrimTy::I32),
+    ("I32_MAX", 107, PrimTy::I32),
+    ("I32_BITS", 108, PrimTy::U32),
+    ("I64_MIN", 109, PrimTy::I64),
+    ("I64_MAX", 110, PrimTy::I64),
+    ("I64_BITS", 111, PrimTy::U32),
+    ("ISIZE_MIN", 112, PrimTy::ISize),
+    ("ISIZE_MAX", 113, PrimTy::ISize),
+    ("ISIZE_BITS", 114, PrimTy::U32),
+    ("U8_MIN", 115, PrimTy::U8),
+    ("U8_MAX", 116, PrimTy::U8),
+    ("U8_BITS", 117, PrimTy::U32),
+    ("U16_MIN", 118, PrimTy::U16),
+    ("U16_MAX", 119, PrimTy::U16),
+    ("U16_BITS", 120, PrimTy::U32),
+    ("U32_MIN", 121, PrimTy::U32),
+    ("U32_MAX", 122, PrimTy::U32),
+    ("U32_BITS", 123, PrimTy::U32),
+    ("U64_MIN", 124, PrimTy::U64),
+    ("U64_MAX", 125, PrimTy::U64),
+    ("U64_BITS", 126, PrimTy::U32),
+    ("USIZE_MIN", 127, PrimTy::USize),
+    ("USIZE_MAX", 128, PrimTy::USize),
+    ("USIZE_BITS", 129, PrimTy::U32),
+];
+
 /// Build the primitive aliases and constructors without requiring standard
 /// package scopes.
 ///
