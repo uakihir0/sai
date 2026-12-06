@@ -841,6 +841,53 @@ qualified parity.
   off-spec (the prelude `Some` binding is independent of the `Option`
   type binding) but conservative; documented not enforced.
 
+## Builtin nominal-output methods — the integer `checked_*` family
+
+
+The integer `checked_add`/`sub`/`mul`/`div`/`rem`/`shl`/`shr`/`pow`/
+`neg`/`abs`/`next_power_of_two` methods (spec §16.8.2) yield
+`Option<Self>` — the first builtin methods whose outputs are nominal.
+The kernel's builtin method tables represent only primitive inputs and
+outputs, so the family validates through its own block in
+`check_integer_method_call` (same arity disciplines, signed/unsigned
+markers per spec) and types as the core `Option` identity, which the
+driver passes in through the new `core_option_def` kernel input.
+`check_nominal_tail_expr`'s exact-call fallback learned to accept a
+nominal result equal to the expectation (it previously assumed every
+exactly-typed call was a certain mismatch) and to recover error-typed
+calls instead of cascading into a gate — the latter also fixes
+`x.nosuch()`-style calls in nominal positions generally.
+
+Soundness: the output's instantiation is the receiver type itself, so
+the kernel gates any body whose seeded `Option` leaf disagrees
+(`core_option_primitive_leaf` input) — `let r: Option<I64> =
+x.checked_add(1)` with `x: I32` can never type and must not check.
+The instantiation-level diagnostic is a frontier (the gate is
+conservative). Unannotated `let r = x.checked_add(1)` gates exactly
+like unannotated generic construction does — the same inference
+frontier. Wrong-arity/argument-type/name errors diagnose through the
+shared primitive machinery (WRONG_ARGUMENT_COUNT, TYPE_MISMATCH,
+METHOD_NOT_FOUND) at full parity with the primitive method table.
+
+`overflowing_add`/`sub`/`mul` followed the same table extension with
+the first *composite* builtin output: `(Self, Bool)` is a concrete
+tuple, so no instantiation machinery is needed at all — the shape
+interns through the shared composite arena and destructuring, tuple
+projections, and leaf-wise use compose through the existing composite
+machinery with zero additional wiring. The `Byte`/`Char` conversion
+methods (`to_ascii_char`, `to_ascii_byte`, `to_digit`, spec §16.9.1)
+followed through the nominal door — their leaves are fixed per method
+rather than the receiver type, but the same consistency gate applies.
+Remaining method-output frontiers: `to_le_bytes`/`to_be_bytes`
+(`Array<Byte, W>` — the same composite shape, blocked only on the
+width computation), the small primitive-output stragglers
+(`is_power_of_two`, `unsigned_abs`, `abs_diff`, `wrapping_abs` —
+trivial table entries), the generic conversions (`wrapping_to<T>` —
+needs generic methods), `parse` (`Result` output with a real error
+type), `Bool.then`/`then_some` (generic), and the associated
+functions (`Char.from_u32` — a different call machinery).
+
+
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier
 
 

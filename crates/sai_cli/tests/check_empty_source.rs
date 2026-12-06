@@ -36467,6 +36467,233 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn integer_primitive_method_stragglers_check() {
+    // The remaining primitive-output integer methods (spec §16.8.2):
+    // `unsigned_abs`/`abs_diff` yield the unsigned peer of the same
+    // width, `wrapping_abs` the receiver type, and `is_power_of_two`
+    // is unsigned-only.
+    for (label, source) in [
+        (
+            "unsigned_abs",
+            "pub fn f(x: I32) -> U32 {\nx.unsigned_abs()\n}\n",
+        ),
+        (
+            "abs_diff",
+            "pub fn f(x: I32, y: I32) -> U32 {\nx.abs_diff(y)\n}\n",
+        ),
+        (
+            "wrapping_abs",
+            "pub fn f(x: I32) -> I32 {\nx.wrapping_abs()\n}\n",
+        ),
+        (
+            "is_power_of_two",
+            "pub fn f(x: U32) -> Bool {\nx.is_power_of_two()\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // `is_power_of_two` is unsigned-only — a signed receiver reports
+    // METHOD_NOT_FOUND exactly like any missing method.
+    let signed = "pub fn f(x: I32) -> Bool {\nx.is_power_of_two()\n}\n";
+    let signed_output = run_check(signed, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&signed_output.stdout);
+    assert!(
+        stdout.contains("METHOD_NOT_FOUND"),
+        "is_power_of_two on a signed receiver should diagnose METHOD_NOT_FOUND: {stdout}"
+    );
+}
+
+#[test]
+fn byte_char_option_methods_check() {
+    // The `Byte`/`Char` conversion methods yield `Option` of a fixed
+    // leaf type (spec §16.9.1) through the same nominal-output door
+    // the integer `checked_*` family opened: `to_ascii_char` is
+    // `Option<Char>` on `Byte`, `to_ascii_byte` `Option<Byte>` on
+    // `Char`, `to_digit` `Option<U32>` with a `U32` radix argument.
+    for (label, source) in [
+        (
+            "to_ascii_char",
+            "pub fn f(b: Byte) -> I32 {\nlet r: Option<Char> = b.to_ascii_char()\nmatch r {\nSome(c) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "to_ascii_byte",
+            "pub fn f(c: Char) -> I32 {\nlet r: Option<Byte> = c.to_ascii_byte()\nmatch r {\nSome(b) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "to_digit",
+            "pub fn f(c: Char) -> I32 {\nlet r: Option<U32> = c.to_digit(16)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // A disagreeing leaf annotation can never type — the conversion
+    // leaf is fixed per method, so the body gates conservatively like
+    // the `checked_*` instantiation mismatch does.
+    let mismatch = "pub fn f(b: Byte) -> I32 {\nlet r: Option<I32> = b.to_ascii_char()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n";
+    assert!(
+        !run_check(mismatch, "", &[], &[]).status.success(),
+        "a disagreeing leaf annotation stays gated in this slice"
+    );
+}
+
+#[test]
+fn integer_overflowing_methods_check() {
+    // `overflowing_add`/`sub`/`mul` (spec §16.8.2) yield
+    // `(Self, Bool)` — the first builtin methods with composite
+    // outputs. The concrete tuple interns through the shared
+    // composite arena, so destructuring, tuple projections, and
+    // leaf-wise use of both elements need no new machinery.
+    for (label, source) in [
+        (
+            "destructure",
+            "pub fn f(x: I32) -> I32 {\nlet (v, of) = x.overflowing_add(1)\nif of {\n0\n} else {\nv\n}\n}\n",
+        ),
+        (
+            "tuple projection",
+            "pub fn f(x: I32) -> I32 {\nlet r = x.overflowing_add(1)\nr.0\n}\n",
+        ),
+        (
+            "unsigned receiver",
+            "pub fn f(x: U64) -> U64 {\nlet (v, of) = x.overflowing_sub(1)\nv\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Wrong argument types and arity diagnose through the shared
+    // primitive machinery exactly like the rest of the method table.
+    for (label, source, code) in [
+        (
+            "wrong argument type",
+            "pub fn f(x: I32, y: I64) -> I32 {\nlet (v, of) = x.overflowing_add(y)\nv\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "wrong arity",
+            "pub fn f(x: I32) -> I32 {\nlet (v, of) = x.overflowing_add()\nv\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn integer_checked_methods_check() {
+    // The integer `checked_*` family (spec §16.8.2) yields
+    // `Option<Self>` — the first builtin methods with nominal outputs.
+    // Annotated constructions check end to end: the annotation seeds
+    // the body-wide unique instantiation, so payload typing in the
+    // match needs no new machinery. Covers the `Self`-arity methods
+    // (`checked_add`/`sub`/`mul`/`div`/`rem`), the `U32`-arity ones
+    // (`checked_shl`/`shr`/`pow`), and the nullary ones
+    // (`checked_neg` everywhere, `checked_abs` signed-only,
+    // `checked_next_power_of_two` unsigned-only).
+    for (label, source) in [
+        (
+            "self-arity",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "unsigned receiver",
+            "pub fn f(x: U32) -> I32 {\nlet r: Option<U32> = x.checked_sub(1)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "u32-arity",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_shl(2)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "nullary",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_neg()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "signed-only nullary",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_abs()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "unsigned-only nullary",
+            "pub fn f(x: U32) -> I32 {\nlet r: Option<U32> = x.checked_next_power_of_two()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Diagnostics: wrong argument types report TYPE_MISMATCH, wrong
+    // arity WRONG_ARGUMENT_COUNT, and a signed-only method on an
+    // unsigned receiver METHOD_NOT_FOUND — exactly like the primitive
+    // method table.
+    for (label, source, code) in [
+        (
+            "wrong argument type",
+            "pub fn f(x: I32, y: I64) -> I32 {\nlet r: Option<I32> = x.checked_add(y)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "wrong arity",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I32> = x.checked_add()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "signed-only on unsigned",
+            "pub fn f(x: U32) -> I32 {\nlet r: Option<U32> = x.checked_abs()\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+            "METHOD_NOT_FOUND",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+    // Instantiation consistency: the output is `Option<Self>` with
+    // `Self` the receiver's type, so an annotation disagreeing with
+    // the receiver can never type — it gates conservatively (sound;
+    // the instantiation-level diagnostic is a documented frontier).
+    // Unannotated construction gates like every unannotated generic
+    // construction does.
+    for (label, source) in [
+        (
+            "instantiation mismatch",
+            "pub fn f(x: I32) -> I32 {\nlet r: Option<I64> = x.checked_add(1)\nmatch r {\nSome(v) => 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "unannotated",
+            "pub fn f(x: I32) -> I32 {\nlet r = x.checked_add(1)\nmatch r {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should stay gated in this slice"
+        );
+    }
+}
+
+#[test]
 fn bare_none_value_paths_check() {
     // Bare `None` as a value — keyed by the scan into the same
     // unit-variant table the qualified `Option.None` spelling uses —

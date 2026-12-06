@@ -66,6 +66,18 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// slice one accepts only pass-through tails: a path whose binding
     /// is the same record type. Other tail shapes gate.
     pub nominal_return_def: Option<sai_hir::DefId>,
+    /// The synthesized `sai:core` `Option` enum's nominal identity —
+    /// builtin methods like the integer `checked_*` family yield
+    /// `Option<Self>`, which primitive outputs cannot represent.
+    pub core_option_def: Option<sai_hir::DefId>,
+    /// The body-wide unique instantiation of `Option`'s parameter when
+    /// it is exactly one primitive leaf: `Some(Some(p))`. `Some(None)`
+    /// means the instantiation exists but is not a primitive leaf;
+    /// `None` means no `Option` instantiation was seeded in the body.
+    /// A `checked_*` receiver consistent with the leaf sounds; any
+    /// mismatch gates — instantiation-level diagnostics are a later
+    /// slice.
+    pub core_option_primitive_leaf: Option<Option<PrimTy>>,
     /// Record construction call sites admitted by the owner-aware
     /// driver, keyed by the call expression — slice one covers records
     /// whose fields are all primitive. Structural errors (duplicate,
@@ -1268,7 +1280,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             if base.is_none()
                 && let Ok(found) = self.check_direct_call(tail)
             {
+                // A builtin nominal-returning method — `x.checked_add(1)`
+                // — yields the expectation itself: the instantiation is
+                // the receiver's own type, and the annotation-seeded
+                // machinery owns the payload typing downstream.
+                if found == LocalType::Nominal(expected) {
+                    self.record_expression_type(tail.hir_id, found);
+                    return Ok(());
+                }
                 let operand = match found {
+                    // An error-typed call — `x.nosuch()` — already
+                    // pushed its own diagnostic inside the call check;
+                    // recovering here keeps it instead of cascading
+                    // into a gate.
+                    LocalType::Error(_) | LocalType::ErrorLiteralVariable(_) => return Ok(()),
                     LocalType::Nominal(def) => NominalMismatchOperand::Nominal(def),
                     LocalType::Concrete(primitive) => {
                         NominalMismatchOperand::Scalar(ScalarType::Primitive(primitive))
@@ -12998,8 +13023,32 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
                 Some((vec![], PrimTy::U32))
             }
-            "abs" | "signum" if signed => Some((vec![], prim)),
+            "abs" | "signum" | "wrapping_abs" if signed => Some((vec![], prim)),
+            // `unsigned_abs`/`abs_diff` yield the unsigned peer of the
+            // same width — `U32` for `I32`, `USize` for `ISize` (spec
+            // §16.8.2).
+            "unsigned_abs" if signed => Some((
+                vec![],
+                match prim {
+                    PrimTy::I8 => PrimTy::U8,
+                    PrimTy::I16 => PrimTy::U16,
+                    PrimTy::I32 => PrimTy::U32,
+                    PrimTy::I64 => PrimTy::U64,
+                    _ => PrimTy::USize,
+                },
+            )),
+            "abs_diff" if signed => Some((
+                vec![prim],
+                match prim {
+                    PrimTy::I8 => PrimTy::U8,
+                    PrimTy::I16 => PrimTy::U16,
+                    PrimTy::I32 => PrimTy::U32,
+                    PrimTy::I64 => PrimTy::U64,
+                    _ => PrimTy::USize,
+                },
+            )),
             "is_negative" | "is_positive" if signed => Some((vec![], PrimTy::Bool)),
+            "is_power_of_two" if !signed => Some((vec![], PrimTy::Bool)),
             _ => None,
         }
     }
@@ -13164,6 +13213,143 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 | PrimTy::USize
         );
         let is_float = matches!(prim, PrimTy::F32 | PrimTy::F64);
+        // The integer `checked_*` family yields `Option<Self>` (spec
+        // §16.8.2) — a nominal output the primitive tables cannot
+        // represent, so the family validates through its own arity
+        // discipline here and types as the core `Option` identity. The
+        // receiver's type is the instantiation; the annotation-seeded
+        // unique-instantiation machinery owns the payload typing.
+        if is_integer {
+            let signed = matches!(
+                prim,
+                PrimTy::I8 | PrimTy::I16 | PrimTy::I32 | PrimTy::I64 | PrimTy::ISize
+            );
+            let self_arity = matches!(
+                &*method_name,
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
+            );
+            let u32_arity = matches!(&*method_name, "checked_shl" | "checked_shr" | "checked_pow");
+            // `checked_neg` exists for every integer type — unsigned
+            // receivers simply yield `None` for every nonzero value.
+            let nullary = matches!(&*method_name, "checked_neg")
+                || (signed && matches!(&*method_name, "checked_abs"))
+                || (!signed && matches!(&*method_name, "checked_next_power_of_two"));
+            let parameters = if self_arity {
+                Some(vec![prim])
+            } else if u32_arity {
+                Some(vec![PrimTy::U32])
+            } else if nullary {
+                Some(vec![])
+            } else {
+                None
+            };
+            if let Some(parameters) = parameters {
+                let Some(option_def) = self.input.core_option_def else {
+                    return Err(());
+                };
+                // Instantiation consistency: the output is
+                // `Option<Self>` with `Self` the receiver's type, so a
+                // body whose seeded `Option` leaf disagrees — `let r:
+                // Option<I64> = x.checked_add(1)` with `x: I32` — can
+                // never type. Gate it conservatively; accepting would
+                // be unsound, and the instantiation-level diagnostic is
+                // a later slice.
+                if let Some(leaf) = self.input.core_option_primitive_leaf
+                    && leaf != Some(prim)
+                {
+                    return Err(());
+                }
+                if args.len() != parameters.len() {
+                    self.errors.push(PrimitiveBodyError {
+                        node: expression.hir_id,
+                        kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                            expected: parameters.len(),
+                            found: args.len(),
+                        },
+                    });
+                }
+                for (argument, expected) in args.iter().zip(parameters.iter()) {
+                    if argument.name.is_some() {
+                        return Err(());
+                    }
+                    self.check_expr_expected(argument.expr, *expected)?;
+                }
+                self.record_expression_type(expression.hir_id, LocalType::Nominal(option_def));
+                return Ok(LocalType::Nominal(option_def));
+            }
+        }
+        // The `Byte`/`Char` conversion methods yield `Option` of a
+        // fixed leaf type (spec §16.9.1): `to_ascii_char` is
+        // `Option<Char>` on `Byte`, `to_ascii_byte` `Option<Byte>` on
+        // `Char`, and `to_digit` `Option<U32>` — the leaf is fixed per
+        // method rather than the receiver type, but the consistency
+        // discipline is the same one `checked_*` uses.
+        let byte_char_option: Option<(Vec<PrimTy>, PrimTy)> = match (prim, &*method_name) {
+            (PrimTy::Byte, "to_ascii_char") => Some((vec![], PrimTy::Char)),
+            (PrimTy::Char, "to_ascii_byte") => Some((vec![], PrimTy::Byte)),
+            (PrimTy::Char, "to_digit") => Some((vec![PrimTy::U32], PrimTy::U32)),
+            _ => None,
+        };
+        if let Some((parameters, leaf)) = byte_char_option {
+            let Some(option_def) = self.input.core_option_def else {
+                return Err(());
+            };
+            if let Some(body_leaf) = self.input.core_option_primitive_leaf
+                && body_leaf != Some(leaf)
+            {
+                return Err(());
+            }
+            if args.len() != parameters.len() {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                        expected: parameters.len(),
+                        found: args.len(),
+                    },
+                });
+            }
+            for (argument, expected) in args.iter().zip(parameters.iter()) {
+                if argument.name.is_some() {
+                    return Err(());
+                }
+                self.check_expr_expected(argument.expr, *expected)?;
+            }
+            self.record_expression_type(expression.hir_id, LocalType::Nominal(option_def));
+            return Ok(LocalType::Nominal(option_def));
+        }
+        // `overflowing_add`/`sub`/`mul` yield `(Self, Bool)` (spec
+        // §16.8.2) — a concrete composite output needing no
+        // instantiation machinery: the tuple interns through the
+        // shared composite arena like any tuple construction.
+        if is_integer
+            && matches!(
+                &*method_name,
+                "overflowing_add" | "overflowing_sub" | "overflowing_mul"
+            )
+        {
+            if args.len() != 1 {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression.hir_id,
+                    kind: PrimitiveBodyErrorKind::WrongArgumentCount {
+                        expected: 1,
+                        found: args.len(),
+                    },
+                });
+            }
+            for argument in args.iter().take(1) {
+                if argument.name.is_some() {
+                    return Err(());
+                }
+                self.check_expr_expected(argument.expr, prim)?;
+            }
+            let shape = CompositeBindingShape::Tuple(vec![
+                CompositeBindingShape::Primitive(prim),
+                CompositeBindingShape::Primitive(PrimTy::Bool),
+            ]);
+            let local_type = intern_composite_shape(&shape, &mut self.composite_types);
+            self.record_expression_type(expression.hir_id, local_type);
+            return Ok(local_type);
+        }
         let signature = Self::integer_method_signature(prim, &method_name)
             .or_else(|| Self::float_method_signature(prim, &method_name))
             .or_else(|| Self::byte_char_method_signature(prim, &method_name));

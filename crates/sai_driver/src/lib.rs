@@ -20361,6 +20361,21 @@ fn check_function_body_primitive_local_block(
             nominal_inferred_inits: Some(&nominal_inferred_inits),
             nominal_initial_bindings: Some(&nominal_initial_bindings),
             nominal_return_def,
+            core_option_def: inputs
+                .record_type_defs
+                .borrow()
+                .as_ref()
+                .and_then(|defs| defs.get("Option").copied()),
+            core_option_primitive_leaf: inputs
+                .record_type_defs
+                .borrow()
+                .as_ref()
+                .and_then(|defs| defs.get("Option").copied())
+                .and_then(|def| generic_instantiations.get(&def))
+                .map(|leaves| match leaves.as_slice() {
+                    [InstantiationLeaf::Primitive(primitive)] => Some(*primitive),
+                    _ => None,
+                }),
             record_constructor_sites: Some(&constructor_sites),
             enum_unit_variant_sites: Some(&enum_variant_sites),
             enum_tuple_variant_sites: Some(&enum_tuple_variant_sites),
@@ -86353,6 +86368,8 @@ property "shared"() {}
                 nominal_annotations: None,
                 nominal_initial_bindings: None,
                 nominal_return_def: None,
+                core_option_def: None,
+                core_option_primitive_leaf: None,
                 record_constructor_sites: None,
                 nominal_inferred_inits: None,
                 enum_unit_variant_sites: None,
