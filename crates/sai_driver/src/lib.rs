@@ -17795,24 +17795,72 @@ fn check_function_body_primitive_local_block(
                             ctor_span,
                         ) in ctor_sites
                         {
-                            if path.root != PathRoot::Plain || path.segments.len() != 2 {
+                            if path.root != PathRoot::Plain {
                                 continue;
                             }
-                            let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
-                                continue;
+                            // Bare prelude variants lower as single-segment
+                            // constructor paths: `Some`/`None` mean
+                            // `Option`'s variants, `Ok`/`Err` `Result`'s
+                            // (spec 16.4 — no other variant binds
+                            // unqualified, so the mapping is
+                            // unambiguous). A user type of the same name
+                            // shadows the prelude: the constructor then
+                            // spells that type's own shape, which the
+                            // bare path cannot name, so the site simply
+                            // does not key here.
+                            let bare_prelude_variant = |name: &str| match name {
+                                "Some" | "None" => Some("Option"),
+                                "Ok" | "Err" => Some("Result"),
+                                _ => None,
                             };
-                            let normalized_type = sai_syntax::normalize_identifier(
-                                type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
-                            );
-                            let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym)
-                            else {
+                            let variant_segment_index;
+                            let normalized_type;
+                            let normalized_variant;
+                            if path.segments.len() == 2 {
+                                let Ok(type_name) = symbols.resolve(path.segments[0].name.sym)
+                                else {
+                                    continue;
+                                };
+                                normalized_type = sai_syntax::normalize_identifier(
+                                    type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                                );
+                                let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym)
+                                else {
+                                    continue;
+                                };
+                                normalized_variant = sai_syntax::normalize_identifier(
+                                    variant_name
+                                        .strip_prefix("r#")
+                                        .unwrap_or(variant_name.as_ref()),
+                                );
+                                variant_segment_index = 1;
+                            } else if path.segments.len() == 1 {
+                                let Ok(variant_name) = symbols.resolve(path.segments[0].name.sym)
+                                else {
+                                    continue;
+                                };
+                                let bare = sai_syntax::normalize_identifier(
+                                    variant_name
+                                        .strip_prefix("r#")
+                                        .unwrap_or(variant_name.as_ref()),
+                                );
+                                let Some(prelude_type) = bare_prelude_variant(bare.as_str()) else {
+                                    continue;
+                                };
+                                if inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|defs| defs.contains_key(bare.as_str()))
+                                {
+                                    continue;
+                                }
+                                normalized_type = prelude_type.to_owned();
+                                normalized_variant = bare;
+                                variant_segment_index = 0;
+                            } else {
                                 continue;
-                            };
-                            let normalized_variant = sai_syntax::normalize_identifier(
-                                variant_name
-                                    .strip_prefix("r#")
-                                    .unwrap_or(variant_name.as_ref()),
-                            );
+                            }
                             // Constructor patterns spelled through a
                             // transparent alias — `C.Red` for
                             // `type C = Color` — resolve the declared enum
@@ -17882,7 +17930,7 @@ fn check_function_body_primitive_local_block(
                                     owner.id,
                                     &normalized_type,
                                     order,
-                                    path.segments[1].name,
+                                    path.segments[variant_segment_index].name,
                                     inputs,
                                     snapshot,
                                 ) {

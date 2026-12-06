@@ -775,6 +775,47 @@ matches NON_EXHAUSTIVE_MATCH — no silent passes.
 The unannotated-construction inference frontier is unchanged by this
 synthesis; closing it (interned-types epic) opens both at once.
 
+## Bare prelude variant resolution — pattern slice landed
+
+Spec 16.4 binds the variants of `Option` and `Result` unqualified in
+the prelude — and no other variant — so bare `Some`/`None`/`Ok`/`Err`
+map unambiguously. User-written bare variants lower as single-segment
+plain constructor paths (`Some` in pattern position is a one-segment
+`PatKind::Ctor`), which the scans skipped because they required exactly
+two segments.
+
+**Pattern slice (landed)** — the match-pattern scan now accepts the
+single-segment shape: a bare name mapping to a prelude variant keys
+the site exactly like the qualified spelling, unless
+`record_type_defs` binds the name — a user type shadows the prelude,
+and the constructor then spells the user's own type shape, which a
+bare path cannot name, so no interception happens. All downstream
+machinery is spelling-agnostic (HirId-keyed), so the scan keying was
+the only missing piece: `match x { Some(v) => v, None => 0 }` checks
+end to end for both enums, or-patterns and wildcard mixes work, and
+diagnostics are exact — partial matches NON_EXHAUSTIVE_MATCH,
+mistyped payloads TYPE_MISMATCH, arity errors PATTERN_ARITY_MISMATCH.
+Non-`Option` scrutinees gate at exact parity with the qualified
+spelling.
+
+**Remaining slices**:
+- *Expression-position construction* (`let x: Option<I32> = Some(1)`,
+  bare `None` as a value path). The constructor scan needs the same
+  single-segment accommodation, but the shadowing discipline there is
+  value-namespace: a user function named `Some` competes, and module
+  scope is not currently in the scan's reach — needs plumbing or a
+  scan-input addition. Bare `None` as an expression is a plain path,
+  which constructor scanning never sees — value-path resolution
+  machinery instead.
+- The HIR already represents lang-rooted constructor paths
+  (`PathRoot::Lang(LangItem::OptionSome)`) for the `for`/`?`
+  desugarings; when those desugarings typecheck, the scan's lang-path
+  handling will need the same tables.
+- Edge: a user enum literally named `Option` overwrites the scan
+  tables, so bare `Some` keys against the user's enum — marginally
+  off-spec (the prelude `Some` binding is independent of the `Option`
+  type binding) but conservative; documented not enforced.
+
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier
 
 
