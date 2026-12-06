@@ -2808,6 +2808,17 @@ pre-built; the remaining work is wiring, not construction:
 - Kernel: `LocalType::Nominal(def)` exists (body.rs ~7938), so enum
   types are representable end-to-end; the comparison path at ~14853
   is one of several sites and primitive-only
+- **Decisive probe (instrumented pair-mainline):** enum-typed
+  two-param bodies DO enter the pair-mainline chain at ~9262 (the
+  SCANDBG fires), while primitive `if a == b` never does — primitives
+  admit elsewhere. Enums enter because `resolve_record_type_def`
+  admits them as nominals, but the chain then requires
+  `sig.ret == Str` and seeds Str-specific checkers, so enum bodies
+  die inside the chain. THE implementation site is therefore
+  precisely the `parameter_pair` branch at ~9262: add an enum-aware
+  path (both params resolve to the same enum def + derive condition)
+  that admits Eq/Ne conditions and checks them, before/alongside the
+  Str requirements
 - Implementation sequence: (1) extend the param-pair comparison
   admission to same-enum operands, (2) derive condition from HIR
   DerivedImpl records, (3) kernel comparison fast-path for
