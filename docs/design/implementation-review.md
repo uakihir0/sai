@@ -2819,6 +2819,15 @@ pre-built; the remaining work is wiring, not construction:
   path (both params resolve to the same enum def + derive condition)
   that admits Eq/Ne conditions and checks them, before/alongside the
   Str requirements
+- **Exact edit point confirmed:** enum bodies reaching the
+  pair-mainline fall into the `else` branch (no-stmt/if-tail/
+  primitive-ret). Admission is `parameter_types_are_supported`
+  (driver ~9382) requiring Primitive==Primitive — extend it with a
+  nominal arm: `resolve_record_type_def` equal on both params.
+  Downstream `check_function_if_literal_branches` is type-agnostic.
+  The remaining unknown is the derive-condition query path (HIR
+  DerivedImpl visibility from the scan context) and kernel behavior
+  for `LocalType::Nominal` operands in comparison
 - Implementation sequence: (1) extend the param-pair comparison
   admission to same-enum operands, (2) derive condition from HIR
   DerivedImpl records, (3) kernel comparison fast-path for
