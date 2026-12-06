@@ -36486,6 +36486,11 @@ fn zzz_probe_none_value() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let codes: Vec<String> = stdout.split("\"code\":\"").skip(1).filter_map(|s| s.split('\"').next().map(|c| c.to_owned())).collect();
         println!("PROBE {label}: success={} codes={:?}", output.status.success(), codes);
+        if label == "let-none" {
+            for line in stdout.lines().filter(|l| l.contains("FEATURE")) {
+                println!("DIAG: {}", &line[..line.len().min(900)]);
+            }
+        }
     }
 }
 

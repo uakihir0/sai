@@ -20461,6 +20461,18 @@ fn leaf_nominal_def(
                 .copied()
         }),
         ExprKind::Path(path) => {
+            // A bare `None` path keys the scan's unit-variant table
+            // exactly like the qualified field spelling — infer the
+            // enum before falling back to local bindings.
+            if let Some(def) = inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&expression.hir_id))
+                .copied()
+            {
+                return Some(def);
+            }
             let binding = resolved_plain_local_path_binding(path, locals, inputs)?;
             let record_name = binding_record_names.get(&binding)?;
             record_defs?.get(record_name.as_str()).copied()
