@@ -966,6 +966,36 @@ or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
   per width family; float constants in §16.8.1's float tables are a
   follow-up slice — start with the integer family end to end).
 
+**Progress checkpoint** (branch `devin/core-consts`, head `16ca6bed`):
+
+- DONE: `CORE_NUM_INTEGER_CONSTANTS` in `prelude.rs` — all 30 integer
+  constants (10 types × MIN/MAX/BITS) with fixed DefIndex 100-129;
+  third tuple field is the constant's TYPE (BITS → `U32`).
+- DONE: `PendingItemTarget::ImplicitCoreModule { module_name }` +
+  `LocalModuleMemberResolver::lookup_core_module_member` — resolves
+  `num`-module items to `Res::Def(DefKind::Const, synthetic)` with
+  `BindingOrigin::Decl`/`Visibility::Pub` and the use-site span as
+  name_span. All three match sites wired (item resolution ~2561,
+  pub-use chain ~2963, suggestions ~3188 — the last currently yields
+  no candidates, a polish follow-up).
+- REMAINING (in order):
+  1. The use-target classification branch: in the foreign-target
+     chain, before the final `dependency_feature_not_implemented`
+     else (~1785 pre-edit), add — when `parsed.package_identity` is
+     `sai:core` and segments are exactly `[num]` — produce
+     `Some((None, PendingItemTarget::ImplicitCoreModule { module_name:
+     segments[0] }))`. Unknown module names keep the fall-through.
+     Open detail: what `target_res` module-qualified `use
+     sai:core/num` needs (module binding without braces); item
+     imports are the primary slice.
+  2. Driver `index_const_literal_types` (~53992): vacant-only inject
+     `const_types` (DefId → Primitive; ISize/USize as themselves) and
+     `const_values` (ConstScalarValue::SignedInt/UnsignedInt; widths
+     from `target_cfg.pointer_width()` for ISize/USize) for all 30
+     contract constants.
+  3. Probe `zzz_probe_core_consts` (already in the test file) goes
+     green; then regression conversion + full validation.
+
 
 ## Builtin nominal-output methods — the integer `checked_*` family
 
