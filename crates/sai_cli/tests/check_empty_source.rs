@@ -36466,6 +36466,128 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
+#[test]
+fn bare_prelude_variant_patterns_check() {
+    // Bare prelude variants in match patterns — `Some(v) => ..`,
+    // `None => ..` — resolve to the synthesized `sai:core` enums at
+    // exact parity with the qualified spellings (spec 16.4: the
+    // variants of `Option` and `Result` bind unqualified, and no
+    // other variant does, so the mapping is unambiguous).
+    for (label, source) in [
+        (
+            "option match",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "result match",
+            "pub fn f(x: Result<I32, Str>) -> I32 {\nmatch x {\nOk(v) => v,\nErr(e) => 0,\n}\n}\n",
+        ),
+        (
+            "payload arithmetic",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome(v) => v + 1,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "or-pattern",
+            "pub fn f(x: Result<I32, I32>) -> I32 {\nmatch x {\nOk(v) | Err(v) => v,\n}\n}\n",
+        ),
+        (
+            "wildcard mix",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome(v) => v,\n_ => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Diagnostic parity: partial matches diagnose NON_EXHAUSTIVE_MATCH,
+    // mistyped payloads TYPE_MISMATCH, and arity errors
+    // PATTERN_ARITY_MISMATCH — exactly the qualified spellings'
+    // diagnostics.
+    for (label, source, code) in [
+        (
+            "non-exhaustive",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome(v) => v,\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "payload mistype",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome(v) => {\nlet s: Str = v\n0\n},\nNone => 0,\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "tuple variant without payload",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome => 1,\nNone => 0,\n}\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "unit variant with payload",
+            "pub fn f(x: Option<I32>) -> I32 {\nmatch x {\nSome(v) => v,\nNone(x) => 0,\n}\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+    // `let Some(v) = x else { .. }` — the idiomatic early-return
+    // unwrap — keys through the let-else scan with the same discipline.
+    let let_else = "pub fn f(x: Option<I32>) -> I32 {\nlet Some(v) = x else {\nreturn 0\n}\nv\n}\n";
+    assert!(
+        run_check(let_else, "", &[], &[]).status.success(),
+        "let-else with a bare variant should check"
+    );
+    // A user enum whose variants share the prelude names keeps its
+    // qualified resolution — the bare interception never reaches
+    // two-segment spellings.
+    let user_enum = "pub enum E {\nSome,\nOther,\n}\npub fn f(x: E) -> I32 {\nmatch x {\nE.Some => 1,\nE.Other => 0,\n}\n}\n";
+    assert!(
+        run_check(user_enum, "", &[], &[]).status.success(),
+        "qualified user variants named like the prelude still resolve"
+    );
+    // Bare construction in expression position checks end to end —
+    // `Some(1)`/`Ok(1)` key exactly like the qualified spellings, with
+    // TYPE_MISMATCH on a mistyped payload. User functions cannot shadow
+    // these names (uppercase callees do not parse as declarations), and
+    // user types shadowing them stay out through the def-table check.
+    for (label, source) in [
+        (
+            "bare Some construction",
+            "pub fn f() -> I32 {\nlet x: Option<I32> = Some(1)\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "bare Ok construction",
+            "pub fn f() -> I32 {\nlet x: Result<I32, Str> = Ok(1)\nmatch x {\nOk(v) => v,\nErr(e) => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let construct_mistyped = "pub fn f() -> I32 {\nlet x: Option<I32> = Some(\"s\")\n0\n}\n";
+    let mistyped_output = run_check(construct_mistyped, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&mistyped_output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "mistyped bare construction should diagnose TYPE_MISMATCH: {stdout}"
+    );
+    // Bare `None` as a value path stays gated — it is a plain path
+    // expression, which constructor scanning never sees; resolving it
+    // needs the value-path machinery instead.
+    let bare_none = "pub fn f() -> I32 {\nlet x: Option<I32> = None\n0\n}\n";
+    assert!(
+        !run_check(bare_none, "", &[], &[]).status.success(),
+        "bare None as a value path gates in this slice"
+    );
+}
 
 fn core_option_result_resolve_and_check() {
     // The synthesized `sai:core` availability types resolve in type

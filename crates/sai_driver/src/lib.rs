@@ -17432,6 +17432,63 @@ fn check_function_body_primitive_local_block(
                 }
                 let signed_assoc_callees = &signed_assoc_callees;
                 visit_block_expressions(body_block, &mut |expression| {
+                    // Bare prelude variant construction — `Some(1)`: the
+                    // callee is a single-segment plain path naming the
+                    // variant itself. The name maps unambiguously (spec
+                    // 16.4), so the site keys exactly like the qualified
+                    // spelling — unless the user shadows it: a type of
+                    // the same name in `record_type_defs`, or the callee
+                    // path already resolved to a user item. (Today no
+                    // resolution answers for these names — the prelude
+                    // binds only the types — so any resolved callee is a
+                    // user binding. When variants join the prelude, the
+                    // check must compare the resolved package instead.)
+                    let bare_prelude_type = |bare: &str| match bare {
+                        "Some" | "None" => Some("Option"),
+                        "Ok" | "Err" => Some("Result"),
+                        _ => None,
+                    };
+                    if let ExprKind::Call {
+                        callee, base: None, ..
+                    } = expression.kind
+                        && let ExprKind::Path(callee_path) = callee.kind
+                        && callee_path.root == PathRoot::Plain
+                        && callee_path.segments.len() == 1
+                        && callee_path.segments[0].args.is_none()
+                        && let Ok(raw_callee) = symbols.resolve(callee_path.segments[0].name.sym)
+                    {
+                        let bare = sai_syntax::normalize_identifier(
+                            raw_callee.strip_prefix("r#").unwrap_or(raw_callee.as_ref()),
+                        );
+                        if let Some(prelude_type) = bare_prelude_type(bare.as_str()) {
+                            let shadowed = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|defs| defs.contains_key(bare.as_str()))
+                                || locals.paths.contains_key(&callee_path.hir_id);
+                            if !shadowed {
+                                let tuple_payload = enum_tuple_variants
+                                    .get(prelude_type)
+                                    .and_then(|variants| variants.get(bare.as_str()))
+                                    .cloned();
+                                if let Some(payload) = tuple_payload
+                                    && let Some(def) = inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| defs.get(prelude_type).copied())
+                                {
+                                    enum_tuple_variant_sites
+                                        .insert(expression.hir_id, (def, payload));
+                                }
+                            }
+                            // Whether or not the site keyed, the bare
+                            // shape is no qualified construction — the
+                            // walk below must not reinterpret it.
+                            return;
+                        }
+                    }
                     // Tuple variant constructions are calls whose callee
                     // is the `Enum.Variant` field path — `Shape.Circle(1)`.
                     let (base, name, site_hir_id) = match expression.kind {
@@ -17795,24 +17852,72 @@ fn check_function_body_primitive_local_block(
                             ctor_span,
                         ) in ctor_sites
                         {
-                            if path.root != PathRoot::Plain || path.segments.len() != 2 {
+                            if path.root != PathRoot::Plain {
                                 continue;
                             }
-                            let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
-                                continue;
+                            // Bare prelude variants lower as single-segment
+                            // constructor paths: `Some`/`None` mean
+                            // `Option`'s variants, `Ok`/`Err` `Result`'s
+                            // (spec 16.4 — no other variant binds
+                            // unqualified, so the mapping is
+                            // unambiguous). A user type of the same name
+                            // shadows the prelude: the constructor then
+                            // spells that type's own shape, which the
+                            // bare path cannot name, so the site simply
+                            // does not key here.
+                            let bare_prelude_variant = |name: &str| match name {
+                                "Some" | "None" => Some("Option"),
+                                "Ok" | "Err" => Some("Result"),
+                                _ => None,
                             };
-                            let normalized_type = sai_syntax::normalize_identifier(
-                                type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
-                            );
-                            let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym)
-                            else {
+                            let variant_segment_index;
+                            let normalized_type;
+                            let normalized_variant;
+                            if path.segments.len() == 2 {
+                                let Ok(type_name) = symbols.resolve(path.segments[0].name.sym)
+                                else {
+                                    continue;
+                                };
+                                normalized_type = sai_syntax::normalize_identifier(
+                                    type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                                );
+                                let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym)
+                                else {
+                                    continue;
+                                };
+                                normalized_variant = sai_syntax::normalize_identifier(
+                                    variant_name
+                                        .strip_prefix("r#")
+                                        .unwrap_or(variant_name.as_ref()),
+                                );
+                                variant_segment_index = 1;
+                            } else if path.segments.len() == 1 {
+                                let Ok(variant_name) = symbols.resolve(path.segments[0].name.sym)
+                                else {
+                                    continue;
+                                };
+                                let bare = sai_syntax::normalize_identifier(
+                                    variant_name
+                                        .strip_prefix("r#")
+                                        .unwrap_or(variant_name.as_ref()),
+                                );
+                                let Some(prelude_type) = bare_prelude_variant(bare.as_str()) else {
+                                    continue;
+                                };
+                                if inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|defs| defs.contains_key(bare.as_str()))
+                                {
+                                    continue;
+                                }
+                                normalized_type = prelude_type.to_owned();
+                                normalized_variant = bare;
+                                variant_segment_index = 0;
+                            } else {
                                 continue;
-                            };
-                            let normalized_variant = sai_syntax::normalize_identifier(
-                                variant_name
-                                    .strip_prefix("r#")
-                                    .unwrap_or(variant_name.as_ref()),
-                            );
+                            }
                             // Constructor patterns spelled through a
                             // transparent alias — `C.Red` for
                             // `type C = Color` — resolve the declared enum
@@ -17882,7 +17987,7 @@ fn check_function_body_primitive_local_block(
                                     owner.id,
                                     &normalized_type,
                                     order,
-                                    path.segments[1].name,
+                                    path.segments[variant_segment_index].name,
                                     inputs,
                                     snapshot,
                                 ) {
@@ -18149,23 +18254,58 @@ fn check_function_body_primitive_local_block(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if path.root != PathRoot::Plain || path.segments.len() != 2 {
+                    if path.root != PathRoot::Plain {
                         return;
                     }
-                    let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                    // Bare prelude variants key exactly like in match-arm
+                    // patterns — `let Some(v) = x else { .. }` is the
+                    // idiomatic early-return unwrap.
+                    let normalized_type;
+                    let normalized_variant;
+                    if path.segments.len() == 2 {
+                        let Ok(type_name) = symbols.resolve(path.segments[0].name.sym) else {
+                            return;
+                        };
+                        normalized_type = sai_syntax::normalize_identifier(
+                            type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
+                        );
+                        let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym) else {
+                            return;
+                        };
+                        normalized_variant = sai_syntax::normalize_identifier(
+                            variant_name
+                                .strip_prefix("r#")
+                                .unwrap_or(variant_name.as_ref()),
+                        );
+                    } else if path.segments.len() == 1 {
+                        let Ok(variant_name) = symbols.resolve(path.segments[0].name.sym) else {
+                            return;
+                        };
+                        let bare = sai_syntax::normalize_identifier(
+                            variant_name
+                                .strip_prefix("r#")
+                                .unwrap_or(variant_name.as_ref()),
+                        );
+                        let Some(prelude_type) = (match bare.as_str() {
+                            "Some" | "None" => Some("Option"),
+                            "Ok" | "Err" => Some("Result"),
+                            _ => None,
+                        }) else {
+                            return;
+                        };
+                        if inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|defs| defs.contains_key(bare.as_str()))
+                        {
+                            return;
+                        }
+                        normalized_type = prelude_type.to_owned();
+                        normalized_variant = bare;
+                    } else {
                         return;
-                    };
-                    let normalized_type = sai_syntax::normalize_identifier(
-                        type_name.strip_prefix("r#").unwrap_or(type_name.as_ref()),
-                    );
-                    let Ok(variant_name) = symbols.resolve(path.segments[1].name.sym) else {
-                        return;
-                    };
-                    let normalized_variant = sai_syntax::normalize_identifier(
-                        variant_name
-                            .strip_prefix("r#")
-                            .unwrap_or(variant_name.as_ref()),
-                    );
+                    }
                     let is_unit = enum_unit_variants
                         .get(&normalized_type)
                         .is_some_and(|variants| variants.contains(&normalized_variant));

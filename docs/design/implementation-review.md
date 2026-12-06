@@ -775,6 +775,61 @@ matches NON_EXHAUSTIVE_MATCH — no silent passes.
 The unannotated-construction inference frontier is unchanged by this
 synthesis; closing it (interned-types epic) opens both at once.
 
+## Bare prelude variant resolution — pattern slice landed
+
+Spec 16.4 binds the variants of `Option` and `Result` unqualified in
+the prelude — and no other variant — so bare `Some`/`None`/`Ok`/`Err`
+map unambiguously. User-written bare variants lower as single-segment
+plain constructor paths (`Some` in pattern position is a one-segment
+`PatKind::Ctor`), which the scans skipped because they required exactly
+two segments.
+
+**Pattern slice (landed)** — the match-pattern scan now accepts the
+single-segment shape: a bare name mapping to a prelude variant keys
+the site exactly like the qualified spelling, unless
+`record_type_defs` binds the name — a user type shadows the prelude,
+and the constructor then spells the user's own type shape, which a
+bare path cannot name, so no interception happens. All downstream
+machinery is spelling-agnostic (HirId-keyed), so the scan keying was
+the only missing piece: `match x { Some(v) => v, None => 0 }` checks
+end to end for both enums, or-patterns and wildcard mixes work, and
+diagnostics are exact — partial matches NON_EXHAUSTIVE_MATCH,
+mistyped payloads TYPE_MISMATCH, arity errors PATTERN_ARITY_MISMATCH.
+Non-`Option` scrutinees gate at exact parity with the qualified
+spelling.
+
+**Expression construction + let-else (landed)** — the constructor
+scan now keys bare `Some(1)`/`Ok(x)` calls: the callee is a
+single-segment plain path, and the site keys exactly like the
+qualified spelling. Shadowing is checked two ways: a user type of the
+same name in `record_type_defs`, or the callee path already resolved
+to a user item in `locals.paths`. The value-namespace concern turned
+out to be mostly grammatical — uppercase declaration names do not
+parse as functions, so no user function can bear these names; consts
+cannot be called, so the call shape is unambiguous in practice. The
+let-else scan received the same single-segment accommodation as match
+patterns — `let Some(v) = x else { return 0 }` checks end to end.
+Mistyped bare construction payloads diagnose TYPE_MISMATCH at
+qualified parity.
+
+**Remaining slices**:
+- Bare `None`/`Some` as *value paths* — `let x: Option<I32> = None`.
+  A bare unit variant in expression position is a plain path, which
+  constructor scanning never sees: the kernel types paths through
+  `locals.paths` instead. Opening it needs either the prelude to bind
+  the variants as resolution items (making path resolution answer)
+  plus kernel path-arm consumption of the scan tables, or a scan-side
+  keying of path expressions into `enum_variant_sites` with a matching
+  kernel path arm. The unit-variant-in-pattern half already works.
+- The HIR already represents lang-rooted constructor paths
+  (`PathRoot::Lang(LangItem::OptionSome)`) for the `for`/`?`
+  desugarings; when those desugarings typecheck, the scan's lang-path
+  handling will need the same tables.
+- Edge: a user enum literally named `Option` overwrites the scan
+  tables, so bare `Some` keys against the user's enum — marginally
+  off-spec (the prelude `Some` binding is independent of the `Option`
+  type binding) but conservative; documented not enforced.
+
 ## Match-scrutinee projections — landed slice and the remaining generic-field frontier
 
 
