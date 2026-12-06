@@ -36535,13 +36535,57 @@ fn bare_prelude_variant_patterns_check() {
             "{label} should diagnose {code}: {stdout}"
         );
     }
-    // Expression-position construction (`Some(1)`, bare `None`) stays
-    // gated — that slice needs the value-namespace shadowing discipline
-    // the pattern slice does not.
-    let construct = "pub fn f() -> I32 {\nlet x: Option<I32> = Some(1)\n0\n}\n";
+    // `let Some(v) = x else { .. }` — the idiomatic early-return
+    // unwrap — keys through the let-else scan with the same discipline.
+    let let_else = "pub fn f(x: Option<I32>) -> I32 {\nlet Some(v) = x else {\nreturn 0\n}\nv\n}\n";
     assert!(
-        !run_check(construct, "", &[], &[]).status.success(),
-        "expression-position bare construction gates in this slice"
+        run_check(let_else, "", &[], &[]).status.success(),
+        "let-else with a bare variant should check"
+    );
+    // A user enum whose variants share the prelude names keeps its
+    // qualified resolution — the bare interception never reaches
+    // two-segment spellings.
+    let user_enum = "pub enum E {\nSome,\nOther,\n}\npub fn f(x: E) -> I32 {\nmatch x {\nE.Some => 1,\nE.Other => 0,\n}\n}\n";
+    assert!(
+        run_check(user_enum, "", &[], &[]).status.success(),
+        "qualified user variants named like the prelude still resolve"
+    );
+    // Bare construction in expression position checks end to end —
+    // `Some(1)`/`Ok(1)` key exactly like the qualified spellings, with
+    // TYPE_MISMATCH on a mistyped payload. User functions cannot shadow
+    // these names (uppercase callees do not parse as declarations), and
+    // user types shadowing them stay out through the def-table check.
+    for (label, source) in [
+        (
+            "bare Some construction",
+            "pub fn f() -> I32 {\nlet x: Option<I32> = Some(1)\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "bare Ok construction",
+            "pub fn f() -> I32 {\nlet x: Result<I32, Str> = Ok(1)\nmatch x {\nOk(v) => v,\nErr(e) => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let construct_mistyped = "pub fn f() -> I32 {\nlet x: Option<I32> = Some(\"s\")\n0\n}\n";
+    let mistyped_output = run_check(construct_mistyped, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&mistyped_output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "mistyped bare construction should diagnose TYPE_MISMATCH: {stdout}"
+    );
+    // Bare `None` as a value path stays gated — it is a plain path
+    // expression, which constructor scanning never sees; resolving it
+    // needs the value-path machinery instead.
+    let bare_none = "pub fn f() -> I32 {\nlet x: Option<I32> = None\n0\n}\n";
+    assert!(
+        !run_check(bare_none, "", &[], &[]).status.success(),
+        "bare None as a value path gates in this slice"
     );
 }
 

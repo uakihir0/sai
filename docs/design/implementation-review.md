@@ -798,15 +798,29 @@ mistyped payloads TYPE_MISMATCH, arity errors PATTERN_ARITY_MISMATCH.
 Non-`Option` scrutinees gate at exact parity with the qualified
 spelling.
 
+**Expression construction + let-else (landed)** — the constructor
+scan now keys bare `Some(1)`/`Ok(x)` calls: the callee is a
+single-segment plain path, and the site keys exactly like the
+qualified spelling. Shadowing is checked two ways: a user type of the
+same name in `record_type_defs`, or the callee path already resolved
+to a user item in `locals.paths`. The value-namespace concern turned
+out to be mostly grammatical — uppercase declaration names do not
+parse as functions, so no user function can bear these names; consts
+cannot be called, so the call shape is unambiguous in practice. The
+let-else scan received the same single-segment accommodation as match
+patterns — `let Some(v) = x else { return 0 }` checks end to end.
+Mistyped bare construction payloads diagnose TYPE_MISMATCH at
+qualified parity.
+
 **Remaining slices**:
-- *Expression-position construction* (`let x: Option<I32> = Some(1)`,
-  bare `None` as a value path). The constructor scan needs the same
-  single-segment accommodation, but the shadowing discipline there is
-  value-namespace: a user function named `Some` competes, and module
-  scope is not currently in the scan's reach — needs plumbing or a
-  scan-input addition. Bare `None` as an expression is a plain path,
-  which constructor scanning never sees — value-path resolution
-  machinery instead.
+- Bare `None`/`Some` as *value paths* — `let x: Option<I32> = None`.
+  A bare unit variant in expression position is a plain path, which
+  constructor scanning never sees: the kernel types paths through
+  `locals.paths` instead. Opening it needs either the prelude to bind
+  the variants as resolution items (making path resolution answer)
+  plus kernel path-arm consumption of the scan tables, or a scan-side
+  keying of path expressions into `enum_variant_sites` with a matching
+  kernel path arm. The unit-variant-in-pattern half already works.
 - The HIR already represents lang-rooted constructor paths
   (`PathRoot::Lang(LangItem::OptionSome)`) for the `for`/`?`
   desugarings; when those desugarings typecheck, the scan's lang-path
