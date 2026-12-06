@@ -51405,10 +51405,7 @@ impl RootDatabase {
                 ] {
                     let def = DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index));
                     if let Ok(symbol) = symbols.intern(name) {
-                        prelude.insert_vacant(
-                            symbol,
-                            PreludeBinding::Item(Res::Def(kind, def)),
-                        );
+                        prelude.insert_vacant(symbol, PreludeBinding::Item(Res::Def(kind, def)));
                     }
                 }
             }

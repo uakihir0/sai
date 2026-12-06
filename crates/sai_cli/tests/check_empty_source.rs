@@ -36466,95 +36466,69 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 }
 
 #[test]
-fn zzz_probe_panic_diag() {
+fn panic_unreachable_prelude_check() {
+    // `panic(msg: Str)` and `unreachable()` (spec 16.7.3) resolve
+    // through the expression-position prelude and type as `Never`:
+    // the diverging call coerces to any expectation — primitive,
+    // nominal, or branch-wise — exactly like a `return` tail.
     for (label, source) in [
-        // positive: Never coerces in tail position of primitive returns
-        ("pos-unreachable-i32", "pub fn f() -> I32 {\nunreachable()\n}\n"),
-        ("pos-panic-str", "pub fn f() -> I32 {\npanic(\"boom\")\n}\n"),
-        ("pos-never-return", "pub fn f() -> Never {\nunreachable()\n}\n"),
-        ("pos-panic-stmt", "pub fn f() -> I32 {\npanic(\"boom\");\n1\n}\n"),
-        ("pos-panic-branch", "pub fn f(c: Bool) -> I32 {\nif c { 1 } else { panic(\"no\") }\n}\n"),
-        ("pos-panic-nominal", "pub enum E { A }\npub fn f() -> E {\npanic(\"boom\")\n}\n"),
-        // never-return isolation: no panic involved
-        ("base-never-loop", "pub fn f() -> Never {\nloop {}\n}\n"),
-        ("base-never-return-stmt", "pub fn f() -> Never {\nreturn unreachable()\n}\n"),
-        // baselines: statement-position calls today
-        ("base-usercall-stmt", "pub fn g() -> I32 {\n1\n}\npub fn f() -> I32 {\ng();\n1\n}\n"),
-        ("base-method-stmt", "pub fn f(x: I32) -> I32 {\nx.abs();\n1\n}\n"),
-        ("base-usercall-unit-stmt", "pub fn g() {\n}\npub fn f() -> I32 {\ng();\n1\n}\n"),
-        // negative: wrong argument type / count diagnose exactly
-        ("neg-panic-nullary", "pub fn f() -> I32 {\npanic()\n}\n"),
-        ("neg-panic-int-arg", "pub fn f() -> I32 {\npanic(1)\n}\n"),
-        ("neg-unreachable-arity", "pub fn f() -> I32 {\nunreachable(1)\n}\n"),
-        ("neg-panic-two-args", "pub fn f() -> I32 {\npanic(\"a\", \"b\")\n}\n"),
+        (
+            "unreachable-primitive-tail",
+            "pub fn f() -> I32 {\nunreachable()\n}\n",
+        ),
+        (
+            "panic-str-tail",
+            "pub fn f() -> I32 {\npanic(\"boom\")\n}\n",
+        ),
+        (
+            "panic-if-branch",
+            "pub fn f(c: Bool) -> I32 {\nif c { 1 } else { panic(\"no\") }\n}\n",
+        ),
+        (
+            "panic-nominal-tail",
+            "pub enum E { A }\npub fn f() -> E {\npanic(\"boom\")\n}\n",
+        ),
+        (
+            "unreachable-nominal-tail",
+            "pub enum E { A }\npub fn f() -> E {\nunreachable()\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let code = if stdout.contains("WRONG_ARGUMENT_COUNT") {
-            "WRONG_ARGUMENT_COUNT"
-        } else if stdout.contains("TYPE_MISMATCH") {
-            "TYPE_MISMATCH"
-        } else if stdout.contains("UNRESOLVED") {
-            "UNRESOLVED"
-        } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATE"
-        } else if !output.status.success() {
-            "OTHER-FAIL"
-        } else {
-            "-"
-        };
-        println!("PROBE {label}: success={} code={code}", output.status.success());
+        assert!(output.status.success(), "{label} should check: {stdout}");
     }
-}
-
-#[test]
-fn zzz_probe_call_baseline() {
-    for (label, source) in [
-        ("unknown-call", "pub fn f() -> I32 {\nunknown_fn()\n}\n"),
-        ("known-call", "pub fn g() -> I32 {\n1\n}\npub fn f() -> I32 {\ng()\n}\n"),
-        ("never-annot", "pub fn f() -> I32 {\nlet x: Never = loop {}\n1\n}\n"),
+    // Misuse produces exact diagnostics rather than gates: arity
+    // errors count against the declared signature, and the message
+    // argument checks as `Str`.
+    for (label, source, code) in [
+        (
+            "panic-nullary",
+            "pub fn f() -> I32 {\npanic()\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "panic-integer-message",
+            "pub fn f() -> I32 {\npanic(1)\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "panic-two-args",
+            "pub fn f() -> I32 {\npanic(\"a\", \"b\")\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "unreachable-with-arg",
+            "pub fn f() -> I32 {\nunreachable(1)\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should not check");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let code = if stdout.contains("UNRESOLVED") {
-            "UNRESOLVED"
-        } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATE"
-        } else if !output.status.success() {
-            "OTHER-FAIL"
-        } else {
-            "-"
-        };
-        println!("PROBE {label}: success={} code={code}", output.status.success());
-    }
-}
-
-#[test]
-fn zzz_probe_stage1_stragglers() {
-    for (label, source) in [
-        ("panic-nullary", "pub fn f() -> I32 {\npanic()\n}\n"),
-        ("panic-str", "pub fn f() -> I32 {\npanic(\"boom\")\n}\n"),
-        ("unreachable", "pub fn f() -> I32 {\nunreachable()\n}\n"),
-        ("str-len", "pub fn f(s: Str) -> USize {\ns.len()\n}\n"),
-        ("str-is-empty", "pub fn f(s: Str) -> Bool {\ns.is_empty()\n}\n"),
-        ("float-sqrt", "pub fn f(x: F64) -> F64 {\nx.sqrt()\n}\n"),
-        ("float-abs", "pub fn f(x: F64) -> F64 {\nx.abs()\n}\n"),
-        ("float-floor", "pub fn f(x: F32) -> F32 {\nx.floor()\n}\n"),
-    ] {
-        let output = run_check(source, "", &[], &[]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let code = if stdout.contains("METHOD_NOT_FOUND") {
-            "METHOD_NOT_FOUND"
-        } else if stdout.contains("UNRESOLVED") {
-            "UNRESOLVED"
-        } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATE"
-        } else if !output.status.success() {
-            "OTHER-FAIL"
-        } else {
-            "-"
-        };
-        println!("PROBE {label}: success={} code={code}", output.status.success());
+        assert!(
+            stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
     }
 }
 
