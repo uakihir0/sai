@@ -2795,6 +2795,25 @@ pre-built; the remaining work is wiring, not construction:
   generic-instantiation wiring). Scan work must locate/Instrument
   BOTH copies; editing one copy silently does nothing
 
+**Final implementation facts (all verified):**
+- `resolve_record_type_def` (driver) ALREADY resolves both
+  `DefKind::Struct` and `DefKind::Enum` path types to a DefId —
+  including transparent aliases. Nominal enum resolution needs NO new
+  infrastructure in the driver
+- The mainline param-pair body admission is the cluster at driver
+  ~8976/9262 (`parameter_pair`), NOT the ~8470/8486 shape family —
+  that one is a specialized fallback proven unreached even by passing
+  primitive probes. The 9262 chain seeds families via
+  `str_parameter_family` + admits records via `resolve_record_type_def`
+- Kernel: `LocalType::Nominal(def)` exists (body.rs ~7938), so enum
+  types are representable end-to-end; the comparison path at ~14853
+  is one of several sites and primitive-only
+- Implementation sequence: (1) extend the param-pair comparison
+  admission to same-enum operands, (2) derive condition from HIR
+  DerivedImpl records, (3) kernel comparison fast-path for
+  discriminant equality, (4) scan cascade verification with
+  SAI_DEBUG_SCAN-style prints at the 8976/9262 entry — NOT at 8470
+
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
 **Status: analysis.** Probes and spec pins for the derive slice:
