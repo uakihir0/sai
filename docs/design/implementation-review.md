@@ -2744,6 +2744,19 @@ pre-built; the remaining work is wiring, not construction:
   needs exact identification before editing; candidates cluster around
   the binary tail shapes near driver ~10405 and the comparison chains
   at ~8505-8560/~9340-9440
+- The established comparison shapes live in **if-conditions**: the
+  regression test
+  `function_body_type_check_accepts_same_primitive_comparisons_of_two_parameters`
+  (driver ~115566) covers `if left == right` across Bool/int/float/
+  Char/Byte/pointers/aliases/**Str**/nested/negated forms. Tail-position
+  literal equality (`{ 1 == 2 }`) passes, but tail param comparison is
+  a separate shape cluster. Corpus usage is dominantly
+  `if x == y` conditions, so the if-condition chain (~8509/~9364:
+  `types_supported`/`parameter_types_are_supported` gates requiring
+  `Primitive == Primitive`) is the highest-value extension point;
+  both sites need the same-enum-with-PartialEq-derive relaxation plus
+  derive-plumbing from HIR scope resolution into those gates, then
+  kernel mirroring in sai_ty
 
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
