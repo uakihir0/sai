@@ -900,6 +900,35 @@ or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
   hir id with its primitive type and the kernel consumes it through
   the existing `ConstPathType` machinery.
 
+**Exact entry points for the implementation** (branch
+`devin/core-consts`):
+
+- The fall-through: in `package_scopes.rs` the foreign-target chain
+  ends with `dependency_feature_not_implemented_diagnostic` (~1785)
+  for any known-but-unavailable package — that is where every
+  `sai:core` use lands today, and where the interception branch lives.
+  `is_known_toolchain_package` (~1386) already whitelists the
+  identity, so `foreign_classification` is `None` for it and control
+  reaches the `StageGated` chain.
+- Item resolution for `use pkg/mod.{Item}` runs through
+  `use_item_binding::derive_use_item_binding` (imported at line 20,
+  consumed ~2007) with `PendingLocalUseItem` (~135) — the item-level
+  stage after module resolution. The interception must produce
+  whatever the foreign-module item path produces for the const names.
+- Consumption is def-keyed, not just hir-keyed:
+  `Res::Def(DefKind::Const, def) => const_types.get(&def)` (~28714) —
+  `const_types: HashMap<DefId, FunctionDirectType>` is built by
+  `index_const_literal_types` (~53992) from source descriptors;
+  synthetic entries inject vacant-only after the scan loop, exactly
+  the enum-table discipline. `const_values`/`ConstScalarValue` exist
+  for values. `DefKind::Const` already exists in the enum.
+- Synthetic DefIds follow the `CORE_OPTION_DEF_INDEX` precedent:
+  `DefId::from_foreign(packages.intern("sai:core"), DefIndex::from_raw(N))`
+  with fresh constant indices (Option/Result occupy 0/1 — allocate
+  from e.g. 100 up to leave room for further type synthesis).
+- Target-dependent values: `USIZE_BITS`/`ISIZE_*` read
+  `target_cfg.pointer_width()` — already threaded through the driver.
+
 
 ## Builtin nominal-output methods — the integer `checked_*` family
 
