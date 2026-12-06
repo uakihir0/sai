@@ -2682,6 +2682,48 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1331 — transparent generic functions check end-to-end under explicit instantiation
+
+**Status: implemented.** The first vertical slice of the IR-1330 plan:
+generic functions whose signatures are transparent — bound-free type
+parameters only, every parameter and output position either a bare
+parameter or a concrete type the non-generic machinery carries —
+check end-to-end when callers spell explicit primitive type
+arguments.
+
+- **Extraction.** Generic functions no longer skip signature
+  extraction wholesale: `transparent_generic_signature` signs the
+  transparent form into a parallel table. The extraction crucially
+  passes `owner_type_generic_resolutions(&hir_owner)` into the type
+  resolution — without it type-parameter paths never resolve and the
+  transparent form never matches.
+- **Collection.** While owners lower for extraction, a syntactic scan
+  records explicit-instantiation spells by callee name and keys them
+  onto the table after the pass. Expression resolution does not exist
+  that early, so the keying is approximate — but the scan only signs
+  substitutions the collection holds, so the approximation costs
+  coverage, never soundness.
+- **Signing.** A callee whose single segment carries explicit
+  primitive type arguments signs by substitution into the ordinary
+  kernel `PrimitiveCallSignature`; arity and argument-type checking
+  reuse the primitive path unchanged.
+- **Body checking.** A transparent generic owner's body checks once
+  per collected instantiation: `with_typaram_substitution` rewrites
+  every type-parameter resolution to the instantiated primitive in a
+  clone of the owner's resolution table, and the whole downstream
+  pipeline — binding seeds, scan admissions, kernel inputs — sees
+  concrete types with no further changes. Multiple distinct
+  instantiations merge their diagnostics; any unsupported run gates
+  the body.
+- **Deliberate exclusions:** bare callees (inference is the spec's
+  model and a kernel-adjacent slice of its own), non-primitive type
+  arguments, const parameters, bounds, and never-instantiated
+  generics. The last stay gated on purpose: substitution needs a
+  spelling, and skipping the body entirely would suppress even the
+  gate-independent `NO_AS_CAST` diagnostic — a conservative gate is
+  honest until polymorphic checking lands. The others stay gated
+  exactly as before.
+
 ### IR-1330 — generic functions: epic architecture analysis (preparatory)
 
 - **Spec position:** generics are stage 2 (spec 05 line 4: type

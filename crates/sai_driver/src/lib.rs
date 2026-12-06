@@ -29462,17 +29462,15 @@ fn explicit_generic_call_signature(
     {
         return None;
     }
-    let position = |position: &TransparentGenericType| {
-        match position {
-            TransparentGenericType::TypeParam(def) => substitution
-                .get(def)
-                .map(|primitive| sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive)),
-            TransparentGenericType::Primitive(primitive) => {
-                Some(sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive))
-            }
-            TransparentGenericType::Str => Some(sai_ty::typeck::body::PrimitiveCallParameter::Str),
-            TransparentGenericType::Unit => None,
-        }
+    let position = |position: &TransparentGenericType| match position {
+        TransparentGenericType::TypeParam(def) => substitution
+            .get(def)
+            .map(|primitive| sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive)),
+        TransparentGenericType::Primitive(primitive) => Some(
+            sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
+        ),
+        TransparentGenericType::Str => Some(sai_ty::typeck::body::PrimitiveCallParameter::Str),
+        TransparentGenericType::Unit => None,
     };
     let parameters = generic
         .parameters
@@ -29480,9 +29478,9 @@ fn explicit_generic_call_signature(
         .map(position)
         .collect::<Option<Vec<_>>>()?;
     let output = match &generic.output {
-        TransparentGenericType::TypeParam(def) => substitution.get(def).map(|primitive| {
-            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
-        })?,
+        TransparentGenericType::TypeParam(def) => substitution
+            .get(def)
+            .map(|primitive| sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive))?,
         TransparentGenericType::Primitive(primitive) => {
             sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
         }
@@ -53818,8 +53816,7 @@ impl RootDatabase {
         // ever enables signing when the scan's own resolution lands on
         // the same target, so the approximation costs coverage, never
         // soundness.
-        let mut instantiation_spells: Vec<(Symbol, Vec<sai_resolve::prelude::PrimTy>)> =
-            Vec::new();
+        let mut instantiation_spells: Vec<(Symbol, Vec<sai_resolve::prelude::PrimTy>)> = Vec::new();
         let mut transparent_names: HashMap<DefId, Symbol> = HashMap::new();
         let mut signatures = HashMap::new();
         let mut ambiguous_definitions = HashSet::new();
@@ -53942,9 +53939,7 @@ impl RootDatabase {
                     &inputs,
                 ) {
                     transparent_names.insert(def_id, item.name.sym);
-                    transparent_generics
-                        .entry(def_id)
-                        .or_insert(signature);
+                    transparent_generics.entry(def_id).or_insert(signature);
                 }
                 continue;
             }
@@ -55533,45 +55528,37 @@ impl RootDatabase {
                                         .as_ref()
                                         .and_then(|result| result.as_ref().ok())
                                         .and_then(Option::as_ref);
-                                    // A transparent generic owner with
-                                    // exactly one collected instantiation
-                                    // checks its body under that
-                                    // substitution: every type-parameter
+                                    // A transparent generic owner's body
+                                    // checks once per collected
+                                    // instantiation: every type-parameter
                                     // resolution rewrites to the
-                                    // instantiated primitive, so the whole
+                                    // instantiated primitive, so the
                                     // downstream pipeline sees concrete
-                                    // types. Zero or several distinct
-                                    // instantiations keep the gate.
-                                    let generic_substitution = transparent_generic_signatures
+                                    // types. A generic nothing instantiates
+                                    // keeps the gate — checking it under an
+                                    // arbitrary substitution would accept
+                                    // type-specific operations no real
+                                    // instantiation supports.
+                                    let generic_substitutions: Vec<
+                                        HashMap<DefId, sai_resolve::prelude::PrimTy>,
+                                    > = transparent_generic_signatures
                                         .get(&descriptor.owner.def_id.to_def_id())
-                                        .and_then(|signature| {
-                                            let instantiations = generic_instantiations
-                                                .get(&descriptor.owner.def_id.to_def_id())?;
-                                            if instantiations.len() != 1 {
-                                                return None;
-                                            }
-                                            Some(
-                                                signature
-                                                    .type_params
-                                                    .iter()
-                                                    .copied()
-                                                    .zip(instantiations[0].iter().copied())
-                                                    .collect::<HashMap<
-                                                        DefId,
-                                                        sai_resolve::prelude::PrimTy,
-                                                    >>(),
-                                            )
-                                        });
-                                    let substituted_type_paths;
-                                    let resolved_type_paths = match (resolved_type_paths, &generic_substitution) {
-                                        (Some(paths), Some(substitution)) => {
-                                            substituted_type_paths = paths
-                                                .clone()
-                                                .with_typaram_substitution(substitution);
-                                            Some(&substituted_type_paths)
-                                        }
-                                        _ => resolved_type_paths,
-                                    };
+                                        .map(|signature| {
+                                            generic_instantiations
+                                                .get(&descriptor.owner.def_id.to_def_id())
+                                                .into_iter()
+                                                .flatten()
+                                                .map(|instantiation| {
+                                                    signature
+                                                        .type_params
+                                                        .iter()
+                                                        .copied()
+                                                        .zip(instantiation.iter().copied())
+                                                        .collect()
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
                                     let mut module_paths = match &module_scope {
                                         Ok(module_scope) => Ok(resolve_owner_module_paths(
                                             &locals,
@@ -55812,21 +55799,79 @@ impl RootDatabase {
                                     *inputs.foreign_record_scans.borrow_mut() =
                                         Some(foreign_records);
                                     *inputs.foreign_enum_scans.borrow_mut() = Some(foreign_enums);
-                                    body_type_check = Some(check_function_body_type(
-                                        &hir_owner,
-                                        body,
-                                        &locals,
-                                        resolved_type_paths,
-                                        generic_substitution.is_some(),
-                                        direct_call_signatures.as_ref(),
-                                        const_path_sites.as_ref(),
-                                        &self.semantic_types,
-                                        &self.symbols,
-                                        &inputs,
-                                        snapshot,
-                                        &collection.target_cfg,
-                                        &mut primitive_body_type_results,
-                                    )?);
+                                    body_type_check = Some(if generic_substitutions.is_empty() {
+                                        check_function_body_type(
+                                            &hir_owner,
+                                            body,
+                                            &locals,
+                                            resolved_type_paths,
+                                            false,
+                                            direct_call_signatures.as_ref(),
+                                            const_path_sites.as_ref(),
+                                            &self.semantic_types,
+                                            &self.symbols,
+                                            &inputs,
+                                            snapshot,
+                                            &collection.target_cfg,
+                                            &mut primitive_body_type_results,
+                                        )?
+                                    } else {
+                                        // One run per instantiation; the
+                                        // results merge diagnostics-wise —
+                                        // any unsupported run gates the
+                                        // body, since that instantiation's
+                                        // body genuinely does not check.
+                                        let mut merged = FunctionBodyTypeCheck::Supported {
+                                            diagnostics: Vec::new(),
+                                        };
+                                        for substitution in &generic_substitutions {
+                                            let substituted;
+                                            let paths = match resolved_type_paths {
+                                                Some(paths) => {
+                                                    substituted = paths
+                                                        .clone()
+                                                        .with_typaram_substitution(substitution);
+                                                    Some(&substituted)
+                                                }
+                                                None => None,
+                                            };
+                                            let result = check_function_body_type(
+                                                &hir_owner,
+                                                body,
+                                                &locals,
+                                                paths,
+                                                true,
+                                                direct_call_signatures.as_ref(),
+                                                const_path_sites.as_ref(),
+                                                &self.semantic_types,
+                                                &self.symbols,
+                                                &inputs,
+                                                snapshot,
+                                                &collection.target_cfg,
+                                                &mut primitive_body_type_results,
+                                            )?;
+                                            match (&mut merged, result) {
+                                                (
+                                                    FunctionBodyTypeCheck::Supported {
+                                                        diagnostics,
+                                                    },
+                                                    FunctionBodyTypeCheck::Supported {
+                                                        diagnostics: more,
+                                                    },
+                                                ) => diagnostics.extend(more),
+                                                (merged_slot, result) => {
+                                                    if matches!(
+                                                        result,
+                                                        FunctionBodyTypeCheck::Unsupported
+                                                    ) {
+                                                        *merged_slot =
+                                                            FunctionBodyTypeCheck::Unsupported;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        merged
+                                    });
                                     world_field_resolution =
                                         Some(match (world_fields, &module_paths) {
                                             (Some(world_fields), Ok(module_paths)) => {

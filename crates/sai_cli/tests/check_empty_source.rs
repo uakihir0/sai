@@ -37585,43 +37585,91 @@ fn bare_none_primitive_mismatch_parity_check() {
 }
 
 #[test]
-fn zzz_probe_generic_fns() {
+fn transparent_generic_functions_check() {
+    // Explicitly instantiated calls of transparent generic functions
+    // check end-to-end: the substitution reads off the syntactic type
+    // arguments, the body re-checks once per collected instantiation,
+    // and boundary mismatches diagnose exactly like non-generic calls.
     for (label, source) in [
-        // identity — definition only
-        ("identity-def", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\n1\n}\n"),
-        // identity + explicit-instantiation call
-        ("identity-call", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<I32>(1)\n}\n"),
-        // identity + bare call (inference — should still gate)
-        ("identity-bare-call", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity(1)\n}\n"),
-        // two distinct instantiations — should still gate in v1
-        ("identity-two-inst", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nlet a = identity<I32>(1)\nlet b = identity<I64>(2)\na\n}\n"),
-        // wrong arg type against the substitution — should be TYPE_MISMATCH
-        ("identity-wrong-arg", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<I32>(true)\n}\n"),
-        // same-type repeated instantiation — should pass (dedup to one)
-        ("identity-repeat", "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nlet a = identity<I32>(1)\nidentity<I32>(a)\n}\n"),
-        // non-generic control
-        ("ctrl-plain", "pub fn g(x: I32) -> I32 {\nx\n}\npub fn f() -> I32 {\ng(1)\n}\n"),
+        (
+            "single-instantiation",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<I32>(1)\n}\n",
+        ),
+        (
+            "two-instantiations",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nlet a = identity<I32>(1)\nidentity<I64>(2)\na\n}\n",
+        ),
+        (
+            "repeated-instantiation",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nlet a = identity<I32>(1)\nidentity<I32>(a)\n}\n",
+        ),
+        (
+            "multi-param",
+            "pub fn first<A, B>(a: A, b: B) -> A {\na\n}\npub fn f() -> I32 {\nfirst<I32, Bool>(1, true)\n}\n",
+        ),
+        (
+            "mixed-positions",
+            "pub fn second<T>(x: T, y: I32) -> T {\nx\n}\npub fn f() -> I32 {\nsecond<I32>(5, 1)\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let code = if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
-            "GATE"
-        } else if stdout.contains("TYPE_MISMATCH") {
-            "TYPE_MISMATCH"
-        } else if stdout.contains("WRONG_ARGUMENT_COUNT") {
-            "ARITY"
-        } else if stdout.contains("UNRESOLVED") {
-            "UNRESOLVED"
-        } else if !output.status.success() {
-            "OTHER-FAIL"
-        } else {
-            "-"
-        };
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        println!("PROBE {label}: success={} code={code}", output.status.success());
-        for line in stderr.lines().filter(|l| l.contains("GENDEBUG")).take(6) {
-            println!("  {line}");
-        }
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Boundary and body mismatches surface as ordinary type errors —
+    // never gates.
+    for (label, source) in [
+        (
+            "wrong-argument",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<I32>(true)\n}\n",
+        ),
+        (
+            "body-error",
+            "pub fn bad<T>(x: T) -> T {\ntrue\n}\npub fn f() -> I32 {\nbad<I32>(1)\n}\n",
+        ),
+        (
+            "mismatched-second-instantiation",
+            "pub fn choose<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nchoose<I32>(1)\nchoose<Bool>(1)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+    }
+    // Spellings outside the transparent slice stay gated rather than
+    // mis-checking: bare callees need inference (a later slice),
+    // non-primitive type arguments do not sign, and const parameters
+    // are outside the type-parameter-only form.
+    for (label, source) in [
+        (
+            "bare-callee",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity(1)\n}\n",
+        ),
+        (
+            "str-type-argument",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\nidentity<Str>(\"a\")\n}\n",
+        ),
+        (
+            "const-parameter",
+            "pub fn arr<N: I32>(x: I32) -> I32 {\nx\n}\npub fn f() -> I32 {\narr<3>(1)\n}\n",
+        ),
+        // A transparent generic nothing instantiates cannot check —
+        // substitution needs a spelling, and skipping the body would
+        // hide even gate-independent diagnostics.
+        (
+            "never-instantiated",
+            "pub fn identity<T>(x: T) -> T {\nx\n}\npub fn f() -> I32 {\n1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("FEATURE_NOT_IMPLEMENTED") || !output.status.success(),
+            "{label} should stay gated: {stdout}"
+        );
     }
 }
 
