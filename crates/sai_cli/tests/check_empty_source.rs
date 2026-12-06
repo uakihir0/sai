@@ -36467,6 +36467,65 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn bare_none_value_paths_check() {
+    // Bare `None` as a value — keyed by the scan into the same
+    // unit-variant table the qualified `Option.None` spelling uses —
+    // checks end to end in every nominal expectation position: an
+    // annotated let initializer, a return tail, and a call argument
+    // (spec 16.4 binds the variant unqualified).
+    for (label, source) in [
+        (
+            "let initializer",
+            "pub fn f() -> I32 {\nlet x: Option<I32> = None\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        ("return tail", "pub fn f() -> Option<I32> {\nNone\n}\n"),
+        (
+            "call argument",
+            "pub fn g(x: Option<I32>) -> I32 {\n0\n}\npub fn f() -> I32 {\ng(None)\n}\n",
+        ),
+        (
+            "let inside a nominal-return body",
+            "pub fn f() -> Option<I32> {\nlet x: Option<I32> = None\nx\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Diagnostic parity with the qualified spelling: a wrong-enum
+    // `None` diagnoses TYPE_MISMATCH in argument and return positions
+    // exactly like `Option.None` does.
+    for (label, source) in [
+        (
+            "wrong enum argument",
+            "enum Color { Red, Blue }\npub fn g(c: Color) -> I32 {\n0\n}\npub fn f() -> I32 {\ng(None)\n}\n",
+        ),
+        (
+            "wrong enum return",
+            "enum Color { Red, Blue }\npub fn f() -> Color {\nNone\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+    }
+    // A user enum shadowing `Option` without a `None` variant leaves
+    // the bare path unkeyed — no synthesis reaches past the shadow.
+    let shadowed =
+        "enum Option { Yes, No }\npub fn f() -> I32 {\nlet x: Option = Option.Yes\n0\n}\n";
+    assert!(
+        run_check(shadowed, "", &[], &[]).status.success(),
+        "a shadowing user Option keeps its own variants"
+    );
+}
+
+#[test]
 fn bare_prelude_variant_patterns_check() {
     // Bare prelude variants in match patterns — `Some(v) => ..`,
     // `None => ..` — resolve to the synthesized `sai:core` enums at
@@ -36579,13 +36638,13 @@ fn bare_prelude_variant_patterns_check() {
         stdout.contains("TYPE_MISMATCH"),
         "mistyped bare construction should diagnose TYPE_MISMATCH: {stdout}"
     );
-    // Bare `None` as a value path stays gated — it is a plain path
-    // expression, which constructor scanning never sees; resolving it
-    // needs the value-path machinery instead.
-    let bare_none = "pub fn f() -> I32 {\nlet x: Option<I32> = None\n0\n}\n";
+    // Bare `None` as a value path keys the scan's unit-variant table
+    // exactly like the qualified spelling — the full value-path slice
+    // is pinned in `bare_none_value_paths_check`.
+    let bare_none = "pub fn f() -> I32 {\nlet x: Option<I32> = None\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n";
     assert!(
-        !run_check(bare_none, "", &[], &[]).status.success(),
-        "bare None as a value path gates in this slice"
+        run_check(bare_none, "", &[], &[]).status.success(),
+        "bare None as a value path checks"
     );
 }
 

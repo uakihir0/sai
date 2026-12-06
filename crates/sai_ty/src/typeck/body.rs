@@ -1288,8 +1288,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Err(());
         }
         // A unit variant tail of the same enum — `-> Color { Color.Red
-        // }` — types as the enum's nominal identity.
-        if let ExprKind::Field { .. } = tail.kind {
+        // }` — types as the enum's nominal identity. Bare `None` paths
+        // share the arm *only when keyed*: the scan enters them into
+        // the same table by their own hir id, so the spelling makes no
+        // difference — while an unkeyed path must still fall through to
+        // the local-binding pass-through below.
+        let bare_keyed_path = matches!(tail.kind, ExprKind::Path(_))
+            && self
+                .input
+                .enum_unit_variant_sites
+                .and_then(|sites| sites.get(&tail.hir_id))
+                .is_some();
+        if bare_keyed_path || matches!(tail.kind, ExprKind::Field { .. }) {
             let matches_expected = self
                 .input
                 .enum_unit_variant_sites
@@ -7637,7 +7647,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.check_tuple_field_projection(base, index, expression.hir_id)?
                 }
                 ExprKind::Index(base, index) => self.check_builtin_index(base, index)?,
-                _ => self.check_local_path(expression)?,
+                _ => {
+                    // A keyed bare `None` types as its enum's nominal
+                    // identity in every value position — the primitive
+                    // expectation then diagnoses the mismatch exactly
+                    // like the qualified field spelling does.
+                    if let Some(def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&expression.hir_id))
+                        .copied()
+                    {
+                        LocalType::Nominal(def)
+                    } else {
+                        self.check_local_path(expression)?
+                    }
+                }
             }
         };
         Ok(local_type)
@@ -13453,7 +13478,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.check_call_parameter_literal(expected, literal, argument.expr.hir_id)?;
                 }
                 ExprKind::Path(_) => {
-                    let local_type = self.check_local_path(argument.expr)?;
+                    // A keyed bare `None` argument types as its enum's
+                    // nominal identity exactly like the qualified field
+                    // spelling in the arm below — the scan enters both
+                    // into the same table by their own hir id.
+                    let local_type = if let Some(def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&argument.expr.hir_id))
+                        .copied()
+                    {
+                        LocalType::Nominal(def)
+                    } else {
+                        self.check_local_path(argument.expr)?
+                    };
                     self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
                 }
                 // A known self field passes its declared type like a path

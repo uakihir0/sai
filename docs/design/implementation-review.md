@@ -813,14 +813,25 @@ Mistyped bare construction payloads diagnose TYPE_MISMATCH at
 qualified parity.
 
 **Remaining slices**:
-- Bare `None`/`Some` as *value paths* — `let x: Option<I32> = None`.
-  A bare unit variant in expression position is a plain path, which
-  constructor scanning never sees: the kernel types paths through
-  `locals.paths` instead. Opening it needs either the prelude to bind
-  the variants as resolution items (making path resolution answer)
-  plus kernel path-arm consumption of the scan tables, or a scan-side
-  keying of path expressions into `enum_variant_sites` with a matching
-  kernel path arm. The unit-variant-in-pattern half already works.
+- Bare `None` as a *value path* — **landed**. The scan keys
+  unshadowed bare `None` paths into `enum_variant_sites` by their own
+  hir id (exactly like the qualified field spelling), and every
+  consumer layer learned the same consultation: the driver admission
+  (`primitive_value_expression_shape_is_supported`'s Path arm, the
+  statement-less-body tail evidence gate, the tail-binding mirror,
+  and `is_supported_direct_call_argument_shape`) admits keyed paths
+  like their sibling Field arms, while the kernel types them as the
+  enum's nominal identity (`check_nominal_tail_expr`'s unit-variant
+  arm, the direct-call argument Path arm, and the value catch-all in
+  `check_expr_value`). `let x: Option<I32> = None`, `-> Option<I32> {
+  None }`, and `f(None)` all check end to end; wrong-enum arguments
+  and returns diagnose TYPE_MISMATCH at exact qualified parity. One
+  conservative frontier remains: `let x: I32 = None` gates rather
+  than diagnosing TYPE_MISMATCH (the qualified spelling diagnoses) —
+  the primitive-annotated let admission routes through additional
+  shape mirrors that do not yet consult the table; the gate is the
+  safe direction. Bare `Some` as a value path is constructor-as-value
+  (stage 2) and stays gated by design.
 - The HIR already represents lang-rooted constructor paths
   (`PathRoot::Lang(LangItem::OptionSome)`) for the `for`/`?`
   desugarings; when those desugarings typecheck, the scan's lang-path
