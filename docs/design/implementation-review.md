@@ -841,6 +841,33 @@ qualified parity.
   off-spec (the prelude `Some` binding is independent of the `Option`
   type binding) but conservative; documented not enforced.
 
+## Core numeric constants — investigation baseline (epic sizing)
+
+
+`I32_MIN`/`MAX`/`BITS` etc. are module-level `const` items of
+`core.num` (spec §16.8.1), accessed as `use sai:core/num.{USIZE_BITS}`
+or `use sai:core/num` + `num.X` — never prelude-bound. Probe findings
+(`zzz_probe_core_consts`, branch devin/core-consts):
+
+- **Consumption side is complete**: same-package cross-module consts
+  resolve and type end to end in both forms — `use acme:empty/util` +
+  `util.C` and `use acme:empty/util.{C}` + bare `C`. Local consts work
+  too. Every `sai:core` form gates today.
+- The entire remaining epic is therefore resolution synthesis: making
+  the implicit package's `num` module resolvable through the
+  use-declaration machinery with the const items hanging off it —
+  the same shape of work the Option/Result synthesis did for type
+  items, but at module+const granularity instead of prelude type
+  items. Existing foundation: `prelude_item_path` already models
+  canonical sai:core module paths (`core/option`, `core/cmp`, …) as
+  metadata, and `sai:core` is a known toolchain package identity in
+  the scope machinery.
+- For the `sai check` pipeline the const *types* suffice — values
+  matter only for codegen. `USIZE`/`ISIZE` constants are
+  target-dependent (pointer width), everything else is fixed per the
+  spec table.
+
+
 ## Builtin nominal-output methods — the integer `checked_*` family
 
 

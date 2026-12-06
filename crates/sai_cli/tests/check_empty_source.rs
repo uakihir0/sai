@@ -36467,6 +36467,61 @@ fn qualified_let_annotations_diagnose_initializer_mismatches() {
 
 #[test]
 #[test]
+fn zzz_probe_core_consts() {
+    for (label, source) in [
+        (
+            "local-const-use",
+            "pub const X: I32 = 5\npub fn f() -> I32 {\nX\n}\n",
+        ),
+        (
+            "core-const-direct",
+            "pub fn f() -> I32 {\nI32_MAX\n}\n",
+        ),
+        (
+            "core-const-qualified",
+            "pub fn f() -> I32 {\nnum.I32_MAX\n}\n",
+        ),
+        (
+            "use-core-num-binding",
+            "use sai:core/num.{I32_MAX}\npub fn f() -> I32 {\nI32_MAX\n}\n",
+        ),
+        (
+            "use-core-module",
+            "use sai:core/num\npub fn f() -> I32 {\nnum.I32_MAX\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let code = if stdout.contains("UNRESOLVED") {
+            "UNRESOLVED"
+        } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") {
+            "GATE"
+        } else {
+            "-"
+        };
+        println!("PROBE {label}: success={} code={code}", output.status.success());
+    }
+    // Cross-module const in the same package: the closest existing
+    // consumption analogue for the core constants.
+    let util = "pub const C: I32 = 5\n";
+    for (label, source) in [
+        (
+            "crossmod-const-qualified",
+            "use acme:empty/util\npub fn f() -> I32 {\nutil.C\n}\n",
+        ),
+        (
+            "crossmod-const-bound",
+            "use acme:empty/util.{C}\npub fn f() -> I32 {\nC\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let code = if stdout.contains("UNRESOLVED") { "UNRESOLVED" } else if stdout.contains("FEATURE_NOT_IMPLEMENTED") { "GATE" } else { "-" };
+        println!("PROBE {label}: success={} code={code}", output.status.success());
+    }
+}
+
+#[test]
 fn integer_primitive_method_stragglers_check() {
     // The remaining primitive-output integer methods (spec §16.8.2):
     // `unsigned_abs`/`abs_diff` yield the unsigned peer of the same
