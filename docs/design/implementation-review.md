@@ -2783,6 +2783,17 @@ pre-built; the remaining work is wiring, not construction:
   mainline admission must be located first (instrument the shape
   cascade entry points, not individual gates) — candidate: wherever
   `validate_parameterized_if_condition` succeeds for primitives
+- **Cascade structure decoded:** `validate_parameterized_if_condition`
+  (driver 8361) is the mainline per-parameter admission; comparisons
+  delegate to `check_function_if_parameter_comparison_condition`
+  (27828) — but that shape is parameter-vs-LITERAL only
+  (`if a == 5`). Param-vs-param (`if a == b`) falls through to the
+  two-param fallback (~8486). The instrumentation paradox (fallback
+  never reached even for passing primitive param==param) implies the
+  admission ran through a DIFFERENT COPY of the shape cluster — the
+  owner-analysis pipeline is duplicated (two assembly paths, cf. the
+  generic-instantiation wiring). Scan work must locate/Instrument
+  BOTH copies; editing one copy silently does nothing
 
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
