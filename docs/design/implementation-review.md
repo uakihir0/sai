@@ -2682,6 +2682,372 @@ frontier the composite type display slices track).
   typed `let x: Option<I32> = None` still checks; unannotated binding
   stays gated.
 
+### IR-1335 — derive architecture deep-dive (implementation map)
+
+**Status: analysis.** The derive infrastructure is substantially
+pre-built; the remaining work is wiring, not construction:
+
+**Existing infrastructure:**
+- `ValidatedAttrs.derives: Vec<(LangItem, Span)>` (attrs.rs:686) —
+  derive parsing/validation is complete
+- HIR lowering synthesizes derived impls: `validated_derive_sources`
+  (lower.rs:4533) validates at stage 2 internally and lower.rs:1172
+  installs `DefPathData::DerivedImpl` child definitions — derived
+  impls are first-class HIR defs
+- The stage gate does not hard-fail: `validate_attrs_at_stage` pushes
+  `FEATURE_NOT_IMPLEMENTED` into `validated.diagnostics` and
+  continues — so derived impls likely already exist in HIR today,
+  blocked only by the unsuppressed diagnostic
+
+**The export_name pattern (the established partial-stage mechanism):**
+- `IMPLEMENTED_ATTRIBUTE_STAGE = 0` (attrs.rs:473) stays fixed;
+  higher-stage attributes ship via narrow APIs
+- `validate_export_name` validates the attribute separately at its
+  real schema stage
+- package_scopes.rs (~4612/9948/10053+) **suppresses** the generic
+  feature diagnostic by matching `feature == "attribute @export_name"`
+  and the attribute span, once the attribute is actually implemented
+- Derive follows the same pattern: suppress the `@derive` diagnostic
+  only where the derive is genuinely wired end-to-end
+
+**Remaining implementation (the actual work):**
+1. Equality without general trait resolution: derived `PartialEq` on
+   fieldless enums is semantically structural discriminant comparison
+   — the derived impl IS compiler-generated structural comparison per
+   spec, so admitting `==`/`!=` as a builtin structural operation
+   *conditional on the type deriving PartialEq* is spec-conformant
+   without a general trait solver. The HIR derived-impl records
+   provide the condition.
+2. Kernel scan admission for `Binary(Eq|Ne)` with same-enum operands
+   + derive check, typed as `Bool` — kernel internals are intricate
+   (body.rs admission chains); the driver scan mirroring is the bulk
+   of the work
+3. Diagnostic parity: equality on non-derived enums must error
+   (missing bound), not silently pass
+4. `for` loops need *real* trait method resolution — the structural
+   shortcut does not extend there; `for` waits for the general solver
+
+**Probe-verified gate behavior (implementation-critical):**
+- `@derive` + enum + non-equality use: exactly 2 errors (banner +
+  derive diagnostic) — the pipeline is otherwise healthy; suppression
+  of the derive diagnostic is genuinely the only blocker there
+- enum equality `e == f` NEVER produces its own diagnostic, with or
+  without the derive — it silently gates (banner only). The unification
+  logic at driver ~10044 (`BinOp::Eq | BinOp::Ne` → unify operands →
+  Bool) is already type-generic; the gate is upstream in scan
+  admission, where operand types must both be
+  `FunctionDirectType::Primitive` in the specialized shapes
+  (~8509/~9382: `first == second` on primitives only)
+- The driver scan is a collection of *specialized shapes* (if-condition
+  forms, discard positions, tail forms), not a general walker — the
+  tail-position admission locus for `fn -> Bool { e == f }` still
+  needs exact identification before editing; candidates cluster around
+  the binary tail shapes near driver ~10405 and the comparison chains
+  at ~8505-8560/~9340-9440
+- The established comparison shapes live in **if-conditions**: the
+  regression test
+  `function_body_type_check_accepts_same_primitive_comparisons_of_two_parameters`
+  (driver ~115566) covers `if left == right` across Bool/int/float/
+  Char/Byte/pointers/aliases/**Str**/nested/negated forms. Tail-position
+  literal equality (`{ 1 == 2 }`) passes, but tail param comparison is
+  a separate shape cluster. Corpus usage is dominantly
+  `if x == y` conditions, so the if-condition chain (~8509/~9364:
+  `types_supported`/`parameter_types_are_supported` gates requiring
+  `Primitive == Primitive`) is the highest-value extension point;
+  both sites need the same-enum-with-PartialEq-derive relaxation plus
+  derive-plumbing from HIR scope resolution into those gates, then
+  kernel mirroring in sai_ty
+- **Kernel-side blocker confirmed:** the kernel comparison path
+  (typeck/body.rs ~14853) represents operands as `PrimTy` only —
+  `primitive_comparison_result(operator, left_type, right_type)`
+  returns `Unsupported` for anything outside the primitive table and
+  the body gates. Nominal types cannot even be represented in that
+  operand type, so enum equality is NOT a scan-only change: the
+  kernel needs a nominal-aware operand representation in comparison
+  checking (or a structural-equality fast path for derived
+  fieldless enums) before the driver scan relaxation can pass
+
+### IR-1334 — equality/derive implementation requirements (spec-derived)
+
+**Status: analysis.** Probes and spec pins for the derive slice:
+
+- Primitive equality (`1 == 2`) passes today; enum equality
+  (`e == f`) gates. The gap is enum dispatch only.
+- **spec 06 §6.8 (line 464):** `a == b` requires `A : PartialEq` and
+  means `PartialEq.eq(borrow a, borrow b)` — implicit shared borrows,
+  operands never move/copy. Comparison is trait-dispatched, never
+  structural-by-default.
+- **spec 05 line 228:** enums normally get `PartialEq` by
+  `@derive(PartialEq)` — so equality without the derive must error
+  (trait-bound failure), not silently succeed.
+- **spec 05 lines 726-731:** primitives, `()`, `Never` have
+  compiler-provided `Copy`/`Clone`; tuples/references get conditional
+  impls. These are the lang-item synthesis targets.
+- **Attribute rejection mechanism:** `validate_attrs_at_stage` in
+  `crates/sai_hir/src/attrs.rs` (~line 781) rejects any attribute
+  whose schema stage exceeds `implemented_stage` — `@derive` is
+  schema-tagged stage 2. The acceptance path is therefore not a stage
+  bump but recording the derive as an implemented slice: the schema
+  validation must learn which derivations the current build actually
+  lowers (the same staged-item pattern the library uses).
+
+**Minimal corpus slice ordering (refined):**
+1. `@derive` acceptance for exactly `Copy, Clone, PartialEq, Eq` on
+   fieldless enums — recorded on the type's HIR/scope entry
+2. Kernel equality admission: `==`/`!=` on fieldless enum operands of
+   the same type checks as `Bool` when the type derives `PartialEq`;
+   without the derive the mismatch/bound error surfaces, not a silent
+   pass
+3. Copy/Clone/Eq need no operational machinery until ownership lands
+   — they are vacuous in the current checker — but the derive must
+   still record them for future coherence
+
+### IR-1333 — the traits arc is the next epic (corpus-critical path)
+
+**Status: analysis.** Every remaining corpus blocker resolves to
+trait machinery:
+
+- **`for` loops are normatively stage-2** — spec 16 §16.1.6 (line 51):
+  "a `for` loop before Stage 2 is `FEATURE_NOT_IMPLEMENTED` with the
+  feature `sai:core/iter.IntoIterator`". The §6.16.3 desugaring calls
+  `IntoIterator.into_iter`/`Iterator.next` — no trait method
+  resolution, no `for`.
+- **`@derive(Copy, Clone, PartialEq, Eq)`** (82/107 corpus failures,
+  one uniform spelling on fieldless enums) generates trait impls;
+  `==` on enum values is trait-dispatched equality.
+- **Generic bounds** (`Bool.then` and friends) need trait solving.
+
+**Existing infrastructure:** HIR already represents trait items
+(`ItemKind::Trait`, items.rs:91/145) and impl blocks; `LangItem`
+exists in package_scopes; the transparent-generics machinery
+(IR-1331) is the natural host for impl instantiation later.
+
+**Candidate slicing (in dependency order):**
+1. Lang-item-driven builtin traits: `sai:core` synthesis of
+   `PartialEq`/`Copy`/`Clone`/`Iterator`/`IntoIterator` trait
+   declarations, mirroring the builtin `Option`/`Result` synthesis
+2. `impl Trait for Type` resolution sufficient for fieldless-enum
+   derives: structural equality lowering of `==`/`!=` for derived
+   types (no user-defined method bodies needed yet)
+3. `@derive` attribute acceptance and expansion for the four
+   corpus traits on fieldless enums
+4. Range `IntoIterator`/`Iterator` impls + the `for` desugaring's
+   method calls — unlocks the corpus's dominant loop shape
+5. Provided methods, coherence, bounds solving — the long tail
+
+### IR-1332 — sample-corpus frontier analysis (110 packages measured)
+
+**Status: survey.** The full sample corpus was measured against the
+post-generics compiler: 3 pass, 107 fail. Every failure reports
+`FEATURE_NOT_IMPLEMENTED`; the specific blockers:
+
+- **82 packages: `@derive`** — the corpus uses exactly one spelling,
+  `@derive(Copy, Clone, PartialEq, Eq)` on fieldless enums (875
+  occurrences). The samples need it for `==` comparisons and copy
+  semantics on C-like enums.
+- **25 packages: stage-3 dependency resolution** (`sai:process`) —
+  package-system infrastructure, not a type-system feature.
+
+**Critical corrections to earlier assumptions:** multi-module packages
+type-check end-to-end already — a two-module probe with cross-module
+calls passes completely and cross-module argument mismatches diagnose
+`TYPE_MISMATCH` correctly. Match on enum-typed parameters with bare or
+qualified variant patterns passes. The banner-only failure mode (no
+specific diagnostic, just the stage-0 summary) means some body
+construct silently gated — the corpus blockers beyond `@derive` are
+ordinary expression forms:
+
+- **`for` loops parse and desugar but gate in checking** — the
+  earlier parse failure was probe syntax error (`let mut` instead of
+  `var`). Corrected probe results: `while`, `loop`+`break`, mutable
+  `var` assignment, and `match` on enum-typed parameters with bare or
+  qualified variant patterns all pass end-to-end; `for i in 0..n`
+  alone gates (banner only). HIR already carries the desugar
+  (`LoopSource::ForLoop`/`MatchSource::ForLoop`/
+  `DesugaringKind::ForLoop`). **The blocker is structural:** spec
+  06 §6.16.3 defines `for` by desugaring to
+  `IntoIterator.into_iter`/`Iterator.next` trait method calls, and
+  trait method resolution does not exist — `for` is therefore a
+  traits-epic-dependent feature, not an isolated slice. A range-only
+  builtin shortcut would diverge from the spec desugaring and need
+  rework; the honest path is the traits arc first.
+- **Unannotated enum construction in let** (`let o = Option.Some(1)`)
+  gates — the known unannotated-construction inference slice.
+- **Enum equality** (`role == expected`) — needs the `PartialEq`
+  machinery `@derive` implies.
+
+### IR-1331 — transparent generic functions check end-to-end under explicit instantiation
+
+**Status: implemented.** The first vertical slice of the IR-1330 plan:
+generic functions whose signatures are transparent — bound-free type
+parameters only, every parameter and output position either a bare
+parameter or a concrete type the non-generic machinery carries —
+check end-to-end when callers spell explicit primitive type
+arguments.
+
+- **Extraction.** Generic functions no longer skip signature
+  extraction wholesale: `transparent_generic_signature` signs the
+  transparent form into a parallel table. The extraction crucially
+  passes `owner_type_generic_resolutions(&hir_owner)` into the type
+  resolution — without it type-parameter paths never resolve and the
+  transparent form never matches.
+- **Collection.** While owners lower for extraction, a syntactic scan
+  records explicit-instantiation spells by callee name and keys them
+  onto the table after the pass. Expression resolution does not exist
+  that early, so the keying is approximate — but the scan only signs
+  substitutions the collection holds, so the approximation costs
+  coverage, never soundness.
+- **Signing.** A callee whose single segment carries explicit
+  primitive type arguments signs by substitution into the ordinary
+  kernel `PrimitiveCallSignature`; arity and argument-type checking
+  reuse the primitive path unchanged.
+- **Body checking.** A transparent generic owner's body checks once
+  per collected instantiation: `with_typaram_substitution` rewrites
+  every type-parameter resolution to the instantiated primitive in a
+  clone of the owner's resolution table, and the whole downstream
+  pipeline — binding seeds, scan admissions, kernel inputs — sees
+  concrete types with no further changes. Multiple distinct
+  instantiations merge their diagnostics; any unsupported run gates
+  the body.
+- **Deliberate exclusions:** bare callees (inference is the spec's
+  model and a kernel-adjacent slice of its own), non-primitive type
+  arguments, const parameters, bounds, and never-instantiated
+  generics. The last stay gated on purpose: substitution needs a
+  spelling, and skipping the body entirely would suppress even the
+  gate-independent `NO_AS_CAST` diagnostic — a conservative gate is
+  honest until polymorphic checking lands. The others stay gated
+  exactly as before.
+
+### IR-1330 — generic functions: epic architecture analysis (preparatory)
+
+- **Spec position:** generics are stage 2 (spec 05 line 4: type
+  checking of non-generic programs is stage 0; generics/traits/impls/
+  coherence/closures/`@derive` are stage 2). With the stage-1 library
+  surface complete at #676, this is the language-completeness main
+  line. Surveyed on `devin/generic-fns`.
+- **Probe baseline:** `pub fn identity<T>(x: T) -> T { x }` gates at
+  the *definition* already; the call site never gets a chance.
+  Non-generic equivalents and generic *type* declarations pass.
+- **The master gate:** `check_function_body` (driver ~8230) rejects
+  any fn with non-empty `generics.params` or `where_preds` — one of
+  several identical gates (8253, 11228 impls, 11298, 14172) guarding
+  their own slices.
+- **Existing machinery the epic builds on:**
+  - HIR already carries `generics` on fn/struct/enum/alias items and
+    parses type-parameterized paths; resolution handles generic type
+    *declarations* end to end (the nested/multi-param epic).
+  - The driver holds `generic_instantiations` (def → instantiation
+    leaves) with the body-wide unique-instantiation invariant, and
+    `signature_generic_instantiations` seeds it from signatures.
+  - The kernel types nominal constructions leaf-wise and validates
+    instantiation consistency against seeded leaves (the checked_*
+    soundness gate).
+- **Epic shape — two candidate checking strategies:**
+  1. *Polymorphic body check* (true generics): type parameters are
+     opaque types inside the body; only transparent flows (bind,
+     return, pass to same-instantiation callees) are legal without
+     trait bounds. Correct long-term, needs a type-variable
+     representation in `LocalType` and variance-aware comparisons.
+  2. *Per-instantiation check* (monomorphization-flavored): collect
+     call-site instantiations, check the body once per concrete
+     argument set. Closer to the existing instantiation machinery,
+     but errors multiply and recursion/implicit instantiation is
+     ill-defined without the polymorphic core anyway.
+- **Proposed first slice (transparent generics):** single type
+  parameter, no bounds, primitive instantiations at call sites —
+  `identity`/`first`/`swap`-shaped functions where the body only
+  moves `T` values. Requires: (a) admitting single-param
+  bound-free generics past the master gate, (b) a `LocalType` type-
+  variable form or an opaque-nominal representation, (c) call-site
+  inference mapping `identity(1)` to `T=I32` through the existing
+  signature machinery, (d) exact diagnostics for misuse.
+- **Implementation entry points pinned** (line numbers approximate,
+  drift expected):
+  1. *Master gate* — `check_function_body` driver ~8253:
+     `!generics.params.is_empty()` (sibling gates at 11228 impls,
+     11298, 14172 guard their own slices — leave them).
+  2. *Signature type funnel* — `resolve_function_direct_type` /
+     `resolve_const_literal_type` ~44800: type-parameter paths fail
+     here today; the substitution-aware variant maps them through the
+     per-instantiation substitution map.
+  3. *Parameter input construction* — `initial_bindings` loop ~15560:
+     primitive bindings seed here; with substitution the loop needs no
+     change because the funnel already returns the concrete type.
+  4. *Call signing* — `direct_primitive_call_sites` (28761) and the
+     panic-injection precedent (`inject_core_panic_call_sites`,
+     `apply_prelude_expression_paths` adjacent): user-generic call
+     sites need an instantiation-inference pass producing the
+     substituted `PrimitiveCallSignature`.
+  5. *Existing instantiation machinery* — `generic_instantiations`
+     (def → leaves) with the unique-instantiation invariant, seeded by
+     `signature_generic_instantiations` (28498): the per-instantiation
+     body re-check reuses it with the substitution leaves installed.
+- **Implementation step plan (ordered):** (1) resolution transform
+  `TypeOwnerPathResolution::with_typaram_substitution` — landed,
+  rewrites single-segment `TyParam` resolutions to the substituted
+  primitive. (2) Scan-side signing in `direct_primitive_call_site`:
+  admit callee paths whose single segment carries type arguments when
+  the target is in the transparent generic table; read the
+  substitution off the syntactic arguments (primitive names resolved
+  through the primitive prelude — no resolution-table dependency),
+  substitute the transparent positions, emit the ordinary kernel
+  `PrimitiveCallSignature`. (3) Instantiation collection: a pre-pass
+  lowering all bodies per package gathering (generic target, argument
+  vector) pairs, deduplicated — the same scan walk as (2) keyed off
+  the generic table. (4) Body admission: the master gate in
+  `check_function_body_type` admits transparent generic owners that
+  have at least one collected instantiation;
+  `check_function_body_primitive_local_block` (~15507) rebuilds once
+  per substitution with the transformed resolution table, and the
+  owner check merges the per-instantiation results. (5) Inference
+  from argument types — the spec's actual model (05 line 1113) — is a
+  later kernel-adjacent slice; explicit arguments stay valid either
+  way.
+- **Substitution implementation insight (surveyed):** body inputs
+  seed parameter bindings through `initial_bindings` /
+  `nominal_initial_bindings` built from `sig.params` (~15526), and
+  every other type mention in the body — local annotations, the
+  output, scan admissions — resolves through the same
+  `TypeOwnerPathResolution` table. Substitution therefore does not
+  belong in the seed loop or the scan: implement it as a resolution-
+  table transform `with_typaram_substitution(map)` that rewrites every
+  path resolution whose base is a `DefKind::TyParam` in the map to the
+  substituted primitive resolution. Signature extraction, seeding,
+  scanning, and kernel inputs then all see concrete types with zero
+  downstream changes. Remaining orchestration: collect explicit-arg
+  instantiations in a pre-pass over all bodies, then build and check
+  the generic owner's inputs once per substitution, merging
+  diagnostics. The scan-side signing simplification: primitive type
+  arguments resolve by name against the primitive prelude — no
+  resolution-table dependency for `identity<I32>(..)` spellings.
+- **Inference design constraint (surveyed):** at scan time the driver
+  cannot type call arguments — integer literals are still inference
+  variables and local binding types live in the kernel-side fixpoint —
+  so scan-side substitution inference from argument types is not
+  available. Spec 05 line 1113 defines the proper model (fresh
+  variables per parameter, expected-type unification in a snapshot),
+  which is a kernel-level inference slice of its own. **First-slice
+  decision: explicit expression-path type arguments** — spec 05 line
+  97 confirms the grammar carries arguments on expression paths, so
+  `identity<I32>(1)` parses today; the scan currently rejects arg-
+  carrying callee paths by choice, not by grammar. The substitution
+  then comes from syntax and the entire pipeline — instantiation
+  collection, substitution-aware body input construction, per-
+  instantiation checking — is identical to what inference would feed,
+  so inference lands later as an additive slice without rework.
+- **Strategy decision (tentative):** per-instantiation body re-check —
+  substitute `T := concrete` in the signature before input
+  construction, so the body checks through the *entire existing*
+  non-generic machinery unchanged. Polymorphic checking is the correct
+  long-term form but requires a type-variable representation in
+  `LocalType`; the substitution form unblocks user code now and its
+  diagnostics land at the instantiation, matching template-body
+  behavior users already know. Unchecked bodies of never-instantiated
+  functions are the accepted cost (documented).
+- **Explicitly out of first slice:** trait bounds (needs the trait
+  solver), multiple parameters, inference of instantiation at
+  unannotated bindings, methods on type parameters.
+
 ### IR-1327 — statement-position method calls check like value positions
 
 - **Slice:** primitive inherent method calls in statement position —

@@ -3110,6 +3110,34 @@ impl TypeOwnerPathResolution {
         self
     }
 
+    /// Apply a type-parameter substitution for one transparent generic
+    /// instantiation: every path resolving to one of the function's own
+    /// type parameters resolves to the substituted primitive instead.
+    /// Signature extraction, binding seeds, scan admissions, and kernel
+    /// inputs all consume this table, so the rewrite alone makes the
+    /// whole downstream pipeline see the instantiated concrete types.
+    /// Only complete single-segment resolutions rewrite — a bare type
+    /// parameter is the only shape the transparent form admits.
+    pub(crate) fn with_typaram_substitution(
+        mut self,
+        substitution: &HashMap<DefId, sai_resolve::prelude::PrimTy>,
+    ) -> Self {
+        if substitution.is_empty() {
+            return self;
+        }
+        for resolution in self.paths.values_mut() {
+            if let Res::Def(DefKind::TyParam, def) = resolution.base {
+                if resolution.resolved_segments == 1
+                    && resolution.segment_count == 1
+                    && substitution.contains_key(&def)
+                {
+                    resolution.base = Res::PrimTy(substitution[&def]);
+                }
+            }
+        }
+        self
+    }
+
     pub fn deferred_paths(&self) -> &[DeferredPath] {
         &self.deferred_paths
     }
@@ -8206,6 +8234,7 @@ fn check_function_body_type(
     body: &sai_hir::body::Body<'_>,
     locals: &LocalResolution,
     type_paths: Option<&TypeOwnerPathResolution>,
+    admit_transparent_generic: bool,
     direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     const_path_types: Option<&HashMap<HirId, FunctionDirectType>>,
     semantic_types: &sai_ty::ty::TyInterner,
@@ -8250,8 +8279,8 @@ fn check_function_body_type(
         || sig.effects.is_some()
         || !sig.requires.is_empty()
         || !sig.ensures.is_empty()
-        || !generics.params.is_empty()
-        || !generics.where_preds.is_empty()
+        || !(admit_transparent_generic
+            || (generics.params.is_empty() && generics.where_preds.is_empty()))
         || !function_name_is_supported(item.name, symbols, inputs)
     {
         return Ok(gated_or_casts(&cast_diagnostics));
@@ -28443,6 +28472,114 @@ struct PrimitiveFunctionCallSignature {
     composite_output: Option<sai_ty::typeck::body::CompositeBindingShape>,
 }
 
+/// One type position in a transparent generic signature (first slice):
+/// either a bare type parameter of the function itself or a concrete
+/// type the non-generic machinery already carries. Nominal, composite,
+/// and applied positions stay outside the slice — a signature spelling
+/// any of them does not sign at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransparentGenericType {
+    /// A bare type parameter (`T` in `fn identity<T>(x: T) -> T`),
+    /// keyed by the parameter's own definition so the substitution map
+    /// needs no positional bookkeeping.
+    TypeParam(DefId),
+    Primitive(sai_resolve::prelude::PrimTy),
+    Str,
+    Unit,
+}
+
+/// The signature of a type-parameter-only, bound-free generic function
+/// whose every parameter and output position is transparent — type
+/// parameters only flow through the body. Calls instantiate it by
+/// substituting concrete types for the parameters, and the body checks
+/// once per substitution exactly like a non-generic function.
+#[derive(Clone, Debug)]
+struct TransparentGenericSignature {
+    owner: OwnerId,
+    /// The function's own type parameters in declaration order.
+    type_params: Vec<DefId>,
+    parameters: Vec<TransparentGenericType>,
+    output: TransparentGenericType,
+}
+
+/// Extract the transparent form of a generic signature: every type
+/// parameter bound-free, every parameter and output position either a
+/// bare type parameter or a concrete type the non-generic machinery
+/// carries. Any other shape — bounds, const parameters, nominal or
+/// composite or applied positions — yields no signature at all, and
+/// the function gates exactly as before.
+fn transparent_generic_signature(
+    owner: OwnerId,
+    sig: sai_hir::body::FnSig<'_>,
+    generics: sai_hir::types::Generics<'_>,
+    type_paths: &TypeOwnerPathResolution,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<TransparentGenericSignature> {
+    if !generics.where_preds.is_empty() || generics.params.is_empty() {
+        return None;
+    }
+    let mut type_params = Vec::with_capacity(generics.params.len());
+    for param in generics.params {
+        let GenericParamKind::Type { bounds } = param.kind else {
+            return None;
+        };
+        if !bounds.is_empty() {
+            return None;
+        }
+        type_params.push(param.def_id.to_def_id());
+    }
+    let position = |ty: Ty<'_>| -> Option<TransparentGenericType> {
+        // A bare type parameter of this function signs as itself —
+        // substitution replaces it at instantiation time. Everything
+        // else falls through to the ordinary direct-type resolution,
+        // so concrete positions behave exactly as in non-generic
+        // signatures.
+        if let TyKind::Path(path) = ty.kind {
+            if path.root == sai_hir::types::PathRoot::Plain
+                && path.segments.len() == 1
+                && path.segments[0].args.is_none()
+            {
+                if let Some(PathRes {
+                    base: Res::Def(DefKind::TyParam, def),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = type_paths.paths().get(&path.hir_id)
+                {
+                    if type_params.contains(def) {
+                        return Some(TransparentGenericType::TypeParam(*def));
+                    }
+                }
+            }
+        }
+        match resolve_function_direct_type(ty, Some(type_paths), symbols, inputs)? {
+            FunctionDirectType::Primitive(primitive) => {
+                Some(TransparentGenericType::Primitive(primitive))
+            }
+            FunctionDirectType::Str => Some(TransparentGenericType::Str),
+            FunctionDirectType::Unit => Some(TransparentGenericType::Unit),
+            FunctionDirectType::Record(_) => None,
+        }
+    };
+    let mut parameters = Vec::with_capacity(sig.params.len());
+    for param in sig.params {
+        if param.is_self || param.mutable {
+            return None;
+        }
+        parameters.push(position(*param.ty)?);
+    }
+    let output = match sig.ret {
+        None => TransparentGenericType::Unit,
+        Some(ret) => position(*ret)?,
+    };
+    Some(TransparentGenericSignature {
+        owner,
+        type_params,
+        parameters,
+        output,
+    })
+}
+
 /// Resolve a parameter type into the kernel's composite binding shape:
 /// primitive leaves resolve through the direct fragment, tuple elements
 /// and array element types recurse (spec 6.5.1/5.4.2). `Str` and nominal
@@ -28785,6 +28922,9 @@ fn direct_primitive_call_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    transparent_generics: &HashMap<DefId, TransparentGenericSignature>,
+    generic_instantiations: &HashMap<DefId, Vec<Vec<sai_resolve::prelude::PrimTy>>>,
+    primitive_prelude: Option<&sai_resolve::prelude::Prelude>,
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
@@ -28805,6 +28945,9 @@ fn direct_primitive_call_sites(
         block,
         module_paths,
         signatures,
+        transparent_generics,
+        generic_instantiations,
+        primitive_prelude,
         requesting_package,
         inputs,
         members,
@@ -29177,6 +29320,9 @@ fn index_direct_call_sites_in_block(
     block: &HirBlock<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    transparent_generics: &HashMap<DefId, TransparentGenericSignature>,
+    generic_instantiations: &HashMap<DefId, Vec<Vec<sai_resolve::prelude::PrimTy>>>,
+    primitive_prelude: Option<&sai_resolve::prelude::Prelude>,
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
@@ -29192,6 +29338,9 @@ fn index_direct_call_sites_in_block(
             expression,
             module_paths,
             signatures,
+            transparent_generics,
+            generic_instantiations,
+            primitive_prelude,
             requesting_package,
             inputs,
             members,
@@ -29203,10 +29352,155 @@ fn index_direct_call_sites_in_block(
     });
 }
 
+/// Collect the syntactic instantiation spells of one body: bare
+/// single-segment callees carrying explicit type arguments that all
+/// resolve to primitive types by name. The callee itself is recorded
+/// unresolved — expression resolution does not exist this early — so
+/// the spells key onto the transparent generic table by name after
+/// extraction.
+fn collect_explicit_instantiation_spells(
+    body: &sai_hir::body::Body<'_>,
+    primitive_prelude: &sai_resolve::prelude::Prelude,
+    spells: &mut Vec<(Symbol, Vec<sai_resolve::prelude::PrimTy>)>,
+) {
+    let ExprKind::Block(block) = body.value.kind else {
+        return;
+    };
+    visit_block_expressions(block, &mut |expression| {
+        let ExprKind::Call {
+            callee, base: None, ..
+        } = expression.kind
+        else {
+            return;
+        };
+        let ExprKind::Path(path) = callee.kind else {
+            return;
+        };
+        if path.root != PathRoot::Plain || path.segments.len() != 1 {
+            return;
+        }
+        let Some(args) = path.segments[0].args else {
+            return;
+        };
+        let mut substitution = Vec::with_capacity(args.args.len());
+        for arg in args.args {
+            let GenericArg::Type(ty) = arg else {
+                return;
+            };
+            let TyKind::Path(arg_path) = ty.kind else {
+                return;
+            };
+            if arg_path.root != sai_hir::types::PathRoot::Plain
+                || arg_path.segments.len() != 1
+                || arg_path.segments[0].args.is_some()
+            {
+                return;
+            }
+            let Some(sai_resolve::prelude::PreludeBinding::Primitive(primitive)) =
+                primitive_prelude.get(arg_path.segments[0].name.sym)
+            else {
+                return;
+            };
+            substitution.push(*primitive);
+        }
+        spells.push((path.segments[0].name.sym, substitution));
+    });
+}
+
+/// Sign a call to a transparent generic function whose callee carries
+/// explicit type arguments: the substitution comes straight from the
+/// syntactic arguments, each a bare primitive type name. Any other
+/// shape — inference-needed bare callees, non-primitive arguments,
+/// arity mismatches — signs nothing and the call gates as before.
+fn explicit_generic_call_signature(
+    callee: &HirExpr<'_>,
+    target: DefId,
+    generic: &TransparentGenericSignature,
+    instantiations: &HashMap<DefId, Vec<Vec<sai_resolve::prelude::PrimTy>>>,
+    prelude: Option<&sai_resolve::prelude::Prelude>,
+) -> Option<sai_ty::typeck::body::PrimitiveCallSignature> {
+    let prelude = prelude?;
+    let ExprKind::Path(path) = callee.kind else {
+        return None;
+    };
+    let args = path.segments[0].args?;
+    if args.args.len() != generic.type_params.len() {
+        return None;
+    }
+    let mut substitution = HashMap::new();
+    for (param, arg) in generic.type_params.iter().zip(args.args) {
+        let GenericArg::Type(ty) = arg else {
+            return None;
+        };
+        let TyKind::Path(arg_path) = ty.kind else {
+            return None;
+        };
+        if arg_path.root != sai_hir::types::PathRoot::Plain
+            || arg_path.segments.len() != 1
+            || arg_path.segments[0].args.is_some()
+        {
+            return None;
+        }
+        let Some(sai_resolve::prelude::PreludeBinding::Primitive(primitive)) =
+            prelude.get(arg_path.segments[0].name.sym)
+        else {
+            return None;
+        };
+        substitution.insert(*param, *primitive);
+    }
+    // The instantiation must have been collected up front — the body
+    // checks exactly the collected substitutions, so a spell the
+    // collection missed never signs.
+    let positional = generic
+        .type_params
+        .iter()
+        .map(|param| substitution.get(param).copied())
+        .collect::<Option<Vec<_>>>()?;
+    if !instantiations
+        .get(&target)
+        .is_some_and(|collected| collected.contains(&positional))
+    {
+        return None;
+    }
+    let position = |position: &TransparentGenericType| match position {
+        TransparentGenericType::TypeParam(def) => substitution
+            .get(def)
+            .map(|primitive| sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive)),
+        TransparentGenericType::Primitive(primitive) => Some(
+            sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
+        ),
+        TransparentGenericType::Str => Some(sai_ty::typeck::body::PrimitiveCallParameter::Str),
+        TransparentGenericType::Unit => None,
+    };
+    let parameters = generic
+        .parameters
+        .iter()
+        .map(position)
+        .collect::<Option<Vec<_>>>()?;
+    let output = match &generic.output {
+        TransparentGenericType::TypeParam(def) => substitution
+            .get(def)
+            .map(|primitive| sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive))?,
+        TransparentGenericType::Primitive(primitive) => {
+            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
+        }
+        TransparentGenericType::Str => sai_ty::typeck::body::PrimitiveCallOutput::Str,
+        TransparentGenericType::Unit => sai_ty::typeck::body::PrimitiveCallOutput::Unit,
+    };
+    Some(sai_ty::typeck::body::PrimitiveCallSignature {
+        callee: callee.hir_id,
+        parameters,
+        output,
+    })
+}
+
 fn direct_primitive_call_site(
     expression: &HirExpr<'_>,
     module_paths: &ModuleResolution,
     signatures: &HashMap<DefId, PrimitiveFunctionCallSignature>,
+    transparent_generics: &HashMap<DefId, TransparentGenericSignature>,
+    generic_instantiations: &HashMap<DefId, Vec<Vec<sai_resolve::prelude::PrimTy>>>,
+    primitive_prelude: Option<&sai_resolve::prelude::Prelude>,
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
@@ -29226,11 +29520,14 @@ fn direct_primitive_call_site(
         ExprKind::Path(path) => {
             if path.root != PathRoot::Plain
                 || path.segments.len() != 1
-                || path.segments[0].args.is_some()
                 || !is_plain_ascii_identifier(path.segments[0].name, inputs)
             {
                 return None;
             }
+            // A callee carrying explicit type arguments never signs
+            // against the primitive table — the generic fallback below
+            // reads the substitution off them instead. Bare callees
+            // keep the primitive path exactly as before.
             let Some(PathRes {
                 base: Res::Def(DefKind::Fn, target),
                 resolved_segments: 1,
@@ -29364,7 +29661,18 @@ fn direct_primitive_call_site(
     if target.package != requesting_package {
         return None;
     }
-    let signature = signatures.get(&target)?;
+    let Some(signature) = signatures.get(&target) else {
+        // Not a primitive-signed function: a transparent generic whose
+        // callee carries explicit primitive type arguments signs by
+        // substitution. Anything else gates exactly as before.
+        return explicit_generic_call_signature(
+            callee,
+            target,
+            transparent_generics.get(&target)?,
+            generic_instantiations,
+            primitive_prelude,
+        );
+    };
     (signature.owner.def_id.to_def_id() == target
         && signature.owner.def_id.package() == requesting_package)
         .then(|| {
@@ -53494,10 +53802,22 @@ impl RootDatabase {
         module_members: &ModuleMemberIndex<'_>,
         source_graph_packages: &HashSet<PackageId>,
         const_type_aliases: &Arc<HashMap<DefId, ConstConstructorType>>,
+        transparent_generics: &mut HashMap<DefId, TransparentGenericSignature>,
+        generic_instantiations: &mut HashMap<DefId, Vec<Vec<sai_resolve::prelude::PrimTy>>>,
     ) -> HashMap<DefId, PrimitiveFunctionCallSignature> {
         let Ok(primitive_prelude) = self.primitive_prelude.clone() else {
             return HashMap::new();
         };
+        // Syntactic instantiation spells collected while the owners are
+        // lowered: bare callees carrying explicit primitive type
+        // arguments, recorded by callee name because expression
+        // resolution does not exist this early. After extraction the
+        // spells key onto the transparent generic table — a spell only
+        // ever enables signing when the scan's own resolution lands on
+        // the same target, so the approximation costs coverage, never
+        // soundness.
+        let mut instantiation_spells: Vec<(Symbol, Vec<sai_resolve::prelude::PrimTy>)> = Vec::new();
+        let mut transparent_names: HashMap<DefId, Symbol> = HashMap::new();
         let mut signatures = HashMap::new();
         let mut ambiguous_definitions = HashSet::new();
         let mut owner_inputs_by_file = HashMap::<FileId, Option<CurrentOwnerInputs>>::new();
@@ -53563,6 +53883,13 @@ impl RootDatabase {
             let OwnerNode::Item(item) = hir_owner.node else {
                 continue;
             };
+            if let Some(body) = hir_owner.body {
+                collect_explicit_instantiation_spells(
+                    body,
+                    &primitive_prelude,
+                    &mut instantiation_spells,
+                );
+            }
             let ItemKind::Fn {
                 sig,
                 generics,
@@ -53578,8 +53905,6 @@ impl RootDatabase {
                 || sig.effects.is_some()
                 || !sig.requires.is_empty()
                 || !sig.ensures.is_empty()
-                || !generics.params.is_empty()
-                || !generics.where_preds.is_empty()
                 || hir_owner.body.is_none()
             {
                 continue;
@@ -53589,7 +53914,7 @@ impl RootDatabase {
             let type_paths = resolve_type_owner_module_paths(
                 descriptor.owner,
                 &type_path_candidates,
-                &HashMap::new(),
+                &owner_type_generic_resolutions(&hir_owner),
                 &primitive_prelude,
                 &HashSet::new(),
                 module_scope,
@@ -53598,6 +53923,26 @@ impl RootDatabase {
                 Some(source_graph_packages),
             )
             .with_const_aliases(Arc::clone(const_type_aliases));
+            // Generic functions never enter the primitive table — the
+            // positions do not resolve to concrete types. Bound-free,
+            // type-parameter-only signatures whose positions are all
+            // transparent sign into the parallel generic table instead:
+            // calls instantiate them by substitution, and the body
+            // checks once per instantiation like a non-generic function.
+            if !generics.params.is_empty() || !generics.where_preds.is_empty() {
+                if let Some(signature) = transparent_generic_signature(
+                    descriptor.owner,
+                    sig,
+                    generics,
+                    &type_paths,
+                    &self.symbols,
+                    &inputs,
+                ) {
+                    transparent_names.insert(def_id, item.name.sym);
+                    transparent_generics.entry(def_id).or_insert(signature);
+                }
+                continue;
+            }
             let mut composite_parameters = HashMap::new();
             let mut parameters = Vec::with_capacity(sig.params.len());
             let mut params_resolve = true;
@@ -53767,6 +54112,20 @@ impl RootDatabase {
             }
         }
 
+        for (def, name) in &transparent_names {
+            let Some(signature) = transparent_generics.get(def) else {
+                continue;
+            };
+            for (spell_name, substitution) in &instantiation_spells {
+                if spell_name != name || substitution.len() != signature.type_params.len() {
+                    continue;
+                }
+                let entry = generic_instantiations.entry(*def).or_default();
+                if !entry.contains(substitution) {
+                    entry.push(substitution.clone());
+                }
+            }
+        }
         signatures
     }
 
@@ -54799,6 +55158,8 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
         );
+        let mut transparent_generic_signatures = HashMap::new();
+        let mut generic_instantiations = HashMap::new();
         let primitive_function_call_signatures = self.index_direct_primitive_function_signatures(
             collection,
             snapshot,
@@ -54806,6 +55167,8 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
             &primitive_function_call_signature_aliases,
+            &mut transparent_generic_signatures,
+            &mut generic_instantiations,
         );
         let (assoc_impl_signatures, receiver_method_signatures_inner) = self
             .index_assoc_impl_method_signatures(
@@ -55165,6 +55528,37 @@ impl RootDatabase {
                                         .as_ref()
                                         .and_then(|result| result.as_ref().ok())
                                         .and_then(Option::as_ref);
+                                    // A transparent generic owner's body
+                                    // checks once per collected
+                                    // instantiation: every type-parameter
+                                    // resolution rewrites to the
+                                    // instantiated primitive, so the
+                                    // downstream pipeline sees concrete
+                                    // types. A generic nothing instantiates
+                                    // keeps the gate — checking it under an
+                                    // arbitrary substitution would accept
+                                    // type-specific operations no real
+                                    // instantiation supports.
+                                    let generic_substitutions: Vec<
+                                        HashMap<DefId, sai_resolve::prelude::PrimTy>,
+                                    > = transparent_generic_signatures
+                                        .get(&descriptor.owner.def_id.to_def_id())
+                                        .map(|signature| {
+                                            generic_instantiations
+                                                .get(&descriptor.owner.def_id.to_def_id())
+                                                .into_iter()
+                                                .flatten()
+                                                .map(|instantiation| {
+                                                    signature
+                                                        .type_params
+                                                        .iter()
+                                                        .copied()
+                                                        .zip(instantiation.iter().copied())
+                                                        .collect()
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
                                     let mut module_paths = match &module_scope {
                                         Ok(module_scope) => Ok(resolve_owner_module_paths(
                                             &locals,
@@ -55214,6 +55608,9 @@ impl RootDatabase {
                                                 body,
                                                 module_paths,
                                                 &covered_signatures,
+                                                &transparent_generic_signatures,
+                                                &generic_instantiations,
+                                                self.primitive_prelude.as_ref().ok(),
                                                 collection.module_tree.package,
                                                 &inputs,
                                                 &module_members,
@@ -55402,20 +55799,79 @@ impl RootDatabase {
                                     *inputs.foreign_record_scans.borrow_mut() =
                                         Some(foreign_records);
                                     *inputs.foreign_enum_scans.borrow_mut() = Some(foreign_enums);
-                                    body_type_check = Some(check_function_body_type(
-                                        &hir_owner,
-                                        body,
-                                        &locals,
-                                        resolved_type_paths,
-                                        direct_call_signatures.as_ref(),
-                                        const_path_sites.as_ref(),
-                                        &self.semantic_types,
-                                        &self.symbols,
-                                        &inputs,
-                                        snapshot,
-                                        &collection.target_cfg,
-                                        &mut primitive_body_type_results,
-                                    )?);
+                                    body_type_check = Some(if generic_substitutions.is_empty() {
+                                        check_function_body_type(
+                                            &hir_owner,
+                                            body,
+                                            &locals,
+                                            resolved_type_paths,
+                                            false,
+                                            direct_call_signatures.as_ref(),
+                                            const_path_sites.as_ref(),
+                                            &self.semantic_types,
+                                            &self.symbols,
+                                            &inputs,
+                                            snapshot,
+                                            &collection.target_cfg,
+                                            &mut primitive_body_type_results,
+                                        )?
+                                    } else {
+                                        // One run per instantiation; the
+                                        // results merge diagnostics-wise —
+                                        // any unsupported run gates the
+                                        // body, since that instantiation's
+                                        // body genuinely does not check.
+                                        let mut merged = FunctionBodyTypeCheck::Supported {
+                                            diagnostics: Vec::new(),
+                                        };
+                                        for substitution in &generic_substitutions {
+                                            let substituted;
+                                            let paths = match resolved_type_paths {
+                                                Some(paths) => {
+                                                    substituted = paths
+                                                        .clone()
+                                                        .with_typaram_substitution(substitution);
+                                                    Some(&substituted)
+                                                }
+                                                None => None,
+                                            };
+                                            let result = check_function_body_type(
+                                                &hir_owner,
+                                                body,
+                                                &locals,
+                                                paths,
+                                                true,
+                                                direct_call_signatures.as_ref(),
+                                                const_path_sites.as_ref(),
+                                                &self.semantic_types,
+                                                &self.symbols,
+                                                &inputs,
+                                                snapshot,
+                                                &collection.target_cfg,
+                                                &mut primitive_body_type_results,
+                                            )?;
+                                            match (&mut merged, result) {
+                                                (
+                                                    FunctionBodyTypeCheck::Supported {
+                                                        diagnostics,
+                                                    },
+                                                    FunctionBodyTypeCheck::Supported {
+                                                        diagnostics: more,
+                                                    },
+                                                ) => diagnostics.extend(more),
+                                                (merged_slot, result) => {
+                                                    if matches!(
+                                                        result,
+                                                        FunctionBodyTypeCheck::Unsupported
+                                                    ) {
+                                                        *merged_slot =
+                                                            FunctionBodyTypeCheck::Unsupported;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        merged
+                                    });
                                     world_field_resolution =
                                         Some(match (world_fields, &module_paths) {
                                             (Some(world_fields), Ok(module_paths)) => {
@@ -64951,6 +65407,8 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
         );
+        let mut transparent_generic_signatures = HashMap::new();
+        let mut generic_instantiations = HashMap::new();
         let primitive_function_call_signatures = self.index_direct_primitive_function_signatures(
             collection,
             snapshot,
@@ -64958,6 +65416,8 @@ impl RootDatabase {
             &module_members,
             source_graph_packages,
             &primitive_function_call_signature_aliases,
+            &mut transparent_generic_signatures,
+            &mut generic_instantiations,
         );
         let (assoc_impl_signatures, receiver_method_signatures_inner) = self
             .index_assoc_impl_method_signatures(
@@ -65641,6 +66101,9 @@ impl RootDatabase {
                                         body,
                                         &module,
                                         &covered_signatures,
+                                        &transparent_generic_signatures,
+                                        &generic_instantiations,
+                                        self.primitive_prelude.as_ref().ok(),
                                         collection.module_tree.package,
                                         &inputs,
                                         &module_members,
