@@ -16505,3 +16505,46 @@ Ordering note: even with for loops, corpus packages additionally need
 array field indexing (`roles[i]`), `.len()`, and unannotated
 constructor shapes — no single slice unlocks a package alone; land
 them as independent increments and measure the corpus scan after each.
+
+## Range-for slice landed (PR #686) and the array-iteration frontier
+
+The integer range-for slice is implemented end to end: the kernel
+recognizes the exact iterator-protocol desugar in `check_match_stmt`
+(`check_range_for_loop`), unifies range endpoints through
+`resolve_literal_variable` (mixed literal/concrete bounds take the
+concrete type; both-literal bounds default to I64, matching
+`literal_variable_default_type`), and the scan admits the same shape in
+`primitive_match_stmt_shape_is_supported` via
+`range_for_stmt_shape_is_supported` (structural recognition + recursive
+user-body statement validation — over-admission is safe because the
+kernel re-checks everything).
+
+Corpus measurement after the slice: still 3/107 — range-for is
+necessary but never sufficient on its own; every corpus package
+combines iteration with arrays, `.len()`, or str methods. For-loop
+iterable histogram across the corpus:
+
+- `0..collection.len()` and `0..count` integer ranges dominate
+  numerically (the single most common pattern, incl. nested
+  `for prior_index in 0..index` loop-variable bounds — already supported)
+- `for x in data.rows` array iteration is the second cluster
+- `split_whitespace` str iteration third
+
+Next-frontier implications (dependency order):
+
+1. `.len()` typing on arrays plus array parameters in scan admission —
+   unlocks the dominant `0..len` range pattern. Kernel `.len()` support
+   was previously surveyed as partially present in builtin method
+   tables; array-typed parameters are the bigger scan-admission gap.
+2. Array iteration in for loops — extends the range-for recognizer:
+   the iterable is a path/projection instead of a range, element type
+   must come out of the array type. Requires array types in the
+   kernel's LocalType layer end to end first.
+3. `split_whitespace` iteration — str-method dependent, later.
+
+Debugging lesson re-confirmed this arc: kernel `?` operators bypass
+eprintln-instrumented fail points — an entry marker with no fail/ok
+marker means an early `?` return, not a panic. Also: python regex-based
+instrumentation of Rust source is fragile (the `rfind` miss that
+corrupted `body.rs`); prefer anchoring edits to unique surrounding text
+and verify with `cargo check` before building the full cli.
