@@ -16571,3 +16571,17 @@ of the method-call expression shape. The range endpoint unification in
 `check_range_for_loop` already handles any concrete integer type, so
 once `.len()` types as a concrete integer the dominant pattern closes
 with no further range-side work.
+
+### `.len()` implementation path — exact mechanism located
+
+`Str.len()` already passes end to end returning USize. The mechanism:
+`str_method_call_output` (driver ~29790) maps `len`/`is_empty` to
+`USize`/`Bool`, and `str_method_call_signatures` scans body blocks
+producing `PrimitiveCallSignature` entries that the scan admission and
+kernel both consume. The array `.len()` slice is an EXTENSION of this
+mechanism, not new machinery: the signature production must key the
+receiver type (today Str-only) and admit array receivers, plus the
+kernel side needs array-receiver method typing where the current
+Str-signature path expects Str receivers. Corpus usage validates the
+return type choice: `for index in 0..services.len()` patterns iterate
+`USize` ranges directly.
