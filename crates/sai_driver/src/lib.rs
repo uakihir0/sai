@@ -13204,6 +13204,31 @@ fn scan_qualified_unit_variant_sites(
     sites
 }
 
+/// Parse a whitespace-tolerant `Array<Inner, N>` field type text into
+/// the inner type text and length, splitting at the top-level comma so
+/// nested generic arguments in the element type stay intact.
+fn parse_array_constructor_field_text(text: &str) -> Option<(String, usize)> {
+    let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = stripped.strip_prefix("Array<")?.strip_suffix('>')?;
+    let mut depth = 0usize;
+    let mut comma = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                comma = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let comma = comma?;
+    let elem_text = inner[..comma].to_string();
+    let len: usize = inner[comma + 1..].parse().ok()?;
+    Some((elem_text, len))
+}
+
 fn scan_qualified_constructor_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
@@ -13300,6 +13325,46 @@ fn scan_qualified_constructor_sites(
                 // field types stay out of this scan: their leaf
                 // consistency depends on the body's instantiation
                 // table, which does not exist yet at this scan point.
+                if let Some((elem_text, array_len)) = parse_array_constructor_field_text(type_text)
+                {
+                    let elem_base = elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                    let normalized_elem = sai_syntax::normalize_identifier(
+                        elem_base.strip_prefix("r#").unwrap_or(elem_base),
+                    );
+                    let elem = if let Some(primitive) =
+                        primitive_method_field_type(normalized_elem.as_str())
+                    {
+                        Some(sai_ty::typeck::body::ConstructorArrayElem::Primitive(
+                            primitive,
+                        ))
+                    } else if normalized_elem.as_str() == "Str" {
+                        Some(sai_ty::typeck::body::ConstructorArrayElem::Str)
+                    } else {
+                        foreign_records
+                            .iter()
+                            .find_map(|(def, scan)| {
+                                (scan.declared_name.as_str() == normalized_elem.as_str())
+                                    .then_some(*def)
+                            })
+                            .or_else(|| {
+                                foreign_enums.iter().find_map(|(def, scan)| {
+                                    (scan.declared_name.as_str() == normalized_elem.as_str())
+                                        .then_some(*def)
+                                })
+                            })
+                            .map(sai_ty::typeck::body::ConstructorArrayElem::Record)
+                    };
+                    if let Some(elem) = elem {
+                        site_fields.push((
+                            field_sym,
+                            sai_ty::typeck::body::ConstructorFieldType::Array {
+                                elem,
+                                len: array_len,
+                            },
+                        ));
+                        continue;
+                    }
+                }
                 if split_generic_type_text(type_text).is_some() {
                     valid = false;
                     break;

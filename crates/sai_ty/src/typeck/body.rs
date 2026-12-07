@@ -215,6 +215,20 @@ pub enum ConstructorFieldType {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+    Array {
+        elem: ConstructorArrayElem,
+        len: usize,
+    },
+}
+
+/// Flat element leaf of an array-typed constructor field: nested
+/// composites stay gated, but the flat shapes cover the fixture
+/// idioms (`Array<Option<Rule>, N>`, `Array<I32, N>`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConstructorArrayElem {
+    Primitive(PrimTy),
+    Str,
+    Record(sai_hir::DefId),
 }
 
 /// The `LocalType` a constructor leaf type installs for a binding:
@@ -225,6 +239,7 @@ fn local_type_of_leaf(leaf: ConstructorFieldType) -> LocalType {
         ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
         ConstructorFieldType::Str => LocalType::Str,
         ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+        ConstructorFieldType::Array { .. } => LocalType::Error(None),
     }
 }
 
@@ -3191,6 +3206,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                    ConstructorFieldType::Array { .. } => return Err(()),
                 };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
                 self.known_bindings.insert(binding, local_type);
@@ -10206,6 +10222,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                    ConstructorFieldType::Array { .. } => return Err(()),
                 };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
                 self.known_bindings.insert(binding, local_type);
@@ -13083,10 +13100,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// later slice.
     fn check_constructor_leaf(
         &mut self,
-        expr: &Expr<'hir>,
+        expr: &'hir Expr<'hir>,
         expected: ConstructorFieldType,
     ) -> Result<(), ()> {
         match expected {
+            ConstructorFieldType::Array { elem, len } => {
+                let elem_type = match elem {
+                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
+                    ConstructorArrayElem::Str => LocalType::Str,
+                    ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+                };
+                let index = self.composite_types.len();
+                self.composite_types.push(CompositeType::Array {
+                    elem: elem_type,
+                    len,
+                });
+                self.check_value_against_local_type(expr, LocalType::Composite(index))
+            }
             ConstructorFieldType::Primitive(primitive) => self.check_expr_expected(expr, primitive),
             ConstructorFieldType::Str => {
                 self.check_str_annotated_initializer(expr)?;
