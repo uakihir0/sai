@@ -37879,3 +37879,51 @@ fn derived_enums_and_same_type_equality_check() {
         );
     }
 }
+#[test]
+fn range_for_loops_check() {
+    // Integer range-for loops lower to the iterator-protocol desugar
+    // (IntoIterator::into_iter + Iterator::next matches). The checker
+    // recognizes the exact synthetic shape for range iterables with
+    // integer endpoints, binds the loop variable to the unified integer
+    // type, and checks the user body as a unit block.
+    for (label, source) in [
+        (
+            "literal-bounds-empty-body",
+            "pub fn f(n: I32) -> I32 {\nfor i in 0..10 {\n}\nn\n}\n",
+        ),
+        (
+            "parameter-end-empty-body",
+            "pub fn f(n: I32) -> I32 {\nfor i in 0..n {\n}\nn\n}\n",
+        ),
+        (
+            "mixed-literal-parameter-bounds",
+            "pub fn f(n: I32) -> I32 {\nfor i in 1..n {\n}\nn\n}\n",
+        ),
+        (
+            "mutable-accumulator-body",
+            "pub fn sum_to(n: I32) -> I32 {\nvar total = 0\nfor i in 0..n {\ntotal += i\n}\ntotal\n}\n",
+        ),
+        (
+            "let-binding-body",
+            "pub fn f(n: I32) -> I32 {\nfor i in 0..n {\nlet x = i\n}\nn\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Non-range iterables stay outside the admitted slice: general
+    // iterator protocol resolution is future trait work, so these
+    // conservatively report incomplete checking rather than passing or
+    // erroring spuriously.
+    for (label, source) in [(
+        "non-range-iterable",
+        "pub fn f(n: I32) -> I32 {\nfor i in n {\n}\nn\n}\n",
+    )] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should not check cleanly yet"
+        );
+    }
+}

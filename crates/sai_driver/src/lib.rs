@@ -26324,6 +26324,114 @@ fn primitive_if_stmt_shape_is_supported(
 /// Statement-position `match`: the same scrutinee, pattern and guard
 /// admission as `primitive_match_tail_shape_is_supported`, but arm bodies
 /// must be statement-only blocks.
+/// Scan-side recognition of the range-for desugar: structurally
+/// verifies the synthetic iterator-protocol shape and recursively
+/// validates the user body's statements with the loop binding admitted.
+/// Admission here is intentionally structural — the kernel re-checks
+/// everything it admits, so an over-admission merely falls back to the
+/// kernel's own gate rather than producing wrong results.
+#[allow(clippy::too_many_arguments)]
+fn range_for_stmt_shape_is_supported(
+    scrutinee: &HirExpr<'_>,
+    arms: &[HirArm<'_>],
+    preceding_bindings: &HashSet<sai_hir::BindingId>,
+    primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    unknown_self_fields: Option<&HashSet<HirId>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> bool {
+    let ExprKind::Call {
+        callee,
+        args,
+        base: None,
+    } = scrutinee.kind
+    else {
+        return false;
+    };
+    let ExprKind::Path(callee_path) = callee.kind else {
+        return false;
+    };
+    if callee_path.root != PathRoot::Lang(sai_hir::types::LangItem::IntoIteratorIntoIter)
+        || args.len() != 1
+        || args[0].name.is_some()
+    {
+        return false;
+    }
+    if !matches!(
+        args[0].expr.kind,
+        ExprKind::Range {
+            start: Some(_),
+            end: Some(_),
+            ..
+        }
+    ) {
+        return false;
+    }
+    let [outer_arm] = arms else { return false };
+    let ExprKind::Loop {
+        body: loop_body, ..
+    } = outer_arm.body.kind
+    else {
+        return false;
+    };
+    let Some(next_match) = loop_body.tail else {
+        return false;
+    };
+    let ExprKind::Match {
+        arms: next_arms, ..
+    } = next_match.kind
+    else {
+        return false;
+    };
+    let [some_arm, _] = next_arms else {
+        return false;
+    };
+    let PatKind::Ctor {
+        args: Some(some_args),
+        ..
+    } = some_arm.pat.kind
+    else {
+        return false;
+    };
+    if some_args.len() != 1 {
+        return false;
+    }
+    let PatKind::Binding {
+        binding: item_binding,
+        ..
+    } = some_args[0].pat.kind
+    else {
+        return false;
+    };
+    let ExprKind::Block(user_body) = some_arm.body.kind else {
+        return false;
+    };
+    let mut body_bindings = preceding_bindings.clone();
+    body_bindings.insert(item_binding);
+    for stmt in user_body.stmts {
+        if !primitive_let_statement_shape_is_supported(
+            stmt,
+            &mut body_bindings,
+            primitive_types,
+            locals,
+            inputs,
+            symbols,
+            type_paths,
+            self_field_projections,
+            unknown_self_fields,
+            direct_call_signatures,
+            &mut StrShapeAdmissions::default(),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn primitive_match_stmt_shape_is_supported(
     scrutinee: &HirExpr<'_>,
@@ -26341,6 +26449,21 @@ fn primitive_match_stmt_shape_is_supported(
 ) -> bool {
     // `if let`/`while let` desugar to spec-equivalent matches (spec
     // 6.14.2): scrutinee and arm admission is source-agnostic.
+    if source == MatchSource::ForLoop {
+        return range_for_stmt_shape_is_supported(
+            scrutinee,
+            arms,
+            preceding_bindings,
+            primitive_types,
+            locals,
+            inputs,
+            symbols,
+            type_paths,
+            self_field_projections,
+            unknown_self_fields,
+            direct_call_signatures,
+        );
+    }
     if !matches!(
         source,
         MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
