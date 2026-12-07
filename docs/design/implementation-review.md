@@ -16145,3 +16145,48 @@ unresolved scrutinee variables (`match 1 + 2`) stay gated: spec 6.27
 defaults them at the *end* of inference for the enclosing body, which
 is a defaulting-pass slice of its own rather than a scrutinee-local
 shortcut.
+
+---
+
+### IR-1400: Scan shape candidates are source-text gated — attributes silently disqualify (resolved in PR #681)
+
+**Finding.** The cli completeness verdict is not a pure function of what
+the driver resolved: it is gated on *source-shape candidates* computed
+by syntax-level heuristics in `sai_cli` (`check_source_is_single_unattributed_public_function`,
+`check_enum_decl_variants_supported`, `check_type_decl_primitive_fields`,
+and siblings). Before the fix, *any* attribute anywhere in an item's
+subtree made the item inadmissible, the coverage verdict was never
+evaluated, and the package silently reported only the generic stage-0
+incomplete banner — no diagnostic, no scan output. This is why derived
+enums failed with zero visible cause once the attribute diagnostic
+itself was lifted: nothing in the pipeline was broken, the package
+simply never entered a recognized shape.
+
+**Resolution.** `@derive` validates and records at every stage
+(`validate_attrs_at_stage` special-case), and the shape heuristics admit
+items whose subtree attributes are all plain `@derive` spellings
+(`subtree_has_only_plain_derive_attributes`). Everything else keeps
+gating.
+
+**Enforcement slice design (next).** Equality admission currently
+accepts any same-type nominal pair (records *and* enums — the
+`resolve_record_type_def` arm matches `DefKind::Struct | DefKind::Enum`)
+without evidence of a `PartialEq` derivation, which is more permissive
+than the spec typing rule (`A : PartialEq` for `==`/`!=`). Enforcement
+needs a package-level `DefId → derives` index: the scan's per-owner
+`validated_attrs` only covers the owner being scanned, so the pair
+scan cannot see the enum's own attributes. The index should be built
+once per package from item-tree entries (the same validation inputs the
+per-owner path uses) and threaded through the scan inputs alongside
+`type_paths`. `lower_derived_impl_owners` remains test-only — wiring it
+into production lowering is the longer-term trait-solver foundation but
+is *not* required for the enforcement slice.
+
+**Debugging lessons.** (1) cli-side `SAI_DEBUG_SCAN` instrumentation
+iterates in ~2 minutes (cli is the leaf crate) vs ~10 minutes for
+driver changes — instrument as far downstream as possible. (2) The
+verdict helpers never being reached was the decisive signal: the bail
+was in shape-candidate *determination*, not in resolution or coverage.
+(3) Errors propagated with `?` inside the check flow surface as
+internal diagnostics, so silent failures almost always mean a
+shape/candidate gate rather than a resolution error.
