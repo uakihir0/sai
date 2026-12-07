@@ -16628,3 +16628,26 @@ comparison, handles None-valued paths, and produces proper diagnostics.
 Scan-side admission of constructor elements in array literals must be
 verified empirically after the kernel arm lands (banner shape alone
 does not discriminate the layers cheaply).
+
+### Composite-nominal scan-layer map (implementation sequence)
+
+Negative result: the kernel `LocalType::Nominal` arm in
+`check_value_against_local_type` alone is insufficient — all four
+composite probes still banner, meaning scan admission gates first.
+Scan-side layers located:
+
+1. `composite_annotation_shape_is_plausible` (~22945): array
+   annotations plausible only for the primitive `Array` path — the
+   generic element type is not inspected here, so `Array<Option<I32>,
+   2>` passes this gate, but
+2. `resolve_composite_binding_shape` (~28765): the element-type shape
+   resolution almost certainly lacks nominal leaves — needs a Nominal
+   leaf case mapped through type_paths resolution.
+3. Scan admission of constructor expressions (`Some(..)`, `R(..)`) as
+   array literal elements — separate shape validation layer.
+4. Only then does the kernel arm become reachable.
+
+Implementation order: scan shape resolution → scan admission → kernel
+arm verification → constructor-arg arrays (the corpus fixtures shape)
+→ indexed-Option matching. The kernel arm is correct-in-itself and
+should land with the scan work as one PR.
