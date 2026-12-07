@@ -16206,3 +16206,38 @@ the gap. With that index, the pair-mainline nominal arm looks up both
 operand defs and admits `Eq`/`Ne` only when the shared nominal type's
 `ValidatedAttrs.derives` contains `LangItem::PartialEq` — the derive
 list is already parsed into `ValidatedAttrs.derives` at every stage.
+
+---
+
+### IR-1401: Post-derive corpus frontier — blocker distribution and probe-verified scan envelope
+
+**Corpus construct tally** (110 sample packages, measured after the
+derive/equality arc): `var` 104, `match` 102, `for` 101, `return` 98,
+`.len()` 70, `while` 53, effects/process ~25-32. Constructs pass in
+isolation — probes confirm `var` reassignment, early `return`,
+`while` loops, and enum-parameter `match` all check end to end — so
+corpus failures come from *compositions* and the genuinely missing
+pieces, not the basics.
+
+**Probe-verified envelope (post-#682 binary):**
+- local array construction + indexing `xs[0]`: PASS (kernel
+  `check_builtin_index` is spec-complete, scan admits local shapes)
+- array-typed *parameters* `f(xs: Array(I32, 3))`: FAIL —
+  `FunctionDirectType` is flat (Primitive/Str/Unit/Record) with no
+  composite variant, so parameter extraction cannot represent arrays;
+  extending it is invasive across every scan shape
+- `.len()`: FAIL — spec 5.10.1/16.1.1: length methods are inherent
+  impls in `sai:core`/`sai:alloc` (`Str.len`, `Slice.len`, …), so
+  `.len()` needs library inherent-impl resolution, not a builtin —
+  deep machinery, no scan shortcut
+- `for`: FAIL — 101 packages, but spec-normatively desugars through
+  `IntoIterator`/`Iterator` (stage-2 traits); no compliant shortcut
+- string-literal equality `s == "list"`: PASS
+
+**Strategic consequence.** The remaining cheap scan slices are largely
+exhausted; the corpus frontier is (1) trait/impl resolution powering
+`for`, `.len()`, and iterators, (2) composite-typed parameters in scan
+shapes, (3) compositions of already-supported constructs across
+multi-item/multi-module packages, (4) stage-3 `sai:process` dependency
+resolution. The traits arc is the dominant unlock and should be the
+next major investment after the equality arc closes.
