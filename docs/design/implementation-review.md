@@ -16422,3 +16422,24 @@ on the trait-resolution architecture: `for` needs
 IntoIterator/Iterator, `.len()` needs inherent impls, structural
 derive semantics need real impls. The production wiring of
 `lower_derived_impl_owners` is the first concrete step of that arc.
+
+**Option-leaf inference slice (implementation-ready design).** Verified
+boundary: annotated positions already work — `let x: Option<I32> =
+Some(1)` plus downstream match passes end to end; tail-position
+construction against a return annotation works. Only unannotated
+construction (`let x = Some(1)`, match-scrutinee `Some(x)`) gates.
+Mechanism: the driver populates `core_option_primitive_leaf` (scan
+input construction ~20417) from `generic_instantiations` — the map
+recorded when annotations instantiate `Option<T>`. Unannotated
+construction never records an instantiation, so the leaf stays unknown
+and the kernel gates. Slice: during the scan's body walk, detect
+`Some(payload)`/`None` constructor expressions in unannotated
+positions and infer the leaf — literal payloads map to their default
+types (integer → I32 per the literal defaulting rules), path payloads
+resolve through the scan's initial/nominal bindings. On success record
+`generic_instantiations[option_def] = [InstantiationLeaf::Primitive(t)]`
+(first inference wins; conflicting leaves keep gating conservatively).
+Watch: scan admission for the let/scrutinee shapes themselves must
+already admit constructor expressions — verified since the annotated
+variants pass, but confirm the unannotated let shape shares the same
+scan path before assuming.
