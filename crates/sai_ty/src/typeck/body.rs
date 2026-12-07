@@ -5162,6 +5162,66 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // qualifies; the right operand is checked against the left's type,
         // so a mismatch is always reported on the right operand except
         // when the left side itself is the non-`Str` one.
+        // Nominal-involving equality mismatches diagnose rather than
+        // collapsing into the unsupported paths: distinct nominal types
+        // can never compare equal, and neither can a nominal against a
+        // scalar or literal. Same-type nominals without `PartialEq`
+        // evidence still gate silently — that is a missing
+        // implementation rather than a type mismatch — and error
+        // operands propagate quietly since their own diagnostics
+        // already recorded.
+        if matches!(operator, BinOp::Eq | BinOp::Ne) {
+            let left_local = self.check_operand_local_type(left);
+            let right_local = self.check_operand_local_type(right);
+            if let (Ok(left_local), Ok(right_local)) = (left_local, right_local) {
+                let mismatch_pair = match (&left_local, &right_local) {
+                    (LocalType::Nominal(expected), LocalType::Nominal(found))
+                        if expected != found =>
+                    {
+                        Some((*expected, NominalMismatchOperand::Nominal(*found)))
+                    }
+                    (LocalType::Nominal(expected), LocalType::Concrete(found)) => Some((
+                        *expected,
+                        NominalMismatchOperand::Scalar(ScalarType::Primitive(*found)),
+                    )),
+                    (LocalType::Concrete(expected), LocalType::Nominal(found)) => Some((
+                        *found,
+                        NominalMismatchOperand::Scalar(ScalarType::Primitive(*expected)),
+                    )),
+                    (LocalType::Nominal(expected), LocalType::Str) => {
+                        Some((*expected, NominalMismatchOperand::Scalar(ScalarType::Str)))
+                    }
+                    (LocalType::Nominal(expected), LocalType::LiteralVariable(_))
+                    | (LocalType::Nominal(expected), LocalType::ErrorLiteralVariable(_)) => {
+                        match right.kind {
+                            ExprKind::Lit(literal) => primitive_literal_kind(literal)
+                                .map(|kind| (*expected, NominalMismatchOperand::Literal(kind))),
+                            _ => None,
+                        }
+                    }
+                    (LocalType::LiteralVariable(_), LocalType::Nominal(found))
+                    | (LocalType::ErrorLiteralVariable(_), LocalType::Nominal(found)) => {
+                        match left.kind {
+                            ExprKind::Lit(literal) => primitive_literal_kind(literal)
+                                .map(|kind| (*found, NominalMismatchOperand::Literal(kind))),
+                            _ => None,
+                        }
+                    }
+                    (LocalType::Str, LocalType::Nominal(found)) => {
+                        Some((*found, NominalMismatchOperand::Scalar(ScalarType::Str)))
+                    }
+                    _ => None,
+                };
+                if let Some((expected, found)) = mismatch_pair {
+                    self.errors.push(PrimitiveBodyError {
+                        node: right.hir_id,
+                        kind: PrimitiveBodyErrorKind::NominalTypeMismatch { expected, found },
+                    });
+                    return Ok(LocalType::Concrete(PrimTy::Bool));
+                }
+            }
+        }
+
         let left_str = matches!(left.kind, ExprKind::Lit(Lit::Str(_)))
             || matches!(self.check_operand_local_type(left), Ok(LocalType::Str));
         let right_str = matches!(right.kind, ExprKind::Lit(Lit::Str(_)))

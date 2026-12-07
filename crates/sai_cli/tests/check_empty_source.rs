@@ -37783,6 +37783,27 @@ fn derived_enums_and_same_type_equality_check() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+    // Comparisons between *distinct* nominal types are type errors
+    // regardless of derivations: the kernel diagnoses the mismatch
+    // with resolved type names instead of collapsing into unsupported
+    // shapes.
+    for (label, source) in [
+        (
+            "cross-enum-equality-tail",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\n@derive(PartialEq)\npub enum F {\nC\nD\n}\npub fn f(e: E, h: F) -> Bool {\ne == h\n}\n",
+        ),
+        (
+            "cross-enum-inequality-if-condition",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\n@derive(PartialEq)\npub enum F {\nC\nD\n}\npub fn f(e: E, h: F) -> I32 {\nif e != h {\n1\n} else {\n2\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+            "{label} must diagnose TYPE_MISMATCH:\n{stdout}"
+        );
+    }
     // Misuse keeps diagnosing: `@derive` on a function is an invalid
     // target, and duplicate traits in one derive list are rejected.
     for (label, source, code) in [
