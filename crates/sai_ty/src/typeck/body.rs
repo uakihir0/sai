@@ -15,7 +15,7 @@ use sai_hir::expressions::{
 };
 use sai_hir::literals::Lit;
 use sai_hir::patterns::{BindingMode, Pat, PatKind, PatRangeEnd};
-use sai_hir::types::{PathRoot, Ty};
+use sai_hir::types::{LangItem, PathRoot, Ty};
 use sai_hir::{BindingId, HirId, OwnerId, Safety, Symbol};
 use sai_intern::Interner;
 use sai_resolve::prelude::PrimTy;
@@ -7094,12 +7094,171 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// Statement-position `match`: the same scrutinee, pattern, guard and
     /// exhaustiveness admission as `check_match_tail`, but arm bodies must
     /// be statement-only blocks.
+    /// Range-for desugar recognition: `for item in start..end { body }`
+    /// lowers to the iterator protocol with fully synthetic nodes, so
+    /// the shape is unambiguous — an outer `ForLoop` match whose
+    /// scrutinee calls the synthetic `IntoIterator::into_iter` lang
+    /// path on a range literal shape. Rather than typing the protocol
+    /// machinery (which is trait resolution proper), the checker
+    /// verifies the range bounds are integer-typed, binds the loop
+    /// pattern to that integer type, and checks the user body as unit.
+    /// Anything outside the exact desugar shape — non-range iterables,
+    /// open ranges, non-integer bounds — keeps gating through `Err`.
+    fn check_range_for_loop(
+        &mut self,
+        scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
+    ) -> Result<(), ()> {
+        let ExprKind::Call {
+            callee,
+            args,
+            base: None,
+        } = scrutinee.kind
+        else {
+            return Err(());
+        };
+        let ExprKind::Path(callee_path) = callee.kind else {
+            return Err(());
+        };
+        if callee_path.root != PathRoot::Lang(LangItem::IntoIteratorIntoIter)
+            || !callee_path.segments.is_empty()
+            || args.len() != 1
+            || args[0].name.is_some()
+        {
+            return Err(());
+        }
+        let ExprKind::Range {
+            start: Some(start),
+            end: Some(end),
+            ..
+        } = args[0].expr.kind
+        else {
+            return Err(());
+        };
+        let start_type = {
+            let start_check = self.check_initializer_value(start, None)?;
+            let end_check = self.check_initializer_value(end, None)?;
+            let classify = |this: &Self, local_type: LocalType| -> Result<Option<PrimTy>, ()> {
+                match local_type {
+                    LocalType::Concrete(primitive) if is_integer_primitive(primitive) => {
+                        Ok(Some(primitive))
+                    }
+                    LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                        let variable = this.literal_variables.get(id).ok_or(())?;
+                        if let Some(resolved) = variable.resolved {
+                            if is_integer_primitive(resolved) {
+                                return Ok(Some(resolved));
+                            }
+                            return Err(());
+                        }
+                        if !is_integer_primitive(literal_variable_default_type(variable.kind)) {
+                            return Err(());
+                        }
+                        Ok(None)
+                    }
+                    _ => Err(()),
+                }
+            };
+            let start_class = classify(self, start_check.local_type)?;
+            let end_class = classify(self, end_check.local_type)?;
+            match (
+                start_class,
+                end_class,
+                start_check.local_type,
+                end_check.local_type,
+            ) {
+                (Some(start_ty), Some(end_ty), _, _) if start_ty == end_ty => start_ty,
+                (Some(start_ty), None, _, LocalType::LiteralVariable(id))
+                | (Some(start_ty), None, _, LocalType::ErrorLiteralVariable(id)) => {
+                    self.resolve_literal_variable(id, start_ty)?;
+                    start_ty
+                }
+                (None, Some(end_ty), LocalType::LiteralVariable(id), _)
+                | (None, Some(end_ty), LocalType::ErrorLiteralVariable(id), _) => {
+                    self.resolve_literal_variable(id, end_ty)?;
+                    end_ty
+                }
+                (None, None, _, _) => PrimTy::I64,
+                _ => return Err(()),
+            }
+        };
+        // The single outer arm binds the hidden `%iter` — machinery —
+        // and its body is the `ForLoop`-sourced loop whose tail matches
+        // `Iterator.next` on it. The first arm of that match is the
+        // user loop: `Some(binding)` wraps the loop pattern and its
+        // body is the user body.
+        let [outer_arm] = arms else { return Err(()) };
+        let ExprKind::Loop {
+            body: loop_body,
+            source: LoopSource::ForLoop,
+            ..
+        } = outer_arm.body.kind
+        else {
+            return Err(());
+        };
+        let Some(next_match) = loop_body.tail else {
+            return Err(());
+        };
+        let ExprKind::Match {
+            scrutinee: next_scrutinee,
+            arms: next_arms,
+            source: MatchSource::ForLoop,
+        } = next_match.kind
+        else {
+            return Err(());
+        };
+        let ExprKind::Call {
+            callee: next_callee,
+            ..
+        } = next_scrutinee.kind
+        else {
+            return Err(());
+        };
+        let ExprKind::Path(next_path) = next_callee.kind else {
+            return Err(());
+        };
+        if next_path.root != PathRoot::Lang(LangItem::IteratorNext) {
+            return Err(());
+        }
+        let [some_arm, _none_arm] = next_arms else {
+            return Err(());
+        };
+        let PatKind::Ctor {
+            path: some_path,
+            args: Some(some_args),
+            has_rest: false,
+        } = some_arm.pat.kind
+        else {
+            return Err(());
+        };
+        if some_path.root != PathRoot::Lang(LangItem::OptionSome) || some_args.len() != 1 {
+            return Err(());
+        }
+        let PatKind::Binding {
+            binding: item_binding,
+            sub: None,
+            ..
+        } = some_args[0].pat.kind
+        else {
+            return Err(());
+        };
+        self.known_bindings
+            .insert(item_binding, LocalType::Concrete(start_type));
+        let ExprKind::Block(user_body) = some_arm.body.kind else {
+            return Err(());
+        };
+        self.check_block_unit(user_body)
+    }
+
     fn check_match_stmt(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
+        if source == MatchSource::ForLoop {
+            return self.check_range_for_loop(scrutinee, arms);
+        }
         // `if let`/`while let` desugar to spec-equivalent matches
         // (spec 6.14.2): the arm and scrutinee checking is
         // source-agnostic, so all three sources admit alike.
