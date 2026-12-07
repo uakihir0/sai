@@ -16190,3 +16190,19 @@ was in shape-candidate *determination*, not in resolution or coverage.
 (3) Errors propagated with `?` inside the check flow surface as
 internal diagnostics, so silent failures almost always mean a
 shape/candidate gate rather than a resolution error.
+
+**Enforcement implementation path (concrete).** `CurrentOwnerInputs` at
+driver ~45586 already carries `validated_attrs: BTreeMap<ErasedAstId,
+ValidatedAttrs>` for *every* item in the scanned file — not just the
+owner — so no new plumbing of attribute data is needed. The missing
+link is purely `DefId -> ErasedAstId`: resolution assigns `DefId`s in
+package scopes while the item tree keys entries by `ErasedAstId`, and
+neither side references the other. The practical join: package scopes
+declare items as `(module, name) -> DefId` per kind, item-tree entries
+carry the same `(name, kind)` plus the `ast_id`; building a per-scan
+`HashMap<DefId, ErasedAstId>` at input-construction time (~53184, where
+both resolution data and the filtered item tree are in scope) closes
+the gap. With that index, the pair-mainline nominal arm looks up both
+operand defs and admits `Eq`/`Ne` only when the shared nominal type's
+`ValidatedAttrs.derives` contains `LangItem::PartialEq` — the derive
+list is already parsed into `ValidatedAttrs.derives` at every stage.

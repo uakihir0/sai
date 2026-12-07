@@ -37721,14 +37721,31 @@ fn derived_enums_and_same_type_equality_check() {
             "derived-enum-inequality-if-condition",
             "@derive(PartialEq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e != g {\n1\n} else {\n2\n}\n}\n",
         ),
-        (
-            "non-derived-enum-equality-if-condition",
-            "pub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e == g {\n1\n} else {\n2\n}\n}\n",
-        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // The spec typing rule requires `A : PartialEq` for `==`/`!=`: the
+    // same comparison on an enum *without* the derivation is not
+    // admitted — unsupported shapes conservatively report incomplete
+    // checking until trait-aware diagnostics land.
+    for (label, source) in [
+        (
+            "non-derived-enum-equality",
+            "pub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e == g {\n1\n} else {\n2\n}\n}\n",
+        ),
+        (
+            "clone-only-enum-equality",
+            "@derive(Clone)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e == g {\n1\n} else {\n2\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must not check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
     // Misuse keeps diagnosing: `@derive` on a function is an invalid
     // target, and duplicate traits in one derive list are rejected.

@@ -9395,7 +9395,11 @@ fn check_function_body_shape_dispatch(
                         resolve_record_type_def(*first.ty, type_paths),
                         resolve_record_type_def(*second.ty, type_paths),
                     ) {
-                        (Some(first_def), Some(second_def)) => first_def == second_def,
+                        (Some(first_def), Some(second_def)) => {
+                            first_def == second_def
+                                && (nominal_type_derives_partial_eq(*first.ty, inputs)
+                                    || nominal_type_derives_partial_eq(*second.ty, inputs))
+                        }
                         _ => false,
                     })
                 }
@@ -22607,6 +22611,41 @@ fn primitive_value_expression_shape_is_supported(
 /// and dereference places stay outside this slice.
 /// Resolve a type path to a record type declaration — the `DefId` is
 /// the nominal type identity for the kernel's opaque record bindings.
+/// Scan-level evidence that a nominal type admits `==`/`!=`: the spec
+/// typing rule requires `A : PartialEq` for equality operands, and for
+/// user-defined nominal types the only currently implemented evidence is
+/// a `@derive(PartialEq)` spelling on the declaration. The lookup is
+/// name-based over the scanned file's item tree — sufficient for the
+/// single-module scan shapes that reach the pair-mainline admission,
+/// since cross-module enum references resolve through `use` bindings the
+/// scan shapes do not yet admit. Anything unrecognized stays
+/// conservatively gated.
+fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> bool {
+    let TyKind::Path(path) = ty.kind else {
+        return false;
+    };
+    let Some(written_name) = path.segments.last().map(|segment| segment.name.sym) else {
+        return false;
+    };
+    inputs
+        .filtered_item_tree
+        .items
+        .iter()
+        .filter(|entry| entry.kind == ItemTreeKind::Enum)
+        .filter(|entry| entry.name == written_name)
+        .any(|entry| {
+            inputs
+                .validated_attrs
+                .get(&entry.ast_id)
+                .is_some_and(|attrs| {
+                    attrs
+                        .derives
+                        .iter()
+                        .any(|(item, _)| *item == sai_hir::types::LangItem::PartialEq)
+                })
+        })
+}
+
 fn resolve_record_type_def(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
