@@ -73024,7 +73024,7 @@ interface api { resource canvas { invalid: static func(items: map<string, u32>);
                 vec![("acme:phase1.api.Empty", sai_semantic::SymbolKind::Enum)],
             ),
             (
-                &b"interface api {\n@derive(Clone) enum Derived { Item }\n}\n"[..],
+                &b"interface api {\n@derive() enum Derived { Item }\n}\n"[..],
                 "attribute-validation error",
                 vec![],
             ),
@@ -160227,7 +160227,7 @@ interface facade { use middle.{payload}; }"#;
     #[test]
     fn package_scopes_query_reuses_memo_and_refreshes_attribute_diagnostics_for_new_snapshots() {
         let source = concat!(
-            "@derive(Clone)\n",
+            "@import_name(\"staged\")\n",
             "@export_name(1)\n",
             "export fn staged() {}\n",
         );
@@ -160304,7 +160304,7 @@ interface facade { use middle.{payload}; }"#;
             .diagnostics
             .iter()
             .find(|diagnostic| diagnostic.code == sai_diagnostics::Code::FeatureNotImplemented)
-            .expect("the staged derive attribute remains diagnosed");
+            .expect("the staged import-name attribute remains diagnosed");
         assert!(
             rebound_target_filter_diagnostic
                 .clone()

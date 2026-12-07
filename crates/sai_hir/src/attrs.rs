@@ -2908,15 +2908,16 @@ mod tests {
 
     #[test]
     fn later_stage_attributes_are_rejected_before_target_and_argument_checks() {
-        let (validated, snapshot) = validate_source("@derive()\nfn f() {}\n", function_target());
+        let (validated, snapshot) =
+            validate_source("@import_name()\nfn f() {}\n", function_target());
         assert_eq!(validated.diagnostics.len(), 1);
         let diagnostic = &validated.diagnostics[0];
         assert_eq!(diagnostic.code, Code::FeatureNotImplemented);
         assert_eq!(
             diagnostic.data.get("feature"),
-            Some(&Value::String("attribute @derive".to_owned()))
+            Some(&Value::String("attribute @import_name".to_owned()))
         );
-        assert_eq!(diagnostic.data.get("stage"), Some(&Value::Integer(2)));
+        assert_eq!(diagnostic.data.get("stage"), Some(&Value::Integer(1)));
         assert!(
             diagnostic
                 .clone()
