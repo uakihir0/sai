@@ -8525,12 +8525,6 @@ fn check_multi_param_unit_if_chain(
                     locals,
                     inputs,
                 );
-                if std::env::var("SAI_DEBUG_SCAN").is_ok() {
-                    eprintln!(
-                        "SCANDBG two-param: types_supported={} bindings_ok={} first_type={:?} second_type={:?}",
-                        types_supported, bindings_ok, first_type, second_type
-                    );
-                }
                 if types_supported && bindings_ok {
                     found = Some(Vec::new());
                 }
@@ -9260,9 +9254,6 @@ fn check_function_body_shape_dispatch(
             }
         }
     } else if let Some((first, first_body, second, second_body)) = parameter_pair {
-        if std::env::var("SAI_DEBUG_SCAN").is_ok() {
-            eprintln!("SCANDBG pair-mainline entered");
-        }
         let first_family = resolve_function_direct_type(*first.ty, type_paths, symbols, inputs)
             .and_then(str_parameter_family);
         let second_family = resolve_function_direct_type(*second.ty, type_paths, symbols, inputs)

@@ -2091,11 +2091,7 @@ fn check_source_is_single_unattributed_public_function(source: &[u8]) -> bool {
             function.attrs().next().is_none()
         }
         sai_syntax::ast::Item::Type(type_decl) => {
-            let unattributed = type_decl.attrs().next().is_none()
-                && !type_decl
-                    .syntax()
-                    .descendants()
-                    .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()));
+            let unattributed = subtree_has_only_plain_derive_attributes(type_decl.syntax(), source);
             if !unattributed {
                 return false;
             }
@@ -2486,6 +2482,40 @@ fn generic_type_param_names(
 // fields use. Because variants share their enum's visibility, payload
 // types on a public enum face the same pub-exposure rule as `pub`
 // record fields.
+/// Scan-level admission for `@derive` attributes: the derive machinery is
+/// inert metadata for body checking (derived impls carry no executable
+/// bodies), so types or enums carrying only `@derive` attributes stay
+/// admissible to the specialized scan shapes. Any other attribute — on the
+/// item or nested inside it — keeps the source gated, since attributes like
+/// `@export` change the observable surface the scans cannot yet model.
+fn attribute_node_is_plain_derive(node: &sai_syntax::SyntaxNode, source: &[u8]) -> bool {
+    let range = node.text_range();
+    let Some(text) = source
+        .get(range.start().to_usize()..range.end().to_usize())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
+        return false;
+    };
+    let text = text.trim_start();
+    let Some(rest) = text.strip_prefix("@derive") else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch == '(' || ch.is_whitespace())
+}
+
+fn subtree_has_only_plain_derive_attributes(node: &sai_syntax::SyntaxNode, source: &[u8]) -> bool {
+    use sai_syntax::ast::AstNode as _;
+
+    !node.descendants().any(|descendant| {
+        sai_syntax::ast::Attribute::can_cast(descendant.kind())
+            && !attribute_node_is_plain_derive(&descendant, source)
+    })
+}
+
 fn check_enum_decl_variants_supported(
     enumeration: &sai_syntax::ast::EnumDecl,
     source: &[u8],
@@ -2507,11 +2537,7 @@ fn check_enum_decl_variants_supported(
     } else {
         HashSet::new()
     };
-    if enumeration.attrs().next().is_some()
-        || enumeration
-            .syntax()
-            .descendants()
-            .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()))
+    if !subtree_has_only_plain_derive_attributes(enumeration.syntax(), source)
         || enumeration.syntax().descendants().any(|node| {
             node.kind() == sai_syntax::SyntaxKind::ERROR
                 || node
@@ -2672,11 +2698,7 @@ fn check_type_decl_primitive_fields(
     let Some(struct_def) = type_decl.struct_def() else {
         return false;
     };
-    if type_decl.attrs().next().is_some()
-        || type_decl
-            .syntax()
-            .descendants()
-            .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()))
+    if !subtree_has_only_plain_derive_attributes(type_decl.syntax(), source)
         || type_decl.syntax().descendants().any(|node| {
             node.kind() == sai_syntax::SyntaxKind::ERROR
                 || node

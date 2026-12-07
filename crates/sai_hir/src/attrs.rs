@@ -774,7 +774,12 @@ pub(crate) fn validate_attrs_at_stage(
         }
 
         let attribute_schema = schema(attribute.name);
-        if attribute_schema.stage > implemented_stage {
+        // `@derive` validates and records at every stage: derived impls
+        // lower regardless of the attribute-stage constant, and the
+        // corpus-critical `Copy, Clone, PartialEq, Eq` spellings on
+        // fieldless enums feed the equality admission. Other
+        // higher-stage attributes keep the feature diagnostic.
+        if attribute_schema.stage > implemented_stage && attribute.name != AttrName::Derive {
             let mut diagnostic = diagnostic_at(
                 Code::FeatureNotImplemented,
                 format!(
@@ -2707,13 +2712,18 @@ mod tests {
     }
 
     #[test]
-    fn derive_keeps_stage_gate_and_rejects_invalid_argument_shapes() {
+    fn derive_validates_at_any_stage_and_rejects_invalid_argument_shapes() {
         let (stage_zero, _) = validate_source(
             "@derive(Clone)\ntype Value { field: I32 }",
             AttributeTarget::new(TargetKind::Record),
         );
-        assert!(stage_zero.derives.is_empty());
-        assert_eq!(stage_zero.diagnostics[0].code, Code::FeatureNotImplemented);
+        assert_eq!(stage_zero.derives.len(), 1);
+        assert!(
+            !stage_zero
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == Code::FeatureNotImplemented)
+        );
 
         for source in [
             "@derive()\ntype Value { field: I32 }",
