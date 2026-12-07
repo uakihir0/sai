@@ -22636,7 +22636,7 @@ fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> b
         .filtered_item_tree
         .items
         .iter()
-        .filter(|entry| entry.kind == ItemTreeKind::Enum)
+        .filter(|entry| matches!(entry.kind, ItemTreeKind::Enum | ItemTreeKind::Struct))
         .filter(|entry| entry.name == written_name)
         .any(|entry| {
             inputs

@@ -37828,6 +37828,35 @@ fn derived_enums_and_same_type_equality_check() {
             "{label} must diagnose TYPE_MISMATCH:\n{stdout}"
         );
     }
+    // Record types participate in the same evidence-based equality:
+    // `@derive(PartialEq)` on a primitive-field record admits `==`/`!=`
+    // in tail and if-condition positions, and the comparison gates
+    // without the derivation.
+    for (label, source) in [
+        (
+            "derived-record-equality-tail",
+            "@derive(PartialEq)\npub type S {\nx: I32\n}\npub fn f(a: S, b: S) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "derived-record-equality-if-condition",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type S {\nx: I32\n}\npub fn f(a: S, b: S) -> I32 {\nif a == b {\n1\n} else {\n2\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    for (label, source) in [(
+        "non-derived-record-equality",
+        "pub type S {\nx: I32\n}\npub fn f(a: S, b: S) -> Bool {\na == b\n}\n",
+    )] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must not check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     // Misuse keeps diagnosing: `@derive` on a function is an invalid
     // target, and duplicate traits in one derive list are rejected.
     for (label, source, code) in [
