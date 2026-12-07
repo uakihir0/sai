@@ -16390,3 +16390,35 @@ while keeping kernel-support completeness. A minimal first slice:
 admit nominal params in primitive-returning shapes when the body never
 projects or compares them — trivially kernel-safe because opaque
 nominals already gate every use.
+
+**Corpus frontier correction and precise measurement (supersedes the
+record-admission analysis above).** Earlier record pessimism was an
+artifact of invalid probe syntax: SAI records are declared `pub type S
+{ x: I32 }` (not `struct`) and constructed with call syntax `S(x: 1)`
+(not braces). With correct syntax, record parameters, field
+projection, multi-field construction, construction inside bodies, and
+derived record equality all already check end to end. Accurate corpus
+scan after the equality arc: 3 of 110 sample packages pass, and the
+107 failures are the substantial multi-module programs — small
+single-file packages (`free-shipping-check`, `temperature-converter`,
+`hello-world`) pass. Feature probes with correct syntax show
+multi-function files, cross-module calls, braced `use path.{...}`
+imports (types and functions), `Result<T, E>` returns, enum-returning
+functions, tuple-variant construction, `and`/`or` operators, and match
+on `Option`-typed parameters all working. The precise frontier gaps
+measured: (1) `for` loops — no kernel support at all (no
+`ExprKind::For` handling); used by 101 of 107 failing packages, the
+dominant blocker by far; (2) `Option` construction in unannotated
+positions — `Some(x)`/`None` check in tail position where the return
+type anchors the leaf, and enum tuple construction `W.V(1)` works in
+let position, but `let x = Some(1)` and `match` scrutinee construction
+fail because `core_option_primitive_leaf` is populated only from
+annotation context; needs payload-driven leaf inference; (3)
+array-typed parameters — `FunctionDirectType` has no array
+representation; (4) `.len()` and other inherent methods — core-library
+inherent impl resolution is unwired; (5) record-variant enum members
+(`Read { id: I32 }`) — declaration itself gates. Everything converges
+on the trait-resolution architecture: `for` needs
+IntoIterator/Iterator, `.len()` needs inherent impls, structural
+derive semantics need real impls. The production wiring of
+`lower_derived_impl_owners` is the first concrete step of that arc.
