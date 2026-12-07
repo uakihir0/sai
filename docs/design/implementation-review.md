@@ -16548,3 +16548,26 @@ marker means an early `?` return, not a panic. Also: python regex-based
 instrumentation of Rust source is fragile (the `rfind` miss that
 corrupted `body.rs`); prefer anchoring edits to unique surrounding text
 and verify with `cargo check` before building the full cli.
+
+### `.len()` is the precise next slice — probe bisect results
+
+Decisive probe bisect (all on post-#686 binary):
+
+- `pub fn f(items: Array<I32, 4>) -> I32 { 1 }` — PASSES: array
+  parameters are already scan-admitted end to end
+- local array literal + `items[0]` indexing — PASSES: array indexing
+  already works
+- array parameter + range-for over literal bounds + `items[0]` tail —
+  PASSES: arrays and range-for already compose
+- `items.len()` — FAILS: the `.len()` method call is the only missing
+  piece of the dominant corpus iteration pattern `for i in 0..items.len()`
+
+Kernel state: `sai_ty/src/typeck/body.rs` has essentially no
+method-call machinery (`check_method_receiver_interior` aside); `.len()`
+needs (a) kernel recognition of a zero-arg `len` method call on an
+array-typed receiver yielding USize (check the spec for the exact
+integer type — corpus uses `USize` annotations), and (b) scan admission
+of the method-call expression shape. The range endpoint unification in
+`check_range_for_loop` already handles any concrete integer type, so
+once `.len()` types as a concrete integer the dominant pattern closes
+with no further range-side work.
