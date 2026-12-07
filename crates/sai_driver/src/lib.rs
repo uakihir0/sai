@@ -8518,15 +8518,14 @@ fn check_multi_param_unit_if_chain(
                     ),
                     _ => false,
                 };
-                if types_supported
-                    && function_if_binary_condition_uses_parameter_bindings(
-                        comparison_condition,
-                        &body.params[0],
-                        &body.params[1],
-                        locals,
-                        inputs,
-                    )
-                {
+                let bindings_ok = function_if_binary_condition_uses_parameter_bindings(
+                    comparison_condition,
+                    &body.params[0],
+                    &body.params[1],
+                    locals,
+                    inputs,
+                );
+                if types_supported && bindings_ok {
                     found = Some(Vec::new());
                 }
             }
@@ -9382,13 +9381,24 @@ fn check_function_body_shape_dispatch(
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
                     _,
                     _,
-                ) => matches!(
-                    (first_parameter_type, second_parameter_type),
-                    (
-                        Some(FunctionDirectType::Primitive(first)),
-                        Some(FunctionDirectType::Primitive(second))
-                    ) if first == second
-                ),
+                ) => {
+                    matches!(
+                        (first_parameter_type, second_parameter_type),
+                        (
+                            Some(FunctionDirectType::Primitive(first)),
+                            Some(FunctionDirectType::Primitive(second))
+                        ) if first == second
+                    ) || (matches!(
+                        comparison_condition.kind,
+                        ExprKind::Binary(BinOp::Eq | BinOp::Ne, _, _)
+                    ) && match (
+                        resolve_record_type_def(*first.ty, type_paths),
+                        resolve_record_type_def(*second.ty, type_paths),
+                    ) {
+                        (Some(first_def), Some(second_def)) => first_def == second_def,
+                        _ => false,
+                    })
+                }
                 _ => false,
             };
             let mixed_condition_diagnostics = check_function_if_mixed_logical_comparison_condition(
@@ -73014,7 +73024,7 @@ interface api { resource canvas { invalid: static func(items: map<string, u32>);
                 vec![("acme:phase1.api.Empty", sai_semantic::SymbolKind::Enum)],
             ),
             (
-                &b"interface api {\n@derive(Clone) enum Derived { Item }\n}\n"[..],
+                &b"interface api {\n@derive() enum Derived { Item }\n}\n"[..],
                 "attribute-validation error",
                 vec![],
             ),
@@ -160217,7 +160227,7 @@ interface facade { use middle.{payload}; }"#;
     #[test]
     fn package_scopes_query_reuses_memo_and_refreshes_attribute_diagnostics_for_new_snapshots() {
         let source = concat!(
-            "@derive(Clone)\n",
+            "@import_name(\"staged\")\n",
             "@export_name(1)\n",
             "export fn staged() {}\n",
         );
@@ -160294,7 +160304,7 @@ interface facade { use middle.{payload}; }"#;
             .diagnostics
             .iter()
             .find(|diagnostic| diagnostic.code == sai_diagnostics::Code::FeatureNotImplemented)
-            .expect("the staged derive attribute remains diagnosed");
+            .expect("the staged import-name attribute remains diagnosed");
         assert!(
             rebound_target_filter_diagnostic
                 .clone()

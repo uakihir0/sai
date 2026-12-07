@@ -774,7 +774,12 @@ pub(crate) fn validate_attrs_at_stage(
         }
 
         let attribute_schema = schema(attribute.name);
-        if attribute_schema.stage > implemented_stage {
+        // `@derive` validates and records at every stage: derived impls
+        // lower regardless of the attribute-stage constant, and the
+        // corpus-critical `Copy, Clone, PartialEq, Eq` spellings on
+        // fieldless enums feed the equality admission. Other
+        // higher-stage attributes keep the feature diagnostic.
+        if attribute_schema.stage > implemented_stage && attribute.name != AttrName::Derive {
             let mut diagnostic = diagnostic_at(
                 Code::FeatureNotImplemented,
                 format!(
@@ -2707,13 +2712,18 @@ mod tests {
     }
 
     #[test]
-    fn derive_keeps_stage_gate_and_rejects_invalid_argument_shapes() {
+    fn derive_validates_at_any_stage_and_rejects_invalid_argument_shapes() {
         let (stage_zero, _) = validate_source(
             "@derive(Clone)\ntype Value { field: I32 }",
             AttributeTarget::new(TargetKind::Record),
         );
-        assert!(stage_zero.derives.is_empty());
-        assert_eq!(stage_zero.diagnostics[0].code, Code::FeatureNotImplemented);
+        assert_eq!(stage_zero.derives.len(), 1);
+        assert!(
+            !stage_zero
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == Code::FeatureNotImplemented)
+        );
 
         for source in [
             "@derive()\ntype Value { field: I32 }",
@@ -2898,15 +2908,16 @@ mod tests {
 
     #[test]
     fn later_stage_attributes_are_rejected_before_target_and_argument_checks() {
-        let (validated, snapshot) = validate_source("@derive()\nfn f() {}\n", function_target());
+        let (validated, snapshot) =
+            validate_source("@import_name()\nfn f() {}\n", function_target());
         assert_eq!(validated.diagnostics.len(), 1);
         let diagnostic = &validated.diagnostics[0];
         assert_eq!(diagnostic.code, Code::FeatureNotImplemented);
         assert_eq!(
             diagnostic.data.get("feature"),
-            Some(&Value::String("attribute @derive".to_owned()))
+            Some(&Value::String("attribute @import_name".to_owned()))
         );
-        assert_eq!(diagnostic.data.get("stage"), Some(&Value::Integer(2)));
+        assert_eq!(diagnostic.data.get("stage"), Some(&Value::Integer(1)));
         assert!(
             diagnostic
                 .clone()

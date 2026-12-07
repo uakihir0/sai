@@ -37700,3 +37700,55 @@ fn panic_unreachable_statement_position_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+#[test]
+fn derived_enums_and_same_type_equality_check() {
+    // `@derive` validates at every stage and is inert metadata for body
+    // checking — derived impls carry no executable bodies. Sources whose
+    // type items carry only `@derive` attributes stay inside the scan
+    // shapes, so derived fieldless enums typecheck end to end, including
+    // the same-type `==`/`!=` if-condition comparisons the corpus writes
+    // against `PartialEq` derivations.
+    for (label, source) in [
+        (
+            "derived-enum-trivial-body",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum E {\nA\nB\n}\npub fn f() -> I32 {\n1\n}\n",
+        ),
+        (
+            "derived-enum-equality-if-condition",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e == g {\n1\n} else {\n2\n}\n}\n",
+        ),
+        (
+            "derived-enum-inequality-if-condition",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e != g {\n1\n} else {\n2\n}\n}\n",
+        ),
+        (
+            "non-derived-enum-equality-if-condition",
+            "pub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e == g {\n1\n} else {\n2\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Misuse keeps diagnosing: `@derive` on a function is an invalid
+    // target, and duplicate traits in one derive list are rejected.
+    for (label, source, code) in [
+        (
+            "derive-on-function",
+            "@derive(Clone)\npub fn f() -> I32 {\n1\n}\n",
+            "INVALID_ATTRIBUTE_TARGET",
+        ),
+        (
+            "duplicate-derive",
+            "@derive(Clone, Clone)\npub enum E {\nA\nB\n}\npub fn f() -> I32 {\n1\n}\n",
+            "DUPLICATE_ATTRIBUTE_ARGUMENT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains(code),
+            "{label} should diagnose {code}: {stdout}"
+        );
+    }
+}

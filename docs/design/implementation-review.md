@@ -2766,6 +2766,87 @@ pre-built; the remaining work is wiring, not construction:
   kernel needs a nominal-aware operand representation in comparison
   checking (or a structural-equality fast path for derived
   fieldless enums) before the driver scan relaxation can pass
+- **Experiment (reverted):** relaxing the if-condition operand gate
+  (~8509) to accept Eq/Ne unconditionally did NOT admit
+  `if e == f` on same-type fieldless enums — the shape still gated
+  silently. So even beyond type extraction and the kernel
+  representation, additional downstream scan admission sites are
+  involved. The implementation is definitively multi-site; treat it
+  as a dedicated epic with instrumentation-first debugging (printf
+  the admission cascade) rather than further static reading
+- **Instrumentation result (SAI_DEBUG_SCAN):** the two-param
+  comparison block at driver ~8485-8535 is NEVER reached — not for
+  enum equality AND NOT EVEN for the passing primitive control
+  `if a == b` on I32 params. The mainline primitive-comparison
+  admission is a DIFFERENT path; the ~8509/~9364 cluster is a
+  specialized/recovery shape, not the primary gate. The real
+  mainline admission must be located first (instrument the shape
+  cascade entry points, not individual gates) — candidate: wherever
+  `validate_parameterized_if_condition` succeeds for primitives
+- **Cascade structure decoded:** `validate_parameterized_if_condition`
+  (driver 8361) is the mainline per-parameter admission; comparisons
+  delegate to `check_function_if_parameter_comparison_condition`
+  (27828) — but that shape is parameter-vs-LITERAL only
+  (`if a == 5`). Param-vs-param (`if a == b`) falls through to the
+  two-param fallback (~8486). The instrumentation paradox (fallback
+  never reached even for passing primitive param==param) implies the
+  admission ran through a DIFFERENT COPY of the shape cluster — the
+  owner-analysis pipeline is duplicated (two assembly paths, cf. the
+  generic-instantiation wiring). Scan work must locate/Instrument
+  BOTH copies; editing one copy silently does nothing
+
+**Final implementation facts (all verified):**
+- `resolve_record_type_def` (driver) ALREADY resolves both
+  `DefKind::Struct` and `DefKind::Enum` path types to a DefId —
+  including transparent aliases. Nominal enum resolution needs NO new
+  infrastructure in the driver
+- The mainline param-pair body admission is the cluster at driver
+  ~8976/9262 (`parameter_pair`), NOT the ~8470/8486 shape family —
+  that one is a specialized fallback proven unreached even by passing
+  primitive probes. The 9262 chain seeds families via
+  `str_parameter_family` + admits records via `resolve_record_type_def`
+- Kernel: `LocalType::Nominal(def)` exists (body.rs ~7938), so enum
+  types are representable end-to-end; the comparison path at ~14853
+  is one of several sites and primitive-only
+- **Decisive probe (instrumented pair-mainline):** enum-typed
+  two-param bodies DO enter the pair-mainline chain at ~9262 (the
+  SCANDBG fires), while primitive `if a == b` never does — primitives
+  admit elsewhere. Enums enter because `resolve_record_type_def`
+  admits them as nominals, but the chain then requires
+  `sig.ret == Str` and seeds Str-specific checkers, so enum bodies
+  die inside the chain. THE implementation site is therefore
+  precisely the `parameter_pair` branch at ~9262: add an enum-aware
+  path (both params resolve to the same enum def + derive condition)
+  that admits Eq/Ne conditions and checks them, before/alongside the
+  Str requirements
+- **Exact edit point confirmed:** enum bodies reaching the
+  pair-mainline fall into the `else` branch (no-stmt/if-tail/
+  primitive-ret). Admission is `parameter_types_are_supported`
+  (driver ~9382) requiring Primitive==Primitive — extend it with a
+  nominal arm: `resolve_record_type_def` equal on both params.
+  Downstream `check_function_if_literal_branches` is type-agnostic.
+  The remaining unknown is the derive-condition query path (HIR
+  DerivedImpl visibility from the scan context) and kernel behavior
+  for `LocalType::Nominal` operands in comparison
+- **PROGRESS:** the structural slice landed — same-type enum Eq/Ne
+  in if-conditions passes, shard 793/793 green
+- **Derive-enforcement channel found:** `CurrentOwnerInputs.
+  validated_attrs: BTreeMap<ErasedAstId, ValidatedAttrs>` already
+  threads attribute validation into every scan site — and
+  `ValidatedAttrs.derives` is the parsed derive list. Currently
+  EMPTY because the stage-0 validation skips stage-2 attributes
+  wholesale (`continue` before parsing). The enforcement path:
+  (1) parse/record derives during validation even at stage 0 while
+  keeping the feature diagnostic until acceptance lands, (2) map
+  enum DefId → declaration ErasedAstId (reverse of
+  retained_item_kinds — needs a small index built where the item
+  tree is filtered), (3) admission additionally requires
+  PartialEq in the enum's derives
+- Implementation sequence: (1) extend the param-pair comparison
+  admission to same-enum operands, (2) derive condition from HIR
+  DerivedImpl records, (3) kernel comparison fast-path for
+  discriminant equality, (4) scan cascade verification with
+  SAI_DEBUG_SCAN-style prints at the 8976/9262 entry — NOT at 8470
 
 ### IR-1334 — equality/derive implementation requirements (spec-derived)
 
@@ -16064,3 +16145,48 @@ unresolved scrutinee variables (`match 1 + 2`) stay gated: spec 6.27
 defaults them at the *end* of inference for the enclosing body, which
 is a defaulting-pass slice of its own rather than a scrutinee-local
 shortcut.
+
+---
+
+### IR-1400: Scan shape candidates are source-text gated — attributes silently disqualify (resolved in PR #681)
+
+**Finding.** The cli completeness verdict is not a pure function of what
+the driver resolved: it is gated on *source-shape candidates* computed
+by syntax-level heuristics in `sai_cli` (`check_source_is_single_unattributed_public_function`,
+`check_enum_decl_variants_supported`, `check_type_decl_primitive_fields`,
+and siblings). Before the fix, *any* attribute anywhere in an item's
+subtree made the item inadmissible, the coverage verdict was never
+evaluated, and the package silently reported only the generic stage-0
+incomplete banner — no diagnostic, no scan output. This is why derived
+enums failed with zero visible cause once the attribute diagnostic
+itself was lifted: nothing in the pipeline was broken, the package
+simply never entered a recognized shape.
+
+**Resolution.** `@derive` validates and records at every stage
+(`validate_attrs_at_stage` special-case), and the shape heuristics admit
+items whose subtree attributes are all plain `@derive` spellings
+(`subtree_has_only_plain_derive_attributes`). Everything else keeps
+gating.
+
+**Enforcement slice design (next).** Equality admission currently
+accepts any same-type nominal pair (records *and* enums — the
+`resolve_record_type_def` arm matches `DefKind::Struct | DefKind::Enum`)
+without evidence of a `PartialEq` derivation, which is more permissive
+than the spec typing rule (`A : PartialEq` for `==`/`!=`). Enforcement
+needs a package-level `DefId → derives` index: the scan's per-owner
+`validated_attrs` only covers the owner being scanned, so the pair
+scan cannot see the enum's own attributes. The index should be built
+once per package from item-tree entries (the same validation inputs the
+per-owner path uses) and threaded through the scan inputs alongside
+`type_paths`. `lower_derived_impl_owners` remains test-only — wiring it
+into production lowering is the longer-term trait-solver foundation but
+is *not* required for the enforcement slice.
+
+**Debugging lessons.** (1) cli-side `SAI_DEBUG_SCAN` instrumentation
+iterates in ~2 minutes (cli is the leaf crate) vs ~10 minutes for
+driver changes — instrument as far downstream as possible. (2) The
+verdict helpers never being reached was the decisive signal: the bail
+was in shape-candidate *determination*, not in resolution or coverage.
+(3) Errors propagated with `?` inside the check flow surface as
+internal diagnostics, so silent failures almost always mean a
+shape/candidate gate rather than a resolution error.
