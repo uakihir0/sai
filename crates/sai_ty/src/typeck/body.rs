@@ -2196,6 +2196,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
+        if source == MatchSource::ForLoop {
+            return self.check_range_for_loop(scrutinee, arms);
+        }
         // `if let`/`while let` desugar to spec-equivalent matches
         // (spec 6.14.2): the arm and scrutinee checking is
         // source-agnostic, so all three sources admit alike.
@@ -7127,60 +7130,70 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return Err(());
         }
-        let ExprKind::Range {
+        let item_type = if let ExprKind::Range {
             start: Some(start),
             end: Some(end),
             ..
         } = args[0].expr.kind
-        else {
-            return Err(());
-        };
-        let start_type = {
-            let start_check = self.check_initializer_value(start, None)?;
-            let end_check = self.check_initializer_value(end, None)?;
-            let classify = |this: &Self, local_type: LocalType| -> Result<Option<PrimTy>, ()> {
-                match local_type {
-                    LocalType::Concrete(primitive) if is_integer_primitive(primitive) => {
-                        Ok(Some(primitive))
-                    }
-                    LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
-                        let variable = this.literal_variables.get(id).ok_or(())?;
-                        if let Some(resolved) = variable.resolved {
-                            if is_integer_primitive(resolved) {
-                                return Ok(Some(resolved));
+        {
+            let range_type = {
+                let start_check = self.check_initializer_value(start, None)?;
+                let end_check = self.check_initializer_value(end, None)?;
+                let classify = |this: &Self, local_type: LocalType| -> Result<Option<PrimTy>, ()> {
+                    match local_type {
+                        LocalType::Concrete(primitive) if is_integer_primitive(primitive) => {
+                            Ok(Some(primitive))
+                        }
+                        LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                            let variable = this.literal_variables.get(id).ok_or(())?;
+                            if let Some(resolved) = variable.resolved {
+                                if is_integer_primitive(resolved) {
+                                    return Ok(Some(resolved));
+                                }
+                                return Err(());
                             }
-                            return Err(());
+                            if !is_integer_primitive(literal_variable_default_type(variable.kind)) {
+                                return Err(());
+                            }
+                            Ok(None)
                         }
-                        if !is_integer_primitive(literal_variable_default_type(variable.kind)) {
-                            return Err(());
-                        }
-                        Ok(None)
+                        _ => Err(()),
                     }
-                    _ => Err(()),
+                };
+                let start_class = classify(self, start_check.local_type)?;
+                let end_class = classify(self, end_check.local_type)?;
+                match (
+                    start_class,
+                    end_class,
+                    start_check.local_type,
+                    end_check.local_type,
+                ) {
+                    (Some(start_ty), Some(end_ty), _, _) if start_ty == end_ty => start_ty,
+                    (Some(start_ty), None, _, LocalType::LiteralVariable(id))
+                    | (Some(start_ty), None, _, LocalType::ErrorLiteralVariable(id)) => {
+                        self.resolve_literal_variable(id, start_ty)?;
+                        start_ty
+                    }
+                    (None, Some(end_ty), LocalType::LiteralVariable(id), _)
+                    | (None, Some(end_ty), LocalType::ErrorLiteralVariable(id), _) => {
+                        self.resolve_literal_variable(id, end_ty)?;
+                        end_ty
+                    }
+                    (None, None, _, _) => PrimTy::I64,
+                    _ => return Err(()),
                 }
             };
-            let start_class = classify(self, start_check.local_type)?;
-            let end_class = classify(self, end_check.local_type)?;
-            match (
-                start_class,
-                end_class,
-                start_check.local_type,
-                end_check.local_type,
-            ) {
-                (Some(start_ty), Some(end_ty), _, _) if start_ty == end_ty => start_ty,
-                (Some(start_ty), None, _, LocalType::LiteralVariable(id))
-                | (Some(start_ty), None, _, LocalType::ErrorLiteralVariable(id)) => {
-                    self.resolve_literal_variable(id, start_ty)?;
-                    start_ty
-                }
-                (None, Some(end_ty), LocalType::LiteralVariable(id), _)
-                | (None, Some(end_ty), LocalType::ErrorLiteralVariable(id), _) => {
-                    self.resolve_literal_variable(id, end_ty)?;
-                    end_ty
-                }
-                (None, None, _, _) => PrimTy::I64,
-                _ => return Err(()),
-            }
+            LocalType::Concrete(range_type)
+        } else {
+            let iterable_check = self.check_initializer_value(args[0].expr, None)?;
+            let LocalType::Composite(composite) = iterable_check.local_type else {
+                return Err(());
+            };
+            let Some(CompositeType::Array { elem, .. }) = self.composite_types.get(composite)
+            else {
+                return Err(());
+            };
+            *elem
         };
         // The single outer arm binds the hidden `%iter` — machinery —
         // and its body is the `ForLoop`-sourced loop whose tail matches
@@ -7242,8 +7255,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         else {
             return Err(());
         };
-        self.known_bindings
-            .insert(item_binding, LocalType::Concrete(start_type));
+        self.known_bindings.insert(item_binding, item_type);
         let ExprKind::Block(user_body) = some_arm.body.kind else {
             return Err(());
         };

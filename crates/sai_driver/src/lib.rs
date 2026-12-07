@@ -26368,7 +26368,8 @@ fn range_for_stmt_shape_is_supported(
             end: Some(_),
             ..
         }
-    ) {
+    ) && !matches!(args[0].expr.kind, ExprKind::Path(_))
+    {
         return false;
     }
     let [outer_arm] = arms else { return false };

@@ -37957,3 +37957,50 @@ fn array_len_method_checks() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+#[test]
+fn array_iteration_and_nested_for_loops_check() {
+    // The for-loop recognizer generalizes beyond range iterables: a
+    // path iterable typing to a composite array binds the loop variable
+    // to the element type. Nested loops cover the tail-position
+    // intercept — an inner for in last position inside the outer body
+    // block is the block tail, not a statement, so it routes through
+    // the unit-tail match checker rather than the statement checker.
+    for (label, source) in [
+        (
+            "array-iter-accumulate",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "array-iter-empty-body",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nfor x in items {\n}\n0\n}\n",
+        ),
+        (
+            "array-iter-composed-with-len-range",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor i in 0..items.len() {\ntotal += items[i]\n}\nfor x in items {\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "nested-range-tail-position",
+            "pub fn f(n: I32) -> I32 {\nfor i in 0..n {\nfor j in 0..n {\n}\n}\nn\n}\n",
+        ),
+        (
+            "nested-array-iteration",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nfor y in items {\ntotal += y\n}\n}\ntotal\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Strings are not iterable in the admitted slice — iteration over
+    // non-array non-range receivers stays gated.
+    let output = run_check(
+        "pub fn f(s: Str) -> I32 {\nfor x in s {\n}\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "str iteration should not check cleanly"
+    );
+}
