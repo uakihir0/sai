@@ -1158,7 +1158,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         // A nested block tail recurses — `-> N { { N(v: 0) } }`.
         if let ExprKind::Index(base, index) = tail.kind {
-            if let Ok(local_type) = self.check_builtin_index(*base, *index) {
+            if let Ok(local_type) = self.check_builtin_index(base, index) {
                 if matches!(local_type, LocalType::Nominal(def) if def == expected) {
                     self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                     return Ok(());

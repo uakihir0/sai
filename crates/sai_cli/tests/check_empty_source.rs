@@ -38035,3 +38035,25 @@ fn composite_nominal_arrays_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn composite_nominal_annotated_index_init_check() {
+    // Nominal-annotated lets accept indexed inits: extracting an enum
+    // element out of a composite array into a `let x: Option<T>` or
+    // `let x: E` binding typechecks through the kernel's Index arm in
+    // the nominal-annotated-tail checker.
+    for (label, source) in [
+        (
+            "annotated-index-extract",
+            "pub fn f(items: Array<Option<I32>, 4>) -> I32 {\nlet x: Option<I32> = items[0]\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "annotated-index-directret",
+            "pub fn f(items: Array<Option<I32>, 4>) -> Option<I32> {\nlet x: Option<I32> = items[0]\nx\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
