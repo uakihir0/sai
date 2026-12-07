@@ -16241,3 +16241,89 @@ shapes, (3) compositions of already-supported constructs across
 multi-item/multi-module packages, (4) stage-3 `sai:process` dependency
 resolution. The traits arc is the dominant unlock and should be the
 next major investment after the equality arc closes.
+
+---
+
+### IR-1402: Tail-position equality — kernel and scan pieces precisely located
+
+**Probe-verified state (post-#682 binary):** primitive tail equality
+`fn(a: I32, b: I32) -> Bool { a == b }` and let-bound equality PASS end
+to end; derived-enum tail equality FAILS. The scan shape layer admits
+binary tails generically (`is_supported_binary_tail` at driver 19841
+matches any `ExprKind::Binary`, admitted at 20020) — so the only gate
+for enum tail equality is the kernel.
+
+**Kernel gap precisely located.** `check_comparison` (sai_ty
+typeck/body.rs ~5104) extracts operands via `check_operand_local_type`
+which already yields `LocalType::Nominal(DefId)` — nominal operands hit
+`return Err(())` in the comparison paths. The contained kernel fix:
+for `Eq`/`Ne`, when both operand types are `LocalType::Nominal` with
+equal `DefId`s, return `LocalType::Concrete(PrimTy::Bool)` — the type
+identity is already there.
+
+**Enforcement caveat (important).** Kernel-level same-nominal equality
+is trait-evidence-free, so after the kernel fix *non-derived* enum tail
+equality would also pass — the if-condition enforcement (#682) lives in
+the pair-mainline scan shape only and does not cover tails. The tail
+arc therefore needs a scan-level enforcement piece of its own: binary
+equality tails must validate `PartialEq` derive evidence (same
+`nominal_type_derives_partial_eq` lookup) before admission, wherever
+the scan validates tail operand types. Mismatched-nominal comparisons
+stay conservatively gated either way.
+
+**Implementation order:** (1) kernel nominal fast path in
+`check_comparison` before the str/literal handling, (2) probe
+`enum-tail-eq` — if scan admission is truly generic it passes end to
+end, (3) scan enforcement for tail shapes mirroring #682, (4)
+regression matrix mirroring the if-condition cases.
+
+**Tail enforcement machinery (located).** Operand expressions in tail
+comparisons can be resolved through `resolved_plain_local_path_binding`
+(driver ~20799): simple path operands map to `Res::Local` bindings via
+`locals.paths`. The remaining piece for enforcement is a binding-to-
+type-annotation join — parameters are bindings, so the scan needs the
+owner signature's parameter types keyed by binding (or an equivalent
+table) to apply `nominal_type_derives_partial_eq` to operand types.
+Until that lands, non-derived enum tail equality passes end to end —
+the kernel fast path is evidence-free and binary-tail scan admission is
+generic. This is a known temporary spec-compliance hole confined to
+tail position; the corpus-critical if-condition shape is enforced.
+
+**Final join piece (located).** Scan parameter structures carry both
+`.binding` and `.ty` together (see `body_parameter.binding` uses at
+driver ~8891-9030 and the pair-mainline `first.ty`/`second.ty` uses) --
+the binding-to-type join needed for tail enforcement already exists in
+the scan parameter representation. Implementation: in the tail
+validation path, for `Binary(Eq|Ne, left, right)` tails, resolve simple
+path operands through `resolved_plain_local_path_binding`, match the
+bindings against the owner signature parameters, and apply
+`nominal_type_derives_partial_eq` to the matched type annotations; gate
+when an operand is enum-typed without evidence.
+
+**Revert decision (important).** The kernel fast path was reverted after
+the integration shard caught it bypassing scan-level enforcement
+globally: with evidence-free kernel equality, *non-derived* enum
+comparisons pass even in if-conditions, because general scan paths
+admit whatever the kernel checks successfully — the pair-mainline
+enforcement only gates its own specialized shape. Enforcement cannot
+live purely in scan admission while the kernel is the backstop. The
+correct design must thread trait evidence into the kernel itself (or
+guarantee scan enforcement covers every admission path); the kernel
+fast path is architecturally incompatible with evidence-free nominal
+equality. Tail-position equality therefore stays gated until
+evidence-aware kernel support lands.
+
+**Evidence-aware kernel design (resolved).** `PrimitiveBodyInput`
+(sai_ty typeck/body.rs ~30) already threads nominal typing context from
+the driver into the kernel: `nominal_initial_bindings`,
+`nominal_annotations`, `nominal_return_def`, `core_option_def`, and
+friends. Derive evidence can follow the same channel with no new
+plumbing architecture: add `partial_eq_nominals: Option<&HashSet<DefId>>`
+populated by the driver from item-tree entries whose validated attrs
+derive `PartialEq` (the same data the scan-level lookup already uses,
+but keyed by `DefId` — which is precisely what motivates the
+`DefId -> ErasedAstId` join, or a def-path-keyed variant). The kernel
+fast path then admits same-`DefId` nominal `Eq`/`Ne` only when the def
+is in the evidence set, making kernel semantics evidence-complete:
+scan admission paths can rely on the kernel as a sound backstop again,
+and the tail/equality shapes need no independent enforcement.
