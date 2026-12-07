@@ -16585,3 +16585,32 @@ kernel side needs array-receiver method typing where the current
 Str-signature path expects Str receivers. Corpus usage validates the
 return type choice: `for index in 0..services.len()` patterns iterate
 `USize` ranges directly.
+
+## Post array-iteration frontier: composite-nominal depth (corpus epic)
+
+Probe-verified frontier after array iteration + len + nested-for landed
+(PR #687/#688 era). Already working: mutable `var x: Option<U32> = None`,
+match on Option params/locals (incl. arms mutating outer bindings),
+`let x = E.A` variant values, variants as record constructor args,
+match on indexed *primitive* arrays, record field chains, array-of-
+primitive literals.
+
+Two precise gaps block the dominant corpus package shape
+(record with array-of-Option-of-record fields, indexed access, match):
+
+1. **Array literals with constructor elements** — `[Some(1), None]` and
+   `[R(x: 1), R(x: 2)]` fail even fully annotated
+   (`let items: Array<Option<I32>, 2> = ...`), while primitive array
+   literals and standalone annotated `Some(1)` both pass. Array literal
+   element checking does not type constructor expressions against the
+   composite element type.
+2. **Match on indexed Option elements** — `match items[0]` where
+   `items: Array<Option<I32>, 4>` fails, while indexed primitive match
+   passes. Composite extraction feeding enum-variant matching is the
+   gap (scan scrutinee admission and/or kernel scrutinee typing).
+
+Corpus-wide measurements: 46 failing packages use neither `borrow` nor
+sai-imports — composite-nominal depth is THEIR blocker. `borrow` params
+affect 64 files, sai:process-style imports 91 files (overlapping sets);
+`split_whitespace` only 2 files (noise, deprioritized). The composite-
+nominal epic is the highest-leverage remaining type-system work.
