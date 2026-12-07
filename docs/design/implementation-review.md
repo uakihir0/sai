@@ -16614,3 +16614,17 @@ sai-imports — composite-nominal depth is THEIR blocker. `borrow` params
 affect 64 files, sai:process-style imports 91 files (overlapping sets);
 `split_whitespace` only 2 files (noise, deprioritized). The composite-
 nominal epic is the highest-leverage remaining type-system work.
+
+### Composite-nominal implementation entry points (located)
+
+Gap 1 (array literals with constructor elements) kernel root cause:
+`check_value_against_local_type` (sai_ty) has no `LocalType::Nominal`
+case — hits `_ => Err(())` for `Option`/record elements. The nominal
+constructor checking logic already exists for annotated let inits
+(~3116-3125: `check_local_path`/`check_direct_call` compared against
+`LocalType::Nominal(site.def)`). Implementation: add a Nominal arm that
+checks constructor expressions against the expected def using the same
+comparison, handles None-valued paths, and produces proper diagnostics.
+Scan-side admission of constructor elements in array literals must be
+verified empirically after the kernel arm lands (banner shape alone
+does not discriminate the layers cheaply).
