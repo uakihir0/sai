@@ -16680,3 +16680,38 @@ foreign text machinery.
 Decision: banked as future arc — the representation change is justified
 but should land when scan production can be implemented in the same PR,
 since a kernel-only half is dead code.
+
+### Record composite-field epic — precise frontier map (probe-verified)
+
+Record DECLARATION field types gate upstream of everything else in
+owner scan admission. Probe matrix on composite-nominal binary:
+
+- `type P { x: I32 }` primitive field: PASS (baseline)
+- `type P { s: Str }`: PASS
+- `type R { x: I32 }` + `type P { r: R }` nominal field: PASS
+- `type P { xs: (I32, I32) }` tuple field: FAIL (declaration alone)
+- `type P { xs: Array<I32, 4> }` array field: FAIL (declaration alone)
+- `type P { r: Option<R> }` instantiated generic field: FAIL
+
+All composite/generic field types are uniformly unimplemented at the
+declaration-scan layer — the fixtures epic is this whole layer, not
+just arrays. Constructor-side infrastructure landed meanwhile:
+`ConstructorFieldType::Array { elem, len }` (Copy-preserving flat leaf,
+kernel interns and delegates to composite value checking), qualified
+constructor scan resolves `Array<Elem, N>` texts. Remaining for the
+epic: (1) declaration-scan admission of composite/generic field types,
+(2) array leaf resolution in the OTHER constructor-scan producers —
+there are ~8 ConstructorFieldType::Record construction sites in the
+driver (16404/16529 look like the main body-scan path), the qualified
+scan alone doesn't reach local unqualified constructors,
+(3) `Option` elem resolution needs record_type_defs in scan scope —
+probe Array<R>/Array<I32> elems first since they need no prelude
+channel.
+
+### ConstructorFieldType representation lesson
+
+The naive CompositeBindingShape-carrying variant kills Copy and ripples
+through ~11 kernel sites; the flat `Array { elem: ConstructorArrayElem,
+len }` leaf preserves Copy and compiles with only 2 additive gate arms.
+Pattern-payload positions gate conservatively (`return Err(())` /
+Error type) — fixtures only need constructor-arg checking.
