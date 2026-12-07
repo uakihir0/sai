@@ -13768,6 +13768,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             name,
             args: None,
         } = callee.kind
+            && args.is_empty()
+            && self
+                .input
+                .symbols
+                .resolve(name.sym)
+                .is_ok_and(|method| &*method == "len")
+        {
+            if let Ok(LocalType::Composite(composite)) = self.type_method_receiver(receiver) {
+                if matches!(
+                    self.composite_types.get(composite),
+                    Some(CompositeType::Array { .. })
+                ) {
+                    self.record_expression_type(
+                        expression.hir_id,
+                        LocalType::Concrete(PrimTy::USize),
+                    );
+                    return Ok(LocalType::Concrete(PrimTy::USize));
+                }
+            }
+        }
+        if let ExprKind::Field {
+            base: receiver,
+            name,
+            args: None,
+        } = callee.kind
             && matches!(
                 self.type_method_receiver(receiver),
                 Ok(LocalType::Concrete(

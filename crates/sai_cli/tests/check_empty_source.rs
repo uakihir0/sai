@@ -37927,3 +37927,33 @@ fn range_for_loops_check() {
         );
     }
 }
+#[test]
+fn array_len_method_checks() {
+    // Array `.len()` types as `USize` kernel-side: the receiver is a
+    // composite array type, so no scan-produced signature is involved —
+    // admission only whitelists the field-callee method shape, matching
+    // the integer builtin-method design. This closes the dominant corpus
+    // iteration pattern `for i in 0..items.len()`.
+    for (label, source) in [
+        (
+            "local-array-len",
+            "pub fn f() -> USize {\nlet items = [1, 2, 3]\nitems.len()\n}\n",
+        ),
+        (
+            "param-array-len",
+            "pub fn f(items: Array<I32, 4>) -> USize {\nitems.len()\n}\n",
+        ),
+        (
+            "len-as-range-end",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor i in 0..items.len() {\ntotal += 1\n}\ntotal\n}\n",
+        ),
+        (
+            "len-in-index-expression",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nitems[items.len() - 1]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
