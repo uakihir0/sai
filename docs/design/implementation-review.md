@@ -16443,3 +16443,65 @@ Watch: scan admission for the let/scrutinee shapes themselves must
 already admit constructor expressions — verified since the annotated
 variants pass, but confirm the unannotated let shape shares the same
 scan path before assuming.
+
+**Dead-end knowledge: Option leaf inference is NOT the unannotated-
+construction bottleneck.** A fully implemented instantiation-inference
+slice (scan walk detecting bare `Some(path)` payloads, inferring leaves
+from primitive-typed bindings, merging into `generic_instantiations`
+with conflict-gating) was built and evaluated, then reverted: the
+decisive experiment showed `let x = Some(count); x` already passes on
+unmodified main — the scan already reverse-anchors the leaf when the
+constructed value flows into an annotated position (return type).
+Meanwhile `let x = Some(count)` with the binding unused, or used in a
+match scrutinee, gates even WITH inference — because scan admission of
+the let/match shapes themselves is the real gate, not instantiation
+knowledge. The actual unannotated-construction work is scan-side
+shape admission for constructor-initialised lets and constructor
+scrutinees; instantiation inference contributes nothing until those
+shapes admit. Do not re-attempt the inference-first approach.
+
+**Range-for implementation design (the dominant corpus blocker — 101
+of 107 failing packages iterate).** Corpus usage: `for i in 0..n` is
+the dominant shape (529 range iterations vs 360 everything-else,
+including array iteration `for x in arr`, computed bounds
+`(a+1)..count`, and iterator methods like `split_whitespace`).
+
+Lowering (no work needed): `lower.rs` ~9060-9320 already desugars for
+loops into the iterator protocol with fully synthetic, marker-carrying
+nodes — outer `match` on a `Call` whose callee is a synthetic lang
+path (`PathRoot::Lang(LangItem::IntoIteratorIntoIter)`, types.rs ~33),
+binding `%iter`; the loop body is `ExprKind::Loop` with
+`LoopSource::ForLoop` containing `match %iter.next()` with
+`MatchSource::ForLoop` and Some/None arms (None => break).
+`ExprKind::Range { start, end }` exists (expressions.rs ~51) but the
+kernel only tree-walks it (body.rs ~18287) — no typing yet.
+
+Kernel gaps measured: `Loop` expressions currently require
+`LoopSource::Loop` — all other sources hard-gate (body.rs ~1597);
+`match` requires `MatchSource::Normal|IfLet|WhileLet` at five sites
+(2204/2422/7108/11666/12401) — ForLoop matches gate. While loops pass
+because `lower_while_expr` (~8876) lowers them in a shape the kernel
+already accepts; enum-match machinery including Call scrutinees typed
+as Nominal already works (body.rs ~2210-2225) — so if `.next()` could
+type as `Option<T>`, the Some/None arm checking would come almost free.
+
+Implementation concept: recognize the range-for desugar shape
+structurally in the kernel — the markers make it unambiguous. When the
+outer match scrutinee is a call to the synthetic IntoIteratorIntoIter
+lang path whose argument is `ExprKind::Range` with integer-typed
+bounds: bind `%iter` to a builtin range-iterator type (internal, not a
+user type); `.next()` on it types as the core `Option` nominal with
+the integer leaf; the ForLoop-sourced loop and match markers become
+admissible for exactly this shape; the loop pattern binding gets the
+leaf type and the body checks as unit. Ranges with non-integer or
+unresolvable bounds keep gating. Scan admission must additionally
+accept the source-level `for pat in range { ... }` shape — currently
+nothing admits it (check where statements validate shape in the scan
+walk). Array iteration `for x in arr` and method iterators are
+follow-up slices needing real IntoIterator resolution — out of scope
+for the first slice.
+
+Ordering note: even with for loops, corpus packages additionally need
+array field indexing (`roles[i]`), `.len()`, and unannotated
+constructor shapes — no single slice unlocks a package alone; land
+them as independent increments and measure the corpus scan after each.
