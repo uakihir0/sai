@@ -37747,6 +37747,42 @@ fn derived_enums_and_same_type_equality_check() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+    // Evidence flows into the kernel through the nominal typing
+    // context, so equality enforcement covers every expression
+    // position uniformly — tail-position comparisons on derived enums
+    // check, while the same shapes without `PartialEq` evidence keep
+    // gating.
+    for (label, source) in [
+        (
+            "derived-enum-equality-tail",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> Bool {\ne == g\n}\n",
+        ),
+        (
+            "derived-enum-inequality-tail",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> Bool {\ne != g\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    for (label, source) in [
+        (
+            "non-derived-enum-equality-tail",
+            "pub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> Bool {\ne == g\n}\n",
+        ),
+        (
+            "clone-only-enum-equality-tail",
+            "@derive(Clone)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> Bool {\ne == g\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must not check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     // Misuse keeps diagnosing: `@derive` on a function is an invalid
     // target, and duplicate traits in one derive list are rejected.
     for (label, source, code) in [

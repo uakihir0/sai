@@ -15569,6 +15569,7 @@ fn check_function_body_primitive_local_block(
     let mut initial_bindings = HashMap::new();
     let mut composite_initial_bindings = HashMap::new();
     let mut nominal_initial_bindings = HashMap::new();
+    let mut partial_eq_nominals = HashSet::new();
     // Generic nominal instantiations mentioned by this body's
     // signature, keyed by the nominal definition. The kernel compares
     // nominal types by their bare definition, so every mention of one
@@ -15669,6 +15670,9 @@ fn check_function_body_primitive_local_block(
                 // constructed or projected yet, so every use gates.
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
+                    if nominal_type_derives_partial_eq(*parameter.ty, inputs) {
+                        partial_eq_nominals.insert(def);
+                    }
                     if let TyKind::Path(path) = parameter.ty.kind {
                         if path.root == PathRoot::Plain && path.segments.len() == 1 {
                             // Field projections key on the record's
@@ -20403,6 +20407,7 @@ fn check_function_body_primitive_local_block(
             nominal_annotations: Some(&nominal_annotations),
             nominal_inferred_inits: Some(&nominal_inferred_inits),
             nominal_initial_bindings: Some(&nominal_initial_bindings),
+            partial_eq_nominals: Some(&partial_eq_nominals),
             nominal_return_def,
             core_option_def: inputs
                 .record_type_defs
@@ -87112,6 +87117,7 @@ property "shared"() {}
                 composite_return_shape: None,
                 composite_annotations: None,
                 nominal_annotations: None,
+                partial_eq_nominals: None,
                 nominal_initial_bindings: None,
                 nominal_return_def: None,
                 core_option_def: None,

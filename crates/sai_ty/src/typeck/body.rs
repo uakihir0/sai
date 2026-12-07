@@ -66,6 +66,12 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     /// slice one accepts only pass-through tails: a path whose binding
     /// is the same record type. Other tail shapes gate.
     pub nominal_return_def: Option<sai_hir::DefId>,
+    /// Nominal types with `PartialEq` evidence — the driver admits a
+    /// nominal type into this set only after validating a
+    /// `@derive(PartialEq)` spelling on its declaration, so kernel-side
+    /// equality stays evidence-complete: scan paths that never verified
+    /// a derivation leave the type out and the comparison keeps gating.
+    pub partial_eq_nominals: Option<&'a HashSet<sai_hir::DefId>>,
     /// The synthesized `sai:core` `Option` enum's nominal identity —
     /// builtin methods like the integer `checked_*` family yield
     /// `Option<Self>`, which primitive outputs cannot represent.
@@ -5127,6 +5133,27 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         ) {
             return Err(());
+        }
+
+        // Same-type nominal equality with `PartialEq` evidence yields
+        // `Bool` directly: fieldless enum comparisons are discriminant
+        // comparisons. The evidence set is populated by the driver only
+        // for types whose derivation it validated, so types without the
+        // implementation never reach this path — mismatched or
+        // evidence-free nominal uses keep gating through the existing
+        // unsupported paths.
+        if matches!(operator, BinOp::Eq | BinOp::Ne)
+            && let (Ok(LocalType::Nominal(left_def)), Ok(LocalType::Nominal(right_def))) = (
+                self.check_operand_local_type(left),
+                self.check_operand_local_type(right),
+            )
+            && left_def == right_def
+            && self
+                .input
+                .partial_eq_nominals
+                .is_some_and(|evidence| evidence.contains(&left_def))
+        {
+            return Ok(LocalType::Concrete(PrimTy::Bool));
         }
 
         // `Str` operands compare like primitives: all six operators are
