@@ -37804,6 +37804,30 @@ fn derived_enums_and_same_type_equality_check() {
             "{label} must diagnose TYPE_MISMATCH:\n{stdout}"
         );
     }
+    // Nominals never compare equal against literals either: integer,
+    // boolean, and string literals all diagnose against an enum
+    // operand, in either operand order.
+    for (label, source) in [
+        (
+            "enum-vs-integer-literal",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif e == 1 {\n1\n} else {\n2\n}\n}\n",
+        ),
+        (
+            "enum-vs-str-literal-tail",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> Bool {\ne == \"s\"\n}\n",
+        ),
+        (
+            "bool-literal-vs-enum",
+            "@derive(PartialEq)\npub enum E {\nA\nB\n}\npub fn f(e: E, g: E) -> I32 {\nif true == e {\n1\n} else {\n2\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+            "{label} must diagnose TYPE_MISMATCH:\n{stdout}"
+        );
+    }
     // Misuse keeps diagnosing: `@derive` on a function is an invalid
     // target, and duplicate traits in one derive list are rejected.
     for (label, source, code) in [

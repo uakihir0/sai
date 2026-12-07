@@ -5171,8 +5171,36 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         // operands propagate quietly since their own diagnostics
         // already recorded.
         if matches!(operator, BinOp::Eq | BinOp::Ne) {
+            // Literal operands never resolve through
+            // `check_operand_local_type` — it returns `Err` for them by
+            // design — so pair a resolved nominal against the literal
+            // spelling directly. `Str` literals are not primitive
+            // literals, so they report through the scalar operand.
+            let literal_operand = |expression: &'hir Expr<'hir>| match expression.kind {
+                ExprKind::Lit(Lit::Str(_)) => Some(NominalMismatchOperand::Scalar(ScalarType::Str)),
+                ExprKind::Lit(literal) => {
+                    primitive_literal_kind(literal).map(NominalMismatchOperand::Literal)
+                }
+                _ => None,
+            };
             let left_local = self.check_operand_local_type(left);
             let right_local = self.check_operand_local_type(right);
+            let literal_pair = match (&left_local, &right_local) {
+                (Ok(LocalType::Nominal(expected)), Err(())) => {
+                    literal_operand(right).map(|found| (*expected, found))
+                }
+                (Err(()), Ok(LocalType::Nominal(found))) => {
+                    literal_operand(left).map(|operand| (*found, operand))
+                }
+                _ => None,
+            };
+            if let Some((expected, found)) = literal_pair {
+                self.errors.push(PrimitiveBodyError {
+                    node: right.hir_id,
+                    kind: PrimitiveBodyErrorKind::NominalTypeMismatch { expected, found },
+                });
+                return Ok(LocalType::Concrete(PrimTy::Bool));
+            }
             if let (Ok(left_local), Ok(right_local)) = (left_local, right_local) {
                 let mismatch_pair = match (&left_local, &right_local) {
                     (LocalType::Nominal(expected), LocalType::Nominal(found))
