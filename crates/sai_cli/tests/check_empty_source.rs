@@ -38004,3 +38004,34 @@ fn array_iteration_and_nested_for_loops_check() {
         "str iteration should not check cleanly"
     );
 }
+#[test]
+fn composite_nominal_arrays_check() {
+    // Composite types gain nominal leaves: array literals with
+    // constructor elements (`Some`/`None`, record constructors) type
+    // against `Array<Option<T>, N>`/`Array<R, N>` annotations, and
+    // indexed elements of enum-typed arrays feed enum matching. User
+    // enums work in parameter position; the prelude `Option` leaf
+    // resolves through the name-based defs index.
+    for (label, source) in [
+        (
+            "record-constructor-elements",
+            "pub type R { x: I32 }\npub fn f() -> I32 {\nlet items: Array<R, 2> = [R(x: 1), R(x: 2)]\n1\n}\n",
+        ),
+        (
+            "option-some-none-elements",
+            "pub fn f() -> I32 {\nlet items: Array<Option<I32>, 2> = [Some(1), None]\n1\n}\n",
+        ),
+        (
+            "indexed-option-match-local",
+            "pub fn f() -> I32 {\nlet items: Array<Option<I32>, 2> = [Some(1), None]\nmatch items[0] {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "indexed-enum-match-param",
+            "pub enum E {\nA(I32)\nB\n}\npub fn f(items: Array<E, 4>) -> I32 {\nmatch items[0] {\nE.A(v) => v,\nE.B => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}

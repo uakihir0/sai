@@ -16327,3 +16327,41 @@ fast path then admits same-`DefId` nominal `Eq`/`Ne` only when the def
 is in the evidence set, making kernel semantics evidence-complete:
 scan admission paths can rely on the kernel as a sound backstop again,
 and the tail/equality shapes need no independent enforcement.
+
+### Composite-nominal landing state (post implementation-session)
+
+Implemented and probe-verified on `devin/composite-nominal`:
+
+- `CompositeBindingShape::Nominal(DefId)` leaf added; kernel interning
+  maps to `LocalType::Nominal`; only one exhaustive-match site needed
+  updating (display fn) — the enum's consumers were wildcard-tolerant
+- scan `resolve_composite_binding_shape` resolves nominal leaves via
+  `nominal_composite_leaf_def` — CRITICAL: must use the name-based
+  `record_type_defs` index for single-segment paths (that's how
+  prelude `Option` resolves — NOT through type_paths), falling back
+  to type_paths for qualified paths; generic args tolerated (kernel
+  granularity is def-only by design)
+- kernel `check_value_against_local_type` Nominal arm: constructor
+  calls via check_direct_call comparison, unit-variant paths via
+  `enum_unit_variant_sites` def equality (the tail-position pattern)
+- kernel `enum_scrutinee_def` handles `ExprKind::Index` scrutinees via
+  check_builtin_index — indexed enum elements now feed enum matching
+- scan scrutinee shape validation already admitted Index — no scan
+  change needed there
+
+Probe-verified working: record-ctor array literals, `[Some, None]`
+arrays, indexed matching on local Option arrays AND param user-enum
+arrays (`match items[0] { E.A(v) => .. }`).
+
+Remaining gaps (next arcs):
+1. `Array<Option<T>, N>` in PARAM position — name-based defs lookup
+   just added, verification pending (this is THE corpus fixtures+
+   logic pattern combined)
+2. Record constructor FIELDS typed as arrays — `ConstructorFieldType`
+   is Primitive/Str/Record only, no composite leaves — representation
+   extension needed for the corpus fixtures shape `rules: Array<..>`
+3. user-enum unit-variant paths as array ELEMENTS (`[E.A(1), E.B]`)
+   — `None` works but user-enum unit variant elements fail; likely
+   scan-side unit-variant site indexing coverage in element position
+4. `let x: Option<T> = items[0]` — annotated-let init requires
+   Path/Call, Index inits gate at the annotated-init checker

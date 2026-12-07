@@ -9695,6 +9695,7 @@ fn composite_binding_shape_display(shape: &sai_ty::typeck::body::CompositeBindin
     use sai_ty::typeck::body::CompositeBindingShape;
     match shape {
         CompositeBindingShape::Primitive(primitive) => const_primitive_name(*primitive).to_string(),
+        CompositeBindingShape::Nominal(_) => "nominal".to_string(),
         CompositeBindingShape::Tuple(elements) => {
             let rendered = elements
                 .iter()
@@ -15648,6 +15649,29 @@ fn check_function_body_primitive_local_block(
                 mutable_params.insert(body_parameter.binding);
             }
             _ => return Ok(None),
+        }
+        {
+            let mut parameter_instantiations = Vec::new();
+            collect_generic_instantiations_recursively(
+                *parameter.ty,
+                type_paths,
+                symbols,
+                inputs,
+                &mut parameter_instantiations,
+            );
+            for (seed_def, seed_instantiation) in parameter_instantiations {
+                match generic_instantiations.entry(seed_def) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if *entry.get() != seed_instantiation =>
+                    {
+                        return Ok(None);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(seed_instantiation);
+                    }
+                }
+            }
         }
         match resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs) {
             Some(FunctionDirectType::Primitive(parameter_type)) => {
@@ -28758,6 +28782,49 @@ fn transparent_generic_signature(
     })
 }
 
+/// Resolves a nominal (struct/enum) type path to its `DefId` for
+/// composite shape leaves, tolerating generic arguments: the kernel's
+/// `LocalType::Nominal` granularity intentionally does not track type
+/// argument consistency, so `Option<I32>` and `Option<U32>` share one
+/// leaf — matching how constructor checking already keys on defs.
+fn nominal_composite_leaf_def(
+    path: &HirPath<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_hir::DefId> {
+    if path.root != PathRoot::Plain {
+        return None;
+    }
+    if path.segments.len() == 1 {
+        let name = symbols.resolve(path.segments[0].name.sym).ok()?;
+        let normalized =
+            sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()));
+        if let Some(def) = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(normalized.as_str()).copied())
+        {
+            return Some(def);
+        }
+    }
+    let type_paths = type_paths?;
+    match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) if res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len() =>
+        {
+            Some(*def)
+        }
+        _ => None,
+    }
+}
+
 /// Resolve a parameter type into the kernel's composite binding shape:
 /// primitive leaves resolve through the direct fragment, tuple elements
 /// and array element types recurse (spec 6.5.1/5.4.2). `Str` and nominal
@@ -28789,6 +28856,11 @@ fn resolve_composite_binding_shape(
             Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements))
         }
         _ => {
+            if let TyKind::Path(path) = ty.kind {
+                if let Some(def) = nominal_composite_leaf_def(&path, type_paths, symbols, inputs) {
+                    return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+                }
+            }
             let (element_ty, len) =
                 resolve_const_array_type(ty, type_paths, target_cfg.pointer_width())?;
             let elem = resolve_composite_binding_shape(

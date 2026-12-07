@@ -141,6 +141,7 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompositeBindingShape {
     Primitive(PrimTy),
+    Nominal(sai_hir::DefId),
     Tuple(Vec<CompositeBindingShape>),
     Array {
         elem: Box<CompositeBindingShape>,
@@ -154,6 +155,7 @@ fn intern_composite_shape(
 ) -> LocalType {
     match shape {
         CompositeBindingShape::Primitive(primitive) => LocalType::Concrete(*primitive),
+        CompositeBindingShape::Nominal(def) => LocalType::Nominal(*def),
         CompositeBindingShape::Tuple(elements) => {
             let elements = elements
                 .iter()
@@ -1813,7 +1815,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.unify_composite_element(synthesized, local_type, expression.hir_id)
                 }
             }
-            LocalType::Nominal(_) => {
+            LocalType::Nominal(def) => {
+                if matches!(expression.kind, ExprKind::Path(_)) {
+                    if let Some(variant_def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&expression.hir_id))
+                        .copied()
+                    {
+                        if variant_def != def {
+                            return Err(());
+                        }
+                        self.record_expression_type(expression.hir_id, local_type);
+                        return Ok(());
+                    }
+                }
                 let synthesized = match expression.kind {
                     ExprKind::Path(_) => self.check_local_path(expression)?,
                     ExprKind::Call { .. } => self.check_direct_call(expression)?,
@@ -10874,6 +10890,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             && let Ok(LocalType::Nominal(def)) = self.check_local_path(scrutinee)
         {
             return Some(def);
+        }
+        if let ExprKind::Index(base, index) = scrutinee.kind {
+            if let Ok(LocalType::Nominal(def)) = self.check_builtin_index(base, index) {
+                self.record_expression_type(scrutinee.hir_id, LocalType::Nominal(def));
+                return Some(def);
+            }
         }
         if matches!(scrutinee.kind, ExprKind::Field { .. })
             && let Some(def) = self
