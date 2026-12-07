@@ -9695,6 +9695,7 @@ fn composite_binding_shape_display(shape: &sai_ty::typeck::body::CompositeBindin
     use sai_ty::typeck::body::CompositeBindingShape;
     match shape {
         CompositeBindingShape::Primitive(primitive) => const_primitive_name(*primitive).to_string(),
+        CompositeBindingShape::Nominal(_) => "nominal".to_string(),
         CompositeBindingShape::Tuple(elements) => {
             let rendered = elements
                 .iter()
@@ -13203,6 +13204,31 @@ fn scan_qualified_unit_variant_sites(
     sites
 }
 
+/// Parse a whitespace-tolerant `Array<Inner, N>` field type text into
+/// the inner type text and length, splitting at the top-level comma so
+/// nested generic arguments in the element type stay intact.
+fn parse_array_constructor_field_text(text: &str) -> Option<(String, usize)> {
+    let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = stripped.strip_prefix("Array<")?.strip_suffix('>')?;
+    let mut depth = 0usize;
+    let mut comma = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                comma = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let comma = comma?;
+    let elem_text = inner[..comma].to_string();
+    let len: usize = inner[comma + 1..].parse().ok()?;
+    Some((elem_text, len))
+}
+
 fn scan_qualified_constructor_sites(
     body: &sai_hir::body::Body<'_>,
     module_paths: &ModuleResolution,
@@ -13299,6 +13325,46 @@ fn scan_qualified_constructor_sites(
                 // field types stay out of this scan: their leaf
                 // consistency depends on the body's instantiation
                 // table, which does not exist yet at this scan point.
+                if let Some((elem_text, array_len)) = parse_array_constructor_field_text(type_text)
+                {
+                    let elem_base = elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                    let normalized_elem = sai_syntax::normalize_identifier(
+                        elem_base.strip_prefix("r#").unwrap_or(elem_base),
+                    );
+                    let elem = if let Some(primitive) =
+                        primitive_method_field_type(normalized_elem.as_str())
+                    {
+                        Some(sai_ty::typeck::body::ConstructorArrayElem::Primitive(
+                            primitive,
+                        ))
+                    } else if normalized_elem.as_str() == "Str" {
+                        Some(sai_ty::typeck::body::ConstructorArrayElem::Str)
+                    } else {
+                        foreign_records
+                            .iter()
+                            .find_map(|(def, scan)| {
+                                (scan.declared_name.as_str() == normalized_elem.as_str())
+                                    .then_some(*def)
+                            })
+                            .or_else(|| {
+                                foreign_enums.iter().find_map(|(def, scan)| {
+                                    (scan.declared_name.as_str() == normalized_elem.as_str())
+                                        .then_some(*def)
+                                })
+                            })
+                            .map(sai_ty::typeck::body::ConstructorArrayElem::Record)
+                    };
+                    if let Some(elem) = elem {
+                        site_fields.push((
+                            field_sym,
+                            sai_ty::typeck::body::ConstructorFieldType::Array {
+                                elem,
+                                len: array_len,
+                            },
+                        ));
+                        continue;
+                    }
+                }
                 if split_generic_type_text(type_text).is_some() {
                     valid = false;
                     break;
@@ -15648,6 +15714,29 @@ fn check_function_body_primitive_local_block(
                 mutable_params.insert(body_parameter.binding);
             }
             _ => return Ok(None),
+        }
+        {
+            let mut parameter_instantiations = Vec::new();
+            collect_generic_instantiations_recursively(
+                *parameter.ty,
+                type_paths,
+                symbols,
+                inputs,
+                &mut parameter_instantiations,
+            );
+            for (seed_def, seed_instantiation) in parameter_instantiations {
+                match generic_instantiations.entry(seed_def) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if *entry.get() != seed_instantiation =>
+                    {
+                        return Ok(None);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(seed_instantiation);
+                    }
+                }
+            }
         }
         match resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs) {
             Some(FunctionDirectType::Primitive(parameter_type)) => {
@@ -26368,7 +26457,8 @@ fn range_for_stmt_shape_is_supported(
             end: Some(_),
             ..
         }
-    ) {
+    ) && !matches!(args[0].expr.kind, ExprKind::Path(_))
+    {
         return false;
     }
     let [outer_arm] = arms else { return false };
@@ -28757,6 +28847,49 @@ fn transparent_generic_signature(
     })
 }
 
+/// Resolves a nominal (struct/enum) type path to its `DefId` for
+/// composite shape leaves, tolerating generic arguments: the kernel's
+/// `LocalType::Nominal` granularity intentionally does not track type
+/// argument consistency, so `Option<I32>` and `Option<U32>` share one
+/// leaf — matching how constructor checking already keys on defs.
+fn nominal_composite_leaf_def(
+    path: &HirPath<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_hir::DefId> {
+    if path.root != PathRoot::Plain {
+        return None;
+    }
+    if path.segments.len() == 1 {
+        let name = symbols.resolve(path.segments[0].name.sym).ok()?;
+        let normalized =
+            sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()));
+        if let Some(def) = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(normalized.as_str()).copied())
+        {
+            return Some(def);
+        }
+    }
+    let type_paths = type_paths?;
+    match type_paths.paths().get(&path.hir_id) {
+        Some(
+            res @ PathRes {
+                base: Res::Def(DefKind::Struct | DefKind::Enum, def),
+                ..
+            },
+        ) if res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len() =>
+        {
+            Some(*def)
+        }
+        _ => None,
+    }
+}
+
 /// Resolve a parameter type into the kernel's composite binding shape:
 /// primitive leaves resolve through the direct fragment, tuple elements
 /// and array element types recurse (spec 6.5.1/5.4.2). `Str` and nominal
@@ -28788,6 +28921,11 @@ fn resolve_composite_binding_shape(
             Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements))
         }
         _ => {
+            if let TyKind::Path(path) = ty.kind {
+                if let Some(def) = nominal_composite_leaf_def(&path, type_paths, symbols, inputs) {
+                    return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+                }
+            }
             let (element_ty, len) =
                 resolve_const_array_type(ty, type_paths, target_cfg.pointer_width())?;
             let elem = resolve_composite_binding_shape(

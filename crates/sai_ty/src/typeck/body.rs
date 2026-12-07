@@ -141,6 +141,7 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompositeBindingShape {
     Primitive(PrimTy),
+    Nominal(sai_hir::DefId),
     Tuple(Vec<CompositeBindingShape>),
     Array {
         elem: Box<CompositeBindingShape>,
@@ -154,6 +155,7 @@ fn intern_composite_shape(
 ) -> LocalType {
     match shape {
         CompositeBindingShape::Primitive(primitive) => LocalType::Concrete(*primitive),
+        CompositeBindingShape::Nominal(def) => LocalType::Nominal(*def),
         CompositeBindingShape::Tuple(elements) => {
             let elements = elements
                 .iter()
@@ -213,6 +215,20 @@ pub enum ConstructorFieldType {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+    Array {
+        elem: ConstructorArrayElem,
+        len: usize,
+    },
+}
+
+/// Flat element leaf of an array-typed constructor field: nested
+/// composites stay gated, but the flat shapes cover the fixture
+/// idioms (`Array<Option<Rule>, N>`, `Array<I32, N>`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConstructorArrayElem {
+    Primitive(PrimTy),
+    Str,
+    Record(sai_hir::DefId),
 }
 
 /// The `LocalType` a constructor leaf type installs for a binding:
@@ -223,6 +239,7 @@ fn local_type_of_leaf(leaf: ConstructorFieldType) -> LocalType {
         ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
         ConstructorFieldType::Str => LocalType::Str,
         ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+        ConstructorFieldType::Array { .. } => LocalType::Error(None),
     }
 }
 
@@ -1155,6 +1172,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .map(|_| ());
         }
         // A nested block tail recurses — `-> N { { N(v: 0) } }`.
+        if let ExprKind::Index(base, index) = tail.kind {
+            if let Ok(local_type) = self.check_builtin_index(base, index) {
+                if matches!(local_type, LocalType::Nominal(def) if def == expected) {
+                    self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
+                    return Ok(());
+                }
+            }
+            return Err(());
+        }
         if let ExprKind::Block(block) = tail.kind {
             return self.check_block_nominal_expected(block, expected);
         }
@@ -1813,6 +1839,32 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.unify_composite_element(synthesized, local_type, expression.hir_id)
                 }
             }
+            LocalType::Nominal(def) => {
+                if matches!(expression.kind, ExprKind::Path(_)) {
+                    if let Some(variant_def) = self
+                        .input
+                        .enum_unit_variant_sites
+                        .and_then(|sites| sites.get(&expression.hir_id))
+                        .copied()
+                    {
+                        if variant_def != def {
+                            return Err(());
+                        }
+                        self.record_expression_type(expression.hir_id, local_type);
+                        return Ok(());
+                    }
+                }
+                let synthesized = match expression.kind {
+                    ExprKind::Path(_) => self.check_local_path(expression)?,
+                    ExprKind::Call { .. } => self.check_direct_call(expression)?,
+                    _ => return Err(()),
+                };
+                if synthesized != local_type {
+                    return Err(());
+                }
+                self.record_expression_type(expression.hir_id, synthesized);
+                Ok(())
+            }
             _ => Err(()),
         }
     }
@@ -2196,6 +2248,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         arms: &'hir [Arm<'hir>],
         source: MatchSource,
     ) -> Result<(), ()> {
+        if source == MatchSource::ForLoop {
+            return self.check_range_for_loop(scrutinee, arms);
+        }
         // `if let`/`while let` desugar to spec-equivalent matches
         // (spec 6.14.2): the arm and scrutinee checking is
         // source-agnostic, so all three sources admit alike.
@@ -3151,6 +3206,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                    ConstructorFieldType::Array { .. } => return Err(()),
                 };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
                 self.known_bindings.insert(binding, local_type);
@@ -7127,60 +7183,70 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return Err(());
         }
-        let ExprKind::Range {
+        let item_type = if let ExprKind::Range {
             start: Some(start),
             end: Some(end),
             ..
         } = args[0].expr.kind
-        else {
-            return Err(());
-        };
-        let start_type = {
-            let start_check = self.check_initializer_value(start, None)?;
-            let end_check = self.check_initializer_value(end, None)?;
-            let classify = |this: &Self, local_type: LocalType| -> Result<Option<PrimTy>, ()> {
-                match local_type {
-                    LocalType::Concrete(primitive) if is_integer_primitive(primitive) => {
-                        Ok(Some(primitive))
-                    }
-                    LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
-                        let variable = this.literal_variables.get(id).ok_or(())?;
-                        if let Some(resolved) = variable.resolved {
-                            if is_integer_primitive(resolved) {
-                                return Ok(Some(resolved));
+        {
+            let range_type = {
+                let start_check = self.check_initializer_value(start, None)?;
+                let end_check = self.check_initializer_value(end, None)?;
+                let classify = |this: &Self, local_type: LocalType| -> Result<Option<PrimTy>, ()> {
+                    match local_type {
+                        LocalType::Concrete(primitive) if is_integer_primitive(primitive) => {
+                            Ok(Some(primitive))
+                        }
+                        LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                            let variable = this.literal_variables.get(id).ok_or(())?;
+                            if let Some(resolved) = variable.resolved {
+                                if is_integer_primitive(resolved) {
+                                    return Ok(Some(resolved));
+                                }
+                                return Err(());
                             }
-                            return Err(());
+                            if !is_integer_primitive(literal_variable_default_type(variable.kind)) {
+                                return Err(());
+                            }
+                            Ok(None)
                         }
-                        if !is_integer_primitive(literal_variable_default_type(variable.kind)) {
-                            return Err(());
-                        }
-                        Ok(None)
+                        _ => Err(()),
                     }
-                    _ => Err(()),
+                };
+                let start_class = classify(self, start_check.local_type)?;
+                let end_class = classify(self, end_check.local_type)?;
+                match (
+                    start_class,
+                    end_class,
+                    start_check.local_type,
+                    end_check.local_type,
+                ) {
+                    (Some(start_ty), Some(end_ty), _, _) if start_ty == end_ty => start_ty,
+                    (Some(start_ty), None, _, LocalType::LiteralVariable(id))
+                    | (Some(start_ty), None, _, LocalType::ErrorLiteralVariable(id)) => {
+                        self.resolve_literal_variable(id, start_ty)?;
+                        start_ty
+                    }
+                    (None, Some(end_ty), LocalType::LiteralVariable(id), _)
+                    | (None, Some(end_ty), LocalType::ErrorLiteralVariable(id), _) => {
+                        self.resolve_literal_variable(id, end_ty)?;
+                        end_ty
+                    }
+                    (None, None, _, _) => PrimTy::I64,
+                    _ => return Err(()),
                 }
             };
-            let start_class = classify(self, start_check.local_type)?;
-            let end_class = classify(self, end_check.local_type)?;
-            match (
-                start_class,
-                end_class,
-                start_check.local_type,
-                end_check.local_type,
-            ) {
-                (Some(start_ty), Some(end_ty), _, _) if start_ty == end_ty => start_ty,
-                (Some(start_ty), None, _, LocalType::LiteralVariable(id))
-                | (Some(start_ty), None, _, LocalType::ErrorLiteralVariable(id)) => {
-                    self.resolve_literal_variable(id, start_ty)?;
-                    start_ty
-                }
-                (None, Some(end_ty), LocalType::LiteralVariable(id), _)
-                | (None, Some(end_ty), LocalType::ErrorLiteralVariable(id), _) => {
-                    self.resolve_literal_variable(id, end_ty)?;
-                    end_ty
-                }
-                (None, None, _, _) => PrimTy::I64,
-                _ => return Err(()),
-            }
+            LocalType::Concrete(range_type)
+        } else {
+            let iterable_check = self.check_initializer_value(args[0].expr, None)?;
+            let LocalType::Composite(composite) = iterable_check.local_type else {
+                return Err(());
+            };
+            let Some(CompositeType::Array { elem, .. }) = self.composite_types.get(composite)
+            else {
+                return Err(());
+            };
+            *elem
         };
         // The single outer arm binds the hidden `%iter` — machinery —
         // and its body is the `ForLoop`-sourced loop whose tail matches
@@ -7242,8 +7308,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         else {
             return Err(());
         };
-        self.known_bindings
-            .insert(item_binding, LocalType::Concrete(start_type));
+        self.known_bindings.insert(item_binding, item_type);
         let ExprKind::Block(user_body) = some_arm.body.kind else {
             return Err(());
         };
@@ -10157,6 +10222,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                    ConstructorFieldType::Array { .. } => return Err(()),
                 };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
                 self.known_bindings.insert(binding, local_type);
@@ -10850,6 +10916,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             && let Ok(LocalType::Nominal(def)) = self.check_local_path(scrutinee)
         {
             return Some(def);
+        }
+        if let ExprKind::Index(base, index) = scrutinee.kind {
+            if let Ok(LocalType::Nominal(def)) = self.check_builtin_index(base, index) {
+                self.record_expression_type(scrutinee.hir_id, LocalType::Nominal(def));
+                return Some(def);
+            }
         }
         if matches!(scrutinee.kind, ExprKind::Field { .. })
             && let Some(def) = self
@@ -13028,10 +13100,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// later slice.
     fn check_constructor_leaf(
         &mut self,
-        expr: &Expr<'hir>,
+        expr: &'hir Expr<'hir>,
         expected: ConstructorFieldType,
     ) -> Result<(), ()> {
         match expected {
+            ConstructorFieldType::Array { elem, len } => {
+                let elem_type = match elem {
+                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
+                    ConstructorArrayElem::Str => LocalType::Str,
+                    ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+                };
+                let index = self.composite_types.len();
+                self.composite_types.push(CompositeType::Array {
+                    elem: elem_type,
+                    len,
+                });
+                self.check_value_against_local_type(expr, LocalType::Composite(index))
+            }
             ConstructorFieldType::Primitive(primitive) => self.check_expr_expected(expr, primitive),
             ConstructorFieldType::Str => {
                 self.check_str_annotated_initializer(expr)?;

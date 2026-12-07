@@ -37957,3 +37957,103 @@ fn array_len_method_checks() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+#[test]
+fn array_iteration_and_nested_for_loops_check() {
+    // The for-loop recognizer generalizes beyond range iterables: a
+    // path iterable typing to a composite array binds the loop variable
+    // to the element type. Nested loops cover the tail-position
+    // intercept — an inner for in last position inside the outer body
+    // block is the block tail, not a statement, so it routes through
+    // the unit-tail match checker rather than the statement checker.
+    for (label, source) in [
+        (
+            "array-iter-accumulate",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "array-iter-empty-body",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nfor x in items {\n}\n0\n}\n",
+        ),
+        (
+            "array-iter-composed-with-len-range",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor i in 0..items.len() {\ntotal += items[i]\n}\nfor x in items {\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "nested-range-tail-position",
+            "pub fn f(n: I32) -> I32 {\nfor i in 0..n {\nfor j in 0..n {\n}\n}\nn\n}\n",
+        ),
+        (
+            "nested-array-iteration",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nfor y in items {\ntotal += y\n}\n}\ntotal\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Strings are not iterable in the admitted slice — iteration over
+    // non-array non-range receivers stays gated.
+    let output = run_check(
+        "pub fn f(s: Str) -> I32 {\nfor x in s {\n}\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "str iteration should not check cleanly"
+    );
+}
+#[test]
+fn composite_nominal_arrays_check() {
+    // Composite types gain nominal leaves: array literals with
+    // constructor elements (`Some`/`None`, record constructors) type
+    // against `Array<Option<T>, N>`/`Array<R, N>` annotations, and
+    // indexed elements of enum-typed arrays feed enum matching. User
+    // enums work in parameter position; the prelude `Option` leaf
+    // resolves through the name-based defs index.
+    for (label, source) in [
+        (
+            "record-constructor-elements",
+            "pub type R { x: I32 }\npub fn f() -> I32 {\nlet items: Array<R, 2> = [R(x: 1), R(x: 2)]\n1\n}\n",
+        ),
+        (
+            "option-some-none-elements",
+            "pub fn f() -> I32 {\nlet items: Array<Option<I32>, 2> = [Some(1), None]\n1\n}\n",
+        ),
+        (
+            "indexed-option-match-local",
+            "pub fn f() -> I32 {\nlet items: Array<Option<I32>, 2> = [Some(1), None]\nmatch items[0] {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "indexed-enum-match-param",
+            "pub enum E {\nA(I32)\nB\n}\npub fn f(items: Array<E, 4>) -> I32 {\nmatch items[0] {\nE.A(v) => v,\nE.B => 0,\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn composite_nominal_annotated_index_init_check() {
+    // Nominal-annotated lets accept indexed inits: extracting an enum
+    // element out of a composite array into a `let x: Option<T>` or
+    // `let x: E` binding typechecks through the kernel's Index arm in
+    // the nominal-annotated-tail checker.
+    for (label, source) in [
+        (
+            "annotated-index-extract",
+            "pub fn f(items: Array<Option<I32>, 4>) -> I32 {\nlet x: Option<I32> = items[0]\nmatch x {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "annotated-index-directret",
+            "pub fn f(items: Array<Option<I32>, 4>) -> Option<I32> {\nlet x: Option<I32> = items[0]\nx\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
