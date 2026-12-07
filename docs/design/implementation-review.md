@@ -16651,3 +16651,32 @@ Implementation order: scan shape resolution → scan admission → kernel
 arm verification → constructor-arg arrays (the corpus fixtures shape)
 → indexed-Option matching. The kernel arm is correct-in-itself and
 should land with the scan work as one PR.
+
+### ConstructorFieldType composite arc — attempted design and cost assessment
+
+Attempted: adding `ConstructorFieldType::Composite(CompositeBindingShape)`
+so record constructor fields typed as arrays (`rules: Array<Option<Rule>,
+8>` — the universal corpus fixtures shape) can check constructor args.
+Reverted after cost assessment — full design here for the next attempt:
+
+Kernel side (mechanical, ~1-2 cycles): the variant kills the `Copy`
+derive, rippling through ~11 sites (`.copied()` → `.cloned()` on
+binding-pair iterators, match arms at 3182/10197 pattern payload
+positions — gate those conservatively — plus `local_type_of_leaf`
+needing the composite arena passed in, and the real arm in
+`check_constructor_leaf`: intern the shape then reuse
+`check_value_against_local_type`, which already handles array literals
+with nominal elements).
+
+Scan side (the real cost, 4+ cycles): constructor field types are
+built through layered machinery — `scan.fields` is a primitive-only
+name index, foreign records/enums resolve through string type texts
+(`composite_type_texts` with whitespace-stripped comparisons) and
+`ForeignPayloadLeaf`. Composite field resolution needs a parallel
+shape-resolution path reusing `resolve_composite_binding_shape` on
+real HIR types where available (local records) before attempting the
+foreign text machinery.
+
+Decision: banked as future arc — the representation change is justified
+but should land when scan production can be implemented in the same PR,
+since a kernel-only half is dead code.
