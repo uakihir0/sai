@@ -16327,3 +16327,66 @@ fast path then admits same-`DefId` nominal `Eq`/`Ne` only when the def
 is in the evidence set, making kernel semantics evidence-complete:
 scan admission paths can rely on the kernel as a sound backstop again,
 and the tail/equality shapes need no independent enforcement.
+
+**Mismatched-comparison diagnostic slice (analysis).** The kernel error
+enum already carries `TypeMismatch { expected: PrimTy, found: PrimTy }`
+(typeck/body.rs ~401) but it is primitive-only — nominal types have no
+representation in diagnostic variants, so `E == F` or `E == 1` today
+falls through `check_comparison` to `Err(())` and surfaces as
+unsupported/incomplete instead of a spec type-mismatch diagnostic.
+The slice needs (a) nominal-aware error payloads (e.g. a
+`ScalarTypeMismatch`-style extension keyed by `DefId` or a new
+`NominalTypeMismatch` variant, noting the existing precedent at ~476
+for positions `PrimTy` cannot name), (b) `check_comparison` emitting
+the mismatch when both operands resolve but their types differ —
+including nominal-vs-primitive and distinct-nominal pairs — instead of
+collapsing into the generic error, and (c) driver-side verification
+that the diagnostic surfaces rather than being swallowed into scan
+incompleteness (check how existing `TypeMismatch` errors flow through
+the owner-aware scan before assuming; several kernel errors are only
+rendered when the scan admits the shape).
+
+**Correction/amplification — mismatch infrastructure mostly exists.**
+`PrimitiveBodyErrorKind::NominalTypeMismatch { expected, found }` is
+already defined (typeck/body.rs ~499) with `NominalMismatchOperand`
+covering even literal operands, the kernel already emits it at four
+construction/annotation sites (1178/1189/1319/1376), and the driver
+renders it through a diagnostic path that resolves `DefId`s back to
+type names (lib.rs ~27007). The remaining slice is therefore small:
+`check_comparison` should emit the mismatch when both operands resolve
+to types that differ (distinct nominals, nominal-vs-primitive,
+nominal-vs-literal) instead of collapsing to `Err(())` — verify how
+kernel errors interact with scan admission first, since the rendering
+path at 26927-27020 suggests errors do surface for admitted shapes.
+
+**Record-typed parameters are barely scan-admitted at all (major corpus
+frontier).** Probes: `fn f(a: S) -> I32 { 1 }` with a primitive-field
+record FAILS with the banner while the enum equivalent passes; even
+field access `a.x` gates. Struct equality (`a == b` with
+`@derive(PartialEq)`) therefore gates scan-side before the kernel ever
+sees it — the kernel evidence fast path would already accept it,
+since evidence populates for any nominal type with a validated derive.
+The struct-PartialEq slice is consequently NOT a kernel/derive
+semantics task: it is blocked on the general scan-admission shapes for
+record-typed parameters, which is also one of the broadest corpus
+frontier items (record construction/projection machinery exists —
+`record_constructor_sites`, `nominal_field_projections` — so admission
+shapes must exist somewhere; find which shapes admit record params and
+why trivial single-param shapes are not among them).
+
+**Scan admission architecture clarification.** Record/enum-typed
+parameters are admitted only in shape-specialized paths: the
+Str-pipeline shape requires `sig.ret == Str` (lib.rs ~9012-9025,
+`nominal_parameter` there feeds only Str-returning scans), the
+enum-equality nominal arm covers same-type comparison pairs, and
+record *returns* are explicitly rejected at ~9466
+(`FunctionDirectType::Record` return => Unsupported). There is no
+general opaque-nominal-parameter admission for primitive-returning
+positions — which is why even `fn f(a: S) -> I32 { 1 }` gates. The
+struct-PartialEq slice and much of the corpus frontier share this one
+blocker: extending scan admission must decide how much of the body a
+nominal parameter may do (nothing? field projection? comparisons?)
+while keeping kernel-support completeness. A minimal first slice:
+admit nominal params in primitive-returning shapes when the body never
+projects or compares them — trivially kernel-safe because opaque
+nominals already gate every use.
