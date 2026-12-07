@@ -1813,6 +1813,18 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.unify_composite_element(synthesized, local_type, expression.hir_id)
                 }
             }
+            LocalType::Nominal(_) => {
+                let synthesized = match expression.kind {
+                    ExprKind::Path(_) => self.check_local_path(expression)?,
+                    ExprKind::Call { .. } => self.check_direct_call(expression)?,
+                    _ => return Err(()),
+                };
+                if synthesized != local_type {
+                    return Err(());
+                }
+                self.record_expression_type(expression.hir_id, synthesized);
+                Ok(())
+            }
             _ => Err(()),
         }
     }
