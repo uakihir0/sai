@@ -38275,3 +38275,43 @@ fn array_field_projection_iteration_checks() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn nominal_array_element_indexing_checks() {
+    // `xs[0]` over an array of records reads as the element's nominal
+    // identity — the composite shape the signature scan resolved carries
+    // the element def, so copies and direct projections of indexed
+    // elements type exactly like record-typed field projections.
+    for (label, source) in [
+        (
+            "indexed-copy-projection",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub pm25: U32\n}\npub fn f(xs: Array<Reading, 4>) -> U32 {\n    let r = xs[0]\n    r.pm25\n}\n",
+        ),
+        (
+            "indexed-direct-projection",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub pm25: U32\n}\npub fn f(xs: Array<Reading, 4>) -> U32 {\n    xs[0].pm25\n}\n",
+        ),
+        (
+            "primitive-index-control",
+            "pub fn f(xs: Array<U32, 4>) -> U32 {\n    xs[0] + xs[1]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn nominal_array_element_unknown_fields_gate() {
+    // An unknown field through an indexed record element is
+    // `UNKNOWN_FIELD` exactly like any other projection — nominal
+    // element typing must never weaken field resolution.
+    let output = run_check(
+        "@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub pm25: U32\n}\npub fn f(xs: Array<Reading, 4>) -> U32 {\n    let r = xs[0]\n    r.nonexistent\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success(), "unknown field must gate");
+}

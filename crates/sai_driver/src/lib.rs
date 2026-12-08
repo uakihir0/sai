@@ -17166,7 +17166,7 @@ fn check_function_body_primitive_local_block(
                                         ty: Option<&Ty<'_>>,
                                         init: &HirExpr<'_>| {
                 if let PatKind::Binding { binding, .. } = pat.kind {
-                    if matches!(init.kind, ExprKind::Field { .. }) {
+                    if matches!(init.kind, ExprKind::Field { .. } | ExprKind::Index(..)) {
                         projection_copy_inits.insert(init.hir_id, binding);
                     }
                     if matches!(
@@ -19453,12 +19453,13 @@ fn check_function_body_primitive_local_block(
                                 };
                                 record_name
                             }
-                        } else if let ExprKind::Field { .. } = base.kind {
+                        } else if let ExprKind::Field { .. } | ExprKind::Index(..) = base.kind {
                             // `o.inner.x` — a chained projection reads through
                             // the inner projection's nominal record type
                             // (spec 6.7.1). The scan runs to a fixpoint, so
                             // the inner entry is present regardless of visit
-                            // order.
+                            // order. An indexed base (`xs[0].x`) reads the
+                            // same nominal entry the array-element scan keys.
                             let Some(inner_def) = merged_nominal_fields.get(&base.hir_id) else {
                                 return;
                             };
@@ -19697,6 +19698,35 @@ fn check_function_body_primitive_local_block(
                                 }
                             }
                         }
+                    });
+                    // `xs[0]` over an array whose elements are nominal —
+                    // the composite shape the signature scan resolved
+                    // carries the element def, so the index expression
+                    // reads as that nominal identity exactly like a
+                    // record-typed field projection does.
+                    visit_block_expressions(body_block, &mut |expression| {
+                        let ExprKind::Index(base, _) = expression.kind else {
+                            return;
+                        };
+                        let ExprKind::Path(path) = base.kind else {
+                            return;
+                        };
+                        let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                        else {
+                            return;
+                        };
+                        let Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                            elem, ..
+                        }) = composite_initial_bindings.get(&binding)
+                        else {
+                            return;
+                        };
+                        let sai_ty::typeck::body::CompositeBindingShape::Nominal(def) =
+                            elem.as_ref()
+                        else {
+                            return;
+                        };
+                        merged_nominal_fields.insert(expression.hir_id, *def);
                     });
                     // `let i = o.inner` — once the scan names the
                     // projection's record type, the binding copies it,
