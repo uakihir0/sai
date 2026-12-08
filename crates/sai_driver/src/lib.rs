@@ -16505,7 +16505,17 @@ fn check_function_body_primitive_local_block(
                         );
                         return;
                     }
-                    let elem =
+                    // A non-generic nominal element — `Array<R, 4>`
+                    // for a record `R` — resolves through the
+                    // annotation walker: `resolve_function_direct_type`
+                    // bottoms out in const-literal types and never
+                    // yields its `Record` variant, so the record row
+                    // needs this dedicated resolution.
+                    let elem = if let Some(def) =
+                        record_annotation_type_def(&elem_ty, type_paths, symbols, inputs)
+                    {
+                        sai_ty::typeck::body::ConstructorArrayElem::Record(def)
+                    } else {
                         match resolve_function_direct_type(elem_ty, type_paths, symbols, inputs) {
                             Some(FunctionDirectType::Primitive(primitive)) => {
                                 sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
@@ -16517,7 +16527,8 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorArrayElem::Record(def)
                             }
                             _ => return,
-                        };
+                        }
+                    };
                     array_filled_sites.insert(expression.hir_id, (elem, array_len));
                 });
                 while let Some(def) = transitive_pending.pop() {
@@ -17230,6 +17241,50 @@ fn check_function_body_primitive_local_block(
                                 nominal_binding_record_names.get(&source).cloned()
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
+                            }
+                        }
+                    }
+                    // Composite array shapes reach bindings three ways:
+                    // an annotation spells the array type exactly like a
+                    // parameter does, a `.filled` construction keys the
+                    // element type scan-side, and a copy of a composite
+                    // binding propagates through the copy-edge pass
+                    // below. Without the shape the kernel cannot type
+                    // indexing, so every element access on a let-bound
+                    // array gated.
+                    if let Some(ty) = ty {
+                        if let Some(shape) = resolve_composite_binding_shape(
+                            *ty, type_paths, symbols, inputs, target_cfg,
+                        ) {
+                            if !matches!(
+                                shape,
+                                sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
+                            ) {
+                                composite_initial_bindings.insert(binding, shape);
+                            }
+                        }
+                    }
+                    if let ExprKind::Call { .. } = init.kind {
+                        if let Some((elem, len)) = array_filled_sites.get(&init.hir_id).copied() {
+                            let elem_shape = match elem {
+                                sai_ty::typeck::body::ConstructorArrayElem::Primitive(
+                                    primitive,
+                                ) => Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                                    primitive,
+                                )),
+                                sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
+                                    Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
+                                }
+                                sai_ty::typeck::body::ConstructorArrayElem::Str => None,
+                            };
+                            if let Some(elem_shape) = elem_shape {
+                                composite_initial_bindings.insert(
+                                    binding,
+                                    sai_ty::typeck::body::CompositeBindingShape::Array {
+                                        elem: Box::new(elem_shape),
+                                        len,
+                                    },
+                                );
                             }
                         }
                     }
@@ -19704,6 +19759,28 @@ fn check_function_body_primitive_local_block(
                     // carries the element def, so the index expression
                     // reads as that nominal identity exactly like a
                     // record-typed field projection does.
+                    // Copy edges are forward-only — a binding copies
+                    // only what already exists — so one ordered pass
+                    // before the keying walks seeds copied array
+                    // bindings early enough for indexing and iteration
+                    // to key on the first pass. The fixpoint's own
+                    // propagation remains as the backstop for shapes
+                    // that only appear mid-fixpoint.
+                    for _ in 0..copy_edges.len() + 1 {
+                        let mut changed = false;
+                        for (source, target) in &copy_edges {
+                            if composite_initial_bindings.contains_key(target) {
+                                continue;
+                            }
+                            if let Some(shape) = composite_initial_bindings.get(source).cloned() {
+                                composite_initial_bindings.insert(*target, shape);
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Index(base, _) = expression.kind else {
                             return;
@@ -20120,6 +20197,15 @@ fn check_function_body_primitive_local_block(
                             nominal_binding_record_names.insert(*target, record_name);
                         }
                     }
+                    for (source, target) in &copy_edges {
+                        if composite_initial_bindings.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(shape) = composite_initial_bindings.get(source).cloned() {
+                            composite_initial_bindings.insert(*target, shape);
+                        }
+                    }
+
                     let entries_after = merged_fields.len()
                         + merged_nominal_fields.len()
                         + merged_str_fields.len()
