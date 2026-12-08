@@ -20351,6 +20351,30 @@ fn check_function_body_primitive_local_block(
             _ => {}
         });
     }
+    // Match pattern payloads instantiate through the scrutinee binding:
+    // `match x { Some(r) => .. }` with `x: Option<Rule>` types `r` at
+    // `Rule` regardless of other instantiations in the body. Keyed per
+    // pattern hir id for the re-substitution below.
+    let mut pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    if let ExprKind::Block(body_block) = body.value.kind {
+        visit_block_expressions(body_block, &mut |expression| {
+            let ExprKind::Match { scrutinee, arms, .. } = expression.kind else {
+                return;
+            };
+            let ExprKind::Path(path) = scrutinee.kind else {
+                return;
+            };
+            let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
+                return;
+            };
+            let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                return;
+            };
+            for arm in arms.iter() {
+                pattern_instantiations.insert(arm.pat.hir_id, instantiation.clone());
+            }
+        });
+    }
     // Per-site instantiation resolution: a constructor sitting in an
     // instantiation-known position (an annotated initializer today)
     // re-keys its payload through that instantiation instead of the
@@ -20400,6 +20424,63 @@ fn check_function_body_primitive_local_block(
                 InstantiationLeaf::Unit => sai_ty::typeck::body::ConstructorFieldType::Unit,
             };
             enum_tuple_variant_sites.insert(*hir_id, (def, vec![payload]));
+        }
+    }
+    // Pattern payloads re-key the same way constructor payloads do:
+    // core variants index their params by declaration order — Option
+    // `Some` is 0/`T`, Result `Ok` is 0/`T`, Result `Err` is 1/`E`.
+    if !pattern_instantiations.is_empty() {
+        let core_option_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Option").copied());
+        let core_result_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Result").copied());
+        for (hir_id, instantiation) in &pattern_instantiations {
+            let Some(site) = enum_pattern_sites.get(hir_id).cloned() else {
+                continue;
+            };
+            if !site.record.is_none() {
+                continue;
+            }
+            if site.payload.is_empty() {
+                continue;
+            }
+            let param_index = if Some(site.def) == core_option_def && site.variant == 0 {
+                0usize
+            } else if Some(site.def) == core_result_def && site.variant == 0 {
+                0usize
+            } else if Some(site.def) == core_result_def && site.variant == 1 {
+                1usize
+            } else {
+                continue;
+            };
+            let Some(leaf) = instantiation.get(param_index) else {
+                continue;
+            };
+            let payload = match leaf {
+                InstantiationLeaf::Primitive(primitive) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                }
+                InstantiationLeaf::Str => sai_ty::typeck::body::ConstructorFieldType::Str,
+                InstantiationLeaf::Nominal(nominal_def) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Record(*nominal_def)
+                }
+                InstantiationLeaf::Unit => sai_ty::typeck::body::ConstructorFieldType::Unit,
+            };
+            enum_pattern_sites.insert(
+                *hir_id,
+                sai_ty::typeck::body::EnumPatternSite {
+                    def: site.def,
+                    variant: site.variant,
+                    payload: vec![payload],
+                    record: None,
+                },
+            );
         }
     }
     *inputs.enum_tuple_variant_sites.borrow_mut() = if enum_tuple_variant_sites.is_empty() {
