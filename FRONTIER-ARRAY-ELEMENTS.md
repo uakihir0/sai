@@ -56,3 +56,14 @@ it. Investigate where the scan sees the desugared for-in structure.
 - Iteration-binding projections (`reading.pm25` in `for reading in xs`) likely
   need the desugared iterator match-arm binding seeded the same way — check how
   scan sees IntoIterator desugar structure first
+
+## Implementation shortcut discovered
+
+`CompositeBindingShape::Nominal(DefId)` ALREADY EXISTS (body.rs:144) with
+`composite_initial_bindings` carrying full shapes (incl. Nominal array elements)
+into the kernel. The scan builds these shapes from signatures (driver ~54849).
+So the epic is PURELY scan-side propagation: extend the projection/indexing
+fixpoint so that (a) index expressions over Array{Nominal} bases record nominal
+types in a side table, (b) copies seed nominal_binding_record_names, (c) the
+existing nominal projection/call-arg admissions read those tables unchanged.
+No kernel work, no new type representations needed.
