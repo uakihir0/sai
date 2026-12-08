@@ -16255,7 +16255,14 @@ fn check_function_body_primitive_local_block(
                             .and_then(|foreign| foreign.get(&def))
                             .map(|scan| scan.composite_type_texts.values().cloned().collect())
                             .unwrap_or_default();
-                        for type_text in foreign_texts {
+                        let mut foreign_text_worklist = foreign_texts;
+                        while let Some(type_text) = foreign_text_worklist.pop() {
+                            if let Some((elem_text, _)) =
+                                parse_array_constructor_field_text(&type_text)
+                            {
+                                foreign_text_worklist.push(elem_text);
+                                continue;
+                            }
                             if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
                                 let normalized_base = sai_syntax::normalize_identifier(
                                     base.strip_prefix("r#").unwrap_or(base.as_str()),
@@ -16331,46 +16338,55 @@ fn check_function_body_primitive_local_block(
                         continue;
                     };
                     for (_, type_text, _) in &parsed.fields {
-                        if let Some((base, arg_texts)) = split_generic_type_text(type_text) {
-                            let base_def = inputs
-                                .record_type_defs
-                                .borrow()
-                                .as_ref()
-                                .and_then(|defs| defs.get(base.as_str()).copied());
-                            let Some(base_def) = base_def else {
+                        let mut field_text_worklist = vec![type_text.clone()];
+                        while let Some(type_text) = field_text_worklist.pop() {
+                            if let Some((elem_text, _)) =
+                                parse_array_constructor_field_text(&type_text)
+                            {
+                                field_text_worklist.push(elem_text);
                                 continue;
-                            };
-                            let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
-                                .iter()
-                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                .collect();
-                            if let Some(leaves) = leaves {
-                                for leaf in &leaves {
-                                    if let InstantiationLeaf::Nominal(leaf_def) = leaf {
-                                        transitive_pending.push(*leaf_def);
+                            }
+                            if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
+                                let base_def = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(base.as_str()).copied());
+                                let Some(base_def) = base_def else {
+                                    continue;
+                                };
+                                let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
+                                    .iter()
+                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                    .collect();
+                                if let Some(leaves) = leaves {
+                                    for leaf in &leaves {
+                                        if let InstantiationLeaf::Nominal(leaf_def) = leaf {
+                                            transitive_pending.push(*leaf_def);
+                                        }
+                                    }
+                                    // Vacant-only insertion: explicit
+                                    // mentions already occupy the table,
+                                    // and an earlier transitive seed wins
+                                    // over a conflicting later one.
+                                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                                        generic_instantiations.entry(base_def)
+                                    {
+                                        slot.insert(leaves);
                                     }
                                 }
-                                // Vacant-only insertion: explicit
-                                // mentions already occupy the table,
-                                // and an earlier transitive seed wins
-                                // over a conflicting later one.
-                                if let std::collections::hash_map::Entry::Vacant(slot) =
-                                    generic_instantiations.entry(base_def)
+                            } else {
+                                let normalized = sai_syntax::normalize_identifier(
+                                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
+                                );
+                                if let Some(field_def) = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(normalized.as_str()).copied())
                                 {
-                                    slot.insert(leaves);
+                                    transitive_pending.push(field_def);
                                 }
-                            }
-                        } else {
-                            let normalized = sai_syntax::normalize_identifier(
-                                type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
-                            );
-                            if let Some(field_def) = inputs
-                                .record_type_defs
-                                .borrow()
-                                .as_ref()
-                                .and_then(|defs| defs.get(normalized.as_str()).copied())
-                            {
-                                transitive_pending.push(field_def);
                             }
                         }
                     }
@@ -17357,14 +17373,38 @@ fn check_function_body_primitive_local_block(
                         }
                         Some(def)
                     };
+                    let array_constructor_field_leaf = |ty: &String| {
+                        let (elem_text, array_len) =
+                            parse_array_constructor_field_text(ty.as_str())?;
+                        let elem_base = elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                        let normalized_elem = sai_syntax::normalize_identifier(
+                            elem_base.strip_prefix("r#").unwrap_or(elem_base),
+                        );
+                        let elem = if let Some(primitive) =
+                            primitive_method_field_type(normalized_elem.as_str())
+                        {
+                            sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                        } else if normalized_elem.as_str() == "Str" {
+                            sai_ty::typeck::body::ConstructorArrayElem::Str
+                        } else {
+                            let elem_def = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(normalized_elem.as_str()).copied())?;
+                            sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
+                        };
+                        Some((elem, array_len))
+                    };
                     let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
                             || composite_fields.is_some_and(|composite| {
-                                composite
-                                    .get(field.as_str())
-                                    .is_some_and(|ty| composite_field_def(ty).is_some())
+                                composite.get(field.as_str()).is_some_and(|ty| {
+                                    composite_field_def(ty).is_some()
+                                        || array_constructor_field_leaf(ty).is_some()
+                                })
                             })
                     }) {
                         return;
@@ -17428,6 +17468,14 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
                             } else if str_fields.contains(normalized_field.as_str()) {
                                 sai_ty::typeck::body::ConstructorFieldType::Str
+                            } else if let Some((elem, array_len)) = composite_fields
+                                .and_then(|composite| composite.get(normalized_field.as_str()))
+                                .and_then(&array_constructor_field_leaf)
+                            {
+                                sai_ty::typeck::body::ConstructorFieldType::Array {
+                                    elem,
+                                    len: array_len,
+                                }
                             } else if let Some(field_def) = composite_fields
                                 .and_then(|composite| composite.get(normalized_field.as_str()))
                                 .and_then(&composite_field_def)
@@ -55508,14 +55556,19 @@ impl RootDatabase {
             .into_iter()
             .filter(|(_, direct_type)| *direct_type != FunctionDirectType::Unit)
             .collect();
-        let local_type_owners = self.resolve_type_owner_paths_inner(
+        let local_type_owners = match self.resolve_type_owner_paths_inner(
             collection,
             module_tree,
             snapshot,
             Some(&module_members),
             member_scopes,
             wit_view_scopes,
-        )?;
+        ) {
+            Ok(owners) => owners,
+            Err(err) => {
+                return Err(err);
+            }
+        };
         let validated_unit_enum_definitions = collection
             .local_interface_enum_projections
             .iter()

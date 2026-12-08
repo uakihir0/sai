@@ -38057,3 +38057,34 @@ fn composite_nominal_annotated_index_init_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+#[test]
+fn record_constructor_array_fields_check() {
+    // Record constructors accept array-typed fields end to end: the
+    // mixed-items candidate admits `Array<Elem, N>` field declarations
+    // (primitive, bare-nominal, or one-level instantiated nominal
+    // elements), the scan resolves the leaf through the local
+    // constructor site producer, and the kernel checks array literal
+    // arguments element-wise against the interned composite type.
+    for (label, source) in [
+        (
+            "primitive-array-field",
+            "pub type P { xs: Array<I32, 4> }\npub fn f() -> I32 {\nlet p = P(xs: [1, 2, 3, 4])\n1\n}\n",
+        ),
+        (
+            "record-element-array-field",
+            "pub type R { x: I32 }\npub type P { items: Array<R, 2> }\npub fn f() -> I32 {\nlet p = P(items: [R(x: 1), R(x: 2)])\n1\n}\n",
+        ),
+        (
+            "none-element-array-field",
+            "pub type R { x: I32 }\npub type P { rules: Array<Option<R>, 2> }\npub fn f() -> I32 {\nlet p = P(rules: [None, None])\n1\n}\n",
+        ),
+        (
+            "declaration-only-generic-element",
+            "pub type R { x: I32 }\npub type P { rules: Array<Option<R>, 2> }\npub fn f() -> I32 {\n1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
