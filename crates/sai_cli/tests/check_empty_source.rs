@@ -38462,3 +38462,47 @@ fn enum_projection_constructor_leaf_mismatch_gates() {
     );
     assert!(!output.status.success(), "wrong enum type must gate");
 }
+
+#[test]
+fn filled_record_arrays_check() {
+    // `var xs = Array<R, 4>.filled(r)` — the corpus's dominant
+    // accumulation pattern: the filled construction keys the record
+    // element scan-side, and the binding inherits the composite array
+    // shape so indexing, writes, and iteration type like a parameter
+    // array.
+    for (label, source) in [
+        (
+            "filled-record-index-read",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f() -> U32 {\n    let xs = Array<R, 4>.filled(R(v: 3))\n    xs[0].v\n}\n",
+        ),
+        (
+            "filled-record-write-index",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f() -> U32 {\n    var xs = Array<R, 4>.filled(R(v: 3))\n    xs[0] = R(v: 5)\n    xs[0].v\n}\n",
+        ),
+        (
+            "filled-record-iterate",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f() -> U32 {\n    let xs = Array<R, 4>.filled(R(v: 3))\n    var total: U32 = 0\n    for r in xs {\n        total += r.v\n    }\n    total\n}\n",
+        ),
+        (
+            "filled-record-path-value",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f(r: R) -> Array<R, 4> {\n    Array<R, 4>.filled(r)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // An unknown field on an element read through the filled array
+    // still gates — the projection keying is type-directed, not
+    // shape-permissive.
+    let output = run_check(
+        "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f() -> U32 {\n    let xs = Array<R, 4>.filled(R(v: 3))\n    xs[0].missing\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "unknown field through a filled array must gate"
+    );
+}
