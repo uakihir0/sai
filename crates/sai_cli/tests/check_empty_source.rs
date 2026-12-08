@@ -38798,6 +38798,29 @@ fn composite_literal_tails_with_nominal_elements_check() {
 }
 pub fn f(a: Comp, b: Comp) -> Array<Comp, 2> {
     [a, b]
+fn unannotated_if_expression_constructor_inference() {
+    // `let s = if c { E.A } else { E.B }` infers the binding's nominal
+    // type from the branch constructors: the scan keys unit-variant
+    // sites body-wide, and structural inference threads that table
+    // through if/match/block initializers. Mismatched branch enums
+    // still gate.
+    let cases: [(&str, &str, bool); 3] = [
+        (
+            "enum-chain",
+            r#"pub enum Status {
+    Ready
+    Blocked
+    Other
+}
+pub fn f(a: Bool, b: Bool) -> Status {
+    let status = if a {
+        Status.Ready
+    } else if b {
+        Status.Blocked
+    } else {
+        Status.Other
+    }
+    status
 }
 "#,
             true,
@@ -38809,6 +38832,16 @@ pub fn f(a: Comp, b: Comp) -> Array<Comp, 2> {
 }
 pub fn f() -> Array<Comp, 2> {
     [Comp(id: 1), Comp(id: 2)]
+            r#"pub type Point {
+    pub x: U32
+}
+pub fn f(a: Bool) -> Point {
+    let p = if a {
+        Point(x: 1)
+    } else {
+        Point(x: 2)
+    }
+    p
 }
 "#,
             true,
@@ -38823,6 +38856,22 @@ pub type Other {
 }
 pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
     [a, o]
+            "mismatched-branches",
+            r#"pub enum Status {
+    Ready
+    Blocked
+}
+pub enum Other {
+    X
+    Y
+}
+pub fn f(a: Bool) -> Status {
+    let status = if a {
+        Status.Ready
+    } else {
+        Other.X
+    }
+    status
 }
 "#,
             false,

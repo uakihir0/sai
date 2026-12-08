@@ -20142,6 +20142,7 @@ fn check_function_body_primitive_local_block(
                         };
                         let Some(def) = structural_init_nominal_def(
                             init_expr,
+                            &enum_variant_sites,
                             &constructor_sites,
                             &merged_nominal_fields,
                             &receiver_augmented_signatures,
@@ -21318,6 +21319,7 @@ fn const_path_sentinel_binding() -> sai_hir::BindingId {
 /// their identity directly; a local path reads its seeded binding.
 fn leaf_nominal_def(
     expression: &HirExpr<'_>,
+    unit_variant_sites: &HashMap<HirId, sai_hir::DefId>,
     constructor_sites: &HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>,
     nominal_fields: &HashMap<HirId, sai_hir::DefId>,
     signatures: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
@@ -21350,24 +21352,33 @@ fn leaf_nominal_def(
                     _ => None,
                 })
         }
-        ExprKind::Field { .. } => nominal_fields.get(&expression.hir_id).copied().or_else(|| {
-            inputs
-                .enum_unit_variant_sites
-                .borrow()
-                .as_ref()
-                .and_then(|sites| sites.get(&expression.hir_id))
-                .copied()
-        }),
+        ExprKind::Field { .. } => nominal_fields
+            .get(&expression.hir_id)
+            .copied()
+            .or_else(|| unit_variant_sites.get(&expression.hir_id).copied())
+            .or_else(|| {
+                inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .and_then(|sites| sites.get(&expression.hir_id))
+                    .copied()
+            }),
         ExprKind::Path(path) => {
             // A bare `None` path keys the scan's unit-variant table
             // exactly like the qualified field spelling — infer the
             // enum before falling back to local bindings.
-            if let Some(def) = inputs
-                .enum_unit_variant_sites
-                .borrow()
-                .as_ref()
-                .and_then(|sites| sites.get(&expression.hir_id))
+            if let Some(def) = unit_variant_sites
+                .get(&expression.hir_id)
                 .copied()
+                .or_else(|| {
+                    inputs
+                        .enum_unit_variant_sites
+                        .borrow()
+                        .as_ref()
+                        .and_then(|sites| sites.get(&expression.hir_id))
+                        .copied()
+                })
             {
                 return Some(def);
             }
@@ -21384,6 +21395,7 @@ fn leaf_nominal_def(
 /// the same record. Anything a leaf cannot name infers nothing.
 fn structural_init_nominal_def(
     expression: &HirExpr<'_>,
+    unit_variant_sites: &HashMap<HirId, sai_hir::DefId>,
     constructor_sites: &HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>,
     nominal_fields: &HashMap<HirId, sai_hir::DefId>,
     signatures: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
@@ -21403,6 +21415,7 @@ fn structural_init_nominal_def(
         ExprKind::Block(block) => block.tail.and_then(|tail| {
             structural_init_nominal_def(
                 tail,
+                unit_variant_sites,
                 constructor_sites,
                 nominal_fields,
                 signatures,
@@ -21417,6 +21430,7 @@ fn structural_init_nominal_def(
             let then_tail = then.tail?;
             let then_def = structural_init_nominal_def(
                 then_tail,
+                unit_variant_sites,
                 constructor_sites,
                 nominal_fields,
                 signatures,
@@ -21429,6 +21443,7 @@ fn structural_init_nominal_def(
             let els = els?;
             let els_def = structural_init_nominal_def(
                 els,
+                unit_variant_sites,
                 constructor_sites,
                 nominal_fields,
                 signatures,
@@ -21445,6 +21460,7 @@ fn structural_init_nominal_def(
             for arm in arms {
                 let arm_def = structural_init_nominal_def(
                     arm.body,
+                    unit_variant_sites,
                     constructor_sites,
                     nominal_fields,
                     signatures,
@@ -21464,6 +21480,7 @@ fn structural_init_nominal_def(
         }
         _ => leaf_nominal_def(
             expression,
+            unit_variant_sites,
             constructor_sites,
             nominal_fields,
             signatures,
