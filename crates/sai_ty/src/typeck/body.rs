@@ -14259,6 +14259,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.record_expression_type(argument.expr.hir_id, local_type);
                     self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
                 }
+                // `takes(xs[0])` — an indexed argument types through the
+                // same builtin indexing walk every other position uses:
+                // the interned composite carries the element type for
+                // primitive and nominal elements alike.
+                ExprKind::Index(base, index) => {
+                    let local_type = self.check_builtin_index(base, index)?;
+                    self.record_expression_type(argument.expr.hir_id, local_type);
+                    self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
+                }
                 ExprKind::Call { .. } => {
                     let local_type = self.check_direct_call(argument.expr)?;
                     self.record_expression_type(argument.expr.hir_id, local_type);
