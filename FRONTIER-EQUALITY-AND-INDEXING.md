@@ -64,3 +64,35 @@ On merged binary (post-#704/#705 content):
   GATING, plus param-enum equality. Both in the matrix above.
 - `?` try operator FAILS even in trivial use (result-try-operator
   probe) — separate gap, corpus usage TBD.
+
+## MAJOR: multi-instantiation is THE dominant corpus blocker (measured)
+
+- **86/96 Option-using packages have MULTIPLE distinct Option
+  instantiations** (Option<Rule> arrays + Option<U32> ids in same pkg).
+  Per-body uniqueness means any single fn mixing two instantiations
+  gates. access-policy-review: 3; civic-service-request-triage: 4;
+  invoice-reconciliation: 10.
+- Minimal repro: `fn f(x: Option<Rule>) -> ... { ...take2(None, 3)... }`
+  — the param seeds Option→Rule; the constructor/call needs
+  Option<U32> → conflict → gate. Even `let z = take2(None, 3)` BEFORE
+  the match fails (call-outside-match probe).
+- Root: kernel types are bare `Nominal(def)` with NO instantiation —
+  per-body uniqueness is a SOUNDNESS requirement of the erasure, not
+  laziness. Proper fix = instantiation-aware kernel types (EPIC).
+- Earlier enum-equality "gap" was a FALSE ALARM: probes lacked
+  `@derive(PartialEq)`. With derive, param/field/matchbinding equality
+  ALL PASS. Corpus enums derive correctly — equality is NOT a blocker.
+- `.len()`/indexing/loops/match-init/nested-match/record-ctor-Some-
+  fields/and-chains/bare-Err-returns — ALL VERIFIED PASSING.
+
+## Epic slicing considerations (design needed)
+
+- kernel already has `core_option_primitive_leaf` (body-wide single
+  primitive leaf) — instantiation awareness exists in primitive form.
+- Sound slice direction: per-BINDING instantiation tags in scan tables
+  + per-constructor-site expected instantiation from signatures/
+  annotations/scrutinee types; unification compares leaves. Primitive-
+  vs-nominal leaf pairs are cheaply distinguishable; same-kind pairs
+  (two records) need full tracking.
+- Alternative smaller wins while epic is designed: `?` try operator
+  (unimplemented, frequency TBD), `if xs[0]` kernel condition layer.
