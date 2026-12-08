@@ -29,3 +29,38 @@
 - university-enrollment-planner: the ONLY non-generic error is the cascade;
   its blocker is inside the body slice — `decision.section_id == Some(id)`
   (Option equality) is one confirmed instance, likely not the only one.
+
+## UPDATE: enum equality gap is wider than locals — PARAMS and FIELDS fail (sharp repro matrix)
+
+On merged binary (post-#704/#705 content):
+- `r == Role.Admin` where `r: Role` is a fn PARAM: **FAIL**
+- `rule.role == r` / `rule.role == Role.Admin` (record field enum): **FAIL**
+- `let r = rule.role; r == Role.Admin` (field via let copy): **FAIL**
+- `rule.n == 3` primitive field: PASS
+- enum let-bound-from-constructor locals: PASS (#701)
+- NOTE: `Role.Admin` constructor site present in body → per line-20377
+  seeding the enum SHOULD have PartialEq evidence. Yet param equality
+  fails → the gap is likely in equality OPERAND typing/admission for
+  params+projections, not evidence. Investigate both layers:
+  (1) scan admission of equality operands whose binding is a param or
+      projection-sourced copy; (2) kernel operand synthesis.
+
+## Corpus frontier structure (post array-family fixes, still 5/110)
+
+- Test-block hypothesis REJECTED: stripping tests → same 5 pass.
+  Lib bodies themselves gate. 78/110 packages have test blocks but
+  they are not the bottleneck.
+- Error-count distribution: nearly all failing packages emit exactly
+  1 generic FEATURE_NOT_IMPLEMENTED (one gating body each!) — the
+  frontier is a SMALL number of shapes shared across packages.
+  Outliers: greet-cli/hello-world (2, sai:process family),
+  quota-ledger (5, incl. @cases — only 1 pkg uses @cases, skip).
+- Two visible families: bare-generic (needs bisect) and
+  distinct-nominal TYPE_MISMATCH (multi-instantiation epic — confirmed
+  in nonogram-solver U32/USize and invoice-reconciliation
+  InvoiceLine/PurchaseOrderLine).
+- access-policy-review shapes inventory (typical bare-generic pkg):
+  field-enum equality (`rule.action == request.action`) — CONFIRMED
+  GATING, plus param-enum equality. Both in the matrix above.
+- `?` try operator FAILS even in trivial use (result-try-operator
+  probe) — separate gap, corpus usage TBD.
