@@ -73,3 +73,31 @@ Bounded self-contained fix, moderate corpus value (6 files).
 - Verify probes in /tmp/rt2: u64-from-u32, u32-from-u8 should PASS;
   narrowing U32.from(x: U64) must FAIL (lossless-only).
 - REMEMBER: cargo fmt before push (CI fails fast otherwise).
+
+## if-expr constructor inference — FIXED (PR #708, branched off #707)
+
+`let s = if c { E.A } else { E.B }` unannotated failed: structural
+initializer inference read `inputs.enum_unit_variant_sites` — populated
+only AFTER the fixpoint — while `leaf_nominal_def` ran INSIDE it. The
+scan-local `enum_variant_sites` (keyed body-wide, position-independent)
+is now threaded through `structural_init_nominal_def`/`leaf_nominal_def`.
+Branch agreement already existed (`then_def == els_def`) — soundness free.
+Shape appears in 39/110 packages; construction-permit-review passes end
+to end. Branch is stacked on #707 (unit-payload) — merge #707 first.
+
+## probe harness warning — sai record syntax
+
+Record types are `pub type Name { pub field: T }` NOT `pub record`.
+`pub record` is a parse error — probes using it report FAIL spuriously
+(parse errors and gates both suppress `check finished`). Several probe
+matrices in earlier sessions may have false negatives for record shapes.
+Always copy exact syntax from sample/*/src/model.sai files.
+
+## `?` operator — epic-dependent, confirmed reasoning
+
+`validate(x)?` yields payload T2 while the fn returns Result<T, E>:
+two different Result instantiations in one body — the per-body unique
+instantiation rule forbids it regardless of the Try typing machinery.
+`?` is unimplementable before multi-instantiation slice-1 lands.
+Corpus usage confirmed rare but load-bearing in validation packages
+(home-energy-bill-auditor 4x, profile-check 3x).
