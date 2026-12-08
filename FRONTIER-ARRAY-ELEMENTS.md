@@ -67,3 +67,13 @@ fixpoint so that (a) index expressions over Array{Nominal} bases record nominal
 types in a side table, (b) copies seed nominal_binding_record_names, (c) the
 existing nominal projection/call-arg admissions read those tables unchanged.
 No kernel work, no new type representations needed.
+
+## Scan-side substrate confirmed
+
+`resolve_composite_binding_shape` (driver ~54899) resolves full composite
+shapes — including `Nominal` array elements — for parameters at signature
+scanning time. The scan therefore has everything needed to propagate nominal
+element types through indexing/iteration without any new resolution machinery:
+thread the shape table into the projection fixpoint and record per-hir nominal
+types for index expressions, then the existing nominal projection/copy/call-arg
+admissions work unchanged.
