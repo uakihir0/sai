@@ -12687,6 +12687,41 @@ fn foreign_attrs_are_plain_derives<'a>(
     any
 }
 
+/// Whether the foreign type's attribute list spells `PartialEq` inside a
+/// plain `@derive(...)` — the same textual discipline as
+/// `foreign_attrs_are_plain_derives`, since foreign modules expose no
+/// validated attribute table to the owner's scan.
+fn foreign_attrs_derive_partial_eq<'a>(
+    attrs: impl Iterator<Item = sai_syntax::ast::Attribute>,
+    source: &str,
+) -> bool {
+    use sai_syntax::ast::AstNode as _;
+
+    for attr in attrs {
+        let range = attr.syntax().text_range();
+        let Some(text) = source
+            .get(range.start().to_usize()..range.end().to_usize())
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("@derive") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(inner) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let Some((items, _)) = inner.split_once(')') else {
+            continue;
+        };
+        if items.split(',').any(|item| item.trim() == "PartialEq") {
+            return true;
+        }
+    }
+    false
+}
+
 fn primitive_method_field_type(ty: &str) -> Option<sai_resolve::prelude::PrimTy> {
     use sai_resolve::prelude::PrimTy;
 
@@ -13270,6 +13305,7 @@ fn scan_qualified_constructor_sites(
     members: &ModuleMemberIndex<'_>,
     foreign_records: &HashMap<DefId, ForeignRecordScan>,
     foreign_enums: &HashMap<DefId, ForeignEnumScan>,
+    record_type_defs: Option<&HashMap<String, DefId>>,
     requesting_package: PackageId,
     symbols: &Interner,
 ) -> HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> {
@@ -13400,9 +13436,59 @@ fn scan_qualified_constructor_sites(
                         continue;
                     }
                 }
-                if split_generic_type_text(type_text).is_some() {
-                    valid = false;
-                    break;
+                if let Some((base, arg_texts)) = split_generic_type_text(type_text) {
+                    // Scalar instantiated-generic fields (`Option<U32>`)
+                    // resolve to the base nominal exactly like the local
+                    // constructor scan: prelude generics are never foreign
+                    // declarations, so they resolve through the injected
+                    // record-type-defs table, and every argument must be a
+                    // verifiable leaf so the kernel's instantiation table
+                    // types the initializer values.
+                    let normalized_base = sai_syntax::normalize_identifier(
+                        base.strip_prefix("r#").unwrap_or(base.as_str()),
+                    );
+                    let base_def = record_type_defs
+                        .and_then(|defs| defs.get(normalized_base.as_str()).copied())
+                        .or_else(|| {
+                            foreign_records.iter().find_map(|(def, scan)| {
+                                (scan.declared_name.as_str() == normalized_base.as_str())
+                                    .then_some(*def)
+                            })
+                        })
+                        .or_else(|| {
+                            foreign_enums.iter().find_map(|(def, scan)| {
+                                (scan.declared_name.as_str() == normalized_base.as_str())
+                                    .then_some(*def)
+                            })
+                        });
+                    let args_are_leaves = arg_texts.iter().all(|arg| {
+                        let normalized_arg = sai_syntax::normalize_identifier(
+                            arg.strip_prefix("r#").unwrap_or(arg.as_str()),
+                        );
+                        primitive_method_field_type(normalized_arg.as_str()).is_some()
+                            || normalized_arg.as_str() == "Str"
+                            || foreign_records
+                                .iter()
+                                .any(|(_, scan)| scan.declared_name == normalized_arg)
+                            || foreign_enums
+                                .iter()
+                                .any(|(_, scan)| scan.declared_name == normalized_arg)
+                            || record_type_defs
+                                .is_some_and(|defs| defs.contains_key(normalized_arg.as_str()))
+                    });
+                    let Some(base_def) = base_def else {
+                        valid = false;
+                        break;
+                    };
+                    if !args_are_leaves {
+                        valid = false;
+                        break;
+                    }
+                    site_fields.push((
+                        field_sym,
+                        sai_ty::typeck::body::ConstructorFieldType::Record(base_def),
+                    ));
+                    continue;
                 }
                 let normalized_type = sai_syntax::normalize_identifier(
                     type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
@@ -13831,6 +13917,10 @@ fn scan_foreign_record_fields(
                         type_param_names,
                         param_tuple_variants,
                         param_record_variants,
+                        derives_partial_eq: foreign_attrs_derive_partial_eq(
+                            enumeration.attrs(),
+                            &foreign_text,
+                        ),
                     },
                 );
                 continue;
@@ -13858,7 +13948,10 @@ fn scan_foreign_record_fields(
             // parameter-typed fields scan as parameter leaves and
             // substitute per body in the consumption merge, exactly
             // like foreign enum payload leaves.
-            if type_decl.attrs().next().is_some() || struct_def.where_clause().is_some() {
+            if (type_decl.attrs().next().is_some()
+                && !foreign_attrs_are_plain_derives(type_decl.attrs(), &foreign_text))
+                || struct_def.where_clause().is_some()
+            {
                 continue;
             }
             let type_param_names: Vec<String> = type_decl
@@ -13962,6 +14055,10 @@ fn scan_foreign_record_fields(
                         composite_type_texts,
                         type_param_names,
                         param_fields,
+                        derives_partial_eq: foreign_attrs_derive_partial_eq(
+                            type_decl.attrs(),
+                            &foreign_text,
+                        ),
                     },
                 );
             }
@@ -15804,7 +15901,9 @@ fn check_function_body_primitive_local_block(
                 // constructed or projected yet, so every use gates.
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
-                    if nominal_type_derives_partial_eq(*parameter.ty, inputs) {
+                    if nominal_type_derives_partial_eq(*parameter.ty, inputs)
+                        || foreign_scan_derives_partial_eq(def, inputs)
+                    {
                         partial_eq_nominals.insert(def);
                     }
                     if let TyKind::Path(path) = parameter.ty.kind {
@@ -16435,7 +16534,29 @@ fn check_function_body_primitive_local_block(
                             (*record_def == def).then(|| name.clone())
                         })
                     });
-                    if local_record.is_none() {
+                    // Cross-file same-package records carry no
+                    // declaration in this file either: their field type
+                    // texts come from the scan tables exactly like
+                    // foreign-package records, so the branch is chosen
+                    // by whether the declaration parses here at all.
+                    let declaration = local_record.as_ref().and_then(|record_name| {
+                        source_file.items().find_map(|item| {
+                            let ast::Item::Type(type_decl) = item else {
+                                return None;
+                            };
+                            let parsed = parse_inherent_method_record_with_generics(
+                                &type_decl, inputs, true,
+                            )?;
+                            let key = sai_syntax::normalize_identifier(
+                                parsed
+                                    .type_name
+                                    .strip_prefix("r#")
+                                    .unwrap_or(&parsed.type_name),
+                            );
+                            (key == *record_name).then_some(parsed)
+                        })
+                    });
+                    if declaration.is_none() {
                         let foreign_texts: Vec<String> = inputs
                             .foreign_record_scans
                             .borrow()
@@ -16501,27 +16622,8 @@ fn check_function_body_primitive_local_block(
                         }
                         continue;
                     }
-                    let Some(record_name) = local_record else {
-                        continue;
-                    };
                     // Only records declared in this file traverse —
-                    // their field type texts parse from source. Foreign
-                    // records carry no local declaration here; their
-                    // transitive mentions are a follow-up.
-                    let declaration = source_file.items().find_map(|item| {
-                        let ast::Item::Type(type_decl) = item else {
-                            return None;
-                        };
-                        let parsed =
-                            parse_inherent_method_record_with_generics(&type_decl, inputs, true)?;
-                        let key = sai_syntax::normalize_identifier(
-                            parsed
-                                .type_name
-                                .strip_prefix("r#")
-                                .unwrap_or(&parsed.type_name),
-                        );
-                        (key == record_name).then_some(parsed)
-                    });
+                    // their field type texts parse from source.
                     let Some(parsed) = declaration else {
                         continue;
                     };
@@ -19260,7 +19362,15 @@ fn check_function_body_primitive_local_block(
             let receiver_index_guard = inputs.receiver_method_signatures.borrow();
             let receiver_scan_applies = receiver_index_guard.is_some();
             let scan_record_defs = inputs.record_type_defs.borrow();
-            if !records.is_empty() || receiver_scan_applies {
+            // Cross-file record usage scans projections through the
+            // foreign scan tables alone, so the pass must run whenever
+            // any scan output exists even without local declarations.
+            let foreign_scan_applies = inputs
+                .foreign_record_scans
+                .borrow()
+                .as_ref()
+                .is_some_and(|foreign| !foreign.is_empty());
+            if !records.is_empty() || receiver_scan_applies || foreign_scan_applies {
                 // Chained projections (`o.inner.x`) resolve the base
                 // through entries this scan itself records, so the pass
                 // repeats until the maps stop growing — each pass adds
@@ -19378,8 +19488,28 @@ fn check_function_body_primitive_local_block(
                             return;
                         };
                         let record_name = record_name.as_str();
-                        let Some(fields) = records.get(record_name) else {
-                            return;
+                        // Cross-file records carry their primitive field
+                        // tables in the scan output rather than the local
+                        // record maps, so fall back to the scan entry with
+                        // the same declared name.
+                        let foreign_fields;
+                        let fields = if let Some(fields) = records.get(record_name) {
+                            fields
+                        } else {
+                            foreign_fields = inputs
+                                .foreign_record_scans
+                                .borrow()
+                                .as_ref()
+                                .and_then(|foreign| {
+                                    foreign.iter().find_map(|(_, scan)| {
+                                        (scan.declared_name.as_str() == record_name)
+                                            .then(|| scan.fields.clone())
+                                    })
+                                });
+                            let Some(ref fields) = foreign_fields else {
+                                return;
+                            };
+                            fields
                         };
                         let Ok(field_name) = symbols.resolve(name.sym) else {
                             return;
@@ -19998,6 +20128,17 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(merged_nominal_fields.clone())
     };
+    // Equality evidence follows the projections too: a `PartialEq`
+    // enum reached only through record fields (`rule.action == other`)
+    // never appears in parameter position, so the parameter seeding
+    // alone cannot witness its derivation.
+    for projection_def in merged_nominal_fields.values().copied() {
+        if local_def_derives_partial_eq(projection_def, inputs, symbols)
+            || foreign_scan_derives_partial_eq(projection_def, inputs)
+        {
+            partial_eq_nominals.insert(projection_def);
+        }
+    }
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
         None
     } else {
@@ -21571,6 +21712,11 @@ fn is_supported_direct_call_argument_shape(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&expression.hir_id))
                 || str_self_field_projected_family(expression, inputs).is_some()
         }
         ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
@@ -21833,6 +21979,11 @@ fn primitive_logical_init_operand_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&operand.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&operand.hir_id))
         }
         _ => false,
     };
@@ -22353,6 +22504,11 @@ fn primitive_nested_operand_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&operand.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&operand.hir_id))
         }
         ExprKind::Call { .. } => primitive_direct_call_operand_shape_is_supported(
             operand,
@@ -23047,7 +23203,7 @@ fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> b
     let Some(written_name) = path.segments.last().map(|segment| segment.name.sym) else {
         return false;
     };
-    inputs
+    let local = inputs
         .filtered_item_tree
         .items
         .iter()
@@ -23063,7 +23219,64 @@ fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> b
                         .iter()
                         .any(|(item, _)| *item == sai_hir::types::LangItem::PartialEq)
                 })
+        });
+    local
+}
+
+/// DefId-keyed `PartialEq` evidence for types declared in the owner's
+/// own file — reverse the shared type table to the declared name, then
+/// apply the same validated-attribute lookup the path-based evidence
+/// uses.
+fn local_def_derives_partial_eq(
+    def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+) -> bool {
+    let Some(name) = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+        defs.iter()
+            .find_map(|(name, found)| (*found == def).then(|| name.clone()))
+    }) else {
+        return false;
+    };
+    inputs
+        .filtered_item_tree
+        .items
+        .iter()
+        .filter(|entry| matches!(entry.kind, ItemTreeKind::Enum | ItemTreeKind::Struct))
+        .filter(|entry| {
+            symbols
+                .resolve(entry.name)
+                .is_ok_and(|resolved| resolved.as_ref() == name.as_str())
         })
+        .any(|entry| {
+            inputs
+                .validated_attrs
+                .get(&entry.ast_id)
+                .is_some_and(|attrs| {
+                    attrs
+                        .derives
+                        .iter()
+                        .any(|(item, _)| *item == sai_hir::types::LangItem::PartialEq)
+                })
+        })
+}
+
+/// DefId-keyed derive evidence for the kernel input table — the scan
+/// tables key on definitions, so no name matching is involved.
+fn foreign_scan_derives_partial_eq(def: sai_hir::DefId, inputs: &CurrentOwnerInputs) -> bool {
+    let record = inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .and_then(|scans| scans.get(&def))
+        .is_some_and(|scan| scan.derives_partial_eq);
+    record
+        || inputs
+            .foreign_enum_scans
+            .borrow()
+            .as_ref()
+            .and_then(|scans| scans.get(&def))
+            .is_some_and(|scan| scan.derives_partial_eq)
 }
 
 fn resolve_record_type_def(
@@ -46351,6 +46564,11 @@ struct ForeignRecordScan {
     // consumption merge exactly like foreign enum payload leaves.
     type_param_names: Vec<String>,
     param_fields: HashMap<String, usize>,
+    // Whether the declaration spells `PartialEq` in a plain
+    // `@derive(...)` — foreign modules expose no validated attribute
+    // table, so the evidence travels with the scan for the per-body
+    // equality admission.
+    derives_partial_eq: bool,
 }
 
 // Variant scan of an enum declared in a sibling module — the same data
@@ -46376,6 +46594,9 @@ struct ForeignEnumScan {
     type_param_names: Vec<String>,
     param_tuple_variants: HashMap<String, Vec<ForeignPayloadLeaf>>,
     param_record_variants: HashMap<String, Vec<(String, ForeignPayloadLeaf)>>,
+    // Whether the declaration spells `PartialEq` in a plain
+    // `@derive(...)` — see ForeignRecordScan::derives_partial_eq.
+    derives_partial_eq: bool,
 }
 
 /// A foreign payload leaf before per-body substitution: either an
@@ -56367,6 +56588,7 @@ impl RootDatabase {
                                             &module_members,
                                             &foreign_records,
                                             &foreign_enums,
+                                            inputs.record_type_defs.borrow().as_ref(),
                                             collection.module_tree.package,
                                             &self.symbols,
                                         ),

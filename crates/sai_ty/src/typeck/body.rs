@@ -13620,6 +13620,33 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // builtin path for it, bottoming out at the chain's root
             // path. Anything else stays outside the slice.
             ExprKind::Call { .. } => self.check_direct_call(receiver),
+            // `policy.rules.len()` — an array-typed field projection
+            // receiver interns its composite type exactly like the
+            // initializer-position synthesis, so the builtin `len`
+            // dispatch reads the same shape it would for a bound copy.
+            ExprKind::Field { .. } => {
+                let Some((elem, len)) = self
+                    .input
+                    .array_field_projections
+                    .and_then(|fields| fields.get(&receiver.hir_id))
+                    .copied()
+                else {
+                    return Err(());
+                };
+                let elem_type = match elem {
+                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
+                    ConstructorArrayElem::Str => LocalType::Str,
+                    ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+                };
+                let index = self.composite_types.len();
+                self.composite_types.push(CompositeType::Array {
+                    elem: elem_type,
+                    len,
+                });
+                let local_type = LocalType::Composite(index);
+                self.record_expression_type(receiver.hir_id, local_type);
+                Ok(local_type)
+            }
             _ => Err(()),
         }
     }
@@ -14194,6 +14221,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     {
                         // `take(Color.Red)` — a unit variant argument
                         // types as its enum's nominal identity.
+                        LocalType::Nominal(*def)
+                    } else if let Some(def) = self
+                        .input
+                        .nominal_field_projections
+                        .and_then(|fields| fields.get(&argument.expr.hir_id))
+                    {
+                        // `take(rule.role)` — an enum/record-typed field
+                        // projection passes its nominal identity like the
+                        // unit variant above.
                         LocalType::Nominal(*def)
                     } else if self
                         .input

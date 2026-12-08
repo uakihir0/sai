@@ -1466,3 +1466,144 @@ fn check_admits_plain_derive_enums_across_module_files() {
         "derive-carrying multi-file package checks: {stderr}"
     );
 }
+
+#[test]
+fn check_types_cross_file_record_usage_end_to_end() {
+    let directory = TestDirectory::new();
+    let package = directory.path().join("package");
+    let source_directory = package.join("src");
+    fs::create_dir_all(&source_directory).expect("create package source directory");
+    fs::write(
+        package.join("sai.package"),
+        concat!(
+            "package acme:crossfile-check @ 0.1.0\n",
+            "compiler ^0.1\n",
+            "source \"src\"\n\n",
+            "targets { wasm32-core }\n"
+        ),
+    )
+    .expect("write package manifest");
+    fs::write(
+        source_directory.join("model.sai"),
+        concat!(
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub enum Role {\n",
+            "    Support\n",
+            "    Auditor\n",
+            "}\n",
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub type Principal {\n",
+            "    pub id: U32\n",
+            "    pub role_count: USize\n",
+            "}\n",
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub type Decision {\n",
+            "    pub principal_id: U32\n",
+            "    pub rule_id: Option<U32>\n",
+            "}\n",
+        ),
+    )
+    .expect("write derive-carrying record module");
+    fs::write(
+        source_directory.join("lib.sai"),
+        concat!(
+            "use acme:crossfile-check/model.{Decision, Principal}\n",
+            "pub fn count_of(principal: Principal) -> USize {\n",
+            "    principal.role_count\n",
+            "}\n",
+            "pub fn decide() -> Decision {\n",
+            "    Decision(principal_id: 1, rule_id: Some(7))\n",
+            "}\n",
+            "pub fn decide_none() -> Decision {\n",
+            "    Decision(principal_id: 2, rule_id: None)\n",
+            "}\n",
+            "pub fn lookup() -> U32 {\n",
+            "    let d = Decision(principal_id: 3, rule_id: Some(9))\n",
+            "    match d.rule_id {\n",
+            "        Some(rule) => rule,\n",
+            "        None => 0,\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write root module using cross-file records");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sai"))
+        .current_dir(package)
+        .args(["check"])
+        .output()
+        .expect("run sai check");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).expect("CLI output is UTF-8");
+    assert!(
+        stderr.contains("check finished"),
+        "cross-file record usage checks: {stderr}"
+    );
+}
+
+#[test]
+fn check_cross_file_derive_partial_eq_enums_compare() {
+    let directory = TestDirectory::new();
+    let package = directory.path().join("package");
+    let source_directory = package.join("src");
+    fs::create_dir_all(&source_directory).expect("create package source directory");
+    fs::write(
+        package.join("sai.package"),
+        concat!(
+            "package acme:crossfile-eq @ 0.1.0\n",
+            "compiler ^0.1\n",
+            "source \"src\"\n\n",
+            "targets { wasm32-core }\n"
+        ),
+    )
+    .expect("write package manifest");
+    fs::write(
+        source_directory.join("model.sai"),
+        concat!(
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub enum Role {\n",
+            "    Support\n",
+            "    Auditor\n",
+            "}\n",
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub type Rule {\n",
+            "    pub id: U32\n",
+            "    pub role: Role\n",
+            "}\n",
+        ),
+    )
+    .expect("write derive-carrying enum module");
+    fs::write(
+        source_directory.join("lib.sai"),
+        concat!(
+            "use acme:crossfile-eq/model.{Role, Rule}\n",
+            "pub fn same_role(first: Role, second: Role) -> Bool {\n",
+            "    first == second\n",
+            "}\n",
+            "pub fn same_role_if(first: Role, second: Role) -> Bool {\n",
+            "    if first != second {\n",
+            "        return false\n",
+            "    }\n",
+            "    true\n",
+            "}\n",
+            "pub fn same_rule_role(first: Rule, second: Rule) -> Bool {\n",
+            "    first.role == second.role\n",
+            "}\n",
+        ),
+    )
+    .expect("write root module comparing cross-file enums");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sai"))
+        .current_dir(package)
+        .args(["check"])
+        .output()
+        .expect("run sai check");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).expect("CLI output is UTF-8");
+    assert!(
+        stderr.contains("check finished"),
+        "cross-file derived PartialEq enums compare: {stderr}"
+    );
+}
