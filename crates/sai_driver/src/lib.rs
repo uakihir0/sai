@@ -19728,6 +19728,119 @@ fn check_function_body_primitive_local_block(
                         };
                         merged_nominal_fields.insert(expression.hir_id, *def);
                     });
+                    // `for reading in xs` — the desugared iterator match
+                    // binds the element in its `Some` arm. When the
+                    // iterated array's elements are nominal the binding
+                    // reads as that record type exactly like a copy of
+                    // an indexed element: same element def, same tables.
+                    visit_block_expressions(body_block, &mut |expression| {
+                        let ExprKind::Match {
+                            scrutinee, arms, ..
+                        } = expression.kind
+                        else {
+                            return;
+                        };
+                        let ExprKind::Call {
+                            callee,
+                            args,
+                            base: None,
+                        } = scrutinee.kind
+                        else {
+                            return;
+                        };
+                        let ExprKind::Path(callee_path) = callee.kind else {
+                            return;
+                        };
+                        if callee_path.root
+                            != PathRoot::Lang(sai_hir::types::LangItem::IntoIteratorIntoIter)
+                            || args.len() != 1
+                        {
+                            return;
+                        }
+                        let [outer_arm] = arms else { return };
+                        let ExprKind::Loop {
+                            body: loop_body, ..
+                        } = outer_arm.body.kind
+                        else {
+                            return;
+                        };
+                        let Some(next_match) = loop_body.tail else {
+                            return;
+                        };
+                        let ExprKind::Match {
+                            arms: next_arms, ..
+                        } = next_match.kind
+                        else {
+                            return;
+                        };
+                        let [some_arm, _] = next_arms else { return };
+                        let PatKind::Ctor {
+                            args: Some(some_args),
+                            ..
+                        } = some_arm.pat.kind
+                        else {
+                            return;
+                        };
+                        if some_args.len() != 1 {
+                            return;
+                        }
+                        let PatKind::Binding {
+                            binding: item_binding,
+                            ..
+                        } = some_args[0].pat.kind
+                        else {
+                            return;
+                        };
+                        if nominal_binding_record_names.contains_key(&item_binding) {
+                            return;
+                        }
+                        let element_def = match args[0].expr.kind {
+                            ExprKind::Path(path) => {
+                                resolved_plain_local_path_binding(path, locals, inputs)
+                                    .and_then(|binding| composite_initial_bindings.get(&binding))
+                                    .and_then(|shape| {
+                                        match shape {
+                                        sai_ty::typeck::body::CompositeBindingShape::Array {
+                                            elem,
+                                            ..
+                                        } => match elem.as_ref() {
+                                            sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                                def,
+                                            ) => Some(*def),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
+                                    })
+                            }
+                            ExprKind::Field { .. } => merged_array_field_projections
+                                .get(&args[0].expr.hir_id)
+                                .and_then(|(elem, _)| match elem {
+                                    sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
+                                        Some(*def)
+                                    }
+                                    _ => None,
+                                }),
+                            _ => None,
+                        };
+                        let Some(element_def) = element_def else {
+                            return;
+                        };
+                        let Some(record_name) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| {
+                                defs.iter().find_map(|(name, def)| {
+                                    (*def == element_def).then(|| name.clone())
+                                })
+                            })
+                            .or_else(|| foreign_declared_record_name(inputs, element_def))
+                        else {
+                            return;
+                        };
+                        nominal_binding_record_names.insert(item_binding, record_name);
+                    });
                     // `let i = o.inner` — once the scan names the
                     // projection's record type, the binding copies it,
                     // so `i.v` and deeper chains (`let j = i.leaf`)
