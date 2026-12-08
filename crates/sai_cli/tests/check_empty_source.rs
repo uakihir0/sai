@@ -38106,6 +38106,26 @@ fn record_constructor_array_fields_check() {
             "array-field-projection-bound-iteration",
             "pub type P { xs: Array<I32, 2> }\npub fn f() -> I32 {\nlet p = P(xs: [1, 2])\nlet ys = p.xs\nvar total = 0\nfor i in 0..ys.len() {\ntotal += ys[i]\n}\ntotal\n}\n",
         ),
+        (
+            "array-filled-primitive",
+            "pub fn f() -> I32 {\nlet xs = Array<I32, 4>.filled(0)\nxs[0]\n}\n",
+        ),
+        (
+            "array-filled-none-elements",
+            "pub fn f() -> I32 {\nlet xs = Array<Option<I32>, 4>.filled(None)\nmatch xs[0] {\nSome(x) => x\nNone => 0\n}\n}\n",
+        ),
+        (
+            "array-filled-in-constructor",
+            "pub type P { cues: Array<Option<I32>, 4> }\npub fn f() -> I32 {\nlet p = P(cues: Array<Option<I32>, 4>.filled(None))\n1\n}\n",
+        ),
+        (
+            "array-filled-via-binding-constructor",
+            "pub type P { cues: Array<Option<I32>, 4> }\npub fn f() -> I32 {\nlet xs = Array<Option<I32>, 4>.filled(None)\nlet p = P(cues: xs)\n1\n}\n",
+        ),
+        (
+            "array-filled-full-chain",
+            "pub type P { cues: Array<Option<I32>, 4> }\npub fn f() -> I32 {\nlet p = P(cues: Array<Option<I32>, 4>.filled(None))\nmatch p.cues[0] {\nSome(x) => x\nNone => 0\n}\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
