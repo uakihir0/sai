@@ -36,3 +36,19 @@ The first generic error line ("stage 0 feature sai check is not
 implemented") is a CASCADE of the real error that follows it — always
 read the second error. Many "clean" packages (no borrow/process/fstring)
 are actually blocked by stage-0/3 pipeline features, not body types.
+
+## CORRECTION: `as` casts do not exist in sai
+
+Spec §6.10 (D-SYN-05): SAI has NO cast expression — `as` after an
+expression is rejected with NO_AS_CAST by design. The corpus ` as `
+hits were string literals and use-aliases. The real conversion idioms:
+
+- lossless widening: `T.from(x)` — U64.from dominates (13 uses in 6 files)
+- checked narrowing: `T.try_from(x)` (returns Option) — UNUSED in corpus
+- modular narrowing: `x.wrapping_to<T>()` — unused
+
+Probe: `U64.from(x)` / `U32.from(byte)` FAIL while `x.wrapping_add(1)`
+passes. The inherent-method table (body.rs ~13440) covers RECEIVER
+methods only — `T.from` is an ASSOCIATED function on the type itself,
+a distinct callee shape needing its own admission+typing path.
+Bounded self-contained fix, moderate corpus value (6 files).
