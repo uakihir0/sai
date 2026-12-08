@@ -38784,20 +38784,6 @@ pub fn f() -> Result<(), ApiError> {
 }
 
 #[test]
-fn composite_literal_tails_with_nominal_elements_check() {
-    // Statement-less tuple/array literal tails whose elements are paths
-    // or constructor calls admit to the kernel: the driver-side const
-    // validators cannot type non-literal elements, and the kernel
-    // checks them leaf-wise like it already does for projections.
-    // Mixed nominal types still gate.
-    let cases: [(&str, &str, bool); 3] = [
-        (
-            "record-paths",
-            r#"pub type Comp {
-    pub id: U32
-}
-pub fn f(a: Comp, b: Comp) -> Array<Comp, 2> {
-    [a, b]
 fn unannotated_if_expression_constructor_inference() {
     // `let s = if c { E.A } else { E.B }` infers the binding's nominal
     // type from the branch constructors: the scan keys unit-variant
@@ -38827,11 +38813,6 @@ pub fn f(a: Bool, b: Bool) -> Status {
         ),
         (
             "record-constructors",
-            r#"pub type Comp {
-    pub id: U32
-}
-pub fn f() -> Array<Comp, 2> {
-    [Comp(id: 1), Comp(id: 2)]
             r#"pub type Point {
     pub x: U32
 }
@@ -38847,15 +38828,6 @@ pub fn f(a: Bool) -> Point {
             true,
         ),
         (
-            "mixed-nominals",
-            r#"pub type Comp {
-    pub id: U32
-}
-pub type Other {
-    pub x: U32
-}
-pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
-    [a, o]
             "mismatched-branches",
             r#"pub enum Status {
     Ready
@@ -38872,6 +38844,69 @@ pub fn f(a: Bool) -> Status {
         Other.X
     }
     status
+}
+"#,
+            false,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
+
+#[test]
+fn composite_literal_tails_with_nominal_elements_check() {
+    // Statement-less tuple/array literal tails whose elements are paths
+    // or constructor calls admit to the kernel: the driver-side const
+    // validators cannot type non-literal elements, and the kernel
+    // checks them leaf-wise like it already does for projections.
+    // Mixed nominal types still gate.
+    let cases: [(&str, &str, bool); 3] = [
+        (
+            "record-paths",
+            r#"pub type Comp {
+    pub id: U32
+}
+pub fn f(a: Comp, b: Comp) -> Array<Comp, 2> {
+    [a, b]
+}
+"#,
+            true,
+        ),
+        (
+            "record-constructors",
+            r#"pub type Comp {
+    pub id: U32
+}
+pub fn f() -> Array<Comp, 2> {
+    [Comp(id: 1), Comp(id: 2)]
+}
+"#,
+            true,
+        ),
+        (
+            "mixed-nominals",
+            r#"pub type Comp {
+    pub id: U32
+}
+pub type Other {
+    pub x: U32
+}
+pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
+    [a, o]
 }
 "#,
             false,
