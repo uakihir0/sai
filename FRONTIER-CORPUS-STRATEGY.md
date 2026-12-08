@@ -52,3 +52,24 @@ passes. The inherent-method table (body.rs ~13440) covers RECEIVER
 methods only — `T.from` is an ASSOCIATED function on the type itself,
 a distinct callee shape needing its own admission+typing path.
 Bounded self-contained fix, moderate corpus value (6 files).
+
+## T.from implementation pointers (next-turn start)
+
+- Branch started: devin/primitive-from-conversion (off main, empty)
+- HIR: `U64.from(x)` — callee shape unknown, inspect lowering of
+  path `U64.from` (likely ExprKind::Field or multi-segment path in
+  Call callee). Check lower.rs path resolution for primitive-type-first
+  segments.
+- Kernel entry: check_direct_call body.rs:13871 — add arm BEFORE the
+  method receiver logic: detect primitive-type-rooted callee path with
+  terminal segment `from`, validate single argument is a losslessly
+  widening integer source, type as target primitive.
+- Widening rules: spec §6.10 + §16 — T.from(x) is LOSSLESS only:
+  same-or-wider unsigned<->unsigned, signed<->signed, U8..U64 widths;
+  check exact table in spec/16 or types spec before implementing.
+- Scan: value-admission needs the same shape arm (search
+  is_supported_direct_call_argument_shape callers for the shared
+  operand admission helper).
+- Verify probes in /tmp/rt2: u64-from-u32, u32-from-u8 should PASS;
+  narrowing U32.from(x: U64) must FAIL (lossless-only).
+- REMEMBER: cargo fmt before push (CI fails fast otherwise).
