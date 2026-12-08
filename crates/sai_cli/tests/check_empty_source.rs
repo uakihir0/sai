@@ -38782,3 +38782,87 @@ pub fn f() -> Result<(), ApiError> {
         }
     }
 }
+
+#[test]
+fn unannotated_if_expression_constructor_inference() {
+    // `let s = if c { E.A } else { E.B }` infers the binding's nominal
+    // type from the branch constructors: the scan keys unit-variant
+    // sites body-wide, and structural inference threads that table
+    // through if/match/block initializers. Mismatched branch enums
+    // still gate.
+    let cases: [(&str, &str, bool); 3] = [
+        (
+            "enum-chain",
+            r#"pub enum Status {
+    Ready
+    Blocked
+    Other
+}
+pub fn f(a: Bool, b: Bool) -> Status {
+    let status = if a {
+        Status.Ready
+    } else if b {
+        Status.Blocked
+    } else {
+        Status.Other
+    }
+    status
+}
+"#,
+            true,
+        ),
+        (
+            "record-constructors",
+            r#"pub type Point {
+    pub x: U32
+}
+pub fn f(a: Bool) -> Point {
+    let p = if a {
+        Point(x: 1)
+    } else {
+        Point(x: 2)
+    }
+    p
+}
+"#,
+            true,
+        ),
+        (
+            "mismatched-branches",
+            r#"pub enum Status {
+    Ready
+    Blocked
+}
+pub enum Other {
+    X
+    Y
+}
+pub fn f(a: Bool) -> Status {
+    let status = if a {
+        Status.Ready
+    } else {
+        Other.X
+    }
+    status
+}
+"#,
+            false,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
