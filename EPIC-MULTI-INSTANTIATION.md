@@ -217,3 +217,41 @@ must conservatively gate while any multi-instantiated def is live in the body.
 
 State: branch devin/epic-per-binding-instantiation rebased onto main@#709,
 5 wip commits, shard 820/820 green, minimal-multiinst PASSes experimentally.
+
+## heba bisection confirms epic dominance (no bounded bypass)
+
+home-energy-bill-auditor emits ONLY the stage-0 umbrella diagnostic. Root
+cause chain discovered:
+- The umbrella (`check_incomplete_diagnostic`, cli.rs:1868 `if
+  !check_slice_is_supported`) fires when the package's root coverage classes
+  all fail — coverage includes BODY analyzability per the comment at
+  cli.rs:8255 ("verifies every owner resolved and supported before the slice
+  reports covered, so an unanalyzable body still gates"). One unsupported body
+  construct silently collapses the whole package to the umbrella with no
+  location info — costly to bisect (this note saves future bisection time).
+- heba passes fully when quote.sai bodies are stubbed. Individual-function
+  stubbing never passes because the unsupported constructs are spread across
+  bodies: `validate_usage(usage)?` + `Ok(BillQuote...)` construction means
+  quote's body handles BOTH `Result<U32, BillError>` (call return) and
+  `Result<BillQuote, BillError>` (its own return) — two Result instantiations
+  in one body even after desugaring `?` to a match. CONFIRMED: heba is
+  multi-inst-blocked, not a bounded target.
+- Validated as NOT blockers (probe PASS in heba context): const declarations,
+  cross-module const imports AND their use in body comparisons, private
+  helper fns, match on record-field enum scrutinee with unit variants.
+
+## Independent-unlock quantification (decisive prioritization data)
+
+Packages blocked on each feature WITHOUT multi-instantiation overlap:
+- const generics alone: 1 pkg (life-grid-lab)
+- tuple match alone: 1 pkg (clockwork-escape-room)
+- sai:process+borrow alone: 12 pkgs — but requires synthesizing the sai:process
+  package (Env/Stdout/ExitCode), `owned` param annotations, effects clauses,
+  and `borrow` — a large multi-feature epic, confirmed by hello-world shape
+  (`use sai:process` fails stage-3 "dependencies not implemented").
+- everything else: multi-instantiation epic.
+
+CONCLUSION: multi-instantiation is the only high-payoff target; its payoff is
+backloaded on full flow-position coverage. The mergeable path is the pinned
+flow-verification design: per-site resolution + conservative gating of
+untracked flow positions while multi-instantiated defs are live.
