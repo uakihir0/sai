@@ -21889,6 +21889,37 @@ fn is_supported_direct_call_argument_shape(
                     .is_some_and(|sites| sites.contains_key(&expression.hir_id))
                 || str_self_field_projected_family(expression, inputs).is_some()
         }
+        // An indexed argument — `takes(xs[0])` — admits when its base
+        // chain roots in a preceding local like any operand position,
+        // or when the scan keyed the index expression's nominal element
+        // type: the kernel types the element through the interned
+        // composite either way and gates what it cannot check.
+        ExprKind::Index(..) => {
+            inputs
+                .nominal_field_projections
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || matches!(expression.kind, ExprKind::Index(base, index)
+                if primitive_projection_base_shape_is_supported(
+                    base,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    direct_call_signatures,
+                ) && primitive_nested_operand_shape_is_supported(
+                    index,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                    self_field_projections,
+                    unknown_self_fields,
+                    direct_call_signatures,
+                    primitive_types,
+                ))
+        }
         ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
             expression,
             preceding_bindings,
