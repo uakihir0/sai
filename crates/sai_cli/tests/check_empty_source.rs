@@ -39048,6 +39048,52 @@ pub fn f() -> U32 {
             false,
         ),
         (
+            "return-position-matching-instantiation",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> Option<Rule> {
+    var y: Option<U32> = None
+    y = Some(3)
+    x
+}
+"#,
+            true,
+        ),
+        (
+            "nested-block-copy",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    if true {
+        let z = x
+    }
+    0
+}
+"#,
+            true,
+        ),
+        (
+            "if-let-scrutinee",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    if let Some(r) = x {
+        r.id
+    } else {
+        0
+    }
+}
+"#,
+            true,
+        ),
+        (
             "mono-instantiation-regression",
             r#"pub fn f() -> U32 {
     var y: Option<U32> = None

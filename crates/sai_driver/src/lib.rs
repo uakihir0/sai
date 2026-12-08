@@ -20511,6 +20511,33 @@ fn check_function_body_primitive_local_block(
                     locals,
                     inputs,
                 ),
+                ExprKind::If { then, els, .. } => {
+                    collect_copy_ends(
+                        then,
+                        &mut whitelisted,
+                        &binding_instantiations,
+                        locals,
+                        inputs,
+                    );
+                    if let Some(els) = els {
+                        if let ExprKind::Block(inner) = els.kind {
+                            collect_copy_ends(
+                                inner,
+                                &mut whitelisted,
+                                &binding_instantiations,
+                                locals,
+                                inputs,
+                            );
+                        }
+                    }
+                }
+                ExprKind::Loop { body, .. } => collect_copy_ends(
+                    body,
+                    &mut whitelisted,
+                    &binding_instantiations,
+                    locals,
+                    inputs,
+                ),
                 _ => {}
             });
             collect_copy_ends(
@@ -20520,6 +20547,52 @@ fn check_function_body_primitive_local_block(
                 locals,
                 inputs,
             );
+            // Return positions are verified flows: a binding whose
+            // instantiation matches the output type's instantiation
+            // leaves the body entirely, so nothing downstream can
+            // confuse its track.
+            let output_instantiation = sig
+                .ret
+                .and_then(|ret| {
+                    resolve_generic_nominal_instantiation(*ret, type_paths, symbols, inputs)
+                })
+                .map(|(_, instantiation)| instantiation);
+            if let Some(output_instantiation) = &output_instantiation {
+                if let Some(tail) = body_block.tail {
+                    if let ExprKind::Path(path) = tail.kind {
+                        if let Some(binding) =
+                            resolved_plain_local_path_binding(path, locals, inputs)
+                        {
+                            if binding_instantiations.get(&binding).is_some_and(
+                                |(_, instantiation)| instantiation == output_instantiation,
+                            ) {
+                                whitelisted.insert(tail.hir_id);
+                            }
+                        }
+                    }
+                }
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Return(Some(operand)) = expression.kind else {
+                        return;
+                    };
+                    if !matches!(operand.kind, ExprKind::Path(_)) {
+                        return;
+                    }
+                    let ExprKind::Path(path) = operand.kind else {
+                        return;
+                    };
+                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                    else {
+                        return;
+                    };
+                    if binding_instantiations
+                        .get(&binding)
+                        .is_some_and(|(_, instantiation)| instantiation == output_instantiation)
+                    {
+                        whitelisted.insert(operand.hir_id);
+                    }
+                });
+            }
             // Any non-whitelisted path use of a multi-instantiated
             // binding is a flow position the scan cannot verify. The
             // kernel compares nominal types by bare `DefId`, so no
