@@ -21332,6 +21332,11 @@ fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
 fn primitive_method_receiver_root_path<'hir>(expression: &HirExpr<'hir>) -> Option<HirPath<'hir>> {
     match expression.kind {
         ExprKind::Path(path) => Some(path),
+        // A field-projection receiver — `policy.rules.len()` reads
+        // the array projection `policy.rules` — roots at the same
+        // local the projection does; the kernel types the receiver
+        // leaf through the projection tables either way.
+        ExprKind::Field { base, .. } => primitive_method_receiver_root_path(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {
