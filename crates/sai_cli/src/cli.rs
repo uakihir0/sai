@@ -3942,12 +3942,11 @@ fn check_source_is_mixed_public_items_fragment(
                             })
                     })
                 });
-                if enumeration.attrs().next().is_some()
+                // Plain `@derive` spellings are scan-inert like the
+                // single-file candidate treats them: only attribute
+                // forms beyond plain derives gate the enum.
+                if !subtree_has_only_plain_derive_attributes(enumeration.syntax(), source)
                     || enumeration.where_clause().is_some()
-                    || enumeration
-                        .syntax()
-                        .descendants()
-                        .any(|node| sai_syntax::ast::Attribute::can_cast(node.kind()))
                     || has_error
                     || !variants_are_supported
                 {
