@@ -38357,3 +38357,40 @@ fn nominal_array_element_unknown_fields_gate() {
     );
     assert!(!output.status.success(), "unknown field must gate");
 }
+
+#[test]
+fn enum_projection_constructor_leaves_check() {
+    // `Decision(quality: reading.quality)` — an enum-typed field
+    // projection as a constructor leaf reads its nominal identity
+    // through the scan's projection table exactly like a unit-variant
+    // construction reads through the variant table; copies and
+    // parameters of the enum already checked either way.
+    for (label, source) in [
+        (
+            "enum-projection-leaf",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum Q {\n    Valid,\n    Fault\n}\n@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub quality: Q\n}\n@derive(Copy, Clone, PartialEq, Eq)\npub type Decision {\n    pub quality: Q\n}\npub fn f(reading: Reading) -> Decision {\n    Decision(quality: reading.quality)\n}\n",
+        ),
+        (
+            "unit-variant-leaf-control",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum Q {\n    Valid,\n    Fault\n}\n@derive(Copy, Clone, PartialEq, Eq)\npub type Decision {\n    pub quality: Q\n}\npub fn f() -> Decision {\n    Decision(quality: Q.Fault)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn enum_projection_constructor_leaf_mismatch_gates() {
+    // A projection of the WRONG enum type still gates exactly like any
+    // other nominal mismatch — widening the leaf types must never
+    // confuse distinct nominal identities.
+    let output = run_check(
+        "@derive(Copy, Clone, PartialEq, Eq)\npub enum Q {\n    Valid,\n    Fault\n}\n@derive(Copy, Clone, PartialEq, Eq)\npub enum Other {\n    X,\n    Y\n}\n@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub other: Other\n}\n@derive(Copy, Clone, PartialEq, Eq)\npub type Decision {\n    pub quality: Q\n}\npub fn f(reading: Reading) -> Decision {\n    Decision(quality: reading.other)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success(), "wrong enum type must gate");
+}
