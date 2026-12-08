@@ -349,3 +349,30 @@ builds settle (false readings of 6/110 and 1/110 observed).
 2. Direct-call argument verification against callee instantiations.
 3. User-enum constructor per-site resolution (currently global-table —
    leaf-exact so sound, but acceptance is seed-order dependent).
+
+## Slice-1 boundary clarification + extensions (pushed in 2f4faac8)
+
+Adversarial review results (all sound, two completeness gaps fixed):
+- shadow-copy `let x = y` passing is SOUND — unannotated shadow binding
+  inherits the source instantiation via copy propagation, so the copy is
+  same-track. Not a bug.
+- FIXED: nested if/loop blocks were not scanned for copy-end whitelisting
+  (only ExprKind::Block recursion) — copies inside `if true { let z = x }`
+  falsely gated. Added If/Loop arms.
+- FIXED: return positions — tail/`return` operands whitelisted when the
+  binding instantiation matches the output type instantiation.
+  return-x-sound PASS, return-x-wrong-track correctly FAILs.
+- if-let scrutinees work (they lower to Match regardless of source).
+
+## HARD BOUNDARY discovered — signature-level conflict gate
+
+`pub fn f(x: Option<Rule>) -> Option<U32>` gates EVEN with a trivial body —
+the owner's own signature mentioning one def at two instantiations is
+rejected before body analysis (the verifier debug never fires). This is
+sound-necessary today because callee signatures carry ONE instantiation
+table per def — callers cannot verify per-position — so conflicting
+signatures must not sign anyway. Slice-1 acceptance = multi-instantiation
+INTRODUCED IN THE BODY with consistent signature positions. Relaxing the
+signature gate requires per-position signature instantiation
+representation — a slice-2+ prerequisite for the corpus `validate(x)?`
+shape (which is exactly a signature-conflicting callee + caller pattern).
