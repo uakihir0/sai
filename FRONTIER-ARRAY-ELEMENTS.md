@@ -142,3 +142,25 @@ position only; let-position passes. Narrow admission gap.
 instantiation element resolution (Option as lang-rooted or foreign
 generic enum). 72 corpus files use .filled, most with Option elements.
 This is the single most valuable array follow-up.
+
+## UPDATE: Option<T> filled arrays mostly WORK (post-#704 binary)
+
+Corpus-dominant patterns verified PASSING:
+- `Array<Option<Audit>, 4>.filled(None)` bare-None fill (198 corpus uses!)
+- `xs[0] = Some(a)` / `xs[i] = Some(a)` writes incl. qualified `Option.Some`
+- match-read of elements, var-index writes, `Array<Option<U32>,4>` param arrays
+- copies of arrays: index-read AND iteration (early copy propagation)
+
+## OPEN gaps (small)
+- `.filled(Option.None)` — QUALIFIED None as fill value FAILS (bare None
+  passes; corpus never uses qualified — non-corpus edge)
+- `if xs[0]` — indexed Bool as if condition FAILS even after scan
+  admission arm added (primitive_if_condition_shape_is_supported) —
+  kernel-side condition typing is the remaining layer; uninvestigated
+- `.filled(false)` Bool arrays read/write fine; only the if-cond shape gaps
+- `.filled(TaskState.Pending)` enum-variant fill values — untested, 3 uses
+
+## Root cause pattern documented
+Pre-loop keying walks vs in-loop propagation: index/iteration keying ran
+once before the fixpoint; copy shapes only appear mid-fixpoint. Fixed by
+early ordered copy propagation before the keying walks (forward-only edges).
