@@ -38462,3 +38462,49 @@ fn enum_projection_constructor_leaf_mismatch_gates() {
     );
     assert!(!output.status.success(), "wrong enum type must gate");
 }
+
+#[test]
+fn primitive_from_conversions_check() {
+    // `U64.from(x)` — the primitive type's lossless conversion assoc
+    // function types through the spec §16.8.5 table in every value
+    // position; narrowing and reflexive conversions have no `From`
+    // impl and stay gated.
+    for (label, source) in [
+        (
+            "from-tail",
+            "pub fn f(x: U32) -> U64 {\n    U64.from(x)\n}\n",
+        ),
+        (
+            "from-let",
+            "pub fn f(x: U8) -> U32 {\n    let y = U32.from(x)\n    y\n}\n",
+        ),
+        (
+            "from-callarg",
+            "pub fn takes(x: U32) -> U32 {\n    x\n}\npub fn f(x: U8) -> U32 {\n    takes(U32.from(x))\n}\n",
+        ),
+        (
+            "from-byte-peers",
+            "pub fn f(x: Byte) -> U64 {\n    U64.from(x)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    for (label, source) in [
+        (
+            "narrowing-gates",
+            "pub fn f(x: U64) -> U32 {\n    U32.from(x)\n}\n",
+        ),
+        (
+            "reflexive-gates",
+            "pub fn f(x: U32) -> U32 {\n    U32.from(x)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must gate — no such From impl"
+        );
+    }
+}

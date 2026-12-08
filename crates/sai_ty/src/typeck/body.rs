@@ -13570,6 +13570,79 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
+    /// The lossless integer/float conversion sources of `T.from(x)`
+    /// (spec §16.8.5): each row lists exactly the source types with a
+    /// `From` impl for the target — there is no reflexive impl, so a
+    /// same-type argument never qualifies.
+    fn lossless_from_sources(target: PrimTy) -> &'static [PrimTy] {
+        match target {
+            PrimTy::I16 => &[PrimTy::I8, PrimTy::U8],
+            PrimTy::I32 => &[PrimTy::I8, PrimTy::I16, PrimTy::U8, PrimTy::U16],
+            PrimTy::I64 => &[
+                PrimTy::I8,
+                PrimTy::I16,
+                PrimTy::I32,
+                PrimTy::ISize,
+                PrimTy::U8,
+                PrimTy::U16,
+                PrimTy::U32,
+            ],
+            PrimTy::ISize => &[
+                PrimTy::I8,
+                PrimTy::I16,
+                PrimTy::I32,
+                PrimTy::U8,
+                PrimTy::U16,
+            ],
+            PrimTy::U16 => &[PrimTy::U8, PrimTy::Byte],
+            PrimTy::U32 => &[PrimTy::U8, PrimTy::U16, PrimTy::Char, PrimTy::Byte],
+            PrimTy::U64 => &[
+                PrimTy::U8,
+                PrimTy::U16,
+                PrimTy::U32,
+                PrimTy::USize,
+                PrimTy::Byte,
+            ],
+            PrimTy::USize => &[PrimTy::U8, PrimTy::U16, PrimTy::U32, PrimTy::Byte],
+            PrimTy::U8 => &[PrimTy::Byte],
+            PrimTy::Byte => &[PrimTy::U8],
+            PrimTy::F32 => &[PrimTy::I8, PrimTy::I16, PrimTy::U8, PrimTy::U16],
+            PrimTy::F64 => &[
+                PrimTy::F32,
+                PrimTy::I8,
+                PrimTy::I16,
+                PrimTy::I32,
+                PrimTy::U8,
+                PrimTy::U16,
+                PrimTy::U32,
+            ],
+            _ => &[],
+        }
+    }
+
+    /// A primitive type name spelled as the root of an assoc-function
+    /// callee path — `U64.from(x)` roots at the single-segment path
+    /// `U64`. Returns the primitive type the segment spells.
+    fn primitive_type_name_segment(text: &str) -> Option<PrimTy> {
+        Some(match text {
+            "I8" => PrimTy::I8,
+            "I16" => PrimTy::I16,
+            "I32" => PrimTy::I32,
+            "I64" => PrimTy::I64,
+            "ISize" => PrimTy::ISize,
+            "U8" => PrimTy::U8,
+            "U16" => PrimTy::U16,
+            "U32" => PrimTy::U32,
+            "U64" => PrimTy::U64,
+            "USize" => PrimTy::USize,
+            "Byte" => PrimTy::Byte,
+            "Char" => PrimTy::Char,
+            "F32" => PrimTy::F32,
+            "F64" => PrimTy::F64,
+            _ => return None,
+        })
+    }
+
     /// The non-generic inherent methods of `Byte` and `Char` (spec
     /// §16.9.1) with primitive inputs and outputs — the ASCII
     /// classification and case-mapping families plus `Char.len_utf8`
@@ -13954,6 +14027,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             }
             self.check_record_variant_args(args, &fields)?;
             return Ok(LocalType::Nominal(def));
+        }
+        // `U64.from(x)` — a lossless conversion through the primitive
+        // type's assoc function (spec §16.8.5): the callee is a field
+        // whose base is a single-segment plain path spelling a
+        // primitive type name and whose terminal segment is `from`.
+        // The conversion table is exact — there is no reflexive impl,
+        // so a same-type or narrowing argument gates.
+        if let ExprKind::Field {
+            base: type_base,
+            name,
+            args: None,
+        } = callee.kind
+            && let ExprKind::Path(path) = type_base.kind
+            && path.root == PathRoot::Plain
+            && path.segments.len() == 1
+            && path.segments[0].args.is_none()
+            && base.is_none()
+            && args.len() == 1
+            && args[0].name.is_none()
+        {
+            let segment = self.input.symbols.resolve(path.segments[0].name.sym).ok();
+            let method = self.input.symbols.resolve(name.sym).ok();
+            if let (Some(segment), Some(method)) = (segment, method)
+                && method.as_ref() == "from"
+                && let Some(target) = Self::primitive_type_name_segment(segment.as_ref())
+                && !Self::lossless_from_sources(target).is_empty()
+            {
+                let sources = Self::lossless_from_sources(target);
+                let argument = args[0].expr;
+                if let Ok(LocalType::Concrete(source)) = self.check_operand_local_type(argument) {
+                    if !sources.contains(&source) {
+                        return Err(());
+                    }
+                } else {
+                    return Err(());
+                }
+                self.record_expression_type(expression.hir_id, LocalType::Concrete(target));
+                return Ok(LocalType::Concrete(target));
+            }
         }
         // A method call — `x.wrapping_add(1)` — keys its callee as a
         // field expression: primitive integer receivers resolve through
