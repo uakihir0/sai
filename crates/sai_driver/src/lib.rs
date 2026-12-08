@@ -15619,6 +15619,10 @@ fn check_function_body_primitive_local_block(
     let mut merged_fields = self_field_projections.cloned().unwrap_or_default();
     let mut merged_str_fields = str_self_field_projections.cloned().unwrap_or_default();
     let mut merged_nominal_fields: HashMap<HirId, sai_hir::DefId> = HashMap::new();
+    let mut merged_array_field_projections: HashMap<
+        HirId,
+        (sai_ty::typeck::body::ConstructorArrayElem, usize),
+    > = HashMap::new();
     if let Some(types) = const_path_types {
         for (hir_id, ty) in types {
             match ty {
@@ -19223,6 +19227,60 @@ fn check_function_body_primitive_local_block(
                         );
                         if let Some(primitive) = fields.get(normalized.as_str()) {
                             merged_fields.insert(expression.hir_id, *primitive);
+                        } else if let Some((array_elem, array_len)) = record_composite_fields
+                            .get(record_name)
+                            .and_then(|composite| composite.get(normalized.as_str()))
+                            .and_then(|ty| {
+                                let (elem_text, array_len) =
+                                    parse_array_constructor_field_text(ty.as_str())?;
+                                let elem_base =
+                                    elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                                let normalized_elem = sai_syntax::normalize_identifier(
+                                    elem_base.strip_prefix("r#").unwrap_or(elem_base),
+                                );
+                                let elem = if let Some(primitive) =
+                                    primitive_method_field_type(normalized_elem.as_str())
+                                {
+                                    sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                                } else if normalized_elem.as_str() == "Str" {
+                                    sai_ty::typeck::body::ConstructorArrayElem::Str
+                                } else {
+                                    let elem_def = inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| {
+                                            defs.get(normalized_elem.as_str()).copied()
+                                        })
+                                        .or_else(|| {
+                                            inputs.foreign_record_scans.borrow().as_ref().and_then(
+                                                |foreign| {
+                                                    foreign.iter().find_map(|(def, scan)| {
+                                                        (scan.declared_name.as_str()
+                                                            == normalized_elem.as_str())
+                                                        .then_some(*def)
+                                                    })
+                                                },
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            inputs.foreign_enum_scans.borrow().as_ref().and_then(
+                                                |foreign| {
+                                                    foreign.iter().find_map(|(def, scan)| {
+                                                        (scan.declared_name.as_str()
+                                                            == normalized_elem.as_str())
+                                                        .then_some(*def)
+                                                    })
+                                                },
+                                            )
+                                        })?;
+                                    sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
+                                };
+                                Some((elem, array_len))
+                            })
+                        {
+                            merged_array_field_projections
+                                .insert(expression.hir_id, (array_elem, array_len));
                         } else if let Some(nominal_def) = record_composite_fields
                             .get(record_name)
                             .and_then(|composite| composite.get(normalized.as_str()))
@@ -19777,6 +19835,11 @@ fn check_function_body_primitive_local_block(
         None
     } else {
         Some(merged_nominal_fields.clone())
+    };
+    *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
+        None
+    } else {
+        Some(merged_array_field_projections.clone())
     };
     if !merged_str_fields.is_empty() {
         *inputs.str_self_field_projections.borrow_mut() = Some(merged_str_fields.clone());
@@ -20599,6 +20662,7 @@ fn check_function_body_primitive_local_block(
             enum_pattern_sites: Some(&enum_pattern_sites),
             enum_variant_counts: Some(&enum_variant_counts),
             nominal_field_projections: Some(&merged_nominal_fields),
+            array_field_projections: Some(&merged_array_field_projections),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
             primitive_types: &primitive_types,
@@ -22308,6 +22372,11 @@ fn primitive_projection_base_shape_is_supported(
         ExprKind::Call { base: None, .. } => {
             direct_call_signatures.is_some_and(|signatures| signatures.contains_key(&base.hir_id))
         }
+        ExprKind::Field { .. } => inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(&base.hir_id)),
         _ => false,
     }
 }
@@ -22466,6 +22535,11 @@ fn primitive_value_expression_shape_is_supported(
                     .is_some_and(|sites| sites.contains_key(&init.hir_id))
                 || inputs
                     .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&init.hir_id))
+                || inputs
+                    .array_field_projections
                     .borrow()
                     .as_ref()
                     .is_some_and(|fields| fields.contains_key(&init.hir_id))
@@ -46028,6 +46102,9 @@ struct CurrentOwnerInputs {
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
     nominal_field_projections: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
+    array_field_projections: std::cell::RefCell<
+        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
+    >,
     // Receiver-method signatures per record (`n.get(..)` — IR-1273),
     // indexed like the assoc-function table but for methods with a
     // leading `self` receiver. Set per owner where the direct-call
@@ -53606,6 +53683,7 @@ impl RootDatabase {
             enum_pattern_sites: std::cell::RefCell::new(None),
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
+            array_field_projections: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             body_generic_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),

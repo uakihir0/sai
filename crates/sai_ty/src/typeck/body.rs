@@ -111,6 +111,7 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
+    pub array_field_projections: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -10641,6 +10642,27 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // field as its nominal identity (spec 6.7.1).
                         self.record_expression_type(init.hir_id, LocalType::Nominal(*def));
                         LocalType::Nominal(*def)
+                    } else if let Some((elem, len)) = self
+                        .input
+                        .array_field_projections
+                        .and_then(|fields| fields.get(&init.hir_id))
+                        .copied()
+                    {
+                        let elem_type = match elem {
+                            ConstructorArrayElem::Primitive(primitive) => {
+                                LocalType::Concrete(primitive)
+                            }
+                            ConstructorArrayElem::Str => LocalType::Str,
+                            ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+                        };
+                        let index = self.composite_types.len();
+                        self.composite_types.push(CompositeType::Array {
+                            elem: elem_type,
+                            len,
+                        });
+                        let array_type = LocalType::Composite(index);
+                        self.record_expression_type(init.hir_id, array_type);
+                        array_type
                     } else {
                         match self
                             .input

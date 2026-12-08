@@ -38090,6 +38090,22 @@ fn record_constructor_array_fields_check() {
             "some-record-payload-array-field",
             "pub type R { x: I32 }\npub type P { rules: Array<Option<R>, 2> }\npub fn f() -> I32 {\nlet p = P(rules: [Some(R(x: 1)), None])\n1\n}\n",
         ),
+        (
+            "array-field-projection-index",
+            "pub type P { xs: Array<I32, 2> }\npub fn f() -> I32 {\nlet p = P(xs: [1, 2])\np.xs[0]\n}\n",
+        ),
+        (
+            "array-field-projection-indexed-match",
+            "pub type P { rules: Array<Option<I32>, 2> }\npub fn f() -> I32 {\nlet p = P(rules: [Some(1), None])\nmatch p.rules[0] {\nSome(x) => x\nNone => 0\n}\n}\n",
+        ),
+        (
+            "array-field-projection-record-payload",
+            "pub type R { x: I32 }\npub type P { rules: Array<Option<R>, 2> }\npub fn f() -> I32 {\nlet p = P(rules: [Some(R(x: 1)), None])\nmatch p.rules[0] {\nSome(r) => r.x\nNone => 0\n}\n}\n",
+        ),
+        (
+            "array-field-projection-bound-iteration",
+            "pub type P { xs: Array<I32, 2> }\npub fn f() -> I32 {\nlet p = P(xs: [1, 2])\nlet ys = p.xs\nvar total = 0\nfor i in 0..ys.len() {\ntotal += ys[i]\n}\ntotal\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
