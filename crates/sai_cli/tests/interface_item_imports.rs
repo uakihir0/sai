@@ -1413,3 +1413,56 @@ fn check_reports_local_enum_discriminant_diagnostics() {
         "enum diagnostics retain their package attribution: {stdout}"
     );
 }
+
+#[test]
+fn check_admits_plain_derive_enums_across_module_files() {
+    let directory = TestDirectory::new();
+    let package = directory.path().join("package");
+    let source_directory = package.join("src");
+    fs::create_dir_all(&source_directory).expect("create package source directory");
+    fs::write(
+        package.join("sai.package"),
+        concat!(
+            "package acme:derive-check @ 0.1.0\n",
+            "compiler ^0.1\n",
+            "source \"src\"\n\n",
+            "targets { wasm32-core }\n"
+        ),
+    )
+    .expect("write package manifest");
+    fs::write(
+        source_directory.join("model.sai"),
+        concat!(
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub enum Action {\n",
+            "    Read\n",
+            "    Update\n",
+            "}\n",
+        ),
+    )
+    .expect("write derive-carrying enum module");
+    fs::write(
+        source_directory.join("lib.sai"),
+        concat!(
+            "use acme:derive-check/model.{Action}\n",
+            "pub fn f() -> I32 {\n",
+            "    let a = Action.Read\n",
+            "    1\n",
+            "}\n",
+        ),
+    )
+    .expect("write root module using the derived enum");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sai"))
+        .current_dir(package)
+        .args(["check"])
+        .output()
+        .expect("run sai check");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).expect("CLI output is UTF-8");
+    assert!(
+        stderr.contains("check finished"),
+        "derive-carrying multi-file package checks: {stderr}"
+    );
+}
