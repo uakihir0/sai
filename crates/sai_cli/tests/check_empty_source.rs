@@ -38357,3 +38357,30 @@ fn nominal_array_element_unknown_fields_gate() {
     );
     assert!(!output.status.success(), "unknown field must gate");
 }
+
+#[test]
+fn record_array_iteration_binding_projections_check() {
+    // `for reading in xs` — the desugared iterator match binds the
+    // element in its `Some` arm; when the iterated array's elements are
+    // nominal the binding reads as that record type exactly like a copy
+    // of an indexed element, so projections of the iteration binding
+    // type through the same tables.
+    for (label, source) in [
+        (
+            "iter-binding-projection",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub pm25: U32\n}\npub fn f(xs: Array<Reading, 4>) -> U32 {\n    var total: U32 = 0\n    for reading in xs {\n        total += reading.pm25\n    }\n    total\n}\n",
+        ),
+        (
+            "iter-projection-record-elem",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub pm25: U32\n}\npub type Series {\n    readings: Array<Reading, 4>\n}\npub fn f(series: Series) -> U32 {\n    var total: U32 = 0\n    for reading in series.readings {\n        total += reading.pm25\n    }\n    total\n}\n",
+        ),
+        (
+            "iter-primitive-control",
+            "pub fn f(xs: Array<U32, 4>) -> U32 {\n    var total: U32 = 0\n    for x in xs {\n        total += x\n    }\n    total\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
