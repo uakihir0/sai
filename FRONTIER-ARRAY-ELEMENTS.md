@@ -39,3 +39,20 @@ it. Investigate where the scan sees the desugared for-in structure.
    typing lands
 4. single-file + inherent-method candidate paths still reject test blocks
    (only mixed-items path skips them) — small consistency follow-up
+
+## Scoping update (verified this session)
+
+- kernel `check_builtin_index` returns the interned composite elem type directly —
+  composite Array already interns `Nominal(def)` elements, so the kernel needs NO
+  changes for nominal element indexing
+- scan admission for indexing exists (`primitive_projection_base_shape_is_supported`)
+  but scan type synthesis (`primitive_types`) is PrimTy-only — nominal types never
+  propagate through indexing scan-side
+- Epic shape: scan-side nominal propagation through indexing —
+  (a) synthesize nominal types for keyed index expressions (new side table,
+      mirroring nominal_field_projections), (b) seed nominal_binding_record_names
+      for copies of indexed elements, (c) admit nominal-typed index results in
+      value positions through the same tables projections use
+- Iteration-binding projections (`reading.pm25` in `for reading in xs`) likely
+  need the desugared iterator match-arm binding seeded the same way — check how
+  scan sees IntoIterator desugar structure first
