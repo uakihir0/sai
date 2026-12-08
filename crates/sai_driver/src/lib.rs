@@ -26038,6 +26038,30 @@ fn primitive_if_condition_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&condition.hir_id))
         }
+        // `if xs[0]` — an indexed condition over a `Bool` array admits
+        // like any operand position whose base chain roots in a
+        // preceding binding; the kernel types the element and gates
+        // non-`Bool` elements.
+        ExprKind::Index(base, index) => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_nested_operand_shape_is_supported(
+                index,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            )
+        }
         // A `Bool` call — `if is_ready()` or `if s.is_empty()` — checks as an
         // operand leaf the same way the checker's condition evaluation types it.
         ExprKind::Call { .. } => primitive_direct_call_operand_shape_is_supported(

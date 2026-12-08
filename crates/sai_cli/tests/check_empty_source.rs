@@ -38656,3 +38656,68 @@ pub fn f() -> U32 {
         }
     }
 }
+
+#[test]
+fn indexed_if_conditions_check() {
+    // `if xs[0]` — an indexed condition over a `Bool` array types
+    // through the builtin indexing rule; the shared tail applies the
+    // `Bool` requirement, so indexing a non-`Bool` element array is a
+    // type error rather than an unsupported shape.
+    let cases: [(&str, &str, bool); 3] = [
+        (
+            "bool-index",
+            r#"pub fn f() -> U32 {
+    let xs = Array<Bool, 4>.filled(false)
+    if xs[0] {
+        1
+    } else {
+        0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "bool-var-index",
+            r#"pub fn f(i: USize) -> U32 {
+    let xs = Array<Bool, 4>.filled(false)
+    if xs[i] {
+        1
+    } else {
+        0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "u32-index-mismatch",
+            r#"pub fn f() -> U32 {
+    let xs = Array<U32, 4>.filled(0)
+    if xs[0] {
+        1
+    } else {
+        0
+    }
+}
+"#,
+            false,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
