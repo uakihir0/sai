@@ -3727,10 +3727,13 @@ fn check_source_is_mixed_public_items_fragment(
     let Some(source_file) = sai_syntax::ast::SourceFile::cast(parsed.root().clone()) else {
         return (false, false, false, false);
     };
-    if source_file.module_header().is_some()
-        || source_file.test_decls().next().is_some()
-        || source_file.property_decls().next().is_some()
-    {
+    // `test` declarations are test-only analysis: plain `sai check`
+    // never analyzes them (the `--tests` build context owns that
+    // slice), so their presence must not disqualify the fragment —
+    // they are simply not items the mixed-items coverage accounts
+    // for. Properties stay gated: they are specification-relevant
+    // verification items, not test-only bodies.
+    if source_file.module_header().is_some() || source_file.property_decls().next().is_some() {
         return (false, false, false, false);
     }
     let mut saw_impl = false;
@@ -4001,6 +4004,10 @@ fn check_source_is_mixed_public_items_fragment(
                 }
                 saw_const = true;
             }
+            // Test declarations are test-only analysis — plain
+            // `sai check` never analyzes them, so they skip the item
+            // walk exactly like the coverage gate skips them.
+            sai_syntax::ast::Item::Test(..) => {}
             _ => return (false, false, false, false),
         }
     }
@@ -4290,6 +4297,10 @@ fn check_mixed_public_item_coverage(
                     | sai_driver::TopLevelOwnerKind::Distinct
                     | sai_driver::TopLevelOwnerKind::Impl
                     | sai_driver::TopLevelOwnerKind::Const
+                    // Test owners are test-only analysis: plain
+                    // `sai check` never lowers their bodies, so they
+                    // neither gate nor count toward coverage.
+                    | sai_driver::TopLevelOwnerKind::Test
             )
         })
         || scopes
@@ -4354,6 +4365,8 @@ fn check_mixed_public_item_coverage(
             sai_driver::TopLevelOwnerKind::Const => {
                 resolved_const_owner_ids.contains(&descriptor.owner)
             }
+            // Never analyzed in plain check builds — skipped entirely.
+            sai_driver::TopLevelOwnerKind::Test => true,
             _ => resolved_type_owner_ids.contains(&descriptor.owner),
         })
         && const_resolutions.owners().iter().all(|owner| {
