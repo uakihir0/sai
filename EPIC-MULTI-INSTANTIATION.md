@@ -54,3 +54,23 @@ unification/comparison/constructor path in the kernel — much larger.
 ## Queue behind epic
 - `?` try operator (confirmed unimplemented; corpus frequency TBD)
 - sai:process+borrow (25-33 packages, separate epic, stage-3)
+
+## Experiment result (negative knowledge): disabling conflict gates does NOT unlock bodies
+
+Hacked all 10 uniqueness conflict gates to first-wins — the minimal
+multi-instantiation repro STILL FAILS and corpus stays 5/110. The
+uniqueness GATE is not the bottleneck: downstream scan machinery
+CONSUMES the single instantiation (e.g. `substitute_core_param_leaf`
+resolves direct-call signature payload leaves through the one table —
+with first-wins, the wrong leaf propagates and the body gates anyway).
+Conclusion: no shortcut exists — the work is genuinely per-site
+instantiation resolution at every consumer, not removal of the guard.
+This also means the epic cannot be validated incrementally by
+payoff-ceiling hacks; implement slice-1 properly.
+
+## Constructor-site payload inference: does not exist today
+`let x = Some(3)` unannotated FAILS even in mono-instantiation bodies.
+All constructor typing today is expectation-driven (annotations,
+signatures, filled-array element types). Corpus code is written in
+that style (e.g. `var matching_allow: Option<U32> = None`), so a
+scan-side expectation-propagation design matches reality.
