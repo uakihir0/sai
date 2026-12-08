@@ -38209,3 +38209,42 @@ fn array_field_projection_len_tail_positions_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn array_field_projection_len_method_checks() {
+    // `p.items.len()` — the builtin array `len` on a field-projection
+    // receiver — admits wherever the receiver root is a visible local:
+    // the root-path extraction walks the projection chain to its local
+    // exactly like it walks method chains, and the kernel types the
+    // receiver leaf through the array-projection tables either way.
+    for (label, source) in [
+        (
+            "len-let-unused",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> U32 {\nlet n = p.items.len()\n1\n}\n",
+        ),
+        (
+            "len-let-returned",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> USize {\nlet n = p.items.len()\nn\n}\n",
+        ),
+        (
+            "len-bound-comparison",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> Bool {\nlet n = p.items.len()\np.count > n\n}\n",
+        ),
+        (
+            "len-annotated-let",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> U32 {\nlet n: USize = p.items.len()\n1\n}\n",
+        ),
+        (
+            "len-guard-early-return",
+            "pub type P { items: Array<U32, 4>\nrule_count: USize }\npub fn decide(p: P) -> Bool {\nif p.rule_count > p.items.len() {\nreturn false\n}\ntrue\n}\n",
+        ),
+        (
+            "len-direct-comparison",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> Bool {\np.count > p.items.len()\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
