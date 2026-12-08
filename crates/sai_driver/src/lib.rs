@@ -17285,6 +17285,12 @@ fn check_function_body_primitive_local_block(
                                 composite_initial_bindings.insert(binding, shape);
                             }
                         }
+                        if let Some((annotated_def, annotated_instantiation)) =
+                            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                        {
+                            binding_instantiations
+                                .insert(binding, (annotated_def, annotated_instantiation));
+                        }
                     }
                     if let ExprKind::Call { .. } = init.kind {
                         if let Some((elem, len)) = array_filled_sites.get(&init.hir_id).copied() {
