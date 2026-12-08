@@ -13017,6 +13017,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             {
                 self.check_comparison(operator, left, right)?
             }
+            // An indexed condition — `if xs[0]` — types through the
+            // builtin indexing rule exactly like an operand-position
+            // index; the shared tail applies the `Bool` requirement, so
+            // non-`Bool` elements mismatch there.
+            ExprKind::Index(base, index) => self.check_builtin_index(base, index)?,
             ExprKind::Lit(Lit::Bool(_)) => LocalType::Concrete(PrimTy::Bool),
             // A non-`Bool` literal in condition position can never hold —
             // sai has no truthiness coercion — so `if 1`/`while 'a'` is a
