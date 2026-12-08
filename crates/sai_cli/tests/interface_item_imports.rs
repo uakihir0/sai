@@ -1541,3 +1541,61 @@ fn check_types_cross_file_record_usage_end_to_end() {
         "cross-file record usage checks: {stderr}"
     );
 }
+
+#[test]
+fn check_cross_file_derive_partial_eq_enums_compare() {
+    let directory = TestDirectory::new();
+    let package = directory.path().join("package");
+    let source_directory = package.join("src");
+    fs::create_dir_all(&source_directory).expect("create package source directory");
+    fs::write(
+        package.join("sai.package"),
+        concat!(
+            "package acme:crossfile-eq @ 0.1.0\n",
+            "compiler ^0.1\n",
+            "source \"src\"\n\n",
+            "targets { wasm32-core }\n"
+        ),
+    )
+    .expect("write package manifest");
+    fs::write(
+        source_directory.join("model.sai"),
+        concat!(
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub enum Role {\n",
+            "    Support\n",
+            "    Auditor\n",
+            "}\n",
+        ),
+    )
+    .expect("write derive-carrying enum module");
+    fs::write(
+        source_directory.join("lib.sai"),
+        concat!(
+            "use acme:crossfile-eq/model.{Role}\n",
+            "pub fn same_role(first: Role, second: Role) -> Bool {\n",
+            "    first == second\n",
+            "}\n",
+            "pub fn same_role_if(first: Role, second: Role) -> Bool {\n",
+            "    if first != second {\n",
+            "        return false\n",
+            "    }\n",
+            "    true\n",
+            "}\n",
+        ),
+    )
+    .expect("write root module comparing cross-file enums");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sai"))
+        .current_dir(package)
+        .args(["check"])
+        .output()
+        .expect("run sai check");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).expect("CLI output is UTF-8");
+    assert!(
+        stderr.contains("check finished"),
+        "cross-file derived PartialEq enums compare: {stderr}"
+    );
+}

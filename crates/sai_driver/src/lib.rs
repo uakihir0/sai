@@ -12687,6 +12687,41 @@ fn foreign_attrs_are_plain_derives<'a>(
     any
 }
 
+/// Whether the foreign type's attribute list spells `PartialEq` inside a
+/// plain `@derive(...)` — the same textual discipline as
+/// `foreign_attrs_are_plain_derives`, since foreign modules expose no
+/// validated attribute table to the owner's scan.
+fn foreign_attrs_derive_partial_eq<'a>(
+    attrs: impl Iterator<Item = sai_syntax::ast::Attribute>,
+    source: &str,
+) -> bool {
+    use sai_syntax::ast::AstNode as _;
+
+    for attr in attrs {
+        let range = attr.syntax().text_range();
+        let Some(text) = source
+            .get(range.start().to_usize()..range.end().to_usize())
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("@derive") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(inner) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let Some((items, _)) = inner.split_once(')') else {
+            continue;
+        };
+        if items.split(',').any(|item| item.trim() == "PartialEq") {
+            return true;
+        }
+    }
+    false
+}
+
 fn primitive_method_field_type(ty: &str) -> Option<sai_resolve::prelude::PrimTy> {
     use sai_resolve::prelude::PrimTy;
 
@@ -13882,6 +13917,10 @@ fn scan_foreign_record_fields(
                         type_param_names,
                         param_tuple_variants,
                         param_record_variants,
+                        derives_partial_eq: foreign_attrs_derive_partial_eq(
+                            enumeration.attrs(),
+                            &foreign_text,
+                        ),
                     },
                 );
                 continue;
@@ -14016,6 +14055,10 @@ fn scan_foreign_record_fields(
                         composite_type_texts,
                         type_param_names,
                         param_fields,
+                        derives_partial_eq: foreign_attrs_derive_partial_eq(
+                            type_decl.attrs(),
+                            &foreign_text,
+                        ),
                     },
                 );
             }
@@ -15858,7 +15901,9 @@ fn check_function_body_primitive_local_block(
                 // constructed or projected yet, so every use gates.
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
-                    if nominal_type_derives_partial_eq(*parameter.ty, inputs) {
+                    if nominal_type_derives_partial_eq(*parameter.ty, inputs)
+                        || foreign_scan_derives_partial_eq(def, inputs)
+                    {
                         partial_eq_nominals.insert(def);
                     }
                     if let TyKind::Path(path) = parameter.ty.kind {
@@ -23132,7 +23177,7 @@ fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> b
     let Some(written_name) = path.segments.last().map(|segment| segment.name.sym) else {
         return false;
     };
-    inputs
+    let local = inputs
         .filtered_item_tree
         .items
         .iter()
@@ -23148,7 +23193,26 @@ fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> b
                         .iter()
                         .any(|(item, _)| *item == sai_hir::types::LangItem::PartialEq)
                 })
-        })
+        });
+    local
+}
+
+/// DefId-keyed derive evidence for the kernel input table — the scan
+/// tables key on definitions, so no name matching is involved.
+fn foreign_scan_derives_partial_eq(def: sai_hir::DefId, inputs: &CurrentOwnerInputs) -> bool {
+    let record = inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .and_then(|scans| scans.get(&def))
+        .is_some_and(|scan| scan.derives_partial_eq);
+    record
+        || inputs
+            .foreign_enum_scans
+            .borrow()
+            .as_ref()
+            .and_then(|scans| scans.get(&def))
+            .is_some_and(|scan| scan.derives_partial_eq)
 }
 
 fn resolve_record_type_def(
@@ -46436,6 +46500,11 @@ struct ForeignRecordScan {
     // consumption merge exactly like foreign enum payload leaves.
     type_param_names: Vec<String>,
     param_fields: HashMap<String, usize>,
+    // Whether the declaration spells `PartialEq` in a plain
+    // `@derive(...)` — foreign modules expose no validated attribute
+    // table, so the evidence travels with the scan for the per-body
+    // equality admission.
+    derives_partial_eq: bool,
 }
 
 // Variant scan of an enum declared in a sibling module — the same data
@@ -46461,6 +46530,9 @@ struct ForeignEnumScan {
     type_param_names: Vec<String>,
     param_tuple_variants: HashMap<String, Vec<ForeignPayloadLeaf>>,
     param_record_variants: HashMap<String, Vec<(String, ForeignPayloadLeaf)>>,
+    // Whether the declaration spells `PartialEq` in a plain
+    // `@derive(...)` — see ForeignRecordScan::derives_partial_eq.
+    derives_partial_eq: bool,
 }
 
 /// A foreign payload leaf before per-body substitution: either an
