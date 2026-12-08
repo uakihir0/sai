@@ -38464,6 +38464,27 @@ fn enum_projection_constructor_leaf_mismatch_gates() {
 }
 
 #[test]
+fn indexed_record_element_passes_as_call_argument() {
+    // `takes(xs[0])` — an indexed argument over a nominal-element array
+    // passes the interned element type like any other operand position;
+    // primitive-element arrays pass the same way.
+    for (label, source) in [
+        (
+            "indexed-nominal-callarg",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type Reading {\n    pub pm25: U32\n}\npub fn takes(r: Reading) -> U32 {\n    r.pm25\n}\npub fn f(xs: Array<Reading, 4>) -> U32 {\n    takes(xs[0])\n}\n",
+        ),
+        (
+            "indexed-primitive-callarg",
+            "pub fn takes(x: U32) -> U32 {\n    x\n}\npub fn f(xs: Array<U32, 4>) -> U32 {\n    takes(xs[0]) + takes(xs[1])\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
 fn primitive_from_conversions_check() {
     // `U64.from(x)` — the primitive type's lossless conversion assoc
     // function types through the spec §16.8.5 table in every value
