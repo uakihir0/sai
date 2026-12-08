@@ -401,3 +401,32 @@ from callee output instantiation, (b) seed constructors at return/tail
 positions from output instantiation, (c) relax coverage filtering to
 per-callsite verification, (d) convert the call-return hard gate back to
 tracked status once (a) lands.
+
+## Slice-2 implementation plan (per-callsite verification)
+
+Threading constraint discovered: `direct_primitive_call_sites` keying runs in
+the per-body driver loop (line ~57315) BEFORE the body scan, but per-callsite
+argument verification needs binding instantiations computed IN the scan —
+circular dependency. Resolution: instantiation SEEDS are syntactic (params +
+annotations need no fixpoint) — compute them in a pre-pass before call
+keying; copy propagation stays scan-side refinement. Then:
+
+1. Pass UNFILTERED primitive_function_call_signatures into call keying plus
+   the pre-pass binding instantiations.
+2. At each call site: for each argument path binding with known
+   instantiation, compare against the callee signature's instantiation for
+   the param's nominal def (per-def comparison is exact because callee
+   signatures are internally mono-instantiation). Mismatch/unknown → the
+   call does not sign (conservative). Constructor/composite args: existing
+   shapes. Calls with no generic-nominal positions sign as today.
+3. Thread the callee OUTPUT instantiation into `inputs.direct_call_signatures`
+   or a parallel table keyed by call hir id — the scan then seeds unannotated
+   call-result bindings into binding_instantiations (piece a), and constructor
+   seeding at return positions uses output instantiation (piece b).
+4. Once call-results are tracked, convert the call-return conflict hard gate
+   back to keep-first (tracked) — carefully: only conflicts where BOTH seeds
+   are tracked can soften; untracked adoptees still gate.
+
+The kernel PrimitiveCallOutput::Record is bare-DefId erased — fine, because
+the scan-side verification is what makes erasure sound, same as the rest of
+the slice architecture.
