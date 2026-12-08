@@ -17502,7 +17502,16 @@ fn check_function_body_primitive_local_block(
                             Some((base, args)) => (base, Some(args)),
                             None => (ty.clone(), None),
                         };
-                        if !records.contains_key(base.as_str())
+                        // Instantiation-spelled field types (`Option<U32>`)
+                        // validate through the instantiation table alone:
+                        // prelude generics (`Option`, `Result`) are never
+                        // declared in module scopes, so they cannot appear
+                        // in the record/variant order tables, but their
+                        // seeded instantiation is positive evidence the
+                        // base is a real generic whose pinned leaves match
+                        // the field spelling exactly.
+                        if leaf_texts.is_none()
+                            && !records.contains_key(base.as_str())
                             && !enum_variant_order.contains_key(base.as_str())
                         {
                             return None;

@@ -13193,7 +13193,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 let found = match expr.kind {
                     ExprKind::Call { .. } => self.check_direct_call(expr)?,
-                    ExprKind::Path(_) => self.check_local_path(expr)?,
+                    // Bare `None` in constructor-argument position is
+                    // a unit-variant path: the scan registers it keyed
+                    // by hir-id, so consult the variant table before
+                    // falling back to local binding resolution.
+                    ExprKind::Path(_) => {
+                        match self
+                            .input
+                            .enum_unit_variant_sites
+                            .and_then(|sites| sites.get(&expr.hir_id))
+                        {
+                            Some(variant_def) => LocalType::Nominal(*variant_def),
+                            None => self.check_local_path(expr)?,
+                        }
+                    }
                     // `Badge(color: Color.Red, ..)` — a unit variant
                     // construction types as its enum's nominal
                     // identity like any other field expression.

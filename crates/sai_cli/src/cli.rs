@@ -2881,7 +2881,8 @@ fn check_type_decl_primitive_fields(
                         let base_imported = imported_names
                             .iter()
                             .any(|name| normalize_type_name(name) == normalized_base);
-                        (base_declared || base_imported)
+                        let base_prelude = matches!(normalized_base.as_str(), "Option" | "Result");
+                        (base_declared || base_imported || base_prelude)
                             && !(decl_is_public
                                 && field.pub_token().is_some()
                                 && (base_imported

@@ -38126,6 +38126,18 @@ fn record_constructor_array_fields_check() {
             "array-filled-full-chain",
             "pub type P { cues: Array<Option<I32>, 4> }\npub fn f() -> I32 {\nlet p = P(cues: Array<Option<I32>, 4>.filled(None))\nmatch p.cues[0] {\nSome(x) => x\nNone => 0\n}\n}\n",
         ),
+        (
+            "scalar-option-field-ctor-none",
+            "pub type R { x: Option<U32> }\npub fn f() -> I32 {\nlet r = R(x: None)\n1\n}\n",
+        ),
+        (
+            "scalar-option-field-ctor-some",
+            "pub type R { x: Option<U32> }\npub fn f() -> U32 {\nlet r = R(x: Some(5))\nmatch r.x {\nSome(v) => v\nNone => 0\n}\n}\n",
+        ),
+        (
+            "scalar-option-field-record-payload",
+            "pub enum Role { Support }\npub type P { role: Option<Role> }\npub fn f() -> I32 {\nlet p = P(role: Some(Role.Support))\n1\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
