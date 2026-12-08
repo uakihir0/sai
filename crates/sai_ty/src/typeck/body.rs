@@ -217,6 +217,7 @@ pub enum ConstructorFieldType {
     Primitive(PrimTy),
     Str,
     Record(sai_hir::DefId),
+    Unit,
     Array {
         elem: ConstructorArrayElem,
         len: usize,
@@ -241,7 +242,7 @@ fn local_type_of_leaf(leaf: ConstructorFieldType) -> LocalType {
         ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
         ConstructorFieldType::Str => LocalType::Str,
         ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-        ConstructorFieldType::Array { .. } => LocalType::Error(None),
+        ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => LocalType::Error(None),
     }
 }
 
@@ -3227,7 +3228,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-                    ConstructorFieldType::Array { .. } => return Err(()),
+                    ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                        return Err(());
+                    }
                 };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
                 self.known_bindings.insert(binding, local_type);
@@ -10243,7 +10246,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-                    ConstructorFieldType::Array { .. } => return Err(()),
+                    ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                        return Err(());
+                    }
                 };
                 self.binding_nodes.insert(binding, arg.pat.hir_id);
                 self.known_bindings.insert(binding, local_type);
@@ -13165,6 +13170,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.check_value_against_local_type(expr, LocalType::Composite(index))
             }
             ConstructorFieldType::Primitive(primitive) => self.check_expr_expected(expr, primitive),
+            // The unit literal is the only unit value — it trivially
+            // satisfies the leaf. Anything else either is a certain
+            // mismatch whose diagnostic needs unit display (a later
+            // slice) or a unit-typed path this stage cannot produce —
+            // both gate.
+            ConstructorFieldType::Unit => {
+                if matches!(expr.kind, ExprKind::Tuple(elements) if elements.is_empty()) {
+                    self.record_expression_type(expr.hir_id, LocalType::Error(None));
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
             ConstructorFieldType::Str => {
                 self.check_str_annotated_initializer(expr)?;
                 Ok(())

@@ -38721,3 +38721,64 @@ fn indexed_if_conditions_check() {
         }
     }
 }
+
+#[test]
+fn unit_result_constructions_check() {
+    // `Result<(), E>` — the unit instantiation leaf resolves like any
+    // other leaf, and the `Ok(())` payload trivially satisfies it:
+    // the unit literal is the only unit value. Non-unit payloads gate.
+    let cases: [(&str, &str, bool); 3] = [
+        (
+            "qualified-ok",
+            r#"pub enum ApiError {
+    Bad
+}
+pub fn f() -> Result<(), ApiError> {
+    Result.Ok(())
+}
+"#,
+            true,
+        ),
+        (
+            "bare-ok-with-err",
+            r#"pub enum ApiError {
+    Bad
+}
+pub fn f(x: Bool) -> Result<(), ApiError> {
+    if x {
+        return Err(ApiError.Bad)
+    }
+    Ok(())
+}
+"#,
+            true,
+        ),
+        (
+            "wrong-payload",
+            r#"pub enum ApiError {
+    Bad
+}
+pub fn f() -> Result<(), ApiError> {
+    Result.Ok(3)
+}
+"#,
+            false,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
