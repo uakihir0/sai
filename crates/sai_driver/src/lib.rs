@@ -20422,6 +20422,12 @@ fn check_function_body_primitive_local_block(
                             (Some(binding), init)
                         }
                         StmtKind::Assign { lhs, rhs } => {
+                            // Assignment targets are write positions:
+                            // nothing flows out of them, so the target
+                            // path itself is never an untracked use.
+                            if matches!(lhs.kind, ExprKind::Path(_)) {
+                                whitelisted.insert(lhs.hir_id);
+                            }
                             let ExprKind::Path(path) = lhs.kind else { continue };
                             let Some(binding) =
                                 resolved_plain_local_path_binding(path, locals, inputs)
