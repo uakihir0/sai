@@ -27010,6 +27010,17 @@ fn range_for_stmt_shape_is_supported(
     {
         return false;
     }
+    // A field-projection iterable — `for reading in series.readings`
+    // — admits exactly like the path form when the scan keyed the
+    // projection's array type: the kernel types the element through
+    // the same projection tables a bound copy reads, so iterating the
+    // projection directly behaves identically to iterating a copy.
+    let projection_iterable = matches!(args[0].expr.kind, ExprKind::Field { .. })
+        && inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(&args[0].expr.hir_id));
     if !matches!(
         args[0].expr.kind,
         ExprKind::Range {
@@ -27018,6 +27029,7 @@ fn range_for_stmt_shape_is_supported(
             ..
         }
     ) && !matches!(args[0].expr.kind, ExprKind::Path(_))
+        && !projection_iterable
     {
         return false;
     }

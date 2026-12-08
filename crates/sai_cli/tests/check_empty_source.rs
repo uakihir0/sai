@@ -38248,3 +38248,30 @@ fn array_field_projection_len_method_checks() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn array_field_projection_iteration_checks() {
+    // `for x in series.readings` — iterating an array-typed field
+    // projection directly — admits exactly like iterating a bound
+    // copy: the scan keys the projection's array type in the same
+    // table the `len` receiver walk reads, and the kernel types the
+    // iteration element through it either way.
+    for (label, source) in [
+        (
+            "iter-projection-primitive",
+            "pub type Series {\nreadings: Array<U32, 12>\n}\npub fn f(series: Series) -> U32 {\nvar total: U32 = 0\nfor reading in series.readings {\ntotal += reading\n}\ntotal\n}\n",
+        ),
+        (
+            "iter-projection-with-index-use",
+            "pub type Series {\nreadings: Array<U32, 12>\n}\npub fn f(series: Series) -> U32 {\nvar total: U32 = 0\nfor reading in series.readings {\ntotal += reading\n}\ntotal + series.readings[0]\n}\n",
+        ),
+        (
+            "iter-bound-control",
+            "pub fn f(xs: Array<U32, 4>) -> U32 {\nvar total: U32 = 0\nfor x in xs {\ntotal += x\n}\ntotal\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
