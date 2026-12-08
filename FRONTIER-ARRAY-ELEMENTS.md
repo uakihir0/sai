@@ -1,0 +1,41 @@
+# Array-of-record element access frontier (post-#697)
+
+## Probe matrix (binary with #697 fix)
+
+| probe | shape | result |
+|---|---|---|
+| iter-over-projection | `for x in series.readings` primitive elem | PASS (fixed in #697) |
+| record-iter-no-projection | `for r in xs` unused binding | PASS |
+| iter-binding-projection | `for r in xs { .. r.pm25 .. }` | FAIL |
+| indexed-copy-projection | `let r = xs[0]; r.pm25` | FAIL |
+| indexed-as-callarg | `takes(xs[0])` | FAIL |
+| indexed-record-projection | `xs[0].pm25` | FAIL |
+| indexed-array-projection-match | `match p.rules[0] { Some(r) => r.id }` (Option<R> elem) | PASS (older work) |
+
+## Analysis
+
+Record-typed array elements through INDEXING are unsupported: the indexed
+access `xs[0]` never yields a usable record value in any position. The
+Option<Rule>-element match path works because the scan keys those element
+types through the variant-payload machinery. Plain `Array<R>` elements need
+the nominal element type propagated through:
+- scan: indexing type synthesis + nominal_binding seeding for copied bindings
+- kernel: indexing type resolution for nominal elements (composite Array
+  already interns Nominal elem — the len/type_method_receiver path reads it,
+  so possibly only scan-side work)
+
+## Iteration-binding projections
+
+`reading.pm25` inside `for reading in xs` needs the iteration binding seeded
+into nominal_binding_record_names — the desugared iterator match arm's
+Some(binding) is synthetic machinery; the scan's payload seeding may not key
+it. Investigate where the scan sees the desugared for-in structure.
+
+## Independent known gaps queue
+
+1. multi-instantiation (EPIC-MULTI-INSTANTIATION.md) — architectural
+2. nominal array element access (this pin) — likely scan+kernel moderate epic
+3. iteration binding nominal seeding — possibly subsumed by (2) if element
+   typing lands
+4. single-file + inherent-method candidate paths still reject test blocks
+   (only mixed-items path skips them) — small consistency follow-up
