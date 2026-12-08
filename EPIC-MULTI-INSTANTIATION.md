@@ -255,3 +255,38 @@ CONCLUSION: multi-instantiation is the only high-payoff target; its payoff is
 backloaded on full flow-position coverage. The mergeable path is the pinned
 flow-verification design: per-site resolution + conservative gating of
 untracked flow positions while multi-instantiated defs are live.
+
+## Flow verifier implemented but has a false-positive bug (wip commit, branch tip)
+
+Design implemented: defs multi-instantiated in a body keep per-site
+resolution only when every path use of their bindings is a verified position
+(match scrutinee / same-instantiation copy end). Otherwise constructor and
+pattern per-site entries are dropped, restoring mono-erasure gating (sound).
+
+Validation ladder after the verifier + rebase onto main@#709:
+- record-side-only (param x matched, mono): PASS
+- mono-scalar (no param): PASS — proves assignment seeding + constructor
+  re-substitution machinery works when the verifier does not run
+- same-track-copy (y: Option<Rule> = x): PASS — copy whitelisting works
+- cross-track-call take(x): FAIL — correct soundness gate
+- cross-track-copy (let z = x unannotated): FAIL — over-conservative but
+  sound (z has no annotation so the copy is not whitelisted; acceptable)
+- minimal-multiinst / scalar-side-only / no-match-at-all: **FAIL — FALSE
+  POSITIVES**. `var y: Option<U32> = None; y = Some(3)` fails whenever a
+  second instantiation merely EXISTS in the body (x param even UNUSED).
+  Since mono passes, the verifier's untracked-use detection is wrongly
+  firing. Suspects, in order:
+  1. constructor callee paths `Some`/`None` may resolve through
+     resolved_plain_local_path_binding to something in binding_instantiations
+     (they are path EXPRESSIONS inside call/init positions and the use-walk
+     visits them) — most likely: `None` in `var y: Option<U32> = None` and
+     `Some` in `y = Some(3)` are path expressions; if they resolve to any
+     binding id present in the table the use counts as untracked.
+  2. hir_id keying mismatch between constructor_instantiations (rhs hir id
+     of the CALL) and enum_tuple_variant_sites keys.
+  3. whitelist scrutinee hir_id mismatch (less likely — same node).
+  Next step: instrument which binding/def pairs land in untracked_defs for
+  the no-match-at-all probe; fix 1 is likely to skip paths that do not
+  resolve to LOCAL bindings (check what resolved_plain_local_path_binding
+  matches — maybe restrict by PatKind::Binding locals only).
+Shard state unknown after verifier — run before continuing.
