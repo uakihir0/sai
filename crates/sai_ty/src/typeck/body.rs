@@ -13216,7 +13216,19 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .and_then(|sites| sites.get(&expr.hir_id))
                     {
                         Some(variant_def) => LocalType::Nominal(*variant_def),
-                        None => return Err(()),
+                        // `Decision(quality: reading.quality)` — an
+                        // enum-typed field projection reads its nominal
+                        // identity through the scan's projection table
+                        // exactly like a unit-variant construction does
+                        // through the variant table.
+                        None => match self
+                            .input
+                            .nominal_field_projections
+                            .and_then(|sites| sites.get(&expr.hir_id))
+                        {
+                            Some(projection_def) => LocalType::Nominal(*projection_def),
+                            None => return Err(()),
+                        },
                     },
                     _ => return Err(()),
                 };
