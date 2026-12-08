@@ -164,3 +164,21 @@ Corpus-dominant patterns verified PASSING:
 Pre-loop keying walks vs in-loop propagation: index/iteration keying ran
 once before the fixpoint; copy shapes only appear mid-fixpoint. Fixed by
 early ordered copy propagation before the keying walks (forward-only edges).
+
+## UPDATE 2: qualified unit variant fills FIXED in PR #705
+
+`check_value_against_local_type` nominal leaf (body.rs ~1846) only
+consulted `enum_unit_variant_sites` for `ExprKind::Path` values —
+the qualified spelling `Option.None` is a Field expr and fell through
+to `Err(())`. Fixed to accept `Path | Field`. `.filled(Option.None)`
+now passes incl. end-to-end write/match-read. Negative controls hold.
+
+## NEW GAP: user-enum-TYPED filled arrays (`.filled(TaskState.Pending)`, 3 corpus uses)
+
+`Array<State, 4>.filled(s)` fails even with a plain param-path fill
+value `s: State` — so the gap is NOT the fill value shape but the
+ENUM-as-element layer: either array_filled keying fails to resolve
+user-enum elements (single-segment `State` — note `record_type_defs`
+does contain enums since "Option"/"Result" resolve through it, so
+keying may actually succeed) or downstream nominal-typed params/elems
+don't type. Uninvestigated — bisect which layer first.
