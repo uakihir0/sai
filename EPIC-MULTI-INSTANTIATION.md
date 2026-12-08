@@ -314,3 +314,38 @@ uncheckable — vacuous pass, possibly pre-existing on main. z is unannotated
 so binding_instantiations never sees it: the verifier cannot track
 call-return instantiations yet — a real gap either way. Awaiting main-binary
 comparison build in /tmp/sai-main-check.
+
+## Slice-1 finalized — soundness regression caught and fixed pre-merge
+
+The initial push had a REAL soundness regression caught by probing against a
+main-built binary (worktree /tmp/sai-main-check — keep this technique):
+`let z = make()` (make() -> Option<Rule>) + `var y: Option<U32>` + `y = z`
+PASSED on the branch but FAILED on main. Root cause chain:
+1. `entry.remove()` softening was semantically wrong — erasing conflicting
+   seeds made coverage-filter behavior diverge from main unpredictably.
+2. Even with correct keep-first semantics, the vacuous-copy hole remains:
+   on main the seeding hard gate was the ONLY thing rejecting such bodies —
+   downstream never type-checks opaque-value copies. So call-return conflicts
+   MUST keep the hard gate: restored `return Ok(None)` for
+   call_return_instantiations conflicts, while annotation/param seeds
+   (verifier-tracked) use keep-first.
+3. Existing test generic_let_annotations_check encoded the old invariant —
+   its no-cross-flow conflict case is now SOUNDLY accepted (constructor
+   checking is leaf-exact regardless of which track the global table holds);
+   test updated with explanation. Return-position cross-flow cases in it
+   still gate via the verifier.
+
+Final validation: probe ladder all correct (minimal-multiinst PASS,
+cross-track assign/init/call/call-return FAIL, mono/same-track PASS),
+shard 822/822, corpus 7/110 unchanged. CAREFUL: corpus measurement is
+contaminated if cargo builds run concurrently — measure only after all
+builds settle (false readings of 6/110 and 1/110 observed).
+
+## Follow-up slices in payoff order
+1. Call-output instantiation tracking + `?` operator — the dominant corpus
+   shape; requires seeding binding_instantiations from callee output
+   instantiations per call site, and match-on-call-result scrutinee support
+   (scrutinee currently must be a path binding).
+2. Direct-call argument verification against callee instantiations.
+3. User-enum constructor per-site resolution (currently global-table —
+   leaf-exact so sound, but acceptance is seed-order dependent).
