@@ -182,3 +182,26 @@ user-enum elements (single-segment `State` — note `record_type_defs`
 does contain enums since "Option"/"Result" resolve through it, so
 keying may actually succeed) or downstream nominal-typed params/elems
 don't type. Uninvestigated — bisect which layer first.
+
+## UPDATE 3 (post-#704+#705 merged binary) — enum fills CLOSED
+
+Verified on merged binary (main incl. #704 + #705 content):
+- `Array<State, 4>.filled(s)` param-path fill: PASS
+- `Array<State, 4>.filled(State.On)` qualified variant fill: PASS —
+  THE corpus shape `.filled(TaskState.Pending)` (3 uses) unblocked
+- `Array<Rec, 4>.filled(r)` record param-path: PASS
+- record_type_defs DOES include user enums (DefKind::Enum in module
+  scope scan ~56925) — the earlier enum-elem failure was pre-#704
+  missing machinery, not a resolution gap.
+
+## Corpus status on merged binary: still 5/110
+
+Array-fill family fully fixed but no NEW package clears — blockers are
+stacked. quota-ledger's distinctive remaining blocker: `@cases`
+attribute (stage-3 property testing, spec §14) — BUT only 1 corpus
+package uses it. Low value. The generic FEATURE_NOT_IMPLEMENTED gate
+dominates all 105 failing packages; per-package bisect needed to find
+the next high-frequency shape. NEXT ANALYSIS NEEDED: for each failing
+package, bisect first failing BODY shape (not error code — all
+generic) — e.g. strip test blocks first since test-only shapes may
+gate packages whose lib code is fine.
