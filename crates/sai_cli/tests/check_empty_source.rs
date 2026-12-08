@@ -19133,7 +19133,6 @@ fn const_forms_outside_literal_slice_remain_gated() {
         "pub const r#READY: Bool = true\n",
         "pub const RAW_TYPE: r#I32 = 1\n",
         "@target(\"wasm64-core\")\npub const OTHER: I8 = 1\npub const VALUE: I8 = 2\n",
-        "test \"unselected\" {}\npub const VALUE: I8 = 2\n",
     ] {
         let output = run_check(source, "", &[], &[]);
         assert_check_stays_gated(&output, source);
@@ -38250,6 +38249,40 @@ fn array_field_projection_len_method_checks() {
 }
 
 #[test]
+fn plain_check_skips_test_blocks() {
+    // Plain `sai check` never analyzes test bodies — the `--tests`
+    // build context owns that slice — so their presence must neither
+    // gate the package nor count toward mixed-items coverage: exactly
+    // the `cargo check` versus `cargo check --tests` split.
+    for (label, root, extra) in [
+        (
+            "test-block-with-assert",
+            "use acme:empty/helper\n\npub fn f() -> U32 {\nhelper.g()\n}\n\ntest \"simple\" {\nassert f() == 1\n}\n",
+            vec![("src/helper.sai", "pub fn g() -> U32 {\n1\n}\n")],
+        ),
+        (
+            "multiple-test-blocks",
+            "use acme:empty/helper\n\npub fn f() -> U32 {\nhelper.g()\n}\n\ntest \"one\" {\nassert f() == 1\n}\n\ntest \"two\" {\nassert true\n}\n",
+            vec![("src/helper.sai", "pub fn g() -> U32 {\n1\n}\n")],
+        ),
+        (
+            "const-alongside-test-block",
+            "use acme:empty/helper\n\npub const VALUE: I8 = 2\npub fn f() -> U32 {\nhelper.g()\n}\n\ntest \"unselected\" {}\n",
+            vec![("src/helper.sai", "pub fn g() -> U32 {\n1\n}\n")],
+        ),
+        (
+            "test-body-type-error-never-surfaces",
+            "use acme:empty/helper\n\npub fn f() -> U32 {\nhelper.g()\n}\n\ntest \"broken\" {\nlet x: U32 = true\n}\n",
+            vec![("src/helper.sai", "pub fn g() -> U32 {\n1\n}\n")],
+        ),
+    ] {
+        let output = run_check(root, "", &extra, &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
 fn array_field_projection_iteration_checks() {
     // `for x in series.readings` — iterating an array-typed field
     // projection directly — admits exactly like iterating a bound
@@ -38274,6 +38307,15 @@ fn array_field_projection_iteration_checks() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
+}
+
+#[test]
+fn test_only_package_stays_gated() {
+    // A package whose only analysis input is a test block still reports
+    // the stage gate — skipping test items must never silently pass a
+    // package with no verified implementation code.
+    let output = run_check("test \"only\" {\nassert true\n}\n", "", &[], &[]);
+    assert!(!output.status.success(), "test-only package must gate");
 }
 
 #[test]
