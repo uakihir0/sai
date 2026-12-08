@@ -290,3 +290,27 @@ Validation ladder after the verifier + rebase onto main@#709:
   resolve to LOCAL bindings (check what resolved_plain_local_path_binding
   matches — maybe restrict by PatKind::Binding locals only).
 Shard state unknown after verifier — run before continuing.
+
+## Slice-1 PR #710 created — sound multi-instantiation accepted
+
+Validation ladder all correct: minimal-multiinst/scalar-side/same-track-copy/
+mono-scalar PASS; cross-track-assign/init/call FAIL. Shard 822/822.
+Key design fix this session: soft fallback (drop per-site resolution) was
+INSUFFICIENT — kernel bare-DefId equality accepts cross-track copies with no
+constructor involved. Redesigned to a hard gate: any non-whitelisted path use
+of a multi-instantiated binding rejects the body (`return Ok(None)`), same
+mechanism as the former conflict gates. Assignment LHS whitelisted as write
+positions (visit_block_expressions DOES walk assign lhs/rhs — was the false
+positive cause).
+
+## OPEN soundness question under investigation (pre-PR-merge critical)
+
+Probe on the epic branch: `let z = make()` (make() -> Option<Rule>) + `var y:
+Option<U32>` + `y = z` — PASSES. This is a genuine wrong-accept IF the body
+typechecks the copy. Two theories: (a) the copy really typechecks — erasure
+unsoundness, regression vs main's hard gates — must fix before merge;
+(b) `make()` is unsigned (coverage-filtered) making z opaque and the copy
+uncheckable — vacuous pass, possibly pre-existing on main. z is unannotated
+so binding_instantiations never sees it: the verifier cannot track
+call-return instantiations yet — a real gap either way. Awaiting main-binary
+comparison build in /tmp/sai-main-check.
