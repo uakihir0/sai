@@ -136,3 +136,33 @@ This blocks the 49 fixtures.sai packages — highest-value bounded target.
   = the array-literal gap above. quota-ledger still 5 errors, unexplored.
 - probe harness: `pub type X { pub f: T }` is record syntax; `pub record` is a
   parse error (false FAILs). Copy syntax from sample model.sai files.
+
+## array-literal-of-records — DECISIVE isolation (next implementation target)
+
+REPRO MATRIX on top of earlier pins — the gate is the STATEMENT-LESS fast path:
+- `[a, b]` record params, body = ONLY the array tail: **FAIL** — kernel
+  elementwise check NEVER FIRES (measured: zero ARRDBG instrumentation hits)
+- SAME body plus any let statement (`let z = 0`): **PASSES** — elementwise
+  fires, `check_local_path` synthesizes Nominal fine for direct param paths!
+- `[x, y]` primitive params statement-less: PASSES (primitive path unaffected)
+- copies/ctor-inferred lets as elements pass regardless of statements
+- kernel machinery fully works: nominal param seeding, composite array
+  elementwise check (body.rs:1740), Nominal leaf Call/Path handling all fine.
+
+INVESTIGATION POINTER: the statement-less gate in the driver scan
+(~lib.rs:20855): `block.stmts.is_empty() && tail.is_some() &&
+tail_binding.is_none() && !(all the is_supported_* flags)` — OR
+composite_return_shape is None for `Array<Comp, N>` return types and the
+statement-ful cases route through a different seeding path. Measure which:
+log composite_return_shape.is_some() scan-side for both probe bodies.
+`resolve_composite_binding_shape`/`nominal_composite_leaf_def`/
+`resolve_const_array_type` are the shape chain. NOTE: instrumentation was
+REVERTED (git checkout body.rs) — reapply if needed. Branch for the fix
+should be fresh off main once #707/#708 merge.
+
+This gates the 49 fixtures.sai packages — highest-value bounded target.
+
+## CI/merge state at this pin
+- #707 (unit payload): ubuntu green, windows pending. MERGE FIRST.
+- #708 (if-expr inference): stacked on #707 (contains its commit), CI running.
+  After #707 merges, #708 may need rebase or merges cleanly since it builds on it.
