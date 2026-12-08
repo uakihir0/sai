@@ -21712,6 +21712,11 @@ fn is_supported_direct_call_argument_shape(
                     .borrow()
                     .as_ref()
                     .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&expression.hir_id))
                 || str_self_field_projected_family(expression, inputs).is_some()
         }
         ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
