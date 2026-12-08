@@ -175,3 +175,20 @@ This gates the 49 fixtures.sai packages — highest-value bounded target.
 semantic feature, not a bounded fix. SKIP for the frontier; quota-ledger
 is out of reach. Meanwhile confirmed: `Option<Ledger>` mono-instantiated
 record Option with if/else constructor yield PASSES on the #709 binary.
+
+## const-generic array lengths — MEDIUM feature (not bounded), 19 pkgs
+
+`Array<Bool, CELL_COUNT>` gates at LOWERING: `lower_const_arg`
+(sai_hir/lower.rs:7427) only handles INT/CHAR/BOOL literal tokens —
+an IDENT path lowers to error type. `ConstArg` (types.rs:181) has no
+Path variant at all. Implementation surface: (1) HIR ConstArg::Path
+variant + lowering, (2) path resolution to const defs, (3) const
+evaluation (at least literal initializers), (4) resolve_const_array_type
++ all array-length consumers. 19 corpus packages use it but most are
+also multi-inst/process blocked; life-grid-lab is the clean mono case.
+Bounded-medium: possible in one focused session with fresh context.
+
+## corpus on #709 binary (array literals, no #708): 6/110
+air-quality-monitor free-shipping-check greenhouse-freeze-alert
+library-loan-policy open-source-license-review temperature-converter
+(construction-permit-review needs #708 merged — will return to 7+)
