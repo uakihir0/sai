@@ -146,3 +146,30 @@ NEXT STEPS (in order):
 4. Validate with the minimal repro ladder: param+annotated-scalar passing,
    cross-track call still failing.
 - fmt reminder: `cargo fmt` before any push; full shard currently 821 on main.
+
+## Slice-1 BREAKTHROUGH state (branch devin/epic-per-binding-instantiation, 4 wip commits)
+
+**minimal-multiinst PASSES for the first time** — param `x: Option<Rule>` +
+`var y: Option<U32> = None` + `y = Some(3)` + match-on-x all in one body.
+Mono regressions: none observed in probes (shard NOT yet run).
+
+Implemented:
+- binding_instantiations (params, annotated lets, copy propagation) — step A
+- constructor_instantiations seeded at annotated-let init + assignment positions
+- constructor_variant_names tracking at both keying sites
+- per-site payload re-substitution for core Option/Result at assembly time
+- EXPERIMENTAL: both conflict hard-gates softened to erase-entry
+
+**WARNING — NOT MERGEABLE in current form**: gate softening without flow
+verification is UNSOUND. Bodies pass whenever per-site resolution happens to
+cover them; cross-track flows are not yet checked. Required before PR:
+1. Pattern payload substitution per scrutinee binding (match x { Some(r) }
+   payload must resolve through x's instantiation — currently still global
+   table, which conflicts erase → payload untyped → some bodies still gate)
+2. Flow verification: any position where a generic-nominal value flows into a
+   context expecting a different instantiation of the same def must gate —
+   direct-call args first. Anything unverifiable must gate (conservative).
+3. Full shard + mono regression probes.
+
+Validation ladder state: minimal-multiinst PASS, mono-match PASS,
+mono-scalar PASS, cross-track-call FAIL (incidental — verify after flow checks).
