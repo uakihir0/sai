@@ -1,55 +1,56 @@
-# Multi-instantiation epic — design direction (cheaper than kernel refactor)
+# Epic: per-site generic instantiation (Option/Result) — THE corpus frontier
 
-## The problem (confirmed)
+## Evidence of dominance
+- 86/96 Option-using packages use multiple distinct instantiations;
+  82 use 2+ in a SINGLE FILE. access-policy-review 3, civic 4,
+  invoice 10 distinct.
+- Minimal repro: `fn f(x: Option<Rule>)` + any `Option<U32>`
+  construction in the same body (even before the match) gates.
+  Separate bodies with different instantiations PASS (per-body table).
+- Array-nested instantiations (Array<Option<Rule>, N>) DO seed the
+  global table today and conflict with scalar uses.
 
-Kernel `LocalType::Nominal(def)` is bare — `Option<Rule>` and `Option<U32>` are the
-same kernel type. Scan enforces ONE instantiation per generic def per body; any body
-needing two (e.g. decide(): `Option<Rule>` scrutinee + `Option<U32>` accumulator)
-gates. 70+ corpus packages use neither borrow-mut/process/f-string yet only 3 pass —
-multi-instantiation is the dominant stage-0 blocker.
+## Why per-body uniqueness is load-bearing (not laziness)
+Kernel types erase instantiation: everything is `Nominal(option_def)`.
+Without uniqueness, `take2(x)` with x: Option<Rule> passed to an
+Option<U32> param would unsoundly check. Any relaxation must restore
+flow-soundness another way.
 
-## Key insight: intern instantiations as synthetic defs
+## Kernel is instantiation-agnostic (key measurement)
+- body.rs has ZERO direct `generic_instantiations` uses (~10 incidental
+  "instantiation" mentions). The DRIVER pre-resolves payload leaves
+  (ConstructorFieldType etc.) through the global table and hands the
+  kernel concrete types. Instantiation awareness is a scan-side
+  concept today — the kernel never needs it for payload checking.
 
-The kernel compares nominals by def IDENTITY. If the scan maps each distinct
-(def, args) instantiation to a SYNTHETIC def id, then `Option<Rule>` and
-`Option<U32>` become different kernel types automatically — the existing bare-def
-comparison becomes sound with NO kernel type-system change.
+## Slice-1 design candidate: scan-side per-binding instantiation flow filter
+Sound, no kernel type-model change:
+1. Scan tracks instantiation per BINDING (params, lets, copies —
+   propagate along copy edges like other scan products in the fixpoint).
+2. Constructor sites resolve expected instantiation from flow context
+   (annotation / callee signature param / assignment target / return).
+   Needs scan-side expectation propagation — new machinery.
+3. Flow points (call args, assignments, returns, constructor payloads)
+   compare expected vs actual instantiation; mismatch → gate body
+   (conservative, sound). Ambiguous/unconstrained constructions gate
+   as today.
+4. Kernel unchanged: admitted bodies are still mono-instantiation PER
+   FLOW TRACK, so bare-Nominal kernel typing stays sound.
+Corpus reality check: `decide()` in access-policy-review never FLOWS
+Option<Rule> values into Option<U32> contexts — the tracks are
+parallel — so a flow filter admits them where the global table rejects.
 
-Why this works:
-- Constructor/pattern/projection tables already key by hir id and carry
-  per-site substituted payloads — payload checking is already per-use correct
-- The only unsoundness under naive relaxation is cross-instantiation VALUE FLOW
-  (assignment/call-arg/return position) — exactly what nominal-identity comparison
-  governs, and exactly what synthetic defs fix
-- Derive evidence / equality admission key by real def — synthetic defs need a
-  back-mapping (synthetic -> real def) for evidence lookup, a small table
+## Alternative: full instantiation in kernel LocalType
+Nominal(def) → Nominal(def, leaves). Correct-general but touches every
+unification/comparison/constructor path in the kernel — much larger.
 
-## Rough shape of the work
+## Open questions
+- How do constructor sites currently infer payload when context-free?
+  (`let x = Some(3)` — unannotated.) Does inference already exist or
+  is annotation always required? Determines machinery reuse.
+- Interaction with the projection fixpoint: instantiation per binding
+  must join the same fixpoint as nominal_binding_record_names.
 
-1. Scan: replace `generic_instantiations: HashMap<DefId, Vec<Leaf>>` with a
-   multi-map + interner producing synthetic defs; substitution sites use the
-   per-use instantiation instead of the unique one
-2. Kernel input: extend `record_type_defs` (or a side table) with synthetic defs
-   aliasing their origin enum's variant tables — the kernel's variant lookup for
-   constructors/patterns must resolve through the synthetic def
-3. Equality/evidence lookups consult origin def via back-mapping
-4. Migration can be incremental: single-instantiation bodies behave identically
-   (synthetic def per body per instantiation is a superset)
-
-## Watch out
-
-- HIR/kernel DefId space: synthetic defs must not collide with real DefIds —
-  use a disjoint index space or a wrapper key in the kernel tables
-- Variant tables keyed by def need synthetic entries or indirection
-- Cross-body consistency: a function's SIGNATURE instantiation must match at
-  call sites — direct-call signature synthesis already substitutes per callee;
-  synthetic defs must agree between caller and callee views of the same type
-  (likely key the interner by (def, canonical-args) package-wide, not per body)
-
-## Other frontiers (quantified this session)
-
-- borrow mut: 33/110 packages | sai:process: 25 | f-string: 32 (overlapping)
-- 73 packages use none of those three — blocked by stage-0 gaps, dominated by
-  multi-instantiation
-- z8 (`if c { p.items.len() } else { 0 }` branch tail) — expected fixed once
-  #694 (root walk) + #695 (chain walk) both land; verify after merge
+## Queue behind epic
+- `?` try operator (confirmed unimplemented; corpus frequency TBD)
+- sai:process+borrow (25-33 packages, separate epic, stage-3)
