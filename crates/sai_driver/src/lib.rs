@@ -15795,8 +15795,10 @@ fn check_function_body_primitive_local_block(
     // Seeded where instantiations are already extracted (parameters,
     // annotated lets) and propagated along copy edges in the scan
     // fixpoint; consumers migrate off the global table one at a time.
-    let mut binding_instantiations: HashMap<sai_hir::BindingId, (sai_hir::DefId, Vec<InstantiationLeaf>)> =
-        HashMap::new();
+    let mut binding_instantiations: HashMap<
+        sai_hir::BindingId,
+        (sai_hir::DefId, Vec<InstantiationLeaf>),
+    > = HashMap::new();
     // Per-constructor-site instantiation: the expectation position a
     // constructor expression sits in determines its instantiation —
     // the let annotation, the callee parameter, the return type.
@@ -16049,7 +16051,12 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                     if let Some((param_def, param_instantiation)) =
-                        resolve_generic_nominal_instantiation(*parameter.ty, type_paths, symbols, inputs)
+                        resolve_generic_nominal_instantiation(
+                            *parameter.ty,
+                            type_paths,
+                            symbols,
+                            inputs,
+                        )
                     {
                         binding_instantiations
                             .insert(body_parameter.binding, (param_def, param_instantiation));
@@ -17305,8 +17312,7 @@ fn check_function_body_primitive_local_block(
                             // Option<U32> = None` types `None` at `[U32]`
                             // regardless of what other bindings instantiate.
                             let _ = annotated_def;
-                            constructor_instantiations
-                                .insert(init.hir_id, annotated_instantiation);
+                            constructor_instantiations.insert(init.hir_id, annotated_instantiation);
                         }
                     }
                     if let ExprKind::Call { .. } = init.kind {
@@ -20358,7 +20364,10 @@ fn check_function_body_primitive_local_block(
     let mut pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
     if let ExprKind::Block(body_block) = body.value.kind {
         visit_block_expressions(body_block, &mut |expression| {
-            let ExprKind::Match { scrutinee, arms, .. } = expression.kind else {
+            let ExprKind::Match {
+                scrutinee, arms, ..
+            } = expression.kind
+            else {
                 return;
             };
             let ExprKind::Path(path) = scrutinee.kind else {
@@ -20405,77 +20414,82 @@ fn check_function_body_primitive_local_block(
             // substitution resolves them per-site) and copy/initializer
             // positions whose ends resolve to the same instantiation.
             let mut whitelisted: HashSet<HirId> = HashSet::new();
-            let mut collect_copy_ends = |block: &HirBlock<'_>,
-                                         whitelisted: &mut HashSet<HirId>,
-                                         binding_instantiations: &HashMap<
-                sai_hir::BindingId,
-                (sai_hir::DefId, Vec<InstantiationLeaf>),
-            >,
-                                         locals: &LocalResolution,
-                                         inputs: &CurrentOwnerInputs| {
-                for stmt in block.stmts {
-                    let (target_binding, rhs) = match stmt.kind {
-                        StmtKind::Let { pat, init, .. } => {
-                            let PatKind::Binding { binding, .. } = pat.kind else {
-                                continue;
-                            };
-                            (Some(binding), init)
-                        }
-                        StmtKind::Assign { lhs, rhs } => {
-                            // Assignment targets are write positions:
-                            // nothing flows out of them, so the target
-                            // path itself is never an untracked use.
-                            if matches!(lhs.kind, ExprKind::Path(_)) {
-                                whitelisted.insert(lhs.hir_id);
+            let mut collect_copy_ends =
+                |block: &HirBlock<'_>,
+                 whitelisted: &mut HashSet<HirId>,
+                 binding_instantiations: &HashMap<
+                    sai_hir::BindingId,
+                    (sai_hir::DefId, Vec<InstantiationLeaf>),
+                >,
+                 locals: &LocalResolution,
+                 inputs: &CurrentOwnerInputs| {
+                    for stmt in block.stmts {
+                        let (target_binding, rhs) = match stmt.kind {
+                            StmtKind::Let { pat, init, .. } => {
+                                let PatKind::Binding { binding, .. } = pat.kind else {
+                                    continue;
+                                };
+                                (Some(binding), init)
                             }
-                            let ExprKind::Path(path) = lhs.kind else { continue };
-                            let Some(binding) =
-                                resolved_plain_local_path_binding(path, locals, inputs)
-                            else {
-                                continue;
-                            };
-                            (Some(binding), rhs)
+                            StmtKind::Assign { lhs, rhs } => {
+                                // Assignment targets are write positions:
+                                // nothing flows out of them, so the target
+                                // path itself is never an untracked use.
+                                if matches!(lhs.kind, ExprKind::Path(_)) {
+                                    whitelisted.insert(lhs.hir_id);
+                                }
+                                let ExprKind::Path(path) = lhs.kind else {
+                                    continue;
+                                };
+                                let Some(binding) =
+                                    resolved_plain_local_path_binding(path, locals, inputs)
+                                else {
+                                    continue;
+                                };
+                                (Some(binding), rhs)
+                            }
+                            _ => continue,
+                        };
+                        let Some(target_binding) = target_binding else {
+                            continue;
+                        };
+                        let ExprKind::Path(rhs_path) = rhs.kind else {
+                            continue;
+                        };
+                        let Some(source_binding) =
+                            resolved_plain_local_path_binding(rhs_path, locals, inputs)
+                        else {
+                            continue;
+                        };
+                        let Some((_, target_instantiation)) =
+                            binding_instantiations.get(&target_binding)
+                        else {
+                            continue;
+                        };
+                        let Some((_, source_instantiation)) =
+                            binding_instantiations.get(&source_binding)
+                        else {
+                            continue;
+                        };
+                        if target_instantiation == source_instantiation {
+                            whitelisted.insert(rhs.hir_id);
                         }
-                        _ => continue,
-                    };
-                    let Some(target_binding) = target_binding else { continue };
-                    let ExprKind::Path(rhs_path) = rhs.kind else { continue };
-                    let Some(source_binding) =
-                        resolved_plain_local_path_binding(rhs_path, locals, inputs)
-                    else {
-                        continue;
-                    };
-                    let Some((_, target_instantiation)) =
-                        binding_instantiations.get(&target_binding)
-                    else {
-                        continue;
-                    };
-                    let Some((_, source_instantiation)) =
-                        binding_instantiations.get(&source_binding)
-                    else {
-                        continue;
-                    };
-                    if target_instantiation == source_instantiation {
-                        whitelisted.insert(rhs.hir_id);
+                    }
+                };
+            visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                ExprKind::Match { scrutinee, .. } => {
+                    if matches!(scrutinee.kind, ExprKind::Path(_)) {
+                        whitelisted.insert(scrutinee.hir_id);
                     }
                 }
-            };
-            visit_block_expressions(body_block, &mut |expression| {
-                match expression.kind {
-                    ExprKind::Match { scrutinee, .. } => {
-                        if matches!(scrutinee.kind, ExprKind::Path(_)) {
-                            whitelisted.insert(scrutinee.hir_id);
-                        }
-                    }
-                    ExprKind::Block(inner) => collect_copy_ends(
-                        inner,
-                        &mut whitelisted,
-                        &binding_instantiations,
-                        locals,
-                        inputs,
-                    ),
-                    _ => {}
-                }
+                ExprKind::Block(inner) => collect_copy_ends(
+                    inner,
+                    &mut whitelisted,
+                    &binding_instantiations,
+                    locals,
+                    inputs,
+                ),
+                _ => {}
             });
             collect_copy_ends(
                 body_block,
@@ -20485,44 +20499,35 @@ fn check_function_body_primitive_local_block(
                 inputs,
             );
             // Any non-whitelisted path use of a multi-instantiated
-            // binding is an untracked flow position.
-            let mut untracked_defs: HashSet<sai_hir::DefId> = HashSet::new();
+            // binding is a flow position the scan cannot verify. The
+            // kernel compares nominal types by bare `DefId`, so no
+            // leaf-table fallback can gate a cross-instantiation flow
+            // that involves no constructor — the only sound outcome is
+            // rejecting the body as unsupported, exactly like the
+            // former body-wide conflict gates did.
+            let mut untracked_use = false;
             visit_block_expressions(body_block, &mut |expression| {
+                if untracked_use {
+                    return;
+                }
                 let ExprKind::Path(path) = expression.kind else {
                     return;
                 };
                 if whitelisted.contains(&expression.hir_id) {
                     return;
                 }
-                let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
-                else {
+                let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
                     return;
                 };
                 let Some((def, _)) = binding_instantiations.get(&binding) else {
                     return;
                 };
                 if multi_defs.contains(def) {
-                    untracked_defs.insert(*def);
+                    untracked_use = true;
                 }
             });
-            // Let-initializer constructor positions are instantiation
-            // seeding sites, not uses — but a constructor-fed binding
-            // whose only flows are the seeding ones stays sound because
-            // the constructor re-keys per-site. Nothing extra to do.
-            if !untracked_defs.is_empty() {
-                constructor_instantiations.retain(|hir_id, instantiation| {
-                    let tracked = enum_tuple_variant_sites
-                        .get(hir_id)
-                        .map(|(def, _)| !untracked_defs.contains(def))
-                        .unwrap_or(true);
-                    tracked && !instantiation.is_empty()
-                });
-                pattern_instantiations.retain(|hir_id, _| {
-                    enum_pattern_sites
-                        .get(hir_id)
-                        .map(|site| !untracked_defs.contains(&site.def))
-                        .unwrap_or(true)
-                });
+            if untracked_use {
+                return Ok(None);
             }
         }
     }

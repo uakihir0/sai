@@ -38929,3 +38929,127 @@ pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
         }
     }
 }
+
+#[test]
+fn multi_instantiation_bodies_with_tracked_flows_check() {
+    let cases = [
+        (
+            "constructor-and-match-independent-tracks",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    match x {
+        Some(r) => r.id
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "scalar-track-match",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    match y {
+        Some(n) => n
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "same-instantiation-copy",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<Rule> = None
+    y = x
+    match y {
+        Some(r) => r.id
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "cross-instantiation-call-argument",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn take(o: Option<U32>) -> U32 {
+    0
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    take(x)
+}
+"#,
+            false,
+        ),
+        (
+            "cross-instantiation-assignment",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = x
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "cross-instantiation-initializer",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = x
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "mono-instantiation-regression",
+            r#"pub fn f() -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    match y {
+        Some(n) => n
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
