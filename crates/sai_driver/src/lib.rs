@@ -20282,6 +20282,23 @@ fn check_function_body_primitive_local_block(
             partial_eq_nominals.insert(projection_def);
         }
     }
+    // Variant constructions witness the derivation the same way: an
+    // enum typed only through local bindings (`var phase = Phase.Normal`
+    // — never a parameter, never a projection) still names its variants
+    // in constructor positions, and those sites carry the enum def.
+    // Derivation is the soundness gate either way, so seeding from
+    // every keyed variant site keeps the evidence exact.
+    for variant_def in enum_variant_sites
+        .values()
+        .copied()
+        .chain(enum_tuple_variant_sites.values().map(|(def, _)| *def))
+    {
+        if local_def_derives_partial_eq(variant_def, inputs, symbols)
+            || foreign_scan_derives_partial_eq(variant_def, inputs)
+        {
+            partial_eq_nominals.insert(variant_def);
+        }
+    }
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
         None
     } else {
