@@ -376,3 +376,28 @@ INTRODUCED IN THE BODY with consistent signature positions. Relaxing the
 signature gate requires per-position signature instantiation
 representation — a slice-2+ prerequisite for the corpus `validate(x)?`
 shape (which is exactly a signature-conflicting callee + caller pattern).
+
+## CORRECTED quantification — `?` operator is nearly absent from corpus
+
+Only **2/110** packages use the `?` operator. The 86 multi-instantiation
+packages use explicit match-on-call-result instead. Slice-2 does NOT need
+the Try operator at all — major scope reduction.
+
+Dominant corpus flow shapes (from access-policy-review etc.):
+1. match on INDEXED element `principal.roles[index]` — scrutinee is an
+   Index expression, not a path binding — needs scrutinee-expression
+   instantiation resolution beyond plain paths.
+2. helper functions taking Option params called with locals — needs
+   direct-call argument verification (per-callsite coverage).
+3. constructor expectations inside match arms (`Some(candidate)` as the
+   arm value) — expectation flows from match-result type / output type.
+4. var + reassignment in loops with call/constructor RHS.
+
+Baseline probe results on slice-1 binary: call-result-match works already
+when instantiations don't conflict (mono). The conflicting case
+(validate: Result<U32,E> vs f-output: Result<Out,E>) is the precise
+slice-2 target. Slice-2 pieces: (a) seed unannotated call-result bindings
+from callee output instantiation, (b) seed constructors at return/tail
+positions from output instantiation, (c) relax coverage filtering to
+per-callsite verification, (d) convert the call-return hard gate back to
+tracked status once (a) lands.
