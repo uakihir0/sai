@@ -74,3 +74,50 @@ All constructor typing today is expectation-driven (annotations,
 signatures, filled-array element types). Corpus code is written in
 that style (e.g. `var matching_allow: Option<U32> = None`), so a
 scan-side expectation-propagation design matches reality.
+
+## Slice-1 implementation map (detailed, from source reading)
+
+### Key structural facts
+- Param seeding point (~lib.rs:16005-16082): `collect_generic_instantiations_recursively`
+  ALREADY extracts per-parameter instantiation leaf vectors at seeding time.
+  The conflict `return Ok(None)` there is the wholesale gate. Per-binding
+  seeding here is nearly free — the data is in hand.
+- Consumers of the global table: 52 `generic_instantiations` uses. Key ones:
+  - tuple-variant payload substitution (lib.rs:20250 area): qualified tuple
+    variant sites substitute leaves through THE global table —
+    `substitute_foreign_payload_leaf(leaf, instantiation)`.
+  - `substitute_core_param_leaf` (lib.rs:16700ish): direct-call signature
+    payload leaf substitution — again global-table driven.
+  - These substitution HELPERS are already per-instantiation in form — they
+    take `instantiation: Option<&Vec<InstantiationLeaf>>`. The work is
+    choosing the RIGHT instantiation per site instead of the global one.
+
+### Incremental implementation order (each step sound, gate stays as safety net)
+- A) `binding_instantiations: HashMap<BindingId, (DefId, Vec<InstantiationLeaf>)>`
+  scan-side. Seed at: param seeding (data in hand), annotated lets (same
+  extraction path), iteration bindings over typed arrays. Propagate through
+  copy edges in the existing fixpoint (mirrors nominal_binding_record_names).
+  ADDITIVE — no behavior change.
+- B) Flow-point checks (THE soundness crux): at direct-call args,
+  assignments, returns, constructor payloads — wherever a generic nominal
+  value flows into an instantiated context — compare the binding's actual
+  instantiation (A) leaf-wise against the expectation's. Mismatch or unknown
+  → gate (same user-visible outcome as today, never weaker).
+- C) Constructor sites: already expectation-driven; verify each expectation
+  position (annotation/sig/return) keys the site leaves per-site rather than
+  through the global table. Mostly mechanical substitution-source swaps.
+- D) ONLY THEN: uniqueness conflicts stop being wholesale gates — bodies
+  admit when per-flow-track consistent. Corpus repro validation:
+  `fn f(x: Option<Rule>)` + `Option<U32>` construction in-body must pass;
+  `take2(x)` cross-track flow must still fail.
+
+### Negative knowledge reinforcement
+Kernel erasure means unsoundness ONLY via same-def cross-instantiation flow.
+Different defs never confuse. Non-generic values never confuse. The flow
+filter only needs instantiation data for generic-nominal bindings — most
+bindings in most bodies are irrelevant, keeping the fixpoint cheap.
+
+### Tuple scrutinee / const-generics deprioritized (measured)
+- tuple `match (a, b)`: 12 pkgs but 11/12 are multi-instantiation anyway —
+  epic-first. Only clockwork-escape-room benefits before the epic.
+- const-generic array lengths: 19 pkgs, same overlap. Lowering+eval feature.
