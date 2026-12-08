@@ -15788,6 +15788,15 @@ fn check_function_body_primitive_local_block(
     // body.
     let mut generic_instantiations: HashMap<sai_hir::DefId, Vec<InstantiationLeaf>> =
         HashMap::new();
+    // Per-binding instantiation tracking: which generic nominal
+    // definition and leaf vector each binding actually carries. Unlike
+    // the body-wide unique table this is flow reality — a parameter
+    // `x: Option<Rule>` and a local `y: Option<U32>` coexist here.
+    // Seeded where instantiations are already extracted (parameters,
+    // annotated lets) and propagated along copy edges in the scan
+    // fixpoint; consumers migrate off the global table one at a time.
+    let mut binding_instantiations: HashMap<sai_hir::BindingId, (sai_hir::DefId, Vec<InstantiationLeaf>)> =
+        HashMap::new();
     // Unannotated `if`/`match` initializers whose branches all yield
     // one record — inferred in the scan fixpoint and verified
     // branch-wise by the kernel.
@@ -16028,6 +16037,12 @@ fn check_function_body_primitive_local_block(
                                 slot.insert(seed_instantiation);
                             }
                         }
+                    }
+                    if let Some((param_def, param_instantiation)) =
+                        resolve_generic_nominal_instantiation(*parameter.ty, type_paths, symbols, inputs)
+                    {
+                        binding_instantiations
+                            .insert(body_parameter.binding, (param_def, param_instantiation));
                     }
                     nominal_initial_bindings.insert(body_parameter.binding, def);
                     if let TyKind::Path(path) = parameter.ty.kind {
@@ -19454,6 +19469,7 @@ fn check_function_body_primitive_local_block(
                         + merged_str_fields.len()
                         + merged_unknown_fields.len()
                         + nominal_binding_record_names.len()
+                        + binding_instantiations.len()
                         + receiver_augmented_signatures.len();
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Field { base, name, .. } = expression.kind else {
@@ -20206,6 +20222,14 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                     for (source, target) in &copy_edges {
+                        if binding_instantiations.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(instantiation) = binding_instantiations.get(source).cloned() {
+                            binding_instantiations.insert(*target, instantiation);
+                        }
+                    }
+                    for (source, target) in &copy_edges {
                         if composite_initial_bindings.contains_key(target) {
                             continue;
                         }
@@ -20219,6 +20243,7 @@ fn check_function_body_primitive_local_block(
                         + merged_str_fields.len()
                         + merged_unknown_fields.len()
                         + nominal_binding_record_names.len()
+                        + binding_instantiations.len()
                         + receiver_augmented_signatures.len();
                     if entries_after == entries_before {
                         break;
