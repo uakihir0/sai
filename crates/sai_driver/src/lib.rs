@@ -20593,6 +20593,69 @@ fn check_function_body_primitive_local_block(
                     }
                 });
             }
+            // Constructors at return positions key their payload through
+            // the output instantiation — `Ok(quote)` as the tail of a
+            // `-> Result<BillQuote, BillError>` body types at the output
+            // track regardless of other instantiations in the body.
+            if let Some(output_instantiation) = &output_instantiation {
+                // The expectation propagates structurally: a match or
+                // if expression at a return position types its arm or
+                // branch values at the output track, recursively.
+                fn seed_return_constructors(
+                    expression: &HirExpr<'_>,
+                    output_instantiation: &Vec<InstantiationLeaf>,
+                    constructor_instantiations: &mut HashMap<HirId, Vec<InstantiationLeaf>>,
+                ) {
+                    constructor_instantiations
+                        .insert(expression.hir_id, output_instantiation.clone());
+                    match expression.kind {
+                        ExprKind::Match { arms, .. } => {
+                            for arm in arms.iter() {
+                                seed_return_constructors(
+                                    arm.body,
+                                    output_instantiation,
+                                    constructor_instantiations,
+                                );
+                            }
+                        }
+                        ExprKind::If { then, els, .. } => {
+                            if let Some(tail) = then.tail {
+                                seed_return_constructors(
+                                    tail,
+                                    output_instantiation,
+                                    constructor_instantiations,
+                                );
+                            }
+                            if let Some(els) = els {
+                                seed_return_constructors(
+                                    els,
+                                    output_instantiation,
+                                    constructor_instantiations,
+                                );
+                            }
+                        }
+                        ExprKind::Block(inner) => {
+                            if let Some(tail) = inner.tail {
+                                seed_return_constructors(
+                                    tail,
+                                    output_instantiation,
+                                    constructor_instantiations,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(tail) = body_block.tail {
+                    seed_return_constructors(tail, output_instantiation, &mut constructor_instantiations);
+                }
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Return(Some(operand)) = expression.kind else {
+                        return;
+                    };
+                    seed_return_constructors(operand, output_instantiation, &mut constructor_instantiations);
+                });
+            }
             // Any non-whitelisted path use of a multi-instantiated
             // binding is a flow position the scan cannot verify. The
             // kernel compares nominal types by bare `DefId`, so no
