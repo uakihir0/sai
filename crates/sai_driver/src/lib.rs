@@ -8172,6 +8172,7 @@ enum InstantiationLeaf {
     Primitive(sai_resolve::prelude::PrimTy),
     Str,
     Nominal(sai_hir::DefId),
+    Unit,
 }
 
 fn resolve_const_literal_type(
@@ -16717,6 +16718,9 @@ fn check_function_body_primitive_local_block(
                         Some(InstantiationLeaf::Nominal(def)) => {
                             Some(sai_ty::typeck::body::ConstructorFieldType::Record(*def))
                         }
+                        Some(InstantiationLeaf::Unit) => {
+                            Some(sai_ty::typeck::body::ConstructorFieldType::Unit)
+                        }
                         _ => None,
                     }
                 };
@@ -16841,6 +16845,9 @@ fn check_function_body_primitive_local_block(
                                 }
                                 Some(InstantiationLeaf::Nominal(def)) => {
                                     Some(sai_ty::typeck::body::ConstructorFieldType::Record(*def))
+                                }
+                                Some(InstantiationLeaf::Unit) => {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Unit)
                                 }
                                 _ => None,
                             }
@@ -23801,7 +23808,7 @@ fn resolve_generic_nominal_instantiation(
                                 Some(InstantiationLeaf::Primitive(primitive))
                             }
                             ConstLiteralType::Str => Some(InstantiationLeaf::Str),
-                            ConstLiteralType::Unit => None,
+                            ConstLiteralType::Unit => Some(InstantiationLeaf::Unit),
                         })
                         .or_else(|| {
                             resolve_nominal_instantiation_argument(
@@ -47054,6 +47061,7 @@ fn substitute_foreign_payload_leaf(
             Some(InstantiationLeaf::Nominal(def)) => {
                 Some(sai_ty::typeck::body::ConstructorFieldType::Record(*def))
             }
+            Some(InstantiationLeaf::Unit) => Some(sai_ty::typeck::body::ConstructorFieldType::Unit),
             _ => None,
         },
     }
