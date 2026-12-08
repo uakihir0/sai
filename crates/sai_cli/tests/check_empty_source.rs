@@ -7509,7 +7509,12 @@ fn generic_let_annotations_check() {
     )
     .status
     .success());
-    // Conflicting instantiations in one body stay conservatively gated.
+    // Conflicting instantiations in one body typecheck when every flow
+    // stays at a position the scan verifies leaf-wise: here both
+    // bindings are constructor-initialized at their own annotation and
+    // never flow anywhere, so the independent tracks are sound.
+    // Cross-instantiation flows still gate — see
+    // `multi_instantiation_bodies_with_tracked_flows_check`.
     let conflict = run_check(
         &format!(
             "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nlet y: MyOpt<Bool> = MyOpt.None\n0\n}}\n",
@@ -7519,8 +7524,11 @@ fn generic_let_annotations_check() {
         &[],
         &[],
     );
-    assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    assert!(
+        conflict.status.success(),
+        "independent tracks should check: {}",
+        String::from_utf8_lossy(&conflict.stdout)
+    );
     // A wrongly typed payload surfaces the leaf mismatch, not a gate.
     let wrong = run_check(
         &format!(
@@ -39017,6 +39025,23 @@ pub fn f(x: Option<Rule>) -> U32 {
 }
 pub fn f(x: Option<Rule>) -> U32 {
     var y: Option<U32> = x
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "cross-instantiation-call-return-assignment",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn make() -> Option<Rule> {
+    None
+}
+pub fn f() -> U32 {
+    var y: Option<U32> = None
+    let z = make()
+    y = z
     0
 }
 "#,

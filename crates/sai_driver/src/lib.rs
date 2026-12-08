@@ -16042,7 +16042,9 @@ fn check_function_body_primitive_local_block(
                             std::collections::hash_map::Entry::Occupied(entry)
                                 if *entry.get() != seed_instantiation =>
                             {
-                                entry.remove();
+                                // Multi-instantiation slice: keep the
+                                // first seed — the flow verifier guards
+                                // tracked positions.
                             }
                             std::collections::hash_map::Entry::Occupied(_) => {}
                             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -16238,15 +16240,35 @@ fn check_function_body_primitive_local_block(
                     .collect()
             })
             .unwrap_or_default();
-        for (def, instantiation) in let_annotation_instantiations
-            .into_iter()
-            .chain(call_return_instantiations)
-        {
+        // Multi-instantiation slice: annotation seeds are tracked
+        // per-binding by the flow verifier, so a conflict between them
+        // keeps the first seed instead of rejecting the body — the
+        // verifier guards every position those values flow through.
+        for (def, instantiation) in let_annotation_instantiations {
             match generic_instantiations.entry(def) {
                 std::collections::hash_map::Entry::Occupied(entry)
                     if *entry.get() != instantiation =>
                 {
-                    entry.remove();
+                    // Keep the first seed — the flow verifier guards
+                    // tracked positions.
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(instantiation);
+                }
+            }
+        }
+        // Call-return instantiations are NOT tracked per-binding: an
+        // unannotated `let z = make()` binds a value whose instantiation
+        // the verifier cannot see, so a conflict here is still fatal —
+        // exactly as before the slice. Tracked call-output flows are a
+        // follow-up slice.
+        for (def, instantiation) in call_return_instantiations {
+            match generic_instantiations.entry(def) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if *entry.get() != instantiation =>
+                {
+                    return Ok(None);
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {}
                 std::collections::hash_map::Entry::Vacant(slot) => {
