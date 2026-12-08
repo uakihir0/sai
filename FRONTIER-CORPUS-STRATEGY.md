@@ -192,3 +192,18 @@ Bounded-medium: possible in one focused session with fresh context.
 air-quality-monitor free-shipping-check greenhouse-freeze-alert
 library-loan-policy open-source-license-review temperature-converter
 (construction-permit-review needs #708 merged — will return to 7+)
+
+## NEW bounded gaps (probed on #709 binary, repro in /tmp/rt2)
+
+1. **variable index write through field projection**: `updated.scenes[updated.count] = 5` FAILS;
+   const index through same projection passes, variable index on direct array passes.
+   Gap = var-index × field-projection base composition. clockwork-escape-room needs it
+   (with #708's if-expr fix — its only other shape is tuple scrutinee... verify).
+2. **tuple match scrutinee**: `match (room, action) { (R.W, A.L) => .. }` FAILS even for
+   primitives with wildcard — wholesale unimplemented. 12 corpus packages use `match (`.
+   Bigger feature: tuple patterns exist in destructuring but scrutinee synthesis +
+   multi-pattern coverage is new machinery. Medium-sized.
+
+## merged-binary expectation
+Once #708+#709 merge: corpus should show 7/110 (cpr+oslr both in).
+clockwork-escape-room blocked by gaps 1+2 above.
