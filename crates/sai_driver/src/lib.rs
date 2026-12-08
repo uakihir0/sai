@@ -19759,6 +19759,28 @@ fn check_function_body_primitive_local_block(
                     // carries the element def, so the index expression
                     // reads as that nominal identity exactly like a
                     // record-typed field projection does.
+                    // Copy edges are forward-only — a binding copies
+                    // only what already exists — so one ordered pass
+                    // before the keying walks seeds copied array
+                    // bindings early enough for indexing and iteration
+                    // to key on the first pass. The fixpoint's own
+                    // propagation remains as the backstop for shapes
+                    // that only appear mid-fixpoint.
+                    for _ in 0..copy_edges.len() + 1 {
+                        let mut changed = false;
+                        for (source, target) in &copy_edges {
+                            if composite_initial_bindings.contains_key(target) {
+                                continue;
+                            }
+                            if let Some(shape) = composite_initial_bindings.get(source).cloned() {
+                                composite_initial_bindings.insert(*target, shape);
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Index(base, _) = expression.kind else {
                             return;
@@ -20183,6 +20205,7 @@ fn check_function_body_primitive_local_block(
                             composite_initial_bindings.insert(*target, shape);
                         }
                     }
+
                     let entries_after = merged_fields.len()
                         + merged_nominal_fields.len()
                         + merged_str_fields.len()

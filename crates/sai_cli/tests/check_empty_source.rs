@@ -38513,6 +38513,23 @@ fn filled_record_arrays_check() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
+    // Copies of array bindings propagate the composite shape — a
+    // copied parameter array indexes and iterates like the original.
+    for (label, source) in [
+        (
+            "copy-param-array-index",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f(xs: Array<R, 4>) -> U32 {\n    let ys = xs\n    ys[0].v\n}\n",
+        ),
+        (
+            "copy-param-array-iterate",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub type R {\n    pub v: U32\n}\npub fn f(xs: Array<R, 4>) -> U32 {\n    let ys = xs\n    var total: U32 = 0\n    for r in ys {\n        total += r.v\n    }\n    total\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
     // An unknown field on an element read through the filled array
     // still gates — the projection keying is type-directed, not
     // shape-permissive.
