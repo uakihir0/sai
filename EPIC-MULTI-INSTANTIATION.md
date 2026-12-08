@@ -121,3 +121,28 @@ bindings in most bodies are irrelevant, keeping the fixpoint cheap.
 - tuple `match (a, b)`: 12 pkgs but 11/12 are multi-instantiation anyway —
   epic-first. Only clockwork-escape-room benefits before the epic.
 - const-generic array lengths: 19 pkgs, same overlap. Lowering+eval feature.
+
+## Slice-1 progress state (branch devin/epic-per-binding-instantiation, 2 wip commits)
+
+DONE (compiles clean, NO behavior change, not yet fmt-clean — run cargo fmt before push):
+- `binding_instantiations: HashMap<BindingId, (DefId, Vec<InstantiationLeaf>)>` declared (~15795)
+- param seeding: direct `Option<Rule>`-shaped params seed it (~16045 area)
+- annotated lets seed it inside seed_let_binding (composite shape block)
+- copy_edges propagation added in the fixpoint (after nominal name copies) +
+  entries_before/after convergence accounting updated
+
+NEXT STEPS (in order):
+1. Trace how annotated-let constructor sites (e.g. `var y: Option<U32> = None`)
+   currently key constructor leaves THROUGH THE GLOBAL TABLE — search the
+   scan for where annotation-driven constructor expectations resolve leaves
+   (probably near enum_tuple_variant_sites/unit variant keying ~18000-18400).
+   These must read the annotation's own per-site extraction instead.
+2. Then the conflict hard-gates (`return Ok(None)` at seeding points) can
+   soften to erase-entry; bodies whose flows are all per-site-consistent pass.
+3. Soundness backstop BEFORE softening anything: flow positions where a
+   binding of unknown/different instantiation reaches an instantiated context
+   must gate — the per-binding table makes cross-track flows detectable
+   (compare leaf-wise at direct-call args first — the dominant corpus flow).
+4. Validate with the minimal repro ladder: param+annotated-scalar passing,
+   cross-track call still failing.
+- fmt reminder: `cargo fmt` before any push; full shard currently 821 on main.
