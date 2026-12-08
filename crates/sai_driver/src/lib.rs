@@ -21901,24 +21901,24 @@ fn is_supported_direct_call_argument_shape(
                 .as_ref()
                 .is_some_and(|sites| sites.contains_key(&expression.hir_id))
                 || matches!(expression.kind, ExprKind::Index(base, index)
-                    if primitive_projection_base_shape_is_supported(
-                        base,
-                        preceding_bindings,
-                        locals,
-                        inputs,
-                        direct_call_signatures,
-                    ) && primitive_nested_operand_shape_is_supported(
-                        index,
-                        preceding_bindings,
-                        locals,
-                        inputs,
-                        symbols,
-                        type_paths,
-                        self_field_projections,
-                        unknown_self_fields,
-                        direct_call_signatures,
-                        primitive_types,
-                    ))
+                if primitive_projection_base_shape_is_supported(
+                    base,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    direct_call_signatures,
+                ) && primitive_nested_operand_shape_is_supported(
+                    index,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                    self_field_projections,
+                    unknown_self_fields,
+                    direct_call_signatures,
+                    primitive_types,
+                ))
         }
         ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
             expression,
