@@ -20128,6 +20128,17 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(merged_nominal_fields.clone())
     };
+    // Equality evidence follows the projections too: a `PartialEq`
+    // enum reached only through record fields (`rule.action == other`)
+    // never appears in parameter position, so the parameter seeding
+    // alone cannot witness its derivation.
+    for projection_def in merged_nominal_fields.values().copied() {
+        if local_def_derives_partial_eq(projection_def, inputs, symbols)
+            || foreign_scan_derives_partial_eq(projection_def, inputs)
+        {
+            partial_eq_nominals.insert(projection_def);
+        }
+    }
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
         None
     } else {
@@ -21963,6 +21974,11 @@ fn primitive_logical_init_operand_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&operand.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&operand.hir_id))
         }
         _ => false,
     };
@@ -22483,6 +22499,11 @@ fn primitive_nested_operand_shape_is_supported(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&operand.hir_id))
+                || inputs
+                    .nominal_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&operand.hir_id))
         }
         ExprKind::Call { .. } => primitive_direct_call_operand_shape_is_supported(
             operand,
@@ -23195,6 +23216,44 @@ fn nominal_type_derives_partial_eq(ty: Ty<'_>, inputs: &CurrentOwnerInputs) -> b
                 })
         });
     local
+}
+
+/// DefId-keyed `PartialEq` evidence for types declared in the owner's
+/// own file — reverse the shared type table to the declared name, then
+/// apply the same validated-attribute lookup the path-based evidence
+/// uses.
+fn local_def_derives_partial_eq(
+    def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+) -> bool {
+    let Some(name) = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+        defs.iter()
+            .find_map(|(name, found)| (*found == def).then(|| name.clone()))
+    }) else {
+        return false;
+    };
+    inputs
+        .filtered_item_tree
+        .items
+        .iter()
+        .filter(|entry| matches!(entry.kind, ItemTreeKind::Enum | ItemTreeKind::Struct))
+        .filter(|entry| {
+            symbols
+                .resolve(entry.name)
+                .is_ok_and(|resolved| resolved.as_ref() == name.as_str())
+        })
+        .any(|entry| {
+            inputs
+                .validated_attrs
+                .get(&entry.ast_id)
+                .is_some_and(|attrs| {
+                    attrs
+                        .derives
+                        .iter()
+                        .any(|(item, _)| *item == sai_hir::types::LangItem::PartialEq)
+                })
+        })
 }
 
 /// DefId-keyed derive evidence for the kernel input table — the scan

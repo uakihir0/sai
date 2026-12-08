@@ -1566,13 +1566,18 @@ fn check_cross_file_derive_partial_eq_enums_compare() {
             "    Support\n",
             "    Auditor\n",
             "}\n",
+            "@derive(Copy, Clone, PartialEq, Eq)\n",
+            "pub type Rule {\n",
+            "    pub id: U32\n",
+            "    pub role: Role\n",
+            "}\n",
         ),
     )
     .expect("write derive-carrying enum module");
     fs::write(
         source_directory.join("lib.sai"),
         concat!(
-            "use acme:crossfile-eq/model.{Role}\n",
+            "use acme:crossfile-eq/model.{Role, Rule}\n",
             "pub fn same_role(first: Role, second: Role) -> Bool {\n",
             "    first == second\n",
             "}\n",
@@ -1581,6 +1586,9 @@ fn check_cross_file_derive_partial_eq_enums_compare() {
             "        return false\n",
             "    }\n",
             "    true\n",
+            "}\n",
+            "pub fn same_rule_role(first: Rule, second: Rule) -> Bool {\n",
+            "    first.role == second.role\n",
             "}\n",
         ),
     )
