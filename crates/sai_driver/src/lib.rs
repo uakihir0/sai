@@ -21311,6 +21311,11 @@ fn expr_by_hir_id<'a>(
 fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
     match expression.kind {
         ExprKind::Path(_) => true,
+        // A field-projection receiver — `p.items.len()` — chains
+        // exactly like the method links above it: the projection
+        // bottoms out at the same local the kernel types through
+        // the projection tables.
+        ExprKind::Field { base, .. } => primitive_method_receiver_is_chain(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {

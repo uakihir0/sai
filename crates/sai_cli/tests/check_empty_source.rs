@@ -38182,3 +38182,30 @@ fn bare_none_match_arm_bodies_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn array_field_projection_len_tail_positions_check() {
+    // `-> USize { p.items.len() }` — the builtin array `len` on a
+    // field-projection receiver in tail position — admits exactly like
+    // the method-chain tails the builtin table already owns: the
+    // receiver chain walk recurses through the projection to its local
+    // root, and the kernel types the receiver leaf either way.
+    for (label, source) in [
+        (
+            "len-tail",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> USize {\np.items.len()\n}\n",
+        ),
+        (
+            "len-comparison-tail",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> Bool {\np.items.len() > 0\n}\n",
+        ),
+        (
+            "len-if-condition",
+            "pub type P { count: USize\nitems: Array<U32, 4> }\npub fn f(p: P) -> U32 {\nif p.items.len() > 0 {\n1\n} else {\n0\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
