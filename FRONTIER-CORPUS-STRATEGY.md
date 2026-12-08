@@ -101,3 +101,38 @@ instantiation rule forbids it regardless of the Try typing machinery.
 `?` is unimplementable before multi-instantiation slice-1 lands.
 Corpus usage confirmed rare but load-bearing in validation packages
 (home-energy-bill-auditor 4x, profile-check 3x).
+
+## ACTIVE INVESTIGATION: array literals of records (59/110 pkgs — fixtures pattern!)
+
+REPRO MATRIX (probes in /tmp/rt2, binary = devin/if-expr-constructor-inference):
+- `[1, 2, 3]` primitive tail at `Array<U32, 3>`: PASS
+- `[(1,2),(3,4)]` tuple elements: PASS
+- `[a, b]` record PARAMS at `-> Array<Comp, 2>`: **FAIL**
+- `let a = Comp(id:1); [a, a]` let-bound in tail: **PASS** (!!)
+- `[Comp(id:1), Comp(id:2)]` constructors direct (THE corpus fixtures shape): **FAIL**
+- `let arr = [a, a]` unannotated let: **FAIL** (composite let-inference, expected)
+- `.filled(Comp(...))` arrays of records otherwise work fine (construct/index/iterate/write)
+
+KEY FACTS: kernel `check_value_against_local_type` Nominal arm already handles
+`ExprKind::Call` via check_direct_call + Path/Field unit variants — machinery exists.
+The params-FAIL/lets-PASS split implies array-literal element leaf seeding or
+cross-element unification treats constructor-inferred locals differently from
+nominal params. Investigate: (1) scan composite_return_shape resolution for
+`Array<Comp, N>` — is Nominal array-element leaf seeded? (2) kernel
+check_array_literal_elements cross-element unification for nominal leaves.
+Start at body.rs:1740 (array elementwise check) and scan-side
+composite shape construction for array type annotations.
+
+This blocks the 49 fixtures.sai packages — highest-value bounded target.
+
+## Loop state at handoff
+- PRs #707 (unit payload) + #708 (if-expr inference, stacked on #707) — CI in flight.
+  MERGE ORDER: #707 first, then rebase/merge #708 (it contains #707's commit).
+- corpus 6/110 measured on the #708 binary: air-quality-monitor,
+  construction-permit-review, free-shipping-check, greenhouse-freeze-alert,
+  library-loan-policy, temperature-converter.
+- open-source-license-review bisect: error survives stubbing review_inventory AND
+  policy.review bodies — it is in fixtures.inventory (array literal of record ctors)
+  = the array-literal gap above. quota-ledger still 5 errors, unexplored.
+- probe harness: `pub type X { pub f: T }` is record syntax; `pub record` is a
+  parse error (false FAILs). Copy syntax from sample model.sai files.
