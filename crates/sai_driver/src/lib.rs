@@ -26040,8 +26040,19 @@ fn primitive_if_branch_tail_shape_is_supported(
     primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
 ) -> bool {
     match tail.kind {
-        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
-            .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        ExprKind::Path(path) => {
+            resolved_plain_local_path_binding(path, locals, inputs)
+                .is_some_and(|binding| preceding_bindings.contains(&binding))
+                // A keyed unit-variant path — bare `None` used as a
+                // branch tail — admits like the qualified `Color.Red`
+                // field shape: the kernel checks its nominal identity
+                // against the branch expectation.
+                || inputs
+                    .enum_unit_variant_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&tail.hir_id))
+        }
         // Tuple and array branch tails admit element-wise — composite
         // positions (annotated bindings, composite returns) check them
         // leaf-wise in the kernel, and primitive positions gate there

@@ -38144,3 +38144,41 @@ fn record_constructor_array_fields_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn bare_none_match_arm_bodies_check() {
+    // Bare `None` as a match-arm or if-branch body admits through the
+    // keyed unit-variant site exactly like the qualified `Option.None`
+    // spelling: the kernel checks the arm-wise nominal identity either
+    // way, and the scan keys the bare path's own hir id.
+    for (label, source) in [
+        (
+            "bare-none-both-arms",
+            "pub fn f(x: Option<U32>) -> Option<U32> {\nmatch x {\nSome(r) => None\nNone => None\n}\n}\n",
+        ),
+        (
+            "ctor-and-bare-none-arms",
+            "pub fn f(x: Option<U32>) -> Option<U32> {\nmatch x {\nSome(r) => Some(1)\nNone => None\n}\n}\n",
+        ),
+        (
+            "rewrap-with-bare-none-arm",
+            "pub fn f(x: Option<U32>) -> Option<U32> {\nmatch x {\nSome(r) => Some(r)\nNone => None\n}\n}\n",
+        ),
+        (
+            "bare-none-if-branch",
+            "pub fn f(x: Option<U32>, b: Bool) -> Option<U32> {\nif b {\nNone\n} else {\nx\n}\n}\n",
+        ),
+        (
+            "nested-if-in-arm-with-none",
+            "fn pick(current: Option<U32>, candidate: U32) -> Option<U32> {\nmatch current {\nSome(existing) => {\nif candidate < existing {\nSome(candidate)\n} else {\nNone\n}\n}\nNone => Some(candidate)\n}\n}\npub fn f(x: Option<U32>) -> Option<U32> {\npick(x, 5)\n}\n",
+        ),
+        (
+            "indexed-array-projection-match-none-arm",
+            "pub type P { rules: Array<Option<U32>, 2> }\npub fn f(p: P) -> Option<U32> {\nmatch p.rules[0] {\nSome(v) => Some(v)\nNone => None\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
