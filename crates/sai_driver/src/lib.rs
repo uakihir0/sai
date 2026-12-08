@@ -21908,6 +21908,7 @@ fn is_supported_direct_call_argument_shape(
             if primitive_method_receiver_root_path(base)
                 .and_then(|path| resolved_plain_local_path_binding(path, locals, inputs))
                 .is_some_and(|binding| preceding_bindings.contains(&binding)))
+            || primitive_from_conversion_callee_shape(callee, symbols)
             || direct_call_signatures
                 .is_some_and(|signatures| signatures.contains_key(&expression.hir_id)) =>
         {
@@ -22558,6 +22559,51 @@ fn primitive_break_value_shape_is_supported(
 // operand — desugars to `let t = f(..)`, so it mirrors the
 // initializer-position call admission: a resolved signature plus
 // direct-call argument shapes.
+/// The callee shape of a primitive lossless conversion — `U64.from` in
+/// `U64.from(x)`: a field whose base is a single-segment plain path
+/// spelling a primitive type name and whose terminal segment is
+/// `from`. Shared by the direct-call operand admission and the value
+/// walker's own call arm; the kernel validates the conversion table.
+fn primitive_from_conversion_callee_shape(callee: &HirExpr<'_>, symbols: &Interner) -> bool {
+    let ExprKind::Field {
+        base: type_base,
+        name,
+        args: None,
+    } = callee.kind
+    else {
+        return false;
+    };
+    let ExprKind::Path(path) = type_base.kind else {
+        return false;
+    };
+    path.root == PathRoot::Plain
+        && path.segments.len() == 1
+        && path.segments[0].args.is_none()
+        && symbols
+            .resolve(path.segments[0].name.sym)
+            .is_ok_and(|segment| {
+                matches!(
+                    segment.as_ref(),
+                    "I8" | "I16"
+                        | "I32"
+                        | "I64"
+                        | "ISize"
+                        | "U8"
+                        | "U16"
+                        | "U32"
+                        | "U64"
+                        | "USize"
+                        | "Byte"
+                        | "Char"
+                        | "F32"
+                        | "F64"
+                )
+            })
+        && symbols
+            .resolve(name.sym)
+            .is_ok_and(|method| method.as_ref() == "from")
+}
+
 fn primitive_direct_call_operand_shape_is_supported(
     operand: &HirExpr<'_>,
     preceding_bindings: &HashSet<sai_hir::BindingId>,
@@ -22583,6 +22629,28 @@ fn primitive_direct_call_operand_shape_is_supported(
     // the receiver, name, and arity checks, so the operand admits the
     // method shape shallowly with its argument leaves admitted the same
     // way — exactly the value-position treatment.
+    // `U64.from(x)` — a lossless conversion through the primitive
+    // type's assoc function (spec §16.8.5): the callee is a field whose
+    // base is a single-segment plain path spelling a primitive integer,
+    // float, `Byte`, or `Char` type name, and whose terminal segment is
+    // `from`. The kernel validates the conversion table exactly, so the
+    // scan admits the shape whenever the argument itself is supported.
+    if primitive_from_conversion_callee_shape(callee, symbols) {
+        return args.len() == 1
+            && args[0].name.is_none()
+            && is_supported_direct_call_argument_shape(
+                args[0].expr,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            );
+    }
     if matches!(callee.kind, ExprKind::Field { base, args: None, .. }
         if primitive_method_receiver_root_path(base)
             .and_then(|path| resolved_plain_local_path_binding(path, locals, inputs))
@@ -23184,6 +23252,29 @@ fn primitive_value_expression_shape_is_supported(
         // kernel's builtin method table validates the receiver type,
         // the method name, and the argument leaves. Arguments admit
         // through the shared direct-call argument shapes.
+        // `let wide = U64.from(x)` — the primitive lossless conversion
+        // keys no constructor site and roots at no local, so it takes
+        // its own arm: one unnamed supported argument, the kernel
+        // validates the conversion table exactly.
+        ExprKind::Call {
+            callee,
+            args,
+            base: None,
+        } if primitive_from_conversion_callee_shape(callee, symbols)
+            && args.len() == 1
+            && args[0].name.is_none()
+            && is_supported_direct_call_argument_shape(
+                args[0].expr,
+                &preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            ) => {}
         ExprKind::Call {
             callee,
             args,
