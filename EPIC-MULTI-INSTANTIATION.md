@@ -173,3 +173,47 @@ cover them; cross-track flows are not yet checked. Required before PR:
 
 Validation ladder state: minimal-multiinst PASS, mono-match PASS,
 mono-scalar PASS, cross-track-call FAIL (incidental — verify after flow checks).
+
+## CRITICAL negative result — per-site constructor/pattern substitution alone has ~zero corpus payoff
+
+Measured on the experimental branch (pre-rebase, missing #709): 6/110 — the
+same six as merged main. Even with BOTH conflict gates unsoundly softened AND
+per-site constructor+pattern substitution implemented, NO additional corpus
+package passes. Interpretation: real corpus multi-instantiation bodies flow
+generic values through many more positions than constructor/match sites —
+direct-call args (`validate(x)?`), copies, method calls, field projections —
+so partial per-site coverage never completes a whole body. The epic only pays
+off when per-site resolution covers essentially ALL flow positions, i.e. the
+full flow-verification design. This is a large multi-turn implementation.
+
+Implication for prioritization: the epic's marginal unlock is backloaded —
+nothing merges usefully until flow coverage is nearly complete. Consider
+whether bounded non-epic work (tuple match 12pkg, const generics 19pkg,
+sai:process+borrow 25-33pkg independent epic) yields merges sooner. The
+sai:process+borrow epic is INDEPENDENT of multi-instantiation and blocks most
+mono-instantiation packages.
+
+## Flow verification design (required for sound merge)
+
+Existing machinery discovered:
+- `adopt_called_signature_instantiations` (lib.rs:30234): adopts callee
+  instantiations into the body table, conflicts silently erase.
+- `signatures_covered_by_body` (~30320): filters out call signatures whose
+  instantiations mismatch the body table — ALREADY a body-wide flow filter.
+- Callee-side signing (55641): callee fn signatures carry their own
+  instantiation table derived from the callee's annotations.
+
+The remaining soundness hole: the ARGUMENT at a call site may belong to a
+different instantiation track even when the callee matches the body table —
+kernel compares bare DefIds. Required closure: at each direct-call site, for
+each argument that is a path binding with a known binding_instantiation,
+compare its leaves against the callee signature's instantiation for the
+corresponding param nominal def; mismatch → drop the call's keying (conservative
+gate). Same check needed at copy/assignment positions (binding_instantiations
+propagation must GATE conflicting copies, currently silently propagates) and
+at return position. Untracked flow positions involving generic-nominal values
+(method calls, indexing, binary ops, field projections of generic values)
+must conservatively gate while any multi-instantiated def is live in the body.
+
+State: branch devin/epic-per-binding-instantiation rebased onto main@#709,
+5 wip commits, shard 820/820 green, minimal-multiinst PASSes experimentally.
