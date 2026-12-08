@@ -77,3 +77,20 @@ element types through indexing/iteration without any new resolution machinery:
 thread the shape table into the projection fixpoint and record per-hir nominal
 types for index expressions, then the existing nominal projection/copy/call-arg
 admissions work unchanged.
+
+## Post-#698 probe results
+
+- indexed-copy-projection (`let r = xs[0]; r.pm25`) — PASS (fixed in #698)
+- indexed-record-projection (`xs[0].pm25`) — PASS (fixed in #698)
+- indexed-as-callarg (`takes(xs[0])`) — STILL FAILS even after adding an
+  Index arm to is_supported_direct_call_argument_shape keyed on
+  nominal_field_projections. The admission addition alone is insufficient —
+  either a second admission layer gates the call or the kernel's argument
+  synthesis needs the nominal element type. REVERTED the ineffective arm;
+  needs real debugging (probably scan-side argument verification ordering
+  or kernel operand synthesis for index args).
+- iter-binding-projection (`for r in xs { r.pm25 }`) — FAILS. The scan sees
+  the desugared iterator match; seeding item_binding requires recognizing
+  the desugared shape in the fixpoint and resolving the iterable's element
+  type (composite shapes for path iterables; ConstructorArrayElem for
+  projection iterables). Moderate complexity, no kernel work expected.
