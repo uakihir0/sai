@@ -20523,7 +20523,22 @@ fn check_function_body_primitive_local_block(
                                     _ => false,
                                 })
                             }
-                            has_projection(elements)
+                            // Constructor calls and paths are nominal-or-
+                            // copy elements the driver-side validators
+                            // cannot type either — the kernel checks them
+                            // leaf-wise through the same composite
+                            // machinery, so they admit there exactly like
+                            // projections do.
+                            fn has_non_literal_element(elements: &[HirExpr<'_>]) -> bool {
+                                elements.iter().any(|element| match element.kind {
+                                    ExprKind::Call { .. } | ExprKind::Path(_) => true,
+                                    ExprKind::Tuple(inner) | ExprKind::Array(inner) => {
+                                        has_non_literal_element(inner)
+                                    }
+                                    _ => false,
+                                })
+                            }
+                            has_projection(elements) || has_non_literal_element(elements)
                         });
                         if block.stmts.is_empty() && literal_tail && !projection_element {
                             return Ok(None);
