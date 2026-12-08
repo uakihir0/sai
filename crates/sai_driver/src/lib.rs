@@ -87684,6 +87684,8 @@ property "shared"() {}
                 enum_pattern_sites: None,
                 enum_variant_counts: None,
                 nominal_field_projections: None,
+                array_field_projections: None,
+                array_filled_sites: None,
                 str_bindings: None,
                 str_annotations: None,
                 primitive_types: &std::collections::HashMap::new(),
