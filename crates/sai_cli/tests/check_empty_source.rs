@@ -38386,6 +38386,47 @@ fn record_array_iteration_binding_projections_check() {
 }
 
 #[test]
+fn local_enum_binding_equality_checks() {
+    // `var phase = Phase.Normal; if phase == Phase.Active` — an enum
+    // typed only through local bindings (never a parameter, never a
+    // projection) witnesses its `PartialEq` derivation through the
+    // variant constructions themselves: the sites carry the enum def,
+    // and derivation is the soundness gate either way.
+    for (label, source) in [
+        (
+            "var-binding-equality",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum Phase {\n    Normal,\n    Active\n}\npub fn f() -> U32 {\n    var phase = Phase.Normal\n    if phase == Phase.Active {\n        1\n    } else {\n        0\n    }\n}\n",
+        ),
+        (
+            "let-binding-equality",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum Phase {\n    Normal,\n    Active\n}\npub fn f() -> U32 {\n    let phase = Phase.Normal\n    if phase == Phase.Active {\n        1\n    } else {\n        0\n    }\n}\n",
+        ),
+        (
+            "var-then-reassign-equality",
+            "@derive(Copy, Clone, PartialEq, Eq)\npub enum Phase {\n    Normal,\n    Active\n}\npub fn f() -> U32 {\n    var phase = Phase.Normal\n    phase = Phase.Active\n    if phase == Phase.Active {\n        1\n    } else {\n        0\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn enum_without_partial_eq_still_gates() {
+    // An enum without the `PartialEq` derivation never compares — the
+    // evidence seeding validates the derivation itself, so mentions of
+    // the variant alone cannot manufacture equality.
+    let output = run_check(
+        "@derive(Copy, Clone)\npub enum Phase {\n    Normal,\n    Active\n}\npub fn f() -> U32 {\n    var phase = Phase.Normal\n    if phase == Phase.Active {\n        1\n    } else {\n        0\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success(), "non-PartialEq enum must gate");
+}
+
+#[test]
 fn indexed_record_element_passes_as_call_argument() {
     // `takes(xs[0])` — an indexed argument over a nominal-element array
     // passes the interned element type like any other operand position;
