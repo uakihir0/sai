@@ -195,10 +195,12 @@ library-loan-policy open-source-license-review temperature-converter
 
 ## NEW bounded gaps (probed on #709 binary, repro in /tmp/rt2)
 
-1. **variable index write through field projection**: `updated.scenes[updated.count] = 5` FAILS;
-   const index through same projection passes, variable index on direct array passes.
-   Gap = var-index × field-projection base composition. clockwork-escape-room needs it
-   (with #708's if-expr fix — its only other shape is tuple scrutinee... verify).
+1. ~~variable index write through field projection~~ — FALSE ALARM: the probe used a
+   U32 index; array indexing requires USize. With USize the exact corpus shape
+   (`updated.scenes[updated.count] = Some(..)` inside `if count < len`) PASSES.
+   LESSON: probe index expressions must be USize — type errors and gates are
+   indistinguishable in the PASS/FAIL harness. clockwork-escape-room's remaining
+   blocker is the tuple scrutinee only (plus #708's if-expr inference).
 2. **tuple match scrutinee**: `match (room, action) { (R.W, A.L) => .. }` FAILS even for
    primitives with wildcard — wholesale unimplemented. 12 corpus packages use `match (`.
    Bigger feature: tuple patterns exist in destructuring but scrutinee synthesis +
