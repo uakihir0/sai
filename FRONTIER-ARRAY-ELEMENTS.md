@@ -112,3 +112,33 @@ argument walk had no `ExprKind::Index` arm at all (fell to catch-all).
 Fix = scan admission arm (base-chain rooted in local OR keyed nominal)
 + kernel arm typing through `check_builtin_index`. Both primitive and
 nominal elements pass; mismatched element types still gate.
+
+## RESOLVED (PR #703/#704): T.from conversions + record-element filled arrays
+
+- `T.from(x)` lossless conversions type through the spec §16.8.5 table
+  (kernel assoc-function arm + scan admission in operand/value/callarg
+  positions). Literals stay outside (no speculative adoption).
+- `Array<R, N>.filled(r)` record elements key + composite shape seeding
+  for let bindings + copy-edge propagation. Index read/write/iteration pass.
+
+## OPEN: copy-of-param-array into nominal indexing
+
+`let ys = xs; ys[0].v` (xs: Array<R,N> param) still FAILS while the
+primitive version passes. Primitive proves composite copy propagation
+works (kernel consumes the shape directly); the nominal projection
+keying at the projection fixpoint doesn't fire for the copied binding
+even though it reads the same table — suspected fixpoint timing or a
+second table layer (merged_nominal_fields vs inputs keying). Probe:
+`param-array-direct-index` passes, `copy-array-index-via-let` fails.
+
+## OPEN: filled constructor in tail position with ctor fill value
+
+`fn f() -> Array<R,4> { Array<R,4>.filled(R(v:0)) }` FAILS in tail
+position only; let-position passes. Narrow admission gap.
+
+## OPEN: Option<T> filled arrays (dominant corpus shape!)
+
+`Array<Option<U32>, 4>.filled(Option.None)` FAILS — needs the generic
+instantiation element resolution (Option as lang-rooted or foreign
+generic enum). 72 corpus files use .filled, most with Option elements.
+This is the single most valuable array follow-up.
