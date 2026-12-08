@@ -103,3 +103,12 @@ additionally needs iteration-binding seeding. The two fixes are a PAIR:
 expect corpus movement only when both land. air-quality-monitor's exact
 remaining error confirmed as `reading.quality`/`reading.pm25` iteration
 binding projections (no other error surfaces first).
+
+## RESOLVED: indexed call arguments (PR #702)
+
+`takes(xs[0])` gated at BOTH layers — the scan admission arm alone was
+correctly diagnosed as insufficient. The kernel's `check_signature_call_args`
+argument walk had no `ExprKind::Index` arm at all (fell to catch-all).
+Fix = scan admission arm (base-chain rooted in local OR keyed nominal)
++ kernel arm typing through `check_builtin_index`. Both primitive and
+nominal elements pass; mismatched element types still gate.
