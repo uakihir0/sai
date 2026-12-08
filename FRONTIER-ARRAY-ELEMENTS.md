@@ -94,3 +94,12 @@ admissions work unchanged.
   the desugared shape in the fixpoint and resolving the iterable's element
   type (composite shapes for path iterables; ConstructorArrayElem for
   projection iterables). Moderate complexity, no kernel work expected.
+
+## Corpus impact note (post-#698 binary, all merged work included)
+
+Corpus remains 4/110 — array-element indexing alone does not flip packages
+because the dominant processing pattern is `for r in xs { r.field }`, which
+additionally needs iteration-binding seeding. The two fixes are a PAIR:
+expect corpus movement only when both land. air-quality-monitor's exact
+remaining error confirmed as `reading.quality`/`reading.pm25` iteration
+binding projections (no other error surfaces first).
