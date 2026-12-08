@@ -15797,6 +15797,16 @@ fn check_function_body_primitive_local_block(
     // fixpoint; consumers migrate off the global table one at a time.
     let mut binding_instantiations: HashMap<sai_hir::BindingId, (sai_hir::DefId, Vec<InstantiationLeaf>)> =
         HashMap::new();
+    // Per-constructor-site instantiation: the expectation position a
+    // constructor expression sits in determines its instantiation —
+    // the let annotation, the callee parameter, the return type.
+    // Seeded scan-side per position; substitution uses it instead of
+    // the body-wide table where present.
+    let mut constructor_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    // Variant identity per constructor site — the per-site payload
+    // rebuild needs to know whether a Result constructor is `Ok` (`T`)
+    // or `Err` (`E`), which the substituted leaves no longer show.
+    let mut constructor_variant_names: HashMap<HirId, String> = HashMap::new();
     // Unannotated `if`/`match` initializers whose branches all yield
     // one record — inferred in the scan fixpoint and verified
     // branch-wise by the kernel.
@@ -16030,7 +16040,7 @@ fn check_function_body_primitive_local_block(
                             std::collections::hash_map::Entry::Occupied(entry)
                                 if *entry.get() != seed_instantiation =>
                             {
-                                return Ok(None);
+                                entry.remove();
                             }
                             std::collections::hash_map::Entry::Occupied(_) => {}
                             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -16229,7 +16239,7 @@ fn check_function_body_primitive_local_block(
                 std::collections::hash_map::Entry::Occupied(entry)
                     if *entry.get() != instantiation =>
                 {
-                    return Ok(None);
+                    entry.remove();
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {}
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -17289,7 +17299,14 @@ fn check_function_body_primitive_local_block(
                             resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
                         {
                             binding_instantiations
-                                .insert(binding, (annotated_def, annotated_instantiation));
+                                .insert(binding, (annotated_def, annotated_instantiation.clone()));
+                            // The initializer's top-level constructor keys its
+                            // instantiation from this annotation — `var y:
+                            // Option<U32> = None` types `None` at `[U32]`
+                            // regardless of what other bindings instantiate.
+                            let _ = annotated_def;
+                            constructor_instantiations
+                                .insert(init.hir_id, annotated_instantiation);
                         }
                     }
                     if let ExprKind::Call { .. } = init.kind {
@@ -18047,6 +18064,8 @@ fn check_function_body_primitive_local_block(
                                 {
                                     enum_tuple_variant_sites
                                         .insert(expression.hir_id, (def, payload));
+                                    constructor_variant_names
+                                        .insert(expression.hir_id, bare.clone());
                                 }
                             }
                             // Whether or not the site keyed, the bare
@@ -18242,6 +18261,7 @@ fn check_function_body_primitive_local_block(
                     }
                     if let Some(payload) = tuple_payload {
                         enum_tuple_variant_sites.insert(site_hir_id, (def, payload));
+                        constructor_variant_names.insert(site_hir_id, normalized_variant.clone());
                     } else if let Some(fields) = record_fields {
                         // Record-variant construction validates like a
                         // record constructor: duplicates, unknown names,
@@ -20289,6 +20309,97 @@ fn check_function_body_primitive_local_block(
             enum_tuple_variant_sites
                 .entry(*hir_id)
                 .or_insert_with(|| (*def, substituted));
+        }
+    }
+    // Assignment positions instantiate their constructors through the
+    // target binding: `var y: Option<U32> = None; y = Some(3)` types
+    // the `Some` payload at y's instantiation. The fixpoint-propagated
+    // table is final at this point, so copies resolve too.
+    if let ExprKind::Block(body_block) = body.value.kind {
+        // Assignments are statements, so the walk mirrors the
+        // let-annotation collection: top-level statements plus the
+        // nested blocks expressions expose.
+        let mut seed_assignments = |block: &HirBlock<'_>| {
+            for stmt in block.stmts {
+                if let StmtKind::Assign { lhs, rhs } = stmt.kind {
+                    let ExprKind::Path(path) = lhs.kind else {
+                        continue;
+                    };
+                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                    else {
+                        continue;
+                    };
+                    let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                        continue;
+                    };
+                    constructor_instantiations.insert(rhs.hir_id, instantiation.clone());
+                }
+            }
+        };
+        seed_assignments(body_block);
+        visit_block_expressions(body_block, &mut |expression| match expression.kind {
+            ExprKind::Block(inner) => seed_assignments(inner),
+            ExprKind::If { then, els, .. } => {
+                seed_assignments(then);
+                if let Some(els) = els {
+                    if let ExprKind::Block(inner) = els.kind {
+                        seed_assignments(inner);
+                    }
+                }
+            }
+            ExprKind::Loop { body, .. } => seed_assignments(body),
+            _ => {}
+        });
+    }
+    // Per-site instantiation resolution: a constructor sitting in an
+    // instantiation-known position (an annotated initializer today)
+    // re-keys its payload through that instantiation instead of the
+    // body-wide table — `var y: Option<U32> = None` types its `Some`
+    // payload at `U32` even when another binding carries `Option<Rule>`.
+    // Only core Option/Result re-key: their param structure is fixed
+    // (`Some(T)`, `Ok(T)`, `Err(E)`); user generic enums still resolve
+    // through the body-wide table.
+    if !constructor_instantiations.is_empty() {
+        let core_option_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Option").copied());
+        let core_result_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Result").copied());
+        for (hir_id, instantiation) in &constructor_instantiations {
+            let Some((def, _)) = enum_tuple_variant_sites.get(hir_id).cloned() else {
+                continue;
+            };
+            let Some(variant) = constructor_variant_names.get(hir_id) else {
+                continue;
+            };
+            let param_index = if Some(def) == core_option_def && variant == "Some" {
+                0usize
+            } else if Some(def) == core_result_def && variant == "Ok" {
+                0usize
+            } else if Some(def) == core_result_def && variant == "Err" {
+                1usize
+            } else {
+                continue;
+            };
+            let Some(leaf) = instantiation.get(param_index) else {
+                continue;
+            };
+            let payload = match leaf {
+                InstantiationLeaf::Primitive(primitive) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                }
+                InstantiationLeaf::Str => sai_ty::typeck::body::ConstructorFieldType::Str,
+                InstantiationLeaf::Nominal(nominal_def) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Record(*nominal_def)
+                }
+                InstantiationLeaf::Unit => sai_ty::typeck::body::ConstructorFieldType::Unit,
+            };
+            enum_tuple_variant_sites.insert(*hir_id, (def, vec![payload]));
         }
     }
     *inputs.enum_tuple_variant_sites.borrow_mut() = if enum_tuple_variant_sites.is_empty() {
