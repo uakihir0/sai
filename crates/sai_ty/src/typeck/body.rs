@@ -1842,7 +1842,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
             }
             LocalType::Nominal(def) => {
-                if matches!(expression.kind, ExprKind::Path(_)) {
+                // Keyed unit variants arrive as either spelling — the
+                // bare prelude path `None` or the qualified field
+                // expression `Option.None` / `State.On`. The scan keys
+                // both by their own hir id, so the leaf accepts either
+                // shape identically.
+                if matches!(expression.kind, ExprKind::Path(_) | ExprKind::Field { .. }) {
                     if let Some(variant_def) = self
                         .input
                         .enum_unit_variant_sites

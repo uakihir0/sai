@@ -38529,3 +38529,69 @@ fn primitive_from_conversions_check() {
         );
     }
 }
+
+#[test]
+fn qualified_unit_variant_fills_check() {
+    // A keyed unit variant spells either way — the bare prelude path
+    // `None` or the qualified field expression `Option.None` — and the
+    // leaf-wise constructor-element check accepts both shapes by their
+    // keyed hir id. Wrong-enum and wrong-type fills still gate.
+    let cases: [(&str, &str, bool); 4] = [
+        (
+            "qualified-none",
+            r#"pub fn f() -> U32 {
+    let xs = Array<Option<U32>, 4>.filled(Option.None)
+    0
+}
+"#,
+            true,
+        ),
+        (
+            "bare-none",
+            r#"pub fn f() -> U32 {
+    let xs = Array<Option<U32>, 4>.filled(None)
+    0
+}
+"#,
+            true,
+        ),
+        (
+            "wrong-enum",
+            r#"pub enum Other {
+    Alpha
+    Beta
+}
+pub fn f() -> U32 {
+    let xs = Array<Option<U32>, 4>.filled(Other.Alpha)
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "wrong-type",
+            r#"pub fn f() -> U32 {
+    let xs = Array<Option<U32>, 4>.filled(42)
+    0
+}
+"#,
+            false,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
