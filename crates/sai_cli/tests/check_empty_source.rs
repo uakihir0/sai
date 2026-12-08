@@ -38082,6 +38082,14 @@ fn record_constructor_array_fields_check() {
             "declaration-only-generic-element",
             "pub type R { x: I32 }\npub type P { rules: Array<Option<R>, 2> }\npub fn f() -> I32 {\n1\n}\n",
         ),
+        (
+            "some-payload-element-array-field",
+            "pub type P { rules: Array<Option<I32>, 2> }\npub fn f() -> I32 {\nlet p = P(rules: [Some(1), None])\n1\n}\n",
+        ),
+        (
+            "some-record-payload-array-field",
+            "pub type R { x: I32 }\npub type P { rules: Array<Option<R>, 2> }\npub fn f() -> I32 {\nlet p = P(rules: [Some(R(x: 1)), None])\n1\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);

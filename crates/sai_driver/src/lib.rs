@@ -16233,6 +16233,37 @@ fn check_function_body_primitive_local_block(
                 for name in &ambiguous_foreign_names {
                     foreign_nominal_defs.remove(name);
                 }
+                // Constructor calls mention their record type without any
+                // signature or annotation position: `let p = P(..)` never
+                // names `P` in a type. Seed the transitive walk from those
+                // callee paths so field-instantiation collection (array
+                // elements like `Array<Option<R>, N>`) reaches records only
+                // constructed, never annotated. The expression walker
+                // recurses into nested blocks, conditionals, and loops.
+                visit_block_expressions(body_block, &mut |expression| {
+                    if let ExprKind::Call {
+                        callee, base: None, ..
+                    } = expression.kind
+                        && let ExprKind::Path(path) = callee.kind
+                        && path.root == PathRoot::Plain
+                        && path.segments.len() == 1
+                        && path.segments[0].args.is_none()
+                        && let Ok(raw) = symbols.resolve(path.segments[0].name.sym)
+                    {
+                        let normalized = sai_syntax::normalize_identifier(
+                            raw.strip_prefix("r#").unwrap_or(raw.as_ref()),
+                        );
+                        let mentioned = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(normalized.as_str()).copied())
+                            .or_else(|| foreign_nominal_defs.get(normalized.as_str()).copied());
+                        if let Some(def) = mentioned {
+                            transitive_pending.push(def);
+                        }
+                    }
+                });
                 while let Some(def) = transitive_pending.pop() {
                     if !transitive_visited.insert(def) {
                         continue;
