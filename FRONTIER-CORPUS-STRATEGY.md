@@ -166,3 +166,12 @@ This gates the 49 fixtures.sai packages — highest-value bounded target.
 - #707 (unit payload): ubuntu green, windows pending. MERGE FIRST.
 - #708 (if-expr inference): stacked on #707 (contains its commit), CI running.
   After #707 merges, #708 may need rebase or merges cleanly since it builds on it.
+
+## contracts (requires/ensures) — unimplemented, low value
+
+`requires x <= 100` gates. Only 3 corpus packages use contracts
+(quota-ledger among them — its 5 errors are contract-dominated).
+`old(...)`/`result`-in-ensures/match-in-ensures make this a large
+semantic feature, not a bounded fix. SKIP for the frontier; quota-ledger
+is out of reach. Meanwhile confirmed: `Option<Ledger>` mono-instantiated
+record Option with if/else constructor yield PASSES on the #709 binary.
