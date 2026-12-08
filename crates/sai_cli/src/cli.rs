@@ -2828,13 +2828,61 @@ fn check_type_decl_primitive_fields(
                         if matches!(base.as_str(), "Self" | "self" | "r#Self" | "r#self") {
                             return false;
                         }
+                        if normalized_base == "Array" {
+                            // `Array<Elem, N>` record fields: the element is a
+                            // verifiable leaf or a one-level instantiation of a
+                            // declared/imported/prelude nominal, and the length
+                            // is an unsigned decimal integer literal. Nested
+                            // composites inside the element stay gated.
+                            if args.len() != 2 {
+                                return false;
+                            }
+                            let length_ok = !args[1].is_empty()
+                                && args[1].chars().all(|ch| ch.is_ascii_digit());
+                            if !length_ok {
+                                return false;
+                            }
+                            let elem = &args[0];
+                            let elem_ok = if let Some((elem_base, elem_args)) =
+                                split_field_type_instantiation(elem)
+                            {
+                                let normalized_elem_base = normalize_type_name(&elem_base);
+                                let elem_base_known = type_names
+                                    .iter()
+                                    .any(|name| normalize_type_name(name) == normalized_elem_base)
+                                    || imported_names.iter().any(|name| {
+                                        normalize_type_name(name) == normalized_elem_base
+                                    })
+                                    || matches!(normalized_elem_base.as_str(), "Option" | "Result");
+                                elem_base_known
+                                    && elem_args.iter().all(|arg| {
+                                        field_type_leaf_is_verifiable(
+                                            arg,
+                                            &type_param_names,
+                                            type_names,
+                                            imported_names,
+                                            str_shadowed,
+                                        )
+                                    })
+                            } else {
+                                field_type_leaf_is_verifiable(
+                                    elem,
+                                    &type_param_names,
+                                    type_names,
+                                    imported_names,
+                                    str_shadowed,
+                                )
+                            };
+                            return elem_ok;
+                        }
                         let base_declared = type_names
                             .iter()
                             .any(|name| normalize_type_name(name) == normalized_base);
                         let base_imported = imported_names
                             .iter()
                             .any(|name| normalize_type_name(name) == normalized_base);
-                        (base_declared || base_imported)
+                        let base_prelude = matches!(normalized_base.as_str(), "Option" | "Result");
+                        (base_declared || base_imported || base_prelude)
                             && !(decl_is_public
                                 && field.pub_token().is_some()
                                 && (base_imported

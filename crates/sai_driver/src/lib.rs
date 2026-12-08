@@ -15619,6 +15619,14 @@ fn check_function_body_primitive_local_block(
     let mut merged_fields = self_field_projections.cloned().unwrap_or_default();
     let mut merged_str_fields = str_self_field_projections.cloned().unwrap_or_default();
     let mut merged_nominal_fields: HashMap<HirId, sai_hir::DefId> = HashMap::new();
+    let mut merged_array_field_projections: HashMap<
+        HirId,
+        (sai_ty::typeck::body::ConstructorArrayElem, usize),
+    > = HashMap::new();
+    let mut array_filled_sites: HashMap<
+        HirId,
+        (sai_ty::typeck::body::ConstructorArrayElem, usize),
+    > = HashMap::new();
     if let Some(types) = const_path_types {
         for (hir_id, ty) in types {
             match ty {
@@ -16233,6 +16241,149 @@ fn check_function_body_primitive_local_block(
                 for name in &ambiguous_foreign_names {
                     foreign_nominal_defs.remove(name);
                 }
+                // Constructor calls mention their record type without any
+                // signature or annotation position: `let p = P(..)` never
+                // names `P` in a type. Seed the transitive walk from those
+                // callee paths so field-instantiation collection (array
+                // elements like `Array<Option<R>, N>`) reaches records only
+                // constructed, never annotated. The expression walker
+                // recurses into nested blocks, conditionals, and loops.
+                visit_block_expressions(body_block, &mut |expression| {
+                    if let ExprKind::Call {
+                        callee, base: None, ..
+                    } = expression.kind
+                        && let ExprKind::Path(path) = callee.kind
+                        && path.root == PathRoot::Plain
+                        && path.segments.len() == 1
+                        && path.segments[0].args.is_none()
+                        && let Ok(raw) = symbols.resolve(path.segments[0].name.sym)
+                    {
+                        let normalized = sai_syntax::normalize_identifier(
+                            raw.strip_prefix("r#").unwrap_or(raw.as_ref()),
+                        );
+                        let mentioned = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(normalized.as_str()).copied())
+                            .or_else(|| foreign_nominal_defs.get(normalized.as_str()).copied());
+                        if let Some(def) = mentioned {
+                            transitive_pending.push(def);
+                        }
+                    }
+                });
+                // `Array<T, N>.filled(x)` type-associated calls: the callee
+                // is a field access on the generic `Array` type path. The
+                // element type resolves as a direct leaf and the length is
+                // the const generic argument; the fill value itself is
+                // checked kernel-side against the element leaf.
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Call {
+                        callee,
+                        args: call_args,
+                        base: None,
+                    } = expression.kind
+                    else {
+                        return;
+                    };
+                    if call_args.len() != 1 || call_args[0].name.is_some() {
+                        return;
+                    }
+                    let ExprKind::Field {
+                        base: type_base,
+                        name: method_name,
+                        args: None,
+                    } = callee.kind
+                    else {
+                        return;
+                    };
+                    let ExprKind::Path(type_path) = type_base.kind else {
+                        return;
+                    };
+                    if type_path.root != PathRoot::Plain || type_path.segments.len() != 1 {
+                        return;
+                    }
+                    let segment = type_path.segments[0];
+                    let Ok(raw_type) = symbols.resolve(segment.name.sym) else {
+                        return;
+                    };
+                    if sai_syntax::normalize_identifier(
+                        raw_type.strip_prefix("r#").unwrap_or(raw_type.as_ref()),
+                    ) != "Array"
+                    {
+                        return;
+                    }
+                    let Ok(raw_method) = symbols.resolve(method_name.sym) else {
+                        return;
+                    };
+                    if sai_syntax::normalize_identifier(
+                        raw_method.strip_prefix("r#").unwrap_or(raw_method.as_ref()),
+                    ) != "filled"
+                    {
+                        return;
+                    }
+                    let shadowed = inputs
+                        .record_type_defs
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|defs| defs.contains_key("Array"));
+                    if shadowed {
+                        return;
+                    }
+                    let Some(generic_args) = segment.args else {
+                        return;
+                    };
+                    if generic_args.args.len() != 2 {
+                        return;
+                    }
+                    let (elem_ty, array_len) = match (generic_args.args[0], generic_args.args[1]) {
+                        (
+                            sai_hir::types::GenericArg::Type(elem_ty),
+                            sai_hir::types::GenericArg::Const(sai_hir::types::ConstArg::Int {
+                                value: Some(value),
+                                negated: false,
+                            }),
+                        ) => (*elem_ty, value as usize),
+                        _ => return,
+                    };
+                    if let Some((elem_def, elem_instantiation)) =
+                        resolve_generic_nominal_instantiation(elem_ty, type_paths, symbols, inputs)
+                    {
+                        match generic_instantiations.entry(elem_def) {
+                            std::collections::hash_map::Entry::Occupied(entry)
+                                if *entry.get() != elem_instantiation =>
+                            {
+                                return;
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => {}
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(elem_instantiation);
+                            }
+                        }
+                        array_filled_sites.insert(
+                            expression.hir_id,
+                            (
+                                sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def),
+                                array_len,
+                            ),
+                        );
+                        return;
+                    }
+                    let elem =
+                        match resolve_function_direct_type(elem_ty, type_paths, symbols, inputs) {
+                            Some(FunctionDirectType::Primitive(primitive)) => {
+                                sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                            }
+                            Some(FunctionDirectType::Str) => {
+                                sai_ty::typeck::body::ConstructorArrayElem::Str
+                            }
+                            Some(FunctionDirectType::Record(def)) => {
+                                sai_ty::typeck::body::ConstructorArrayElem::Record(def)
+                            }
+                            _ => return,
+                        };
+                    array_filled_sites.insert(expression.hir_id, (elem, array_len));
+                });
                 while let Some(def) = transitive_pending.pop() {
                     if !transitive_visited.insert(def) {
                         continue;
@@ -16255,7 +16406,14 @@ fn check_function_body_primitive_local_block(
                             .and_then(|foreign| foreign.get(&def))
                             .map(|scan| scan.composite_type_texts.values().cloned().collect())
                             .unwrap_or_default();
-                        for type_text in foreign_texts {
+                        let mut foreign_text_worklist = foreign_texts;
+                        while let Some(type_text) = foreign_text_worklist.pop() {
+                            if let Some((elem_text, _)) =
+                                parse_array_constructor_field_text(&type_text)
+                            {
+                                foreign_text_worklist.push(elem_text);
+                                continue;
+                            }
                             if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
                                 let normalized_base = sai_syntax::normalize_identifier(
                                     base.strip_prefix("r#").unwrap_or(base.as_str()),
@@ -16331,46 +16489,55 @@ fn check_function_body_primitive_local_block(
                         continue;
                     };
                     for (_, type_text, _) in &parsed.fields {
-                        if let Some((base, arg_texts)) = split_generic_type_text(type_text) {
-                            let base_def = inputs
-                                .record_type_defs
-                                .borrow()
-                                .as_ref()
-                                .and_then(|defs| defs.get(base.as_str()).copied());
-                            let Some(base_def) = base_def else {
+                        let mut field_text_worklist = vec![type_text.clone()];
+                        while let Some(type_text) = field_text_worklist.pop() {
+                            if let Some((elem_text, _)) =
+                                parse_array_constructor_field_text(&type_text)
+                            {
+                                field_text_worklist.push(elem_text);
                                 continue;
-                            };
-                            let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
-                                .iter()
-                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                .collect();
-                            if let Some(leaves) = leaves {
-                                for leaf in &leaves {
-                                    if let InstantiationLeaf::Nominal(leaf_def) = leaf {
-                                        transitive_pending.push(*leaf_def);
+                            }
+                            if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
+                                let base_def = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(base.as_str()).copied());
+                                let Some(base_def) = base_def else {
+                                    continue;
+                                };
+                                let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
+                                    .iter()
+                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                    .collect();
+                                if let Some(leaves) = leaves {
+                                    for leaf in &leaves {
+                                        if let InstantiationLeaf::Nominal(leaf_def) = leaf {
+                                            transitive_pending.push(*leaf_def);
+                                        }
+                                    }
+                                    // Vacant-only insertion: explicit
+                                    // mentions already occupy the table,
+                                    // and an earlier transitive seed wins
+                                    // over a conflicting later one.
+                                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                                        generic_instantiations.entry(base_def)
+                                    {
+                                        slot.insert(leaves);
                                     }
                                 }
-                                // Vacant-only insertion: explicit
-                                // mentions already occupy the table,
-                                // and an earlier transitive seed wins
-                                // over a conflicting later one.
-                                if let std::collections::hash_map::Entry::Vacant(slot) =
-                                    generic_instantiations.entry(base_def)
+                            } else {
+                                let normalized = sai_syntax::normalize_identifier(
+                                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
+                                );
+                                if let Some(field_def) = inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(normalized.as_str()).copied())
                                 {
-                                    slot.insert(leaves);
+                                    transitive_pending.push(field_def);
                                 }
-                            }
-                        } else {
-                            let normalized = sai_syntax::normalize_identifier(
-                                type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
-                            );
-                            if let Some(field_def) = inputs
-                                .record_type_defs
-                                .borrow()
-                                .as_ref()
-                                .and_then(|defs| defs.get(normalized.as_str()).copied())
-                            {
-                                transitive_pending.push(field_def);
                             }
                         }
                     }
@@ -17335,7 +17502,16 @@ fn check_function_body_primitive_local_block(
                             Some((base, args)) => (base, Some(args)),
                             None => (ty.clone(), None),
                         };
-                        if !records.contains_key(base.as_str())
+                        // Instantiation-spelled field types (`Option<U32>`)
+                        // validate through the instantiation table alone:
+                        // prelude generics (`Option`, `Result`) are never
+                        // declared in module scopes, so they cannot appear
+                        // in the record/variant order tables, but their
+                        // seeded instantiation is positive evidence the
+                        // base is a real generic whose pinned leaves match
+                        // the field spelling exactly.
+                        if leaf_texts.is_none()
+                            && !records.contains_key(base.as_str())
                             && !enum_variant_order.contains_key(base.as_str())
                         {
                             return None;
@@ -17357,14 +17533,38 @@ fn check_function_body_primitive_local_block(
                         }
                         Some(def)
                     };
+                    let array_constructor_field_leaf = |ty: &String| {
+                        let (elem_text, array_len) =
+                            parse_array_constructor_field_text(ty.as_str())?;
+                        let elem_base = elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                        let normalized_elem = sai_syntax::normalize_identifier(
+                            elem_base.strip_prefix("r#").unwrap_or(elem_base),
+                        );
+                        let elem = if let Some(primitive) =
+                            primitive_method_field_type(normalized_elem.as_str())
+                        {
+                            sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                        } else if normalized_elem.as_str() == "Str" {
+                            sai_ty::typeck::body::ConstructorArrayElem::Str
+                        } else {
+                            let elem_def = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(normalized_elem.as_str()).copied())?;
+                            sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
+                        };
+                        Some((elem, array_len))
+                    };
                     let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
                             || str_fields.contains(field.as_str())
                             || composite_fields.is_some_and(|composite| {
-                                composite
-                                    .get(field.as_str())
-                                    .is_some_and(|ty| composite_field_def(ty).is_some())
+                                composite.get(field.as_str()).is_some_and(|ty| {
+                                    composite_field_def(ty).is_some()
+                                        || array_constructor_field_leaf(ty).is_some()
+                                })
                             })
                     }) {
                         return;
@@ -17428,6 +17628,14 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
                             } else if str_fields.contains(normalized_field.as_str()) {
                                 sai_ty::typeck::body::ConstructorFieldType::Str
+                            } else if let Some((elem, array_len)) = composite_fields
+                                .and_then(|composite| composite.get(normalized_field.as_str()))
+                                .and_then(&array_constructor_field_leaf)
+                            {
+                                sai_ty::typeck::body::ConstructorFieldType::Array {
+                                    elem,
+                                    len: array_len,
+                                }
                             } else if let Some(field_def) = composite_fields
                                 .and_then(|composite| composite.get(normalized_field.as_str()))
                                 .and_then(&composite_field_def)
@@ -19144,6 +19352,60 @@ fn check_function_body_primitive_local_block(
                         );
                         if let Some(primitive) = fields.get(normalized.as_str()) {
                             merged_fields.insert(expression.hir_id, *primitive);
+                        } else if let Some((array_elem, array_len)) = record_composite_fields
+                            .get(record_name)
+                            .and_then(|composite| composite.get(normalized.as_str()))
+                            .and_then(|ty| {
+                                let (elem_text, array_len) =
+                                    parse_array_constructor_field_text(ty.as_str())?;
+                                let elem_base =
+                                    elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                                let normalized_elem = sai_syntax::normalize_identifier(
+                                    elem_base.strip_prefix("r#").unwrap_or(elem_base),
+                                );
+                                let elem = if let Some(primitive) =
+                                    primitive_method_field_type(normalized_elem.as_str())
+                                {
+                                    sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                                } else if normalized_elem.as_str() == "Str" {
+                                    sai_ty::typeck::body::ConstructorArrayElem::Str
+                                } else {
+                                    let elem_def = inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| {
+                                            defs.get(normalized_elem.as_str()).copied()
+                                        })
+                                        .or_else(|| {
+                                            inputs.foreign_record_scans.borrow().as_ref().and_then(
+                                                |foreign| {
+                                                    foreign.iter().find_map(|(def, scan)| {
+                                                        (scan.declared_name.as_str()
+                                                            == normalized_elem.as_str())
+                                                        .then_some(*def)
+                                                    })
+                                                },
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            inputs.foreign_enum_scans.borrow().as_ref().and_then(
+                                                |foreign| {
+                                                    foreign.iter().find_map(|(def, scan)| {
+                                                        (scan.declared_name.as_str()
+                                                            == normalized_elem.as_str())
+                                                        .then_some(*def)
+                                                    })
+                                                },
+                                            )
+                                        })?;
+                                    sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
+                                };
+                                Some((elem, array_len))
+                            })
+                        {
+                            merged_array_field_projections
+                                .insert(expression.hir_id, (array_elem, array_len));
                         } else if let Some(nominal_def) = record_composite_fields
                             .get(record_name)
                             .and_then(|composite| composite.get(normalized.as_str()))
@@ -19698,6 +19960,16 @@ fn check_function_body_primitive_local_block(
         None
     } else {
         Some(merged_nominal_fields.clone())
+    };
+    *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
+        None
+    } else {
+        Some(merged_array_field_projections.clone())
+    };
+    *inputs.array_filled_sites.borrow_mut() = if array_filled_sites.is_empty() {
+        None
+    } else {
+        Some(array_filled_sites.clone())
     };
     if !merged_str_fields.is_empty() {
         *inputs.str_self_field_projections.borrow_mut() = Some(merged_str_fields.clone());
@@ -20520,6 +20792,8 @@ fn check_function_body_primitive_local_block(
             enum_pattern_sites: Some(&enum_pattern_sites),
             enum_variant_counts: Some(&enum_variant_counts),
             nominal_field_projections: Some(&merged_nominal_fields),
+            array_field_projections: Some(&merged_array_field_projections),
+            array_filled_sites: Some(&array_filled_sites),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
             primitive_types: &primitive_types,
@@ -22229,6 +22503,11 @@ fn primitive_projection_base_shape_is_supported(
         ExprKind::Call { base: None, .. } => {
             direct_call_signatures.is_some_and(|signatures| signatures.contains_key(&base.hir_id))
         }
+        ExprKind::Field { .. } => inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(&base.hir_id)),
         _ => false,
     }
 }
@@ -22390,16 +22669,26 @@ fn primitive_value_expression_shape_is_supported(
                     .borrow()
                     .as_ref()
                     .is_some_and(|fields| fields.contains_key(&init.hir_id))
+                || inputs
+                    .array_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&init.hir_id))
                 || str_self_field_projected_family(init, inputs) == Some("`Str`") => {}
         // Record construction admits through its site map: the kernel
         // checks every field initializer itself, so admission only
         // needs the site — argument shapes stay the kernel's concern.
         ExprKind::Call { .. }
             if inputs
-                .record_constructor_sites
+                .array_filled_sites
                 .borrow()
                 .as_ref()
                 .is_some_and(|sites| sites.contains_key(&init.hir_id))
+                || inputs
+                    .record_constructor_sites
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sites| sites.contains_key(&init.hir_id))
                 || inputs
                     .enum_tuple_variant_sites
                     .borrow()
@@ -45949,6 +46238,12 @@ struct CurrentOwnerInputs {
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
     nominal_field_projections: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
+    array_field_projections: std::cell::RefCell<
+        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
+    >,
+    array_filled_sites: std::cell::RefCell<
+        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
+    >,
     // Receiver-method signatures per record (`n.get(..)` — IR-1273),
     // indexed like the assoc-function table but for methods with a
     // leading `self` receiver. Set per owner where the direct-call
@@ -53527,6 +53822,8 @@ impl RootDatabase {
             enum_pattern_sites: std::cell::RefCell::new(None),
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
+            array_field_projections: std::cell::RefCell::new(None),
+            array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             body_generic_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
@@ -55508,14 +55805,19 @@ impl RootDatabase {
             .into_iter()
             .filter(|(_, direct_type)| *direct_type != FunctionDirectType::Unit)
             .collect();
-        let local_type_owners = self.resolve_type_owner_paths_inner(
+        let local_type_owners = match self.resolve_type_owner_paths_inner(
             collection,
             module_tree,
             snapshot,
             Some(&module_members),
             member_scopes,
             wit_view_scopes,
-        )?;
+        ) {
+            Ok(owners) => owners,
+            Err(err) => {
+                return Err(err);
+            }
+        };
         let validated_unit_enum_definitions = collection
             .local_interface_enum_projections
             .iter()
@@ -87391,6 +87693,8 @@ property "shared"() {}
                 enum_pattern_sites: None,
                 enum_variant_counts: None,
                 nominal_field_projections: None,
+                array_field_projections: None,
+                array_filled_sites: None,
                 str_bindings: None,
                 str_annotations: None,
                 primitive_types: &std::collections::HashMap::new(),

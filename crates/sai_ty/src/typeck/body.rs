@@ -111,6 +111,8 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
+    pub array_field_projections: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
+    pub array_filled_sites: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -2136,6 +2138,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         kind: PrimitiveBodyErrorKind::CompositeTypeMismatch {
                             expected: tree,
                             found: CompositeMismatchOperand::Nominal(def),
+                        },
+                    });
+                    Ok(())
+                }
+                _ => Err(()),
+            },
+            LocalType::Nominal(expected_def) => match synthesized {
+                LocalType::Nominal(found_def) if found_def == expected_def => Ok(()),
+                LocalType::Nominal(found_def) => {
+                    self.errors.push(PrimitiveBodyError {
+                        node,
+                        kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
+                            expected: expected_def,
+                            found: NominalMismatchOperand::Nominal(found_def),
                         },
                     });
                     Ok(())
@@ -10641,6 +10657,27 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // field as its nominal identity (spec 6.7.1).
                         self.record_expression_type(init.hir_id, LocalType::Nominal(*def));
                         LocalType::Nominal(*def)
+                    } else if let Some((elem, len)) = self
+                        .input
+                        .array_field_projections
+                        .and_then(|fields| fields.get(&init.hir_id))
+                        .copied()
+                    {
+                        let elem_type = match elem {
+                            ConstructorArrayElem::Primitive(primitive) => {
+                                LocalType::Concrete(primitive)
+                            }
+                            ConstructorArrayElem::Str => LocalType::Str,
+                            ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+                        };
+                        let index = self.composite_types.len();
+                        self.composite_types.push(CompositeType::Array {
+                            elem: elem_type,
+                            len,
+                        });
+                        let array_type = LocalType::Composite(index);
+                        self.record_expression_type(init.hir_id, array_type);
+                        array_type
                     } else {
                         match self
                             .input
@@ -13156,7 +13193,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 let found = match expr.kind {
                     ExprKind::Call { .. } => self.check_direct_call(expr)?,
-                    ExprKind::Path(_) => self.check_local_path(expr)?,
+                    // Bare `None` in constructor-argument position is
+                    // a unit-variant path: the scan registers it keyed
+                    // by hir-id, so consult the variant table before
+                    // falling back to local binding resolution.
+                    ExprKind::Path(_) => {
+                        match self
+                            .input
+                            .enum_unit_variant_sites
+                            .and_then(|sites| sites.get(&expr.hir_id))
+                        {
+                            Some(variant_def) => LocalType::Nominal(*variant_def),
+                            None => self.check_local_path(expr)?,
+                        }
+                    }
                     // `Badge(color: Color.Red, ..)` — a unit variant
                     // construction types as its enum's nominal
                     // identity like any other field expression.
@@ -13783,6 +13833,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let ExprKind::Call { callee, args, base } = expression.kind else {
             return Err(());
         };
+        if let Some((elem, len)) = self
+            .input
+            .array_filled_sites
+            .and_then(|sites| sites.get(&expression.hir_id))
+            .copied()
+        {
+            if base.is_some() || args.len() != 1 || args[0].name.is_some() {
+                return Err(());
+            }
+            let elem_type = match elem {
+                ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
+                ConstructorArrayElem::Str => LocalType::Str,
+                ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+            };
+            self.check_value_against_local_type(args[0].expr, elem_type)?;
+            let index = self.composite_types.len();
+            self.composite_types.push(CompositeType::Array {
+                elem: elem_type,
+                len,
+            });
+            let array_type = LocalType::Composite(index);
+            self.record_expression_type(expression.hir_id, array_type);
+            return Ok(array_type);
+        }
         if let Some(site) = self
             .input
             .record_constructor_sites
