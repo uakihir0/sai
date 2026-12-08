@@ -12652,6 +12652,41 @@ fn inherent_method_primitive_field_types(
     })
 }
 
+/// Plain `@derive(...)` attributes are inert for scan purposes:
+/// the derive spellings admitted by the candidate layer carry no
+/// scan-relevant syntax, so foreign declarations bearing only plain
+/// derives scan exactly like unattributed ones.
+fn foreign_attrs_are_plain_derives<'a>(
+    attrs: impl Iterator<Item = sai_syntax::ast::Attribute>,
+    source: &str,
+) -> bool {
+    use sai_syntax::ast::AstNode as _;
+
+    let mut any = false;
+    for attr in attrs {
+        any = true;
+        let range = attr.syntax().text_range();
+        let Some(text) = source
+            .get(range.start().to_usize()..range.end().to_usize())
+            .map(str::trim_start)
+        else {
+            return false;
+        };
+        let Some(rest) = text.strip_prefix("@derive") else {
+            return false;
+        };
+        if !(rest.is_empty()
+            || rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == '(' || ch.is_whitespace()))
+        {
+            return false;
+        }
+    }
+    any
+}
+
 fn primitive_method_field_type(ty: &str) -> Option<sai_resolve::prelude::PrimTy> {
     use sai_resolve::prelude::PrimTy;
 
@@ -13535,7 +13570,9 @@ fn scan_foreign_record_fields(
                 let Some(enum_def) = declared_enums.get(normalized_enum.as_str()).copied() else {
                     continue;
                 };
-                if enumeration.attrs().next().is_some() {
+                if enumeration.attrs().next().is_some()
+                    && !foreign_attrs_are_plain_derives(enumeration.attrs(), &foreign_text)
+                {
                     continue;
                 }
                 let type_param_names: Vec<String> = enumeration
