@@ -666,3 +666,40 @@ Final landed design (supersedes the earlier sketch):
 
 Probe ladder now 27/29; remaining multi-call-arg + multi-indexed-scrutinee
 are the next slices.
+
+
+## wip indexed-scrutinee slice — keying proven, mono-table interference isolated (branch devin/epic-slice2-indexed-scrutinee)
+
+Implemented: indexed match scrutinees over record-field arrays key pattern
+instantiations from the field's declared element type — `match p.rules[i]`
+with `rules: Array<Option<Rule>, N>` keys `[Rule]`. Collection lives INSIDE
+the source-file conditional scope (record_composite_fields visibility),
+collects into indexed_pattern_instantiations early, merged into
+pattern_instantiations at its declaration. Instrumentation PROVES keying
+fires correctly (IDXSCRUT-KEY) and re-keying applies (PATREKEY site_present=true).
+
+Residual failure isolated by probe matrix:
+- zz-idx-noy (no other Option binding) — PASS
+- zz-idx-ybefore — PASS; zz-idx-nomatch (y only) — PASS
+- zz-idx-withy (`var y: Option<U32>` + indexed match) — FAIL
+- zz-idx-letbind (`let e = p.rules[0]; match e`) — FAIL — e unseeded, NOT
+  indexed-specific
+- **zz-idx-withx (adds unused `x: Option<Rule>` param) — PASS — DECISIVE**
+
+Interpretation: when binding_instantiations/table carries the [Rule] track
+(signature seeds table[Option]=[Rule] keep-first), mono substitution is
+consistent everywhere and the body checks. When the ONLY track evidence is
+the field declaration and the table seeds a DIFFERENT track ([U32] from y),
+something beyond the pattern re-key still consumes the mono seed — prime
+suspect: scan-side array element projection substitution for the scrutinee
+expression itself (ConstructorArrayElem leaf substitution uses the body-wide
+table), which the re-key does not cover. zz-idx-letbind failing separately
+confirms unannotated projection-init bindings never seed binding_instantiations
+(possible additional slice: seed element instantiations into let bindings
+from indexed/projection inits — would fix letbind AND activate the verifier).
+
+Next debugging step: instrument the scrutinee element type construction
+(array_field_projections consumption in sai_ty or the scan's indexing type
+assembly) to find where table[U32] leaks into the scrutinee/pattern
+consistency. Alternatively, wider fix: per-site element instantiation keying
+for indexed expressions mirroring constructor_instantiations.
