@@ -20153,6 +20153,41 @@ fn check_function_body_primitive_local_block(
                             }
                         }
                     });
+                    // `let arr = o.sites` — a copy of an array-typed field
+                    // projection seeds the same composite shape the
+                    // annotation and `.filled` paths seed, so indexing and
+                    // iteration key the bound copy exactly like the
+                    // projection itself.
+                    for (init_id, binding) in &projection_copy_inits {
+                        if composite_initial_bindings.contains_key(binding) {
+                            continue;
+                        }
+                        let Some((elem, len)) =
+                            merged_array_field_projections.get(init_id).copied()
+                        else {
+                            continue;
+                        };
+                        let elem_shape = match elem {
+                            sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive) => {
+                                Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                                    primitive,
+                                ))
+                            }
+                            sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
+                                Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
+                            }
+                            sai_ty::typeck::body::ConstructorArrayElem::Str => None,
+                        };
+                        if let Some(elem_shape) = elem_shape {
+                            composite_initial_bindings.insert(
+                                *binding,
+                                sai_ty::typeck::body::CompositeBindingShape::Array {
+                                    elem: Box::new(elem_shape),
+                                    len,
+                                },
+                            );
+                        }
+                    }
                     // `xs[0]` over an array whose elements are nominal —
                     // the composite shape the signature scan resolved
                     // carries the element def, so the index expression
@@ -20184,25 +20219,45 @@ fn check_function_body_primitive_local_block(
                         let ExprKind::Index(base, _) = expression.kind else {
                             return;
                         };
-                        let ExprKind::Path(path) = base.kind else {
+                        // `xs[0].x` keys the element through the binding's
+                        // composite array shape, and `o.sites[0].x` keys it
+                        // through the array-typed field projection exactly
+                        // like the `Some`-pattern element scan does — the
+                        // projection's hir-id table entry IS the array type
+                        // either way.
+                        let element_def = match base.kind {
+                            ExprKind::Path(path) => {
+                                resolved_plain_local_path_binding(path, locals, inputs)
+                                    .and_then(|binding| composite_initial_bindings.get(&binding))
+                                    .and_then(|shape| {
+                                        match shape {
+                                        sai_ty::typeck::body::CompositeBindingShape::Array {
+                                            elem,
+                                            ..
+                                        } => match elem.as_ref() {
+                                            sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                                def,
+                                            ) => Some(*def),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
+                                    })
+                            }
+                            ExprKind::Field { .. } => merged_array_field_projections
+                                .get(&base.hir_id)
+                                .and_then(|(elem, _)| match elem {
+                                    sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
+                                        Some(*def)
+                                    }
+                                    _ => None,
+                                }),
+                            _ => None,
+                        };
+                        let Some(element_def) = element_def else {
                             return;
                         };
-                        let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
-                        else {
-                            return;
-                        };
-                        let Some(sai_ty::typeck::body::CompositeBindingShape::Array {
-                            elem, ..
-                        }) = composite_initial_bindings.get(&binding)
-                        else {
-                            return;
-                        };
-                        let sai_ty::typeck::body::CompositeBindingShape::Nominal(def) =
-                            elem.as_ref()
-                        else {
-                            return;
-                        };
-                        merged_nominal_fields.insert(expression.hir_id, *def);
+                        merged_nominal_fields.insert(expression.hir_id, element_def);
                     });
                     // `for reading in xs` — the desugared iterator match
                     // binds the element in its `Some` arm. When the
