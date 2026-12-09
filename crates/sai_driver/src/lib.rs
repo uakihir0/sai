@@ -17954,6 +17954,31 @@ fn check_function_body_primitive_local_block(
                         if !site_fields.iter().any(|(sym, _)| *sym == field_sym) {
                             site_fields.push((field_sym, field_type));
                         }
+                        // Enum constructors written directly in a
+                        // generic-nominal record field key their
+                        // instantiation from the field's declared type:
+                        // `D(rule_id: Some(n))` with `rule_id: Option<U32>`
+                        // types `Some` at `[U32]` regardless of what other
+                        // bindings instantiate. The declared field type is
+                        // what the kernel checks the value against, so the
+                        // seed is sound by construction; values that are
+                        // not constructors simply never consume the key.
+                        if let Some(type_text) = composite_fields
+                            .and_then(|composite| composite.get(normalized_field.as_str()))
+                        {
+                            if let Some((_, argument_texts)) =
+                                split_generic_type_text(type_text.as_str())
+                            {
+                                let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
+                                    .iter()
+                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                    .collect();
+                                if let Some(leaves) = leaves {
+                                    constructor_instantiations
+                                        .insert(argument.expr.hir_id, leaves);
+                                }
+                            }
+                        }
                     }
                     // `all_fields` is normalized-name keyed; the declared
                     // order of candidate spellings lines up with the
