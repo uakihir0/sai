@@ -631,3 +631,38 @@ expect zz-genericrec-nocons PASS, field-ctor-embed-conservative FAIL
 restored; (c) then investigate zz-matchonly; (d) full shard + new
 regression tests before any PR. The mono record-field-ctor baseline and
 the rest of the ladder still pass — no mono regression observed.
+
+
+## RESOLVED — record-field slice landed as PR #712 (design corrections)
+
+The earlier "SUSPECTED SOUNDNESS HOLE" warning was a FALSE ALARM caused by a
+mislabeled probe: `field-ctor-embed-conservative` actually contained a
+SAME-instantiation embed (renamed field-same-flow without changing content).
+True cross probes (`field-ctor-embed-cross`, `field-ctor-call-cross`) correctly
+FAIL — the verifier use-scan does descend into record constructor args (they
+are `ExprKind::Call` in HIR, no dedicated variant).
+
+Final landed design (supersedes the earlier sketch):
+- composite_field_def admits whenever leaves resolve — NO count test, NO
+  consistency precondition. Key insight: per-position verification is exact,
+  so admission needs no precondition; and admission is strictly additive
+  (currently-passing bodies unaffected).
+- record_field_value_instantiations keyed by field-value hir id carries
+  (def, leaves, diverging) — diverging = leaves != body-wide seed.
+- Verification hoisted OUT of the multi_defs conditional: diverging positions
+  can appear in count-1 bodies (`zz-matchonly`: single Option<Rule> param,
+  U32 field with constructor values — sound, now passes).
+- Whitelisting applies to ALL positions (consistent ones too — the multi
+  use-scan watches every use, so even same-track embeds need the whitelist);
+  hard gates apply only to DIVERGING positions (consistent mono bodies must
+  keep accepting direct calls — table consistency + #710 call-return gate
+  already make them sound).
+- mismatched local paths hard-gate unconditionally — uniform, equivalent in
+  all cases (mono-consistent mismatch is impossible; multi is covered by
+  use-scan anyway; diverging needs it).
+- zz-genericrec-nocons original probe was INVALID: two Option mentions in
+  the signature hit the pre-existing signature-conflict boundary, not the
+  field slice. Rewritten with local annotated binding — passes.
+
+Probe ladder now 27/29; remaining multi-call-arg + multi-indexed-scrutinee
+are the next slices.
