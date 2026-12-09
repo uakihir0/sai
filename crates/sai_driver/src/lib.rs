@@ -17288,6 +17288,60 @@ fn check_function_body_primitive_local_block(
                     if matches!(init.kind, ExprKind::Field { .. } | ExprKind::Index(..)) {
                         projection_copy_inits.insert(init.hir_id, binding);
                     }
+                    // `let e = p.rules[0]` — the indexed element's
+                    // generic instantiation seeds the binding exactly
+                    // like an annotation would, so `match e` keys
+                    // payloads per-binding and the flow verifier tracks
+                    // uses. An explicit annotation seeds below and
+                    // overwrites this entry, keeping the declared type
+                    // authoritative. Without the seed the scrutinee is
+                    // instantiation-blind: patterns fall back to the
+                    // body-wide table, whose leaf need not be the
+                    // element's.
+                    let indexed_element_instantiation = (|| {
+                        let ExprKind::Index(array_expression, _) = init.kind else {
+                            return None;
+                        };
+                        let ExprKind::Field { base, name, .. } = array_expression.kind else {
+                            return None;
+                        };
+                        let ExprKind::Path(base_path) = base.kind else {
+                            return None;
+                        };
+                        let base_binding =
+                            resolved_plain_local_path_binding(base_path, locals, inputs)?;
+                        let record_name = nominal_binding_record_names.get(&base_binding)?;
+                        let field_spelling = symbols.resolve(name.sym).ok()?;
+                        let normalized_field = sai_syntax::normalize_identifier(
+                            field_spelling
+                                .strip_prefix("r#")
+                                .unwrap_or(field_spelling.as_ref()),
+                        );
+                        let type_text = record_composite_fields
+                            .get(record_name.as_str())
+                            .and_then(|composite| composite.get(normalized_field.as_str()))?;
+                        let (element_text, _) =
+                            parse_array_constructor_field_text(type_text.as_str())?;
+                        let (base_name, argument_texts) =
+                            split_generic_type_text(element_text.as_str())?;
+                        let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
+                            .iter()
+                            .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                            .collect();
+                        let leaves = leaves?;
+                        let normalized_base = sai_syntax::normalize_identifier(
+                            base_name.strip_prefix("r#").unwrap_or(base_name.as_str()),
+                        );
+                        let elem_def = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(normalized_base.as_str()).copied())?;
+                        Some((elem_def, leaves))
+                    })();
+                    if let Some((elem_def, leaves)) = indexed_element_instantiation {
+                        binding_instantiations.insert(binding, (elem_def, leaves));
+                    }
                     if matches!(
                         init.kind,
                         ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_)
@@ -18188,6 +18242,40 @@ fn check_function_body_primitive_local_block(
                     };
                     for arm in arms.iter() {
                         indexed_pattern_instantiations.insert(arm.pat.hir_id, leaves.clone());
+                    }
+                });
+            }
+            // Path-scrutinee patterns key here too — the payload-binding
+            // seeding below reads `indexed_pattern_instantiations` because
+            // `pattern_instantiations` only exists after the scan, so the
+            // per-site instantiation must enter the early table for the
+            // seeding to type `r` in `match e { Some(r) => r.id .. }` at
+            // the scrutinee binding's leaf rather than the body-wide one.
+            // Copy-propagated scrutinee bindings seed inside the fixpoint
+            // and still key post-scan; this early walk covers parameters,
+            // annotations, and indexed-projection initializers.
+            if let ExprKind::Block(body_block) = body.value.kind {
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Match {
+                        scrutinee, arms, ..
+                    } = expression.kind
+                    else {
+                        return;
+                    };
+                    let ExprKind::Path(path) = scrutinee.kind else {
+                        return;
+                    };
+                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                    else {
+                        return;
+                    };
+                    let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                        return;
+                    };
+                    for arm in arms.iter() {
+                        indexed_pattern_instantiations
+                            .entry(arm.pat.hir_id)
+                            .or_insert_with(|| instantiation.clone());
                     }
                 });
             }
