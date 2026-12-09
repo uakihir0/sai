@@ -108,3 +108,21 @@ Closest-to-flipping packages (tests but no for/process/@cases/effects):
 dominant gate after tests. `for` loops appear in 97/102 but array
 for-loops already check (see test array_field_projection_iteration_
 checks) — presence is not gating; needs per-package bisect.
+
+## BREAKTHROUGH DIAGNOSIS: user-defined enums as Result's E parameter (next highest-value slice)
+
+Probe matrix (wk2-* harness, all confirmed):
+- `Result<U32, Err>` in signatures/passthrough: PASS — type level fine
+- `Err(Err.Bad)` construction at tail, no control flow: **FAIL**
+- `match x { Ok(v) => v, Err(_) => 0 }` on `Result<U32, Err>` param: **FAIL** (all forms: wildcard, binding, variant pattern)
+- `match` on `Result<U32, U32>`: PASS — primitive E fine
+- `Err(Rec(v:1))` record payload in Err: PASS — records fine
+- `Ok(Err.Bad)` enum payload in Ok (index 0): PASS — index 0 fine
+- `Some(Err.Bad)` in Option: PASS
+- `fn f() -> Err { Err.Bad }` bare enum return: PASS
+- while loops / for loops over arrays / or-chains / const-in-body / Str fields / enum-in-record / rec-array-from-fncalls: ALL PASS already — static presence greps are NOT predictive of gating!
+
+Precise boundary: **user-defined ENUM types in the Err/E position (parameter index 1) of core Result gate both construction and matching**. This is idiomatic error handling — at least 15 corpus packages (regex-visible only for *Error/*Err names; real count higher): bounded-bytecode-verifier, bounded-expression-evaluator, cluster-capacity-planner, corpus-search-ranker, home-energy-bill-auditor, life-grid-lab, marsh-survey-review, ...
+Implementation pointer: the epic's constructor machinery re-keys core payloads by fixed positions — Some/Ok index 0, Err index 1. Since index-0 enum payloads pass and index-1 fails even for MATCH (not just constructor seeding), suspect a deeper issue in how Result's E parameter instantiation composes with user-defined enum nominals — possibly the enum's own admission when it appears only through a Result instantiation, or core-nominal special-casing that whitelists primitive/record E types. Start from match-userresult FAIL since it has no constructor seeding involvement.
+
+unit types in generics (`Result<(), E>`) are NOT a gate (result-unit probes pass); early returns are NOT a gate per se.
