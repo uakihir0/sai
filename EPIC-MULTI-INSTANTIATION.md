@@ -592,3 +592,42 @@ wip state on devin/epic-slice2-call-instantiation (local, unpushed):
 - probe harness /tmp/sai-multiinst/run.sh: 20 pass + 7 documented WRONG
   (multi-call-arg, multi-indexed-scrutinee, multi-record-field-ctor, zz-*)
   which are exactly the remaining slice-2 scope.
+
+## wip WARNING — multi-record-field slice PARTIAL, do not merge as-is
+
+Branch devin/epic-slice2-call-instantiation tip (f495b19b onward) implements:
+composite_field_def multi-loosening (binding-count test), per-site
+record_field_value_instantiations table, constructor seeding, verifier
+whitelisting of matching-instantiation field-value paths, hard gate for
+unverifiable shapes (calls/match-if composites in generic field positions).
+
+Probe status: zz-bare/zz-nomatch/zz-scalarrec PASS (correct). BUT:
+
+1. **SUSPECTED SOUNDNESS HOLE — field-ctor-embed-conservative now PASSES
+   (want FAIL!).** `Box2(o: x)` with x: Option<Rule> into field o: Option<U32>
+   — cross-instantiation embed must gate. Hypothesis: the verifier's use-scan
+   (or visit_block_expressions itself) does not descend into record
+   constructor field-value arguments, so x's use is invisible — whitelisting
+   correctly refuses but nothing gates. INVESTIGATE FIRST: check whether
+   visit_block_expressions / the use-scan walk descends into record
+   construction args (ExprKind record-construction variant). If not, either
+   extend the walk or add explicit record-field use scanning to the verifier.
+
+2. zz-genericrec-nocons FAILS but should PASS — `D(rule_id: o)` matching
+   instantiation path value — the whitelist should cover it. Same root
+   cause candidate as (1): if the verifier walk never visits the field-value
+   path expression, it cannot whitelist it either — whitelisting happens in
+   a visit_block_expressions walk keyed on hir ids, but if the visitor never
+   descends into record constructor args the path is never seen. CONFIRMS
+   the visitor-descent hypothesis — both symptoms have one cause.
+
+3. zz-matchonly/multi-record-field-ctor still FAIL — constructors inside
+   match arms flowing to record construction — uninvestigated, possibly
+   same root cause or match-arm tail propagation.
+
+FIX ORDER: (a) verify/extend expression descent into record constructor
+field values in whatever walk the verifier uses; (b) re-run ladder —
+expect zz-genericrec-nocons PASS, field-ctor-embed-conservative FAIL
+restored; (c) then investigate zz-matchonly; (d) full shard + new
+regression tests before any PR. The mono record-field-ctor baseline and
+the rest of the ladder still pass — no mono regression observed.
