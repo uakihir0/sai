@@ -126,3 +126,28 @@ Precise boundary: **user-defined ENUM types in the Err/E position (parameter ind
 Implementation pointer: the epic's constructor machinery re-keys core payloads by fixed positions — Some/Ok index 0, Err index 1. Since index-0 enum payloads pass and index-1 fails even for MATCH (not just constructor seeding), suspect a deeper issue in how Result's E parameter instantiation composes with user-defined enum nominals — possibly the enum's own admission when it appears only through a Result instantiation, or core-nominal special-casing that whitelists primitive/record E types. Start from match-userresult FAIL since it has no constructor seeding involvement.
 
 unit types in generics (`Result<(), E>`) are NOT a gate (result-unit probes pass); early returns are NOT a gate per se.
+
+## ROOT CAUSE PINNED: ConstructorFieldType has no Enum variant
+
+`sai_ty::typeck::body::ConstructorFieldType` (body.rs:216) is
+`Primitive | Str | Record(DefId) | Unit | Array` — NO Enum variant.
+The core-enum payload substitution (lib.rs:16827 `substitute_core_param_leaf`)
+maps `InstantiationLeaf::Nominal(def)` to `ConstructorFieldType::Record(*def)`
+UNCONDITIONALLY — a user-defined enum in Err's E position is typed as a
+record, so neither construction nor matching can type the payload.
+Consistent with every probe: records pass (Record is correct), enums
+fail, index-0-enum-in-Ok passes?? — hmm, NOTE: Ok(Err.Bad) PASSED, which
+seems inconsistent with the same wrong typing — worth checking whether
+the index-0 path has a different admission (maybe bare-variant payloads
+check by coincidence through the mono path, or match admission differs).
+Implementation shape: add `Enum(DefId)` to ConstructorFieldType +
+discriminate enum vs record defs at substitution (driver knows enum
+defs) + kernel payload typing for enum constructor fields + match
+pattern admission. Medium slice. Verify against probes: tail-nested-ctor,
+match-userresult*, early-ret-err*.
+
+## CI state at pin time
+
+- PR #716 (constructor per-callsite seeding): ubuntu+windows green,
+  macOS queued >1h — merge when green.
+- PR #717 (test-item skip): CI started. Local shard 827/827 green.
