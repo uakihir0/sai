@@ -7229,6 +7229,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         record_type_defs: std::cell::RefCell::new(None),
         body_generic_instantiations: std::cell::RefCell::new(None),
         body_call_output_instantiations: std::cell::RefCell::new(None),
+        body_call_signature_instantiations: std::cell::RefCell::new(None),
         enum_unit_variant_sites: std::cell::RefCell::new(None),
         enum_tuple_variant_sites: std::cell::RefCell::new(None),
         enum_record_variant_sites: std::cell::RefCell::new(None),

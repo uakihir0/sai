@@ -7022,7 +7022,10 @@ fn call_return_instantiation_propagation_check() {
     );
     assert!(run_check(&method_src, "", &[], &[]).status.success());
     // Calling two callees at conflicting instantiations of the same
-    // definition gates the body conservatively.
+    // definition now checks when both results stay on their own track:
+    // the per-callsite output instantiation seeds each binding, so the
+    // flow verifier guards every position they reach — here neither is
+    // used at all, which is trivially sound.
     let conflict = run_check(
         &format!(
             "{}{}pub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nvar y = h()\n0\n}}\n",
@@ -7032,8 +7035,24 @@ fn call_return_instantiation_propagation_check() {
         &[],
         &[],
     );
-    assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    assert!(
+        conflict.status.success(),
+        "independent call-output tracks should check: {}",
+        String::from_utf8_lossy(&conflict.stdout)
+    );
+    // A cross-track flow still gates: assigning the `Bool`-track result
+    // into the `I32`-track binding is exactly the instantiation
+    // confusion the verifier exists to reject.
+    let cross = run_check(
+        &format!(
+            "{}{}pub fn h() -> MyOpt<Bool> {{ MyOpt.Some(true\n)\n}}\npub fn f() -> I32 {{ var x = g()\nvar y = h()\nx = y\n0\n}}\n",
+            prelude, mk_g
+        ),
+        "",
+        &[],
+        &[],
+    );
+    assert!(!cross.status.success());
 }
 
 #[test]
@@ -7585,6 +7604,41 @@ fn let_bound_indexed_projection_scrutinee_checks() {
         "let-bound indexed scrutinee should check: {}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn per_callsite_instantiation_verification_checks() {
+    // A callee instantiating a generic nominal at a different leaf than
+    // the body-wide table signs when every argument flow verifies
+    // per-callsite: here `m` is annotated at `U32`, exactly the track
+    // `lowest` instantiates, while `x` carries the `Rule` track through
+    // the match — the two instantiations coexist soundly.
+    let src = "pub type Rule {\npub id: U32\n}\npub fn lowest(current: Option<U32>, candidate: U32) -> Option<U32> {\ncurrent\n}\npub fn f(x: Option<Rule>) -> U32 { var m: Option<U32> = None\nm = lowest(m, 3)\nmatch x {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+    let out = run_check(src, "", &[], &[]);
+    assert!(
+        out.status.success(),
+        "per-callsite verified call should check: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // Soundness: passing the `Rule`-track binding where the callee
+    // instantiates `U32` crosses tracks — the kernel cannot see the
+    // confusion, so the scan must reject.
+    let cross = run_check(
+        "pub type Rule {\npub id: U32\n}\npub fn lowest(current: Option<U32>, candidate: U32) -> Option<U32> {\ncurrent\n}\npub fn f(x: Option<Rule>) -> U32 { lowest(x, 3)\nmatch x {\nSome(r) => r.id\nNone => 0\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!cross.status.success(), "cross-track argument must gate");
+    // A mono body inconsistent with the callee still gates exactly like
+    // before the per-callsite slice.
+    let mono = run_check(
+        "pub type Rule {\npub id: U32\n}\npub fn lowest(current: Option<U32>, candidate: U32) -> Option<U32> {\ncurrent\n}\npub fn f(x: Option<Rule>) -> U32 { lowest(x, 3)\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!mono.status.success(), "mono-inconsistent call must gate");
 }
 
 #[test]
