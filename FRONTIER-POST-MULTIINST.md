@@ -1,0 +1,83 @@
+# Post-multi-instantiation corpus frontier (pinned at PR #716 open)
+
+Corpus: 8/110. The remaining 102 failures ALL still emit the umbrella
+FEATURE_NOT_IMPLEMENTED (measured), but most are multi-gated. Key
+measurements and probes (probe harness fixed: correct manifest format is
+`package acme:probe @ 0.1.0 / compiler ^0.1 / source "src" / targets {
+wasm32-core }` — the cargo-style manifest silently fails everything;
+builder: /tmp/sai-multiinst/mkprobe.sh).
+
+## Dominant frontier: test blocks (84/102 failing pkgs!)
+
+- Even a TRIVIAL test block fails an otherwise-passing package:
+  `test "x" { assert true }` on a one-function package → FAIL. Test
+  blocks are not ignored; they gate the whole package (probe testblock-
+  triv FAILs, notest PASSes — wk2-* harness dirs).
+- 84/102 failing packages use test blocks; 84 use assert; @cases in 1.
+- Implementation pointers: `lower_test_owner` (sai_hir/src/lower.rs:3978),
+  test/property owner resolution pipeline (lib.rs ~59005-59040 collects
+  TopLevelOwnerKind::Test descriptors and resolves them — tests ARE
+  inventoried, SymbolKind::Test exists). The umbrella is coverage-driven:
+  find where the coverage gate treats test owners as unchecked. The
+  correct slice is presumably type-checking test bodies like zero-param
+  Unit functions through the existing body scan; assert statements inside
+  need statement support — unknown whether assert already works in normal
+  fn bodies (PROBE THIS FIRST).
+- This is the biggest available corpus unlock — most packages are
+  multi-gated but test blocks are nearly universal, so NOTHING flips
+  without them.
+
+## const-item array lengths are SPEC-INVALID — not a gap
+
+- `Array<Bool, CELL_COUNT>` (named const ITEM in size position) fails with
+  the proper diagnostic CONST_ARG_NOT_SIMPLE, and per spec D-TYPE-07 /
+  §5.2.2 this is CORRECT: "A const argument can only be a literal or the
+  name of a const parameter. The name of a const item is not a const
+  argument" (docs/design/decisions.md:317). life-grid-lab and similar
+  corpus packages use this shape — they can NEVER pass `sai check`; the
+  corpus ceiling is below 110. Do not implement this. Literal sizes and
+  array mutation/indexing already work (arr-lit/arr-mut/arr-pass PASS).
+- HIR note: ConstArg has only Int/Char/Bool; a named const in size
+  position arrives as GenericArg::Type with a path resolving to a const —
+  lib.rs:33868-33900 already diagnoses it correctly.
+
+## contracts (requires/ensures): 6 pkgs, deeper gate
+
+- zz-contract / zz-contract-ensures FAIL; zz-nocontract PASSes.
+- Experiment: removing the 4 signature admission gates
+  (`!sig.requires.is_empty() || !sig.ensures.is_empty()` at lib.rs ~8281,
+  11341, 14497, 14565) compiles clean but does NOT fix the probes — a
+  downstream gate exists (uninvestigated). Contracts are verification
+  metadata, so admission-without-verification is sound for type checking,
+  but the slice is unfinished. Design question: does stage-0 typecheck
+  contract expressions (old()/result bindings are contract-only syntax)?
+- Note quota-ledger ALSO uses @cases (test-generation attribute) — even
+  with contracts fixed it stays gated. Multi-gated packages are the norm.
+
+## per-package first-gate scan (located diagnostics)
+
+- quota-ledger: `@cases(500)` attribute unimplemented (located diagnostic)
+  + contracts.
+- mini-task-board: `use sai:process.{Stdout}` — stage 3 dependency
+  feature. process/env/stdout packages are a separate large epic.
+- life-grid-lab, api-rate-limit-simulator, corpus-search-ranker: NO
+  located diagnostics — generic umbrella only — gates are in silent-bail
+  body scanning; need bisect. Given test blocks gate trivially, they are
+  the likely primary cause everywhere.
+
+## Slice<T>: 1 pkg only — skip
+
+- `Slice<Byte>` in a signature gates even without use (zz-slice-unit
+  FAILs), but only telemetry-frame-decoder uses it corpus-wide. That
+  package also needs test blocks, `frame.as_slice()`, range indexing
+  `frame[0..7]` — multiple features. Not worth it.
+
+## Recommended next-turn order
+
+1. Merge #716 when green.
+2. PROBE whether `assert` works in normal fn bodies; probe test-block
+   anatomy (params? return? attributes?).
+3. Implement test-block body type checking — the 84/102 unlock. Start
+   from the coverage gate: find where test owners count as unchecked.
+4. Expect a second wave of once-hidden gates after test blocks admit:
+   assert semantics, @cases, tuple shapes in test bodies, etc.
