@@ -30565,6 +30565,7 @@ fn adopt_called_signature_instantiations(
     members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
     body_table: &mut HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    call_outputs: &mut HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)>,
 ) {
     let ExprKind::Block(block) = body.value.kind else {
         return;
@@ -30635,6 +30636,19 @@ fn adopt_called_signature_instantiations(
         if let Some(signature) = signatures.get(&target) {
             for (def, instantiation) in &signature.instantiations {
                 candidates.push((*def, instantiation.clone()));
+            }
+            // Per-callsite output instantiation: the output position's
+            // nominal def keys the instantiation the call result carries.
+            // Signatures are internally mono-instantiation (conflicting
+            // ones never sign), so the def's single entry is the output
+            // track even when parameters mention the same nominal.
+            if let FunctionDirectType::Record(output_def) = signature.output {
+                if let Some(instantiation) = signature.instantiations.get(&output_def) {
+                    call_outputs.insert(
+                        expression.hir_id,
+                        (output_def, instantiation.clone()),
+                    );
+                }
             }
         }
     });
@@ -47460,6 +47474,15 @@ struct CurrentOwnerInputs {
             HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
         )>,
     >,
+    // Per-callsite output instantiations for the body's direct calls,
+    // keyed by the call expression's hir id. Same owner-tagging
+    // discipline as `body_generic_instantiations`.
+    body_call_output_instantiations: std::cell::RefCell<
+        Option<(
+            sai_hir::OwnerId,
+            HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)>,
+        )>,
+    >,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<
@@ -55084,6 +55107,7 @@ impl RootDatabase {
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             body_generic_instantiations: std::cell::RefCell::new(None),
+            body_call_output_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
@@ -57461,6 +57485,7 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    let mut body_call_outputs = HashMap::new();
                                     if let Ok(module_paths) = module_paths.as_ref() {
                                         adopt_called_signature_instantiations(
                                             body,
@@ -57469,10 +57494,13 @@ impl RootDatabase {
                                             &module_members,
                                             collection.module_tree.package,
                                             &mut body_generic_table,
+                                            &mut body_call_outputs,
                                         );
                                     }
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((hir_owner.id, body_generic_table.clone()));
+                                    *inputs.body_call_output_instantiations.borrow_mut() =
+                                        Some((hir_owner.id, body_call_outputs));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
@@ -67959,6 +67987,7 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    let mut body_call_outputs = HashMap::new();
                                     adopt_called_signature_instantiations(
                                         body,
                                         &module,
@@ -67966,9 +67995,12 @@ impl RootDatabase {
                                         &module_members,
                                         collection.module_tree.package,
                                         &mut body_generic_table,
+                                        &mut body_call_outputs,
                                     );
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((member_hir.id, body_generic_table.clone()));
+                                    *inputs.body_call_output_instantiations.borrow_mut() =
+                                        Some((member_hir.id, body_call_outputs));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
