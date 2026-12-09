@@ -81,3 +81,30 @@ builder: /tmp/sai-multiinst/mkprobe.sh).
    from the coverage gate: find where test owners count as unchecked.
 4. Expect a second wave of once-hidden gates after test blocks admit:
    assert semantics, @cases, tuple shapes in test bodies, etc.
+
+## UPDATE: test-block gate REMOVED (PR #717, open)
+
+Root cause chain fully diagnosed and fixed: plain `sai check` was
+intended to skip test items entirely (the `--tests` split, documented
+in cli.rs comments), and the mixed-items multi-file path already did —
+but the single-file detectors (single-function/const-set/inherent-
+method) disqualified any file containing a test, AND the non-mixed
+coverage gates counted test owners against their whitelists/cross-
+checks. Fix completes the split consistently. Verified:
+- single-file fn+test, empty test, test with type error inside: all PASS
+- test-ONLY package still gates (soundness — no silent pass)
+- corpus unchanged at 8/110: no package was single-gated by tests —
+  BUT this was a necessary universal unblock; 84/102 failing packages
+  carry test blocks, so nothing carrying them could ever flip before.
+
+## Post-test frontier data points
+
+Closest-to-flipping packages (tests but no for/process/@cases/effects):
+- drinking-water-incident-coordinator — uses `while` loops (unsupported)
+- home-energy-bill-auditor — unexamined
+- telemetry-frame-decoder — Slice + as_slice + range indexing
+
+`while` loops appear in 52/102 failing packages — likely the next
+dominant gate after tests. `for` loops appear in 97/102 but array
+for-loops already check (see test array_field_projection_iteration_
+checks) — presence is not gating; needs per-package bisect.
