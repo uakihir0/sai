@@ -39140,6 +39140,94 @@ pub fn f(x: Option<Rule>) -> U32 {
             true,
         ),
         (
+            "record-field-constructor-seeded-per-site",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub type D {
+    pub rule_id: Option<U32>
+}
+pub fn f(x: Option<Rule>, n: U32) -> D {
+    var y: Option<U32> = None
+    y = Some(3)
+    D(rule_id: Some(n))
+}
+"#,
+            true,
+        ),
+        (
+            "record-field-matching-path-embed",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub type D {
+    pub rule_id: Option<U32>
+}
+pub fn f(x: Option<Rule>) -> D {
+    var o: Option<U32> = None
+    o = Some(2)
+    D(rule_id: o)
+}
+"#,
+            true,
+        ),
+        (
+            "record-field-cross-instantiation-embed-gates",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub type Box2 {
+    pub o: Option<U32>
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    let b = Box2(o: x)
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "record-field-direct-call-gates",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub type Box2 {
+    pub o: Option<U32>
+}
+pub fn make() -> Option<Rule> {
+    None
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    let b = Box2(o: make())
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "match-arm-record-constructors-multi-track",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub type D {
+    pub rule_id: Option<U32>
+}
+pub fn f(x: Option<Rule>) -> D {
+    var y: Option<U32> = None
+    y = Some(3)
+    match x {
+        Some(r) => D(rule_id: Some(r.id))
+        None => D(rule_id: None)
+    }
+}
+"#,
+            true,
+        ),
+        (
             "mono-instantiation-regression",
             r#"pub fn f() -> U32 {
     var y: Option<U32> = None

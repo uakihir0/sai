@@ -15839,6 +15839,15 @@ fn check_function_body_primitive_local_block(
     // Seeded scan-side per position; substitution uses it instead of
     // the body-wide table where present.
     let mut constructor_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    // Record constructor field values at generic-nominal positions,
+    // keyed by the field-value expression hir id: the declared field
+    // type's instantiation. Multi-instantiated bodies verify flows
+    // into these positions per-site — the mono table cannot speak
+    // for them.
+    let mut record_field_value_instantiations: HashMap<
+        HirId,
+        (sai_hir::DefId, Vec<InstantiationLeaf>, bool),
+    > = HashMap::new();
     // Variant identity per constructor site — the per-site payload
     // rebuild needs to know whether a Result constructor is `Ok` (`T`)
     // or `Err` (`E`), which the substituted leaves no longer show.
@@ -17832,7 +17841,18 @@ fn check_function_body_primitive_local_block(
                                 .map(|text| resolve_text_instantiation_leaf(text, inputs))
                                 .collect();
                             match (leaves, generic_instantiations.get(&def)) {
-                                (Some(leaves), Some(seeded)) if *seeded == leaves => {}
+                                // Fields consistent with the body-wide
+                                // seed validate exactly as before; fields
+                                // conflicting with it — or whose body never
+                                // seeds the def — verify per-site instead:
+                                // constructor values seed their payload
+                                // from the declared type, path values
+                                // compare instantiations exactly, and
+                                // every other shape hard-gates. The
+                                // per-position verification is exact, so
+                                // admission needs no consistency
+                                // precondition of its own.
+                                (Some(_), _) => {}
                                 _ => return None,
                             }
                         }
@@ -17953,6 +17973,51 @@ fn check_function_body_primitive_local_block(
                         initialized.insert(field_sym);
                         if !site_fields.iter().any(|(sym, _)| *sym == field_sym) {
                             site_fields.push((field_sym, field_type));
+                        }
+                        // Enum constructors written directly in a
+                        // generic-nominal record field key their
+                        // instantiation from the field's declared type:
+                        // `D(rule_id: Some(n))` with `rule_id: Option<U32>`
+                        // types `Some` at `[U32]` regardless of what other
+                        // bindings instantiate. The declared field type is
+                        // what the kernel checks the value against, so the
+                        // seed is sound by construction; values that are
+                        // not constructors simply never consume the key.
+                        if let Some(type_text) = composite_fields
+                            .and_then(|composite| composite.get(normalized_field.as_str()))
+                        {
+                            if let Some((base, argument_texts)) =
+                                split_generic_type_text(type_text.as_str())
+                            {
+                                let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
+                                    .iter()
+                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                    .collect();
+                                if let Some(leaves) = leaves {
+                                    constructor_instantiations
+                                        .insert(argument.expr.hir_id, leaves.clone());
+                                    let field_def = inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| defs.get(base.as_str()).copied());
+                                    if let Some(field_def) = field_def {
+                                        // Positions diverging from the
+                                        // body-wide seed verify per-site;
+                                        // consistent ones still whitelist
+                                        // matching paths so the multi
+                                        // flow verifier does not gate
+                                        // legitimate same-track embeds.
+                                        let diverging = !generic_instantiations
+                                            .get(&field_def)
+                                            .is_some_and(|seeded| *seeded == leaves);
+                                        record_field_value_instantiations.insert(
+                                            argument.expr.hir_id,
+                                            (field_def, leaves, diverging),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     // `all_fields` is normalized-name keyed; the declared
@@ -20468,12 +20533,75 @@ fn check_function_body_primitive_local_block(
         .filter(|(_, instantiations)| instantiations.len() > 1)
         .map(|(def, _)| *def)
         .collect();
+    // Record constructor field values at generic-nominal positions whose
+    // declared instantiation diverges from the body-wide seed verify
+    // per-site — independent of the multi-instantiation flow verifier,
+    // because a diverging field can appear in a body whose bindings never
+    // go multi at all. Path values whitelist when their binding
+    // instantiation matches the declared leaves exactly; unit variant
+    // paths are payload-free; keyed constructor calls need no entry;
+    // everything else hard-gates.
+    let mut whitelisted: HashSet<HirId> = HashSet::new();
+    if let ExprKind::Block(body_block) = body.value.kind {
+        let mut whitelisted_field_values: Vec<HirId> = Vec::new();
+        let mut mismatched_local_field_value = false;
+        visit_block_expressions(body_block, &mut |expression| {
+            let ExprKind::Path(path) = expression.kind else {
+                return;
+            };
+            let Some((_, declared_instantiation, _)) =
+                record_field_value_instantiations.get(&expression.hir_id)
+            else {
+                return;
+            };
+            let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
+                // Not a local binding: a unit variant constructor —
+                // payload-free, nothing flows across tracks.
+                whitelisted_field_values.push(expression.hir_id);
+                return;
+            };
+            if binding_instantiations
+                .get(&binding)
+                .is_some_and(|(_, instantiation)| instantiation == declared_instantiation)
+            {
+                whitelisted_field_values.push(expression.hir_id);
+            } else {
+                // A local value whose instantiation diverges from the
+                // field's — or one the scan cannot track at all — flows
+                // instantiation-blind through the kernel: no sound
+                // outcome but rejection.
+                mismatched_local_field_value = true;
+            }
+        });
+        for hir_id in whitelisted_field_values {
+            whitelisted.insert(hir_id);
+        }
+        if mismatched_local_field_value {
+            return Ok(None);
+        }
+        // Field values the scan cannot verify — direct calls,
+        // match/if composites, anything that is neither a keyed
+        // constructor nor a whitelisted path — hard-gate the body:
+        // the kernel types them instantiation-blind, and no binding
+        // use exists for the flow verifier to catch.
+        let unverifiable_field_value =
+            record_field_value_instantiations
+                .iter()
+                .any(|(hir_id, (_, _, diverging))| {
+                    *diverging
+                        && !whitelisted.contains(hir_id)
+                        && !enum_tuple_variant_sites.contains_key(hir_id)
+                        && !enum_variant_sites.contains_key(hir_id)
+                });
+        if unverifiable_field_value {
+            return Ok(None);
+        }
+    }
     if !multi_defs.is_empty() {
         if let ExprKind::Block(body_block) = body.value.kind {
             // Whitelisted uses: match scrutinee paths (pattern
             // substitution resolves them per-site) and copy/initializer
             // positions whose ends resolve to the same instantiation.
-            let mut whitelisted: HashSet<HirId> = HashSet::new();
             let mut collect_copy_ends =
                 |block: &HirBlock<'_>,
                  whitelisted: &mut HashSet<HirId>,
@@ -30565,6 +30693,7 @@ fn adopt_called_signature_instantiations(
     members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
     body_table: &mut HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    call_outputs: &mut HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)>,
 ) {
     let ExprKind::Block(block) = body.value.kind else {
         return;
@@ -30635,6 +30764,16 @@ fn adopt_called_signature_instantiations(
         if let Some(signature) = signatures.get(&target) {
             for (def, instantiation) in &signature.instantiations {
                 candidates.push((*def, instantiation.clone()));
+            }
+            // Per-callsite output instantiation: the output position's
+            // nominal def keys the instantiation the call result carries.
+            // Signatures are internally mono-instantiation (conflicting
+            // ones never sign), so the def's single entry is the output
+            // track even when parameters mention the same nominal.
+            if let FunctionDirectType::Record(output_def) = signature.output {
+                if let Some(instantiation) = signature.instantiations.get(&output_def) {
+                    call_outputs.insert(expression.hir_id, (output_def, instantiation.clone()));
+                }
             }
         }
     });
@@ -47460,6 +47599,15 @@ struct CurrentOwnerInputs {
             HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
         )>,
     >,
+    // Per-callsite output instantiations for the body's direct calls,
+    // keyed by the call expression's hir id. Same owner-tagging
+    // discipline as `body_generic_instantiations`.
+    body_call_output_instantiations: std::cell::RefCell<
+        Option<(
+            sai_hir::OwnerId,
+            HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)>,
+        )>,
+    >,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<
@@ -55084,6 +55232,7 @@ impl RootDatabase {
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             body_generic_instantiations: std::cell::RefCell::new(None),
+            body_call_output_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
@@ -57461,6 +57610,7 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    let mut body_call_outputs = HashMap::new();
                                     if let Ok(module_paths) = module_paths.as_ref() {
                                         adopt_called_signature_instantiations(
                                             body,
@@ -57469,10 +57619,13 @@ impl RootDatabase {
                                             &module_members,
                                             collection.module_tree.package,
                                             &mut body_generic_table,
+                                            &mut body_call_outputs,
                                         );
                                     }
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((hir_owner.id, body_generic_table.clone()));
+                                    *inputs.body_call_output_instantiations.borrow_mut() =
+                                        Some((hir_owner.id, body_call_outputs));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
@@ -67959,6 +68112,7 @@ impl RootDatabase {
                                         },
                                         _ => HashMap::new(),
                                     };
+                                    let mut body_call_outputs = HashMap::new();
                                     adopt_called_signature_instantiations(
                                         body,
                                         &module,
@@ -67966,9 +68120,12 @@ impl RootDatabase {
                                         &module_members,
                                         collection.module_tree.package,
                                         &mut body_generic_table,
+                                        &mut body_call_outputs,
                                     );
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((member_hir.id, body_generic_table.clone()));
+                                    *inputs.body_call_output_instantiations.borrow_mut() =
+                                        Some((member_hir.id, body_call_outputs));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
