@@ -15852,6 +15852,27 @@ fn check_function_body_primitive_local_block(
     // source-file conditional where the composite field table is in
     // scope and merged into `pattern_instantiations` once it exists.
     let mut indexed_pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    // Per-callsite callee/output instantiations, owner-tagged:
+    // argument flows verify against the callee's track and
+    // call-result bindings seed from the output position's.
+    let callsite_signature_instantiations: HashMap<
+        HirId,
+        HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    > = inputs
+        .body_call_signature_instantiations
+        .borrow()
+        .as_ref()
+        .filter(|(entry_owner, _)| *entry_owner == owner.id)
+        .map(|(_, table)| table.clone())
+        .unwrap_or_default();
+    let callsite_output_instantiations: HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)> =
+        inputs
+            .body_call_output_instantiations
+            .borrow()
+            .as_ref()
+            .filter(|(entry_owner, _)| *entry_owner == owner.id)
+            .map(|(_, table)| table.clone())
+            .unwrap_or_default();
     // Variant identity per constructor site — the per-site payload
     // rebuild needs to know whether a Result constructor is `Ok` (`T`)
     // or `Err` (`E`), which the substituted leaves no longer show.
@@ -17287,6 +17308,20 @@ fn check_function_body_primitive_local_block(
                 if let PatKind::Binding { binding, .. } = pat.kind {
                     if matches!(init.kind, ExprKind::Field { .. } | ExprKind::Index(..)) {
                         projection_copy_inits.insert(init.hir_id, binding);
+                    }
+                    // `let z = make()` — the call output's instantiation
+                    // seeds the binding exactly like an annotation would:
+                    // the callee signature fixes the track the value
+                    // carries, so the verifier can guard every use. An
+                    // explicit annotation seeds below and overwrites this
+                    // entry, keeping the declared type authoritative.
+                    if matches!(init.kind, ExprKind::Call { .. }) {
+                        if let Some((output_def, output_instantiation)) =
+                            callsite_output_instantiations.get(&init.hir_id)
+                        {
+                            binding_instantiations
+                                .insert(binding, (*output_def, output_instantiation.clone()));
+                        }
                     }
                     // `let e = p.rules[0]` — the indexed element's
                     // generic instantiation seeds the binding exactly
@@ -20780,6 +20815,175 @@ fn check_function_body_primitive_local_block(
                 });
         if unverifiable_field_value {
             return Ok(None);
+        }
+    }
+    // Per-callsite verification of direct calls to generic-instantiated
+    // callees. Signing no longer requires the callee's instantiations to
+    // match the body-wide table, so every argument and output flow is
+    // verified here instead: a tracked binding must match the callee's
+    // instantiation for its definition exactly, an untracked value is
+    // sound only where the callee agrees with the body-wide table the
+    // mono-erasure invariant types it at, and call outputs flowing into
+    // tracked bindings must match the target's track. Anything else
+    // rejects the body — the kernel compares nominal types by bare
+    // `DefId`, so no leaf-table fallback can speak for these flows.
+    if !callsite_signature_instantiations.is_empty() {
+        if let ExprKind::Block(body_block) = body.value.kind {
+            let mut unverifiable_call_flow = false;
+            visit_block_expressions(body_block, &mut |expression| {
+                if unverifiable_call_flow {
+                    return;
+                }
+                let ExprKind::Call { args, .. } = expression.kind else {
+                    return;
+                };
+                let Some(callee_map) = callsite_signature_instantiations.get(&expression.hir_id)
+                else {
+                    return;
+                };
+                let parameters = direct_call_signatures
+                    .and_then(|signatures| signatures.get(&expression.hir_id))
+                    .map(|signature| signature.parameters.as_slice());
+                for (index, arg) in args.iter().enumerate() {
+                    // Primitive and `Str` parameter positions carry no
+                    // instantiation — nothing crosses there regardless of
+                    // what the argument spells.
+                    let instantiation_bearing = parameters
+                        .and_then(|params| params.get(index))
+                        .is_some_and(|param| match param {
+                            sai_ty::typeck::body::PrimitiveCallParameter::Record(def) => {
+                                callee_map.contains_key(def)
+                            }
+                            sai_ty::typeck::body::PrimitiveCallParameter::Composite(_) => true,
+                            _ => false,
+                        });
+                    if !instantiation_bearing {
+                        continue;
+                    }
+                    let ExprKind::Path(path) = arg.expr.kind else {
+                        // Non-path arguments at instantiation-bearing
+                        // positions: literals never appear here (the
+                        // position types nominal), constructors check
+                        // payload leaves through the kernel and any
+                        // tracked path inside them is a use of its own —
+                        // but composite/nested shapes the scan cannot
+                        // model must not slip through divergent calls.
+                        if !matches!(arg.expr.kind, ExprKind::Path(_) | ExprKind::Lit(_))
+                            && callee_map
+                                .iter()
+                                .any(|(def, inst)| generic_instantiations.get(def) != Some(inst))
+                        {
+                            unverifiable_call_flow = true;
+                        }
+                        continue;
+                    };
+                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                    else {
+                        // Not a local: a unit variant constructor —
+                        // payload-free, nothing flows across tracks.
+                        continue;
+                    };
+                    if let Some((def, instantiation)) = binding_instantiations.get(&binding) {
+                        if callee_map.get(def) == Some(instantiation) {
+                            whitelisted.insert(arg.expr.hir_id);
+                        } else {
+                            unverifiable_call_flow = true;
+                        }
+                    } else {
+                        // An untracked value instantiates at the body-wide
+                        // table by the mono-erasure invariant, so the flow
+                        // is sound only while the callee agrees with it.
+                        if callee_map
+                            .iter()
+                            .any(|(def, inst)| generic_instantiations.get(def) != Some(inst))
+                        {
+                            unverifiable_call_flow = true;
+                        }
+                    }
+                }
+            });
+            if unverifiable_call_flow {
+                return Ok(None);
+            }
+        }
+    }
+    // Call outputs flowing into tracked bindings verify per-callsite:
+    // `m = lowest(..)` is sound only when the callee's output
+    // instantiation matches the target binding's track exactly.
+    if !callsite_output_instantiations.is_empty() {
+        if let ExprKind::Block(body_block) = body.value.kind {
+            let mut unverifiable_output_flow = false;
+            let mut verify_output_positions = |block: &HirBlock<'_>, unverifiable: &mut bool| {
+                for stmt in block.stmts {
+                    let (target_binding, rhs) = match stmt.kind {
+                        StmtKind::Let { pat, init, .. } => {
+                            let PatKind::Binding { binding, .. } = pat.kind else {
+                                continue;
+                            };
+                            (Some(binding), init)
+                        }
+                        StmtKind::Assign { lhs, rhs } => {
+                            let ExprKind::Path(path) = lhs.kind else {
+                                continue;
+                            };
+                            let Some(binding) =
+                                resolved_plain_local_path_binding(path, locals, inputs)
+                            else {
+                                continue;
+                            };
+                            (Some(binding), rhs)
+                        }
+                        _ => continue,
+                    };
+                    let Some(target_binding) = target_binding else {
+                        continue;
+                    };
+                    let ExprKind::Call { .. } = rhs.kind else {
+                        continue;
+                    };
+                    let Some((output_def, output_instantiation)) =
+                        callsite_output_instantiations.get(&rhs.hir_id)
+                    else {
+                        continue;
+                    };
+                    if let Some((_, target_instantiation)) =
+                        binding_instantiations.get(&target_binding)
+                    {
+                        if target_instantiation != output_instantiation {
+                            *unverifiable = true;
+                        }
+                    } else {
+                        // An untracked target instantiates at the
+                        // body-wide table by the mono-erasure
+                        // invariant; the flow is sound only while
+                        // the output agrees with that track.
+                        if generic_instantiations.get(output_def) != Some(output_instantiation) {
+                            *unverifiable = true;
+                        }
+                    }
+                }
+            };
+            verify_output_positions(body_block, &mut unverifiable_output_flow);
+            visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                ExprKind::Block(inner) => {
+                    verify_output_positions(inner, &mut unverifiable_output_flow)
+                }
+                ExprKind::If { then, els, .. } => {
+                    verify_output_positions(then, &mut unverifiable_output_flow);
+                    if let Some(els) = els {
+                        if let ExprKind::Block(inner) = els.kind {
+                            verify_output_positions(inner, &mut unverifiable_output_flow);
+                        }
+                    }
+                }
+                ExprKind::Loop { body, .. } => {
+                    verify_output_positions(body, &mut unverifiable_output_flow)
+                }
+                _ => {}
+            });
+            if unverifiable_output_flow {
+                return Ok(None);
+            }
         }
     }
     if !multi_defs.is_empty() {
@@ -30879,6 +31083,10 @@ fn adopt_called_signature_instantiations(
     requesting_package: PackageId,
     body_table: &mut HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
     call_outputs: &mut HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)>,
+    call_signature_instantiations: &mut HashMap<
+        HirId,
+        HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    >,
 ) {
     let ExprKind::Block(block) = body.value.kind else {
         return;
@@ -30950,6 +31158,15 @@ fn adopt_called_signature_instantiations(
             for (def, instantiation) in &signature.instantiations {
                 candidates.push((*def, instantiation.clone()));
             }
+            // The callee's full per-def instantiation map, keyed by the
+            // call expression: the body scan verifies argument and
+            // output flows per-callsite against it — signatures are
+            // internally mono-instantiation, so one entry per def is
+            // exact for every position mentioning that def.
+            if !signature.instantiations.is_empty() {
+                call_signature_instantiations
+                    .insert(expression.hir_id, signature.instantiations.clone());
+            }
             // Per-callsite output instantiation: the output position's
             // nominal def keys the instantiation the call result carries.
             // Signatures are internally mono-instantiation (conflicting
@@ -30978,18 +31195,17 @@ fn signatures_covered_by_body(
     signatures: &HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature>,
     body_table: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
 ) -> HashMap<sai_hir::DefId, PrimitiveFunctionCallSignature> {
+    // Every signature is visible to every body: the scan verifies
+    // argument and output flows per-callsite against the callee's own
+    // instantiation table, so consistency with the body-wide table is no
+    // longer the soundness gate — it never could speak for a body
+    // tracking several instantiations of one nominal at once. The table
+    // argument stays in the signature for the non-generic fast path.
     if signatures.values().all(|sig| sig.instantiations.is_empty()) {
         return signatures.clone();
     }
-    signatures
-        .iter()
-        .filter(|(_, sig)| {
-            sig.instantiations
-                .iter()
-                .all(|(def, instantiation)| body_table.get(def) == Some(instantiation))
-        })
-        .map(|(def, sig)| (*def, sig.clone()))
-        .collect()
+    let _ = body_table;
+    signatures.clone()
 }
 
 /// Sign direct calls to the synthesized `sai:core/panic` intrinsics.
@@ -47793,6 +48009,18 @@ struct CurrentOwnerInputs {
             HashMap<HirId, (sai_hir::DefId, Vec<InstantiationLeaf>)>,
         )>,
     >,
+    // Per-callsite callee instantiation maps for the body's direct
+    // calls — the full per-def table each callee signature carries,
+    // keyed by the call expression's hir id. The scan verifies argument
+    // bindings and output flows against these per-callsite rather than
+    // through the body-wide table, which cannot speak for the callee's
+    // track. Same owner-tagging discipline as above.
+    body_call_signature_instantiations: std::cell::RefCell<
+        Option<(
+            sai_hir::OwnerId,
+            HashMap<HirId, HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>>,
+        )>,
+    >,
     enum_unit_variant_sites: std::cell::RefCell<Option<HashMap<HirId, sai_hir::DefId>>>,
     enum_tuple_variant_sites: std::cell::RefCell<
         Option<
@@ -55418,6 +55646,7 @@ impl RootDatabase {
             record_type_defs: std::cell::RefCell::new(None),
             body_generic_instantiations: std::cell::RefCell::new(None),
             body_call_output_instantiations: std::cell::RefCell::new(None),
+            body_call_signature_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
@@ -57796,6 +58025,7 @@ impl RootDatabase {
                                         _ => HashMap::new(),
                                     };
                                     let mut body_call_outputs = HashMap::new();
+                                    let mut body_call_signature_maps = HashMap::new();
                                     if let Ok(module_paths) = module_paths.as_ref() {
                                         adopt_called_signature_instantiations(
                                             body,
@@ -57805,12 +58035,15 @@ impl RootDatabase {
                                             collection.module_tree.package,
                                             &mut body_generic_table,
                                             &mut body_call_outputs,
+                                            &mut body_call_signature_maps,
                                         );
                                     }
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((hir_owner.id, body_generic_table.clone()));
                                     *inputs.body_call_output_instantiations.borrow_mut() =
                                         Some((hir_owner.id, body_call_outputs));
+                                    *inputs.body_call_signature_instantiations.borrow_mut() =
+                                        Some((hir_owner.id, body_call_signature_maps));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
@@ -68298,6 +68531,7 @@ impl RootDatabase {
                                         _ => HashMap::new(),
                                     };
                                     let mut body_call_outputs = HashMap::new();
+                                    let mut body_call_signature_maps = HashMap::new();
                                     adopt_called_signature_instantiations(
                                         body,
                                         &module,
@@ -68306,11 +68540,14 @@ impl RootDatabase {
                                         collection.module_tree.package,
                                         &mut body_generic_table,
                                         &mut body_call_outputs,
+                                        &mut body_call_signature_maps,
                                     );
                                     *inputs.body_generic_instantiations.borrow_mut() =
                                         Some((member_hir.id, body_generic_table.clone()));
                                     *inputs.body_call_output_instantiations.borrow_mut() =
                                         Some((member_hir.id, body_call_outputs));
+                                    *inputs.body_call_signature_instantiations.borrow_mut() =
+                                        Some((member_hir.id, body_call_signature_maps));
                                     let covered_signatures = signatures_covered_by_body(
                                         &primitive_function_call_signatures,
                                         &body_generic_table,
