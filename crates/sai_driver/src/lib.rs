@@ -15839,6 +15839,15 @@ fn check_function_body_primitive_local_block(
     // Seeded scan-side per position; substitution uses it instead of
     // the body-wide table where present.
     let mut constructor_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    // Record constructor field values at generic-nominal positions,
+    // keyed by the field-value expression hir id: the declared field
+    // type's instantiation. Multi-instantiated bodies verify flows
+    // into these positions per-site — the mono table cannot speak
+    // for them.
+    let mut record_field_value_instantiations: HashMap<
+        HirId,
+        (sai_hir::DefId, Vec<InstantiationLeaf>),
+    > = HashMap::new();
     // Variant identity per constructor site — the per-site payload
     // rebuild needs to know whether a Result constructor is `Ok` (`T`)
     // or `Err` (`E`), which the substituted leaves no longer show.
@@ -17833,6 +17842,19 @@ fn check_function_body_primitive_local_block(
                                 .collect();
                             match (leaves, generic_instantiations.get(&def)) {
                                 (Some(leaves), Some(seeded)) if *seeded == leaves => {}
+                                // Multi-instantiated bodies verify field
+                                // values per-site instead: the declared
+                                // field type keys constructor payloads and
+                                // copy ends, and every other flow shape
+                                // gates. The mono table cannot speak for
+                                // the field, so consistency with it is
+                                // neither needed nor meaningful here.
+                                (Some(_), Some(_))
+                                    if binding_instantiations
+                                        .values()
+                                        .filter(|(bound_def, _)| *bound_def == def)
+                                        .count()
+                                        > 1 => {}
                                 _ => return None,
                             }
                         }
@@ -17966,7 +17988,7 @@ fn check_function_body_primitive_local_block(
                         if let Some(type_text) = composite_fields
                             .and_then(|composite| composite.get(normalized_field.as_str()))
                         {
-                            if let Some((_, argument_texts)) =
+                            if let Some((base, argument_texts)) =
                                 split_generic_type_text(type_text.as_str())
                             {
                                 let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
@@ -17975,7 +17997,18 @@ fn check_function_body_primitive_local_block(
                                     .collect();
                                 if let Some(leaves) = leaves {
                                     constructor_instantiations
-                                        .insert(argument.expr.hir_id, leaves);
+                                        .insert(argument.expr.hir_id, leaves.clone());
+                                    let field_def = inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| defs.get(base.as_str()).copied());
+                                    if let Some(field_def) = field_def {
+                                        record_field_value_instantiations.insert(
+                                            argument.expr.hir_id,
+                                            (field_def, leaves),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -20561,6 +20594,54 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                 };
+            // Record constructor field values at generic-nominal
+            // positions verify per-site: a path value whitelists when
+            // its binding instantiation matches the declared field
+            // instantiation exactly — the same copy-end rule, with the
+            // field type as the target end. Paths that resolve to no
+            // local binding are unit variant constructors: payload-free,
+            // nothing flows, always whitelisted. Constructor calls seed
+            // their payloads from the declared type and need no entry.
+            let mut whitelisted_field_values: Vec<HirId> = Vec::new();
+            visit_block_expressions(body_block, &mut |expression| {
+                let ExprKind::Path(path) = expression.kind else {
+                    return;
+                };
+                let Some((_, declared_instantiation)) =
+                    record_field_value_instantiations.get(&expression.hir_id)
+                else {
+                    return;
+                };
+                let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                else {
+                    // Not a local binding: a unit variant constructor —
+                    // payload-free, nothing flows across tracks.
+                    whitelisted_field_values.push(expression.hir_id);
+                    return;
+                };
+                if binding_instantiations
+                    .get(&binding)
+                    .is_some_and(|(_, instantiation)| instantiation == declared_instantiation)
+                {
+                    whitelisted_field_values.push(expression.hir_id);
+                }
+            });
+            for hir_id in whitelisted_field_values {
+                whitelisted.insert(hir_id);
+            }
+            // Field values the scan cannot verify — direct calls,
+            // match/if composites, anything that is neither a keyed
+            // constructor nor a whitelisted path — hard-gate the body:
+            // the kernel types them instantiation-blind, and no binding
+            // use exists for the flow verifier to catch.
+            let unverifiable_field_value = record_field_value_instantiations.keys().any(|hir_id| {
+                !whitelisted.contains(hir_id)
+                    && !enum_tuple_variant_sites.contains_key(hir_id)
+                    && !enum_variant_sites.contains_key(hir_id)
+            });
+            if unverifiable_field_value {
+                return Ok(None);
+            }
             visit_block_expressions(body_block, &mut |expression| match expression.kind {
                 ExprKind::Match { scrutinee, .. } => {
                     if matches!(scrutinee.kind, ExprKind::Path(_)) {
