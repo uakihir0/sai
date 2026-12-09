@@ -39094,6 +39094,52 @@ pub fn f(x: Option<Rule>) -> U32 {
             true,
         ),
         (
+            "return-position-constructor-seeded",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(r: Rule) -> Option<Rule> {
+    var y: Option<U32> = None
+    y = Some(3)
+    Some(r)
+}
+"#,
+            true,
+        ),
+        (
+            "match-arm-return-constructors-seeded",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> Option<Rule> {
+    var y: Option<U32> = None
+    y = Some(3)
+    match x {
+        Some(r) => Some(r)
+        None => None
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "annotated-let-match-arm-constructors-seeded",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    let z: Option<Rule> = match x {
+        Some(r) => Some(r)
+        None => None
+    }
+    0
+}
+"#,
+            true,
+        ),
+        (
             "mono-instantiation-regression",
             r#"pub fn f() -> U32 {
     var y: Option<U32> = None
