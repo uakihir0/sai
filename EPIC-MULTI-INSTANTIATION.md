@@ -780,3 +780,14 @@ makes the outcome independent of this ordering for indexed scrutinees.
    call-arg (missing) — so full unblock still needs multi-call-arg,
    but corpus pkgs whose bodies lack cross-function Option passing may
    already flip.
+
+
+## CORPUS 8/110 — access-policy-review UNBLOCKED (#712+#713 combined binary)
+
+The dominant-shape representative package passes end-to-end with the
+indexed-scrutinee slice on top of the record-field slice. Full passing
+list: access-policy-review, air-quality-monitor, construction-permit-review,
+free-shipping-check, greenhouse-freeze-alert, library-loan-policy,
+open-source-license-review, temperature-converter. Next frontier remains
+multi-call-arg for the packages whose bodies pass Option values across
+function boundaries.
