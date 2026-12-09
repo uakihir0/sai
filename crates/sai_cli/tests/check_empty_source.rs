@@ -7573,6 +7573,21 @@ fn indexed_match_scrutinee_patterns_check_in_multi_instantiation_bodies() {
 }
 
 #[test]
+fn let_bound_indexed_projection_scrutinee_checks() {
+    // `let e = p.rules[0]` seeds the binding with the field-declared
+    // element instantiation, so `match e` keys payloads per-binding even
+    // when the body instantiates the same generic nominal at another
+    // leaf — exactly like a parameter-typed scrutinee.
+    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nlet e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+    let out = run_check(src, "", &[], &[]);
+    assert!(
+        out.status.success(),
+        "let-bound indexed scrutinee should check: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
 fn generic_record_use_positions_check() {
     // Generic records construct, project, and return under a
     // consistent instantiation; construction without any mention stays
