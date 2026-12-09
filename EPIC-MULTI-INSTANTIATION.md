@@ -430,3 +430,65 @@ keying; copy propagation stays scan-side refinement. Then:
 The kernel PrimitiveCallOutput::Record is bare-DefId erased — fine, because
 the scan-side verification is what makes erasure sound, same as the rest of
 the slice architecture.
+
+## Status update (post-#710 merge, slice-2 in flight)
+
+**Merged**: #710 — slice-1 per-binding tracked instantiation bodies (3
+soundness rounds: cross-track assignment hard gate, call-return conflict hard
+gate, nested-block/return whitelisting). Corpus reconfirmed 7/110 after merge.
+
+**PR #711 (open)**: piece (b) DONE — constructors at instantiation-known
+positions (return positions + annotated-let initializers) seed from the
+position's expected instantiation, propagating structurally through match
+arms / if branches / nested blocks via shared `seed_expectation_constructors`.
+Probe ladder rebuilt at /tmp/sai-multiinst/run.sh (15 probes, all correct —
+note: sai comments are `//`, NOT `##`; probes are package-shaped with
+sai.package + src/lib.sai, harness regenerates them).
+
+**Remaining slice-2 pieces**: (a) call-result binding seeding, (c) coverage
+relaxation, (d) conflict softening — exactly as planned above.
+
+## CRITICAL soundness addition to the slice-2 design (not in original plan)
+
+**Danger case — direct call scrutinee**: `match make_opt_rule() { Some(r) => .. }`
+in an otherwise-mono body (body table: `Option -> [U32]`). If coverage
+relaxation signs this call, the kernel types the result instantiation-blind,
+and pattern payloads would substitute at the keep-first `[U32]` track while
+the actual payload is `Rule` — UNSOUND, and no binding use exists for the
+flow verifier to catch (the scrutinee is a call expression, not a path).
+
+Resolution (chosen): key `pattern_instantiations` not only by scrutinee
+*binding* but also by scrutinee *call hir id* — the per-callsite output table
+already carries exactly this instantiation keyed by call expression hir id.
+Lookup order in match-pattern seeding: (1) scrutinee is a plain path with
+tracked binding → binding instantiation; (2) scrutinee is a direct call with
+per-callsite output → callsite instantiation; (3) neither → no re-substitution
+(erased fallback gates naturally in multi-inst bodies). Same applies to
+if-let scrutinees.
+
+**Soundness invariant clarification** (validates the whole architecture): the
+kernel compares nominals by bare DefId and is fully instantiation-blind; the
+scan overlay is the SOLE soundness guarantor for multi-instantiation bodies.
+Therefore coverage relaxation cannot introduce unsoundness BY ITSELF — it only
+widens what the kernel types. Unsoundness would require a flow position where
+(a) the kernel accepts instantiation-blindly AND (b) the scan neither
+verifies the instantiation nor gates the body. The audit checklist for any
+new whitelisted position: constructor positions (seeded), copy ends
+(compared), match/if-let scrutinees (pattern re-substitution), returns
+(output comparison), call args (GATED — non-whitelisted), arithmetic (GATED).
+Record-constructor embed positions are NOT yet instantiation-compared —
+conservative false negative (`field-ctor-embed-conservative` probe documents).
+
+## Per-callsite table implementation notes (piece a/c groundwork)
+
+`adopt_called_signature_instantiations` (lib.rs:30561) already walks every
+direct call at owner level AND resolves callee targets (plain paths +
+module-alias field paths through ModuleMemberIndex). Extending it to record
+`HashMap<HirId /* call expr */, (DefId, Vec<InstantiationLeaf>)>` per-callsite
+output instantiations is mechanical — the data is in hand at the walk.
+Pass to the scan through `inputs` mirroring `body_generic_instantiations`
+(owner-tagged RefCell). Then: seed `let z = call()`/`var z = call()` bindings
+into binding_instantiations scan-side, soften the call-return conflict hard
+gate to keep-first ONLY for defs with at least one tracked seed, and relax
+`signatures_covered_by_body` for output-only conflicts. Ordering: per-callsite
+table first (no behavior change), scan seeding second (probes), coverage last.
