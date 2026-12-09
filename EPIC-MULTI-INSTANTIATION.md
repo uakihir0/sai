@@ -703,3 +703,80 @@ Next debugging step: instrument the scrutinee element type construction
 assembly) to find where table[U32] leaks into the scrutinee/pattern
 consistency. Alternatively, wider fix: per-site element instantiation keying
 for indexed expressions mirroring constructor_instantiations.
+
+
+## indexed-scrutinee debug — layer isolated: kernel inputs identical, mono-table seed content is the differentiator
+
+Decisive instrumentation results:
+- Both passing (zz-idx-noy, zz-idx-withx) and failing (zz-idx-withy) cases
+  reach scan end; final enum_pattern_sites are structurally IDENTICAL
+  (Some-variant payload len 1, None len 0 — re-keying applied in all cases).
+- generic_instantiations.len() == 1 in ALL three — even zz-idx-noy! The
+  record-declaration transitive seeding puts SOMETHING in the table even
+  without any explicit Option binding.
+
+Therefore the kernel receives essentially the same sites input; the gate is
+either (a) the table VALUE difference ([U32] vs [Rule]) consumed by scan-side
+substitution of the scrutinee element projection — primitive-vs-nominal leaf
+kind mismatch is NOT erasable even by the instantiation-blind kernel — or
+(b) seed-order dependent table content.
+
+NEXT DEBUGGING STEP (cheap, decisive): print the actual table VALUE
+(generic_instantiations content, not just len) in zz-idx-withy vs
+zz-idx-withx vs zz-idx-noy. If withy=[U32] while noy/withx=[Rule]:
+- hypothesis confirmed: scrutinee element mono-substitution at [U32]
+  mismatches re-keyed pattern payload [Rule] at leaf-kind level.
+- candidate fixes, cheapest first:
+  1. Seed-order: transitive record-field seeding already runs pre-fixpoint;
+     check whether let-annotation seeding OVERRIDES occupied entries rather
+     than keep-first — if so, make it keep-first so the field track wins
+     (constructor positions re-key per-site anyway, so this is sound).
+  2. Proper fix: per-site keying of indexed scrutinee element instantiation
+     mirroring constructor_instantiations — requires finding where the scan
+     admits/substitutes indexed array element types for the kernel.
+
+
+## BREAKTHROUGH — indexed-scrutinee slice COMPLETE, PR #713 open
+
+Root cause found and fixed: the mono-table interference was NOT in the
+kernel (kernel inputs were byte-identical across passing/failing cases —
+kernel never consumes generic_instantiations at all). The failure was
+scan-side: the payload binding seeding behind PROJECTION ADMISSION
+(lib.rs ~18990) read the mono-substituted enum_pattern_sites payload, so
+`r` in `Some(r)` seeded as a record ONLY when the body-wide table agreed
+with the field declaration. `r.id` then failed admission and the scan
+bailed — regardless of correct kernel-side pattern re-keying.
+
+Fix (two parts, both in the PR):
+1. Indexed scrutinees `match p.rules[i]` over record-field arrays
+   `Array<Option<Rule>, N>` key arm patterns at the declared element type
+   (indexed_pattern_instantiations, collected in the source-file scope,
+   merged into pattern_instantiations).
+2. The payload binding seeding prefers indexed_pattern_instantiations
+   over site.payload when present.
+
+Verification: probe ladder 34/36 correct — multi-indexed-scrutinee and
+ALL zz-idx-* variants pass; cross-track soundness probes still fail;
+shard 823/823 green incl. new regression tests. Remaining wrongs:
+multi-call-arg (the hard remaining slice) and zz-idx-letbind (let-bound
+projection scrutinee `let e = p.rules[0]; match e` — unannotated
+projection-init bindings never seed binding_instantiations; separate
+small slice: seed element instantiations into let bindings from indexed
+inits — would also feed the verifier).
+
+Seed-order mechanism fully confirmed with TABLE-VAL instrumentation:
+table[Option] content is keep-first by seed order params -> return type
+(hard gate on conflict!) -> let annotations -> transitive record fields.
+zz-idx-withy had [U32] (fail), withx/noy had [Rule] (pass) — the fix
+makes the outcome independent of this ordering for indexed scrutinees.
+
+## Remaining epic scope after #713
+1. multi-call-arg — per-callsite argument verification (the hard one,
+   pinned design: pre-pass signature seeding, circular dependency)
+2. zz-idx-letbind — projection-init let seeding (small)
+3. call-output tracking + coverage softening (pinned)
+4. corpus re-measure after #713 merges — access-policy-review shape is
+   now: record-field ctor (#712 merged) + indexed scrutinee (#713) +
+   call-arg (missing) — so full unblock still needs multi-call-arg,
+   but corpus pkgs whose bodies lack cross-function Option passing may
+   already flip.
