@@ -38399,6 +38399,35 @@ fn plain_check_skips_test_blocks() {
 }
 
 #[test]
+fn plain_check_single_file_skips_test_blocks() {
+    // Same test-only split for single-file sources: a test declaration
+    // beside the functions must not disqualify the dedicated
+    // single-function coverage nor count as an owner the type
+    // resolutions have to cover.
+    for (label, root) in [
+        (
+            "single-function-with-test",
+            "pub fn f() -> U32 {\n1\n}\n\ntest \"simple\" {\nassert f() == 1\n}\n",
+        ),
+        (
+            "two-functions-with-test",
+            "pub fn f() -> U32 {\n1\n}\npub fn g() -> U32 {\nf()\n}\n\ntest \"simple\" {\nassert true\n}\n",
+        ),
+        (
+            "empty-test-body",
+            "pub fn f() -> U32 {\n1\n}\n\ntest \"empty\" {\n}\n",
+        ),
+        (
+            "test-body-type-error-never-surfaces",
+            "pub fn f() -> U32 {\n1\n}\n\ntest \"broken\" {\nlet x: U32 = true\n}\n",
+        ),
+    ] {
+        let output = run_check(root, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+#[test]
 fn array_field_projection_iteration_checks() {
     // `for x in series.readings` — iterating an array-typed field
     // projection directly — admits exactly like iterating a bound
