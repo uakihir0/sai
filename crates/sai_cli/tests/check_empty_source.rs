@@ -39426,3 +39426,33 @@ fn record_array_field_indexing_checks() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn call_output_array_iteration_and_binding_checks() {
+    // `let xs = make_arr()` seeds the binding's composite shape from the
+    // callee's signed array output exactly like an annotation or a
+    // `.filled` construction does, so iterating and indexing the binding
+    // admit; iterating the call directly admits through the same shape.
+    for (label, source) in [
+        (
+            "iter-direct-call-primitive",
+            "pub fn nums() -> Array<U32, 2> {\n    [1, 2]\n}\npub fn f() -> U32 {\n    var t: U32 = 0\n    for n in nums() {\n        t += n\n    }\n    t\n}\n",
+        ),
+        (
+            "iter-bound-copy-records",
+            "pub type D {\n    pub v: U32\n}\npub fn docs() -> Array<D, 2> {\n    [D(v: 1), D(v: 2)]\n}\npub fn f() -> U32 {\n    let ds = docs()\n    var t: U32 = 0\n    for d in ds {\n        t += d.v\n    }\n    t\n}\n",
+        ),
+        (
+            "iter-direct-call-records",
+            "pub type D {\n    pub v: U32\n}\npub fn docs() -> Array<D, 2> {\n    [D(v: 1), D(v: 2)]\n}\npub fn f() -> U32 {\n    var t: U32 = 0\n    for d in docs() {\n        t += d.v\n    }\n    t\n}\n",
+        ),
+        (
+            "bound-copy-index-projection",
+            "pub type D {\n    pub v: U32\n}\npub fn docs() -> Array<D, 2> {\n    [D(v: 1), D(v: 2)]\n}\npub fn f() -> U32 {\n    let ds = docs()\n    ds[0].v\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}

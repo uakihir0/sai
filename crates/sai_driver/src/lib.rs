@@ -17508,6 +17508,26 @@ fn check_function_body_primitive_local_block(
                     // the binding too — `var p = make()` projects
                     // `p.x` like a constructed record does.
                     if let ExprKind::Call { .. } = init.kind {
+                        // A call returning an array seeds the binding's
+                        // composite shape exactly like a `.filled`
+                        // construction does — the signature's composite
+                        // output already carries the element identity, so
+                        // `let xs = make_arr()` iterates and indexes
+                        // exactly like an annotated binding.
+                        if let Some(sai_ty::typeck::body::PrimitiveCallSignature {
+                            output: sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape),
+                            ..
+                        }) = direct_call_signatures
+                            .and_then(|signatures| signatures.get(&init.hir_id))
+                        {
+                            if matches!(
+                                shape,
+                                sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                            ) && !composite_initial_bindings.contains_key(&binding)
+                            {
+                                composite_initial_bindings.insert(binding, shape.clone());
+                            }
+                        }
                         if let Some(sai_ty::typeck::body::PrimitiveCallSignature {
                             output: sai_ty::typeck::body::PrimitiveCallOutput::Record(output_def),
                             ..
@@ -20350,6 +20370,28 @@ fn check_function_body_primitive_local_block(
                                     sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
                                         Some(*def)
                                     }
+                                    _ => None,
+                                }),
+                            // `for document in data.documents()` — the
+                            // iterable call's signature signs the array
+                            // output with the same element identity the
+                            // composite tables carry for paths, so the
+                            // binding types exactly like iterating a
+                            // bound copy of the call result.
+                            ExprKind::Call { .. } => direct_call_signatures
+                                .and_then(|signatures| signatures.get(&args[0].expr.hir_id))
+                                .and_then(|signature| match &signature.output {
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+                                        sai_ty::typeck::body::CompositeBindingShape::Array {
+                                            elem,
+                                            ..
+                                        },
+                                    ) => match elem.as_ref() {
+                                        sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                            def,
+                                        ) => Some(*def),
+                                        _ => None,
+                                    },
                                     _ => None,
                                 }),
                             _ => None,
@@ -28583,6 +28625,22 @@ fn range_for_stmt_shape_is_supported(
             .borrow()
             .as_ref()
             .is_some_and(|fields| fields.contains_key(&args[0].expr.hir_id));
+    // A direct-call iterable — `for document in data.documents()` —
+    // admits exactly like the path form when the callee's signature
+    // signs an array output: the kernel types the element through the
+    // same call-output shape a bound copy carries, so iterating the
+    // call directly behaves identically to iterating a copy of it.
+    let call_iterable = matches!(args[0].expr.kind, ExprKind::Call { .. })
+        && direct_call_signatures.is_some_and(|signatures| {
+            matches!(
+                signatures
+                    .get(&args[0].expr.hir_id)
+                    .map(|signature| &signature.output),
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+                    sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                ))
+            )
+        });
     if !matches!(
         args[0].expr.kind,
         ExprKind::Range {
@@ -28592,6 +28650,7 @@ fn range_for_stmt_shape_is_supported(
         }
     ) && !matches!(args[0].expr.kind, ExprKind::Path(_))
         && !projection_iterable
+        && !call_iterable
     {
         return false;
     }
