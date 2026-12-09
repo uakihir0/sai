@@ -55,3 +55,48 @@ life-grid-lab (205 — but spec-invalid const-item array sizes cap it!),
 clockwork-escape-room (219). A cheap high-value instrument: re-add the
 UNSUPPORTED-FN-OWNER eprintln to cli.rs coverage gates (2 sites, ~line
 4212/4392 pattern) to print which owner bails per package.
+
+## REFINED root diagnosis: call-output array shapes never seed (next slice)
+
+Probe matrix (px-* harness, binary with #717+#718 both):
+- `nums()[0]` indexing a primitive-array call result: PASS
+- `docs()[0]` record-array indexing + binding the element: PASS
+- `for n in nums()` iterating ANY call-result array (primitive OR record): FAIL
+- `for n in {let ns = nums(); ns}` — iterating a let-bound copy of a call
+  result: FAIL (even primitive!)
+- `docs().len()` on a call result: FAIL
+- `for d in ds` / `xs[0].v` with ds a PARAM array of records: PASS
+- field-projection arrays (`s.sites`): PASS everywhere post-#718
+
+Root cause pinned: `composite_initial_bindings` seeds ONLY from (1) type
+annotations, (2) `.filled` constructions, (3) copy propagation — see the
+comment at lib.rs:~17446. A let initializer that is a direct CALL returning
+`Array<E, N>` never seeds the shape, so iteration (which keys the iterable
+through the composite shape for ALL element types) and `.len()` receivers
+fail even when the callee's signature return type spells the array exactly.
+Indexing escapes because the kernel types `expr[i]` directly from the
+signature return type without needing the composite table.
+
+Implementation sketch: scan-side, key "array call sites" (call hir-id →
+(elem shape incl. ConstructorArrayElem::Record def, len)) from the callee
+signature return type — the multi-instantiation epic's per-callsite return
+machinery already computes these instantiations (direct_call_signatures /
+transparent signature tables). Then: (a) seed composite_initial_bindings
+for let bindings whose init is such a call exactly like the `.filled` path
+at lib.rs:~17480-17500; (b) extend range_for_stmt_shape_is_supported
+(lib.rs:28580) to admit ExprKind::Call iterables when the call's array type
+is keyed; (c) len receiver walk needs the same treatment (body.rs:10672
+consumes array_field_projections — check where len resolves receiver array
+types for paths vs calls).
+
+ALSO still open from this round:
+- `for tok in text.split_whitespace()` — Str-split iteration unimplemented
+  (1/77 pkgs, low value)
+- borrow/borrow-mut non-receiver params gate at signature level (10/77,
+  stage-1 design decision needed — roadmap puts borrow CHECKING in stage 1
+  but borrow TYPES should arguably typecheck at stage 0)
+
+Corpus idiom frequency: `for x in mod.fn()` direct-call iteration appears
+in corpus-search-ranker, reading-log, clockwork-escape-room,
+api-rate-limit-simulator, robust-statistics-lab, turn-based-duel (sampled) —
+likely the most common remaining single gate shape in pure-logic packages.
