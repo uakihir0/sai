@@ -15848,6 +15848,10 @@ fn check_function_body_primitive_local_block(
         HirId,
         (sai_hir::DefId, Vec<InstantiationLeaf>, bool),
     > = HashMap::new();
+    // Indexed-scrutinee pattern instantiations, collected inside the
+    // source-file conditional where the composite field table is in
+    // scope and merged into `pattern_instantiations` once it exists.
+    let mut indexed_pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
     // Variant identity per constructor site — the per-site payload
     // rebuild needs to know whether a Result constructor is `Ok` (`T`)
     // or `Err` (`E`), which the substituted leaves no longer show.
@@ -18120,6 +18124,73 @@ fn check_function_body_primitive_local_block(
                     constructor_record_names.insert(expression.hir_id, normalized_type.to_string());
                 });
             }
+            // Indexed match scrutinees over record-field arrays key their
+            // pattern instantiations here, where the composite field table
+            // is in scope: `match policy.rules[index]` with `rules:
+            // Array<Option<Rule>, N>` types payloads at `[Rule]` regardless
+            // of what other bindings instantiate. The declared field type
+            // is what the kernel checks the element against, so the keying
+            // is sound by construction.
+            if !records.is_empty() {
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Match {
+                        scrutinee, arms, ..
+                    } = expression.kind
+                    else {
+                        return;
+                    };
+                    let ExprKind::Index(array_expression, _) = scrutinee.kind else {
+                        return;
+                    };
+                    let ExprKind::Field { base, name, .. } = array_expression.kind else {
+                        return;
+                    };
+                    let ExprKind::Path(base_path) = base.kind else {
+                        return;
+                    };
+                    let Some(base_binding) =
+                        resolved_plain_local_path_binding(base_path, locals, inputs)
+                    else {
+                        return;
+                    };
+                    let Some(record_name) = nominal_binding_record_names.get(&base_binding) else {
+                        return;
+                    };
+                    let Ok(field_spelling) = symbols.resolve(name.sym) else {
+                        return;
+                    };
+                    let normalized_field = sai_syntax::normalize_identifier(
+                        field_spelling
+                            .strip_prefix("r#")
+                            .unwrap_or(field_spelling.as_ref()),
+                    );
+                    let Some(type_text) = record_composite_fields
+                        .get(record_name.as_str())
+                        .and_then(|composite| composite.get(normalized_field.as_str()))
+                    else {
+                        return;
+                    };
+                    let Some((element_text, _)) =
+                        parse_array_constructor_field_text(type_text.as_str())
+                    else {
+                        return;
+                    };
+                    let Some((_, argument_texts)) = split_generic_type_text(element_text.as_str())
+                    else {
+                        return;
+                    };
+                    let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
+                        .iter()
+                        .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                        .collect();
+                    let Some(leaves) = leaves else {
+                        return;
+                    };
+                    for arm in arms.iter() {
+                        indexed_pattern_instantiations.insert(arm.pat.hir_id, leaves.clone());
+                    }
+                });
+            }
             // Unit variant constructions: `Color.Red` — a field expression
             // whose base is a plain single-segment path naming a scanned enum
             // and whose member names one of its unit variants.
@@ -18933,7 +19004,32 @@ fn check_function_body_primitive_local_block(
                                                 .map(|(_, leaf)| *leaf)
                                         })
                                     } else {
-                                        site.payload.get(index).copied()
+                                        // Per-site pattern instantiations
+                                        // (indexed scrutinees, multi-track
+                                        // bodies) speak louder than the
+                                        // mono-substituted payload: the
+                                        // projection admission below types
+                                        // the binding, and the body-wide
+                                        // table cannot speak for an element
+                                        // type the record field declares.
+                                        indexed_pattern_instantiations
+                                            .get(&site_hir_id)
+                                            .and_then(|inst| inst.get(index))
+                                            .map(|leaf| match leaf {
+                                                InstantiationLeaf::Primitive(primitive) => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                                                }
+                                                InstantiationLeaf::Str => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Str
+                                                }
+                                                InstantiationLeaf::Nominal(nominal_def) => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Record(*nominal_def)
+                                                }
+                                                InstantiationLeaf::Unit => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Unit
+                                                }
+                                            })
+                                            .or_else(|| site.payload.get(index).copied())
                                     };
                                     let Some(sai_ty::typeck::body::ConstructorFieldType::Record(
                                         leaf_def,
@@ -20486,7 +20582,8 @@ fn check_function_body_primitive_local_block(
     // `match x { Some(r) => .. }` with `x: Option<Rule>` types `r` at
     // `Rule` regardless of other instantiations in the body. Keyed per
     // pattern hir id for the re-substitution below.
-    let mut pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    let mut pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> =
+        indexed_pattern_instantiations;
     if let ExprKind::Block(body_block) = body.value.kind {
         visit_block_expressions(body_block, &mut |expression| {
             let ExprKind::Match {
