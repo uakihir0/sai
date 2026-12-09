@@ -7509,7 +7509,12 @@ fn generic_let_annotations_check() {
     )
     .status
     .success());
-    // Conflicting instantiations in one body stay conservatively gated.
+    // Conflicting instantiations in one body typecheck when every flow
+    // stays at a position the scan verifies leaf-wise: here both
+    // bindings are constructor-initialized at their own annotation and
+    // never flow anywhere, so the independent tracks are sound.
+    // Cross-instantiation flows still gate — see
+    // `multi_instantiation_bodies_with_tracked_flows_check`.
     let conflict = run_check(
         &format!(
             "{}pub fn f() -> I32 {{ let x: MyOpt<I32> = MyOpt.Some(1)\nlet y: MyOpt<Bool> = MyOpt.None\n0\n}}\n",
@@ -7519,8 +7524,11 @@ fn generic_let_annotations_check() {
         &[],
         &[],
     );
-    assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stdout).contains("FEATURE_NOT_IMPLEMENTED"));
+    assert!(
+        conflict.status.success(),
+        "independent tracks should check: {}",
+        String::from_utf8_lossy(&conflict.stdout)
+    );
     // A wrongly typed payload surfaces the leaf mismatch, not a gate.
     let wrong = run_check(
         &format!(
@@ -38910,6 +38918,193 @@ pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
 }
 "#,
             false,
+        ),
+    ];
+    for (label, source, should_pass) in cases {
+        let output = run_check(source, "", &[], &[]);
+        if should_pass {
+            assert!(
+                output.status.success(),
+                "{label} should check: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{label} must still gate: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_instantiation_bodies_with_tracked_flows_check() {
+    let cases = [
+        (
+            "constructor-and-match-independent-tracks",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    match x {
+        Some(r) => r.id
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "scalar-track-match",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    match y {
+        Some(n) => n
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "same-instantiation-copy",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<Rule> = None
+    y = x
+    match y {
+        Some(r) => r.id
+        None => 0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "cross-instantiation-call-argument",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn take(o: Option<U32>) -> U32 {
+    0
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    take(x)
+}
+"#,
+            false,
+        ),
+        (
+            "cross-instantiation-assignment",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = x
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "cross-instantiation-initializer",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = x
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "cross-instantiation-call-return-assignment",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn make() -> Option<Rule> {
+    None
+}
+pub fn f() -> U32 {
+    var y: Option<U32> = None
+    let z = make()
+    y = z
+    0
+}
+"#,
+            false,
+        ),
+        (
+            "return-position-matching-instantiation",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> Option<Rule> {
+    var y: Option<U32> = None
+    y = Some(3)
+    x
+}
+"#,
+            true,
+        ),
+        (
+            "nested-block-copy",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    if true {
+        let z = x
+    }
+    0
+}
+"#,
+            true,
+        ),
+        (
+            "if-let-scrutinee",
+            r#"pub type Rule {
+    pub id: U32
+}
+pub fn f(x: Option<Rule>) -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    if let Some(r) = x {
+        r.id
+    } else {
+        0
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "mono-instantiation-regression",
+            r#"pub fn f() -> U32 {
+    var y: Option<U32> = None
+    y = Some(3)
+    match y {
+        Some(n) => n
+        None => 0
+    }
+}
+"#,
+            true,
         ),
     ];
     for (label, source, should_pass) in cases {

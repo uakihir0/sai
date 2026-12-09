@@ -15788,6 +15788,27 @@ fn check_function_body_primitive_local_block(
     // body.
     let mut generic_instantiations: HashMap<sai_hir::DefId, Vec<InstantiationLeaf>> =
         HashMap::new();
+    // Per-binding instantiation tracking: which generic nominal
+    // definition and leaf vector each binding actually carries. Unlike
+    // the body-wide unique table this is flow reality — a parameter
+    // `x: Option<Rule>` and a local `y: Option<U32>` coexist here.
+    // Seeded where instantiations are already extracted (parameters,
+    // annotated lets) and propagated along copy edges in the scan
+    // fixpoint; consumers migrate off the global table one at a time.
+    let mut binding_instantiations: HashMap<
+        sai_hir::BindingId,
+        (sai_hir::DefId, Vec<InstantiationLeaf>),
+    > = HashMap::new();
+    // Per-constructor-site instantiation: the expectation position a
+    // constructor expression sits in determines its instantiation —
+    // the let annotation, the callee parameter, the return type.
+    // Seeded scan-side per position; substitution uses it instead of
+    // the body-wide table where present.
+    let mut constructor_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    // Variant identity per constructor site — the per-site payload
+    // rebuild needs to know whether a Result constructor is `Ok` (`T`)
+    // or `Err` (`E`), which the substituted leaves no longer show.
+    let mut constructor_variant_names: HashMap<HirId, String> = HashMap::new();
     // Unannotated `if`/`match` initializers whose branches all yield
     // one record — inferred in the scan fixpoint and verified
     // branch-wise by the kernel.
@@ -16021,13 +16042,26 @@ fn check_function_body_primitive_local_block(
                             std::collections::hash_map::Entry::Occupied(entry)
                                 if *entry.get() != seed_instantiation =>
                             {
-                                return Ok(None);
+                                // Multi-instantiation slice: keep the
+                                // first seed — the flow verifier guards
+                                // tracked positions.
                             }
                             std::collections::hash_map::Entry::Occupied(_) => {}
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(seed_instantiation);
                             }
                         }
+                    }
+                    if let Some((param_def, param_instantiation)) =
+                        resolve_generic_nominal_instantiation(
+                            *parameter.ty,
+                            type_paths,
+                            symbols,
+                            inputs,
+                        )
+                    {
+                        binding_instantiations
+                            .insert(body_parameter.binding, (param_def, param_instantiation));
                     }
                     nominal_initial_bindings.insert(body_parameter.binding, def);
                     if let TyKind::Path(path) = parameter.ty.kind {
@@ -16206,10 +16240,30 @@ fn check_function_body_primitive_local_block(
                     .collect()
             })
             .unwrap_or_default();
-        for (def, instantiation) in let_annotation_instantiations
-            .into_iter()
-            .chain(call_return_instantiations)
-        {
+        // Multi-instantiation slice: annotation seeds are tracked
+        // per-binding by the flow verifier, so a conflict between them
+        // keeps the first seed instead of rejecting the body — the
+        // verifier guards every position those values flow through.
+        for (def, instantiation) in let_annotation_instantiations {
+            match generic_instantiations.entry(def) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if *entry.get() != instantiation =>
+                {
+                    // Keep the first seed — the flow verifier guards
+                    // tracked positions.
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(instantiation);
+                }
+            }
+        }
+        // Call-return instantiations are NOT tracked per-binding: an
+        // unannotated `let z = make()` binds a value whose instantiation
+        // the verifier cannot see, so a conflict here is still fatal —
+        // exactly as before the slice. Tracked call-output flows are a
+        // follow-up slice.
+        for (def, instantiation) in call_return_instantiations {
             match generic_instantiations.entry(def) {
                 std::collections::hash_map::Entry::Occupied(entry)
                     if *entry.get() != instantiation =>
@@ -17270,6 +17324,18 @@ fn check_function_body_primitive_local_block(
                                 composite_initial_bindings.insert(binding, shape);
                             }
                         }
+                        if let Some((annotated_def, annotated_instantiation)) =
+                            resolve_generic_nominal_instantiation(*ty, type_paths, symbols, inputs)
+                        {
+                            binding_instantiations
+                                .insert(binding, (annotated_def, annotated_instantiation.clone()));
+                            // The initializer's top-level constructor keys its
+                            // instantiation from this annotation — `var y:
+                            // Option<U32> = None` types `None` at `[U32]`
+                            // regardless of what other bindings instantiate.
+                            let _ = annotated_def;
+                            constructor_instantiations.insert(init.hir_id, annotated_instantiation);
+                        }
                     }
                     if let ExprKind::Call { .. } = init.kind {
                         if let Some((elem, len)) = array_filled_sites.get(&init.hir_id).copied() {
@@ -18026,6 +18092,8 @@ fn check_function_body_primitive_local_block(
                                 {
                                     enum_tuple_variant_sites
                                         .insert(expression.hir_id, (def, payload));
+                                    constructor_variant_names
+                                        .insert(expression.hir_id, bare.clone());
                                 }
                             }
                             // Whether or not the site keyed, the bare
@@ -18221,6 +18289,7 @@ fn check_function_body_primitive_local_block(
                     }
                     if let Some(payload) = tuple_payload {
                         enum_tuple_variant_sites.insert(site_hir_id, (def, payload));
+                        constructor_variant_names.insert(site_hir_id, normalized_variant.clone());
                     } else if let Some(fields) = record_fields {
                         // Record-variant construction validates like a
                         // record constructor: duplicates, unknown names,
@@ -19454,6 +19523,7 @@ fn check_function_body_primitive_local_block(
                         + merged_str_fields.len()
                         + merged_unknown_fields.len()
                         + nominal_binding_record_names.len()
+                        + binding_instantiations.len()
                         + receiver_augmented_signatures.len();
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Field { base, name, .. } = expression.kind else {
@@ -20206,6 +20276,14 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                     for (source, target) in &copy_edges {
+                        if binding_instantiations.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(instantiation) = binding_instantiations.get(source).cloned() {
+                            binding_instantiations.insert(*target, instantiation);
+                        }
+                    }
+                    for (source, target) in &copy_edges {
                         if composite_initial_bindings.contains_key(target) {
                             continue;
                         }
@@ -20219,6 +20297,7 @@ fn check_function_body_primitive_local_block(
                         + merged_str_fields.len()
                         + merged_unknown_fields.len()
                         + nominal_binding_record_names.len()
+                        + binding_instantiations.len()
                         + receiver_augmented_signatures.len();
                     if entries_after == entries_before {
                         break;
@@ -20258,6 +20337,401 @@ fn check_function_body_primitive_local_block(
             enum_tuple_variant_sites
                 .entry(*hir_id)
                 .or_insert_with(|| (*def, substituted));
+        }
+    }
+    // Assignment positions instantiate their constructors through the
+    // target binding: `var y: Option<U32> = None; y = Some(3)` types
+    // the `Some` payload at y's instantiation. The fixpoint-propagated
+    // table is final at this point, so copies resolve too.
+    if let ExprKind::Block(body_block) = body.value.kind {
+        // Assignments are statements, so the walk mirrors the
+        // let-annotation collection: top-level statements plus the
+        // nested blocks expressions expose.
+        let mut seed_assignments = |block: &HirBlock<'_>| {
+            for stmt in block.stmts {
+                if let StmtKind::Assign { lhs, rhs } = stmt.kind {
+                    let ExprKind::Path(path) = lhs.kind else {
+                        continue;
+                    };
+                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                    else {
+                        continue;
+                    };
+                    let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                        continue;
+                    };
+                    constructor_instantiations.insert(rhs.hir_id, instantiation.clone());
+                }
+            }
+        };
+        seed_assignments(body_block);
+        visit_block_expressions(body_block, &mut |expression| match expression.kind {
+            ExprKind::Block(inner) => seed_assignments(inner),
+            ExprKind::If { then, els, .. } => {
+                seed_assignments(then);
+                if let Some(els) = els {
+                    if let ExprKind::Block(inner) = els.kind {
+                        seed_assignments(inner);
+                    }
+                }
+            }
+            ExprKind::Loop { body, .. } => seed_assignments(body),
+            _ => {}
+        });
+    }
+    // Match pattern payloads instantiate through the scrutinee binding:
+    // `match x { Some(r) => .. }` with `x: Option<Rule>` types `r` at
+    // `Rule` regardless of other instantiations in the body. Keyed per
+    // pattern hir id for the re-substitution below.
+    let mut pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
+    if let ExprKind::Block(body_block) = body.value.kind {
+        visit_block_expressions(body_block, &mut |expression| {
+            let ExprKind::Match {
+                scrutinee, arms, ..
+            } = expression.kind
+            else {
+                return;
+            };
+            let ExprKind::Path(path) = scrutinee.kind else {
+                return;
+            };
+            let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
+                return;
+            };
+            let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                return;
+            };
+            for arm in arms.iter() {
+                pattern_instantiations.insert(arm.pat.hir_id, instantiation.clone());
+            }
+        });
+    }
+    // Flow verification for multi-instantiated definitions. The kernel
+    // compares nominal types by bare `DefId`, so per-site resolution is
+    // sound only while no value crosses instantiation tracks at a
+    // position the scan does not verify. Verified positions today:
+    // match scrutinees (per-scrutinee pattern substitution) and
+    // copy/assignment/initializer positions whose ends share one
+    // instantiation. Any other use of a binding whose definition is
+    // multi-instantiated in this body — call arguments, arithmetic,
+    // comparisons, field access, indexing, returns — drops per-site
+    // resolution for that definition, falling back to the body-wide
+    // substitution whose leaf mismatches gate exactly as before.
+    let mut instantiations_per_def: HashMap<sai_hir::DefId, Vec<Vec<InstantiationLeaf>>> =
+        HashMap::new();
+    for (def, instantiation) in binding_instantiations.values() {
+        let entry = instantiations_per_def.entry(*def).or_default();
+        if !entry.contains(instantiation) {
+            entry.push(instantiation.clone());
+        }
+    }
+    let multi_defs: HashSet<sai_hir::DefId> = instantiations_per_def
+        .iter()
+        .filter(|(_, instantiations)| instantiations.len() > 1)
+        .map(|(def, _)| *def)
+        .collect();
+    if !multi_defs.is_empty() {
+        if let ExprKind::Block(body_block) = body.value.kind {
+            // Whitelisted uses: match scrutinee paths (pattern
+            // substitution resolves them per-site) and copy/initializer
+            // positions whose ends resolve to the same instantiation.
+            let mut whitelisted: HashSet<HirId> = HashSet::new();
+            let mut collect_copy_ends =
+                |block: &HirBlock<'_>,
+                 whitelisted: &mut HashSet<HirId>,
+                 binding_instantiations: &HashMap<
+                    sai_hir::BindingId,
+                    (sai_hir::DefId, Vec<InstantiationLeaf>),
+                >,
+                 locals: &LocalResolution,
+                 inputs: &CurrentOwnerInputs| {
+                    for stmt in block.stmts {
+                        let (target_binding, rhs) = match stmt.kind {
+                            StmtKind::Let { pat, init, .. } => {
+                                let PatKind::Binding { binding, .. } = pat.kind else {
+                                    continue;
+                                };
+                                (Some(binding), init)
+                            }
+                            StmtKind::Assign { lhs, rhs } => {
+                                // Assignment targets are write positions:
+                                // nothing flows out of them, so the target
+                                // path itself is never an untracked use.
+                                if matches!(lhs.kind, ExprKind::Path(_)) {
+                                    whitelisted.insert(lhs.hir_id);
+                                }
+                                let ExprKind::Path(path) = lhs.kind else {
+                                    continue;
+                                };
+                                let Some(binding) =
+                                    resolved_plain_local_path_binding(path, locals, inputs)
+                                else {
+                                    continue;
+                                };
+                                (Some(binding), rhs)
+                            }
+                            _ => continue,
+                        };
+                        let Some(target_binding) = target_binding else {
+                            continue;
+                        };
+                        let ExprKind::Path(rhs_path) = rhs.kind else {
+                            continue;
+                        };
+                        let Some(source_binding) =
+                            resolved_plain_local_path_binding(rhs_path, locals, inputs)
+                        else {
+                            continue;
+                        };
+                        let Some((_, target_instantiation)) =
+                            binding_instantiations.get(&target_binding)
+                        else {
+                            continue;
+                        };
+                        let Some((_, source_instantiation)) =
+                            binding_instantiations.get(&source_binding)
+                        else {
+                            continue;
+                        };
+                        if target_instantiation == source_instantiation {
+                            whitelisted.insert(rhs.hir_id);
+                        }
+                    }
+                };
+            visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                ExprKind::Match { scrutinee, .. } => {
+                    if matches!(scrutinee.kind, ExprKind::Path(_)) {
+                        whitelisted.insert(scrutinee.hir_id);
+                    }
+                }
+                ExprKind::Block(inner) => collect_copy_ends(
+                    inner,
+                    &mut whitelisted,
+                    &binding_instantiations,
+                    locals,
+                    inputs,
+                ),
+                ExprKind::If { then, els, .. } => {
+                    collect_copy_ends(
+                        then,
+                        &mut whitelisted,
+                        &binding_instantiations,
+                        locals,
+                        inputs,
+                    );
+                    if let Some(els) = els {
+                        if let ExprKind::Block(inner) = els.kind {
+                            collect_copy_ends(
+                                inner,
+                                &mut whitelisted,
+                                &binding_instantiations,
+                                locals,
+                                inputs,
+                            );
+                        }
+                    }
+                }
+                ExprKind::Loop { body, .. } => collect_copy_ends(
+                    body,
+                    &mut whitelisted,
+                    &binding_instantiations,
+                    locals,
+                    inputs,
+                ),
+                _ => {}
+            });
+            collect_copy_ends(
+                body_block,
+                &mut whitelisted,
+                &binding_instantiations,
+                locals,
+                inputs,
+            );
+            // Return positions are verified flows: a binding whose
+            // instantiation matches the output type's instantiation
+            // leaves the body entirely, so nothing downstream can
+            // confuse its track.
+            let output_instantiation = sig
+                .ret
+                .and_then(|ret| {
+                    resolve_generic_nominal_instantiation(*ret, type_paths, symbols, inputs)
+                })
+                .map(|(_, instantiation)| instantiation);
+            if let Some(output_instantiation) = &output_instantiation {
+                if let Some(tail) = body_block.tail {
+                    if let ExprKind::Path(path) = tail.kind {
+                        if let Some(binding) =
+                            resolved_plain_local_path_binding(path, locals, inputs)
+                        {
+                            if binding_instantiations.get(&binding).is_some_and(
+                                |(_, instantiation)| instantiation == output_instantiation,
+                            ) {
+                                whitelisted.insert(tail.hir_id);
+                            }
+                        }
+                    }
+                }
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Return(Some(operand)) = expression.kind else {
+                        return;
+                    };
+                    if !matches!(operand.kind, ExprKind::Path(_)) {
+                        return;
+                    }
+                    let ExprKind::Path(path) = operand.kind else {
+                        return;
+                    };
+                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                    else {
+                        return;
+                    };
+                    if binding_instantiations
+                        .get(&binding)
+                        .is_some_and(|(_, instantiation)| instantiation == output_instantiation)
+                    {
+                        whitelisted.insert(operand.hir_id);
+                    }
+                });
+            }
+            // Any non-whitelisted path use of a multi-instantiated
+            // binding is a flow position the scan cannot verify. The
+            // kernel compares nominal types by bare `DefId`, so no
+            // leaf-table fallback can gate a cross-instantiation flow
+            // that involves no constructor — the only sound outcome is
+            // rejecting the body as unsupported, exactly like the
+            // former body-wide conflict gates did.
+            let mut untracked_use = false;
+            visit_block_expressions(body_block, &mut |expression| {
+                if untracked_use {
+                    return;
+                }
+                let ExprKind::Path(path) = expression.kind else {
+                    return;
+                };
+                if whitelisted.contains(&expression.hir_id) {
+                    return;
+                }
+                let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
+                    return;
+                };
+                let Some((def, _)) = binding_instantiations.get(&binding) else {
+                    return;
+                };
+                if multi_defs.contains(def) {
+                    untracked_use = true;
+                }
+            });
+            if untracked_use {
+                return Ok(None);
+            }
+        }
+    }
+    // Per-site instantiation resolution: a constructor sitting in an
+    // instantiation-known position (an annotated initializer today)
+    // re-keys its payload through that instantiation instead of the
+    // body-wide table — `var y: Option<U32> = None` types its `Some`
+    // payload at `U32` even when another binding carries `Option<Rule>`.
+    // Only core Option/Result re-key: their param structure is fixed
+    // (`Some(T)`, `Ok(T)`, `Err(E)`); user generic enums still resolve
+    // through the body-wide table.
+    if !constructor_instantiations.is_empty() {
+        let core_option_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Option").copied());
+        let core_result_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Result").copied());
+        for (hir_id, instantiation) in &constructor_instantiations {
+            let Some((def, _)) = enum_tuple_variant_sites.get(hir_id).cloned() else {
+                continue;
+            };
+            let Some(variant) = constructor_variant_names.get(hir_id) else {
+                continue;
+            };
+            let param_index = if Some(def) == core_option_def && variant == "Some" {
+                0usize
+            } else if Some(def) == core_result_def && variant == "Ok" {
+                0usize
+            } else if Some(def) == core_result_def && variant == "Err" {
+                1usize
+            } else {
+                continue;
+            };
+            let Some(leaf) = instantiation.get(param_index) else {
+                continue;
+            };
+            let payload = match leaf {
+                InstantiationLeaf::Primitive(primitive) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                }
+                InstantiationLeaf::Str => sai_ty::typeck::body::ConstructorFieldType::Str,
+                InstantiationLeaf::Nominal(nominal_def) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Record(*nominal_def)
+                }
+                InstantiationLeaf::Unit => sai_ty::typeck::body::ConstructorFieldType::Unit,
+            };
+            enum_tuple_variant_sites.insert(*hir_id, (def, vec![payload]));
+        }
+    }
+    // Pattern payloads re-key the same way constructor payloads do:
+    // core variants index their params by declaration order — Option
+    // `Some` is 0/`T`, Result `Ok` is 0/`T`, Result `Err` is 1/`E`.
+    if !pattern_instantiations.is_empty() {
+        let core_option_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Option").copied());
+        let core_result_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Result").copied());
+        for (hir_id, instantiation) in &pattern_instantiations {
+            let Some(site) = enum_pattern_sites.get(hir_id).cloned() else {
+                continue;
+            };
+            if !site.record.is_none() {
+                continue;
+            }
+            if site.payload.is_empty() {
+                continue;
+            }
+            let param_index = if Some(site.def) == core_option_def && site.variant == 0 {
+                0usize
+            } else if Some(site.def) == core_result_def && site.variant == 0 {
+                0usize
+            } else if Some(site.def) == core_result_def && site.variant == 1 {
+                1usize
+            } else {
+                continue;
+            };
+            let Some(leaf) = instantiation.get(param_index) else {
+                continue;
+            };
+            let payload = match leaf {
+                InstantiationLeaf::Primitive(primitive) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                }
+                InstantiationLeaf::Str => sai_ty::typeck::body::ConstructorFieldType::Str,
+                InstantiationLeaf::Nominal(nominal_def) => {
+                    sai_ty::typeck::body::ConstructorFieldType::Record(*nominal_def)
+                }
+                InstantiationLeaf::Unit => sai_ty::typeck::body::ConstructorFieldType::Unit,
+            };
+            enum_pattern_sites.insert(
+                *hir_id,
+                sai_ty::typeck::body::EnumPatternSite {
+                    def: site.def,
+                    variant: site.variant,
+                    payload: vec![payload],
+                    record: None,
+                },
+            );
         }
     }
     *inputs.enum_tuple_variant_sites.borrow_mut() = if enum_tuple_variant_sites.is_empty() {
