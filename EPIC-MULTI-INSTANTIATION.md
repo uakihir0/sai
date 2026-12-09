@@ -833,3 +833,32 @@ regression, no new adds: remaining packages need ORTHOGONAL features
 - method-call instantiation verification unchanged (pre-existing erasure)
 - zz-callout-only passed unexpectedly — payload-free unit variant args are
   safe by construction
+
+
+## Post-epic corpus frontier analysis (PR #715 merged, #716 open)
+
+Corpus still 8/110 after the completed multi-instantiation epic — the
+remaining 102 failures need ORTHOGONAL features, not more instantiation
+work. Feature-presence greps are unreliable (they measure usage not
+gating); per-package bisect findings:
+
+**telemetry-frame-decoder** (smallest pure-logic pkg, 146 lines) gates:
+- `Slice<Byte>` params — CONFIRMED gate: even `fn f(frame: Slice<Byte>) -> U32 { 0 }`
+  fails; the signature type itself is unsupported (zz-slice-unit). BUT
+  only 1 failing corpus package uses Slice — low value alone.
+- also uses: test blocks, `frame.as_slice()`, range indexing `frame[0..7]`,
+  assert statements — each a separate feature, package not worth flipping.
+
+**contracts (requires/ensures)**: 6 pkgs use them, probes confirm they gate
+(zz-contract FAILS). Experiment: removing the 4 signature gate sites
+(lib.rs `!sig.requires.is_empty() || !sig.ensures.is_empty()` at ~8281/
+11341/14497/14565) compiles clean but does NOT fix — a deeper downstream
+gate exists (contract HIR expressions likely gate in body scan or sig
+processing). Unfinished; changes discarded but trivially reproducible.
+
+**quota-ledger** shapes otherwise simple (records, Option arithmetic,
+if/else) — contracts plausibly the primary gate IF the downstream gate
+is found.
+
+Next frontier candidates by estimated value: unknown — needs per-package
+bisect automation (harness stub: /tmp/bisect_pkg.sh incomplete).
