@@ -187,3 +187,19 @@ ConstructorFieldType-no-Enum finding likely explains construction;
 match admission is a separate site to find (start from the scrutinee
 type admission path — primitive-E matches pass, so something whitelists
 E/T leaf kinds).
+
+
+## CRITICAL CORRECTION — the user-enum-in-Result frontier DOES NOT EXIST
+
+The probe enum was named `Err` — colliding with the core Result variant
+constructor `Err` in pattern/expression resolution. With a non-colliding
+name (`BillError`), EVERYTHING passes: construction (`Err(BillError.Bad)`),
+matching with wildcard or binding, both parameter positions. User enums
+in Result already work — the pinned "frontier" was a probe artifact.
+ConstructorFieldType-no-Enum is NOT a defect.
+
+The real (minor) defect the probes did expose: declaring an enum named
+`Err` breaks core Result pattern matching — a name-collision resolution
+issue. Corpus relevance is probably zero (no sane package names an enum
+`Err`); do not prioritize. home-energy-bill-auditor's actual gate is
+still unknown — needs genuine bisecting.
