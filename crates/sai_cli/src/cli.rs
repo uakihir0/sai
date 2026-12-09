@@ -1995,15 +1995,18 @@ fn check_source_is_unattributed_const_set(source: &[u8]) -> Option<usize> {
 
     let parsed = sai_fmt::parse_source(source).ok()?;
     let source_file = sai_syntax::ast::SourceFile::cast(parsed.root().clone())?;
-    if source_file.module_header().is_some()
-        || source_file.test_decls().next().is_some()
-        || source_file.property_decls().next().is_some()
-    {
+    if source_file.module_header().is_some() || source_file.property_decls().next().is_some() {
         return None;
     }
     let mut const_count = 0usize;
     for item in source_file.items() {
-        if matches!(item, sai_syntax::ast::Item::Use(_)) {
+        // `test` declarations are test-only analysis: plain `sai check`
+        // never analyzes them, so they skip the shape walk exactly like
+        // the mixed-items coverage skips them.
+        if matches!(
+            item,
+            sai_syntax::ast::Item::Use(_) | sai_syntax::ast::Item::Test(_)
+        ) {
             continue;
         }
         let sai_syntax::ast::Item::Const(constant) = item else {
@@ -2044,10 +2047,7 @@ fn check_source_is_single_unattributed_public_function(source: &[u8]) -> bool {
     let Some(source_file) = sai_syntax::ast::SourceFile::cast(parsed.root().clone()) else {
         return false;
     };
-    if source_file.module_header().is_some()
-        || source_file.test_decls().next().is_some()
-        || source_file.property_decls().next().is_some()
-    {
+    if source_file.module_header().is_some() || source_file.property_decls().next().is_some() {
         return false;
     }
     // Every item must be an unattributed `pub fn` or an unattributed
@@ -2140,6 +2140,10 @@ fn check_source_is_single_unattributed_public_function(source: &[u8]) -> bool {
             &public_type_names,
             &use_item_bound_names(&source_file, source),
         ),
+        // Test-only analysis (`--tests` owns it) never analyzes test
+        // bodies in plain `sai check`, so a test item neither
+        // disqualifies the source nor counts as a function.
+        sai_syntax::ast::Item::Test(_) => true,
         sai_syntax::ast::Item::Use(_) => true,
         _ => false,
     }) && saw_function
@@ -4034,15 +4038,15 @@ fn check_source_is_single_unattributed_public_inherent_method(source: &[u8]) -> 
     let Some(source_file) = sai_syntax::ast::SourceFile::cast(parsed.root().clone()) else {
         return false;
     };
-    if source_file.module_header().is_some()
-        || source_file.test_decls().next().is_some()
-        || source_file.property_decls().next().is_some()
-    {
+    if source_file.module_header().is_some() || source_file.property_decls().next().is_some() {
         return false;
     }
-    let mut items = source_file
-        .items()
-        .filter(|item| !matches!(item, sai_syntax::ast::Item::Use(_)));
+    let mut items = source_file.items().filter(|item| {
+        !matches!(
+            item,
+            sai_syntax::ast::Item::Use(_) | sai_syntax::ast::Item::Test(_)
+        )
+    });
     let Some(sai_syntax::ast::Item::Type(type_decl)) = items.next() else {
         return false;
     };
@@ -4117,8 +4121,16 @@ fn check_public_primitive_const_set_coverage(
     scopes: &sai_driver::Phase1PackageScopes,
     const_resolutions: &sai_driver::ConstOwnerResolutions,
 ) -> bool {
+    // Test owners are test-only analysis: plain `sai check` never
+    // lowers their bodies, so they neither gate nor count toward
+    // coverage.
+    let non_test_owner_count = scopes
+        .top_level_owners
+        .iter()
+        .filter(|owner| owner.kind != sai_driver::TopLevelOwnerKind::Test)
+        .count();
     if scopes.modules.is_empty()
-        || scopes.top_level_owners.len() != source_count
+        || non_test_owner_count != source_count
         || const_resolutions.owners().len() != source_count
     {
         return false;
@@ -4169,6 +4181,10 @@ fn check_public_function_body_coverage(
                     | sai_driver::TopLevelOwnerKind::Alias
                     | sai_driver::TopLevelOwnerKind::Enum
                     | sai_driver::TopLevelOwnerKind::Distinct
+                    // Test owners are test-only analysis: plain
+                    // `sai check` never lowers their bodies, so they
+                    // neither gate nor count toward coverage.
+                    | sai_driver::TopLevelOwnerKind::Test
             )
         })
     {
@@ -4196,7 +4212,12 @@ fn check_public_function_body_coverage(
         && scopes
             .top_level_owners
             .iter()
-            .filter(|descriptor| descriptor.kind != sai_driver::TopLevelOwnerKind::Function)
+            .filter(|descriptor| {
+                // Test owners are never analyzed in plain check builds —
+                // skipped entirely, exactly like the mixed-items coverage.
+                descriptor.kind != sai_driver::TopLevelOwnerKind::Function
+                    && descriptor.kind != sai_driver::TopLevelOwnerKind::Test
+            })
             .all(|descriptor| resolved_type_owner_ids.contains(&descriptor.owner))
         && type_resolutions.is_none_or(|resolutions| {
             resolutions
@@ -4220,9 +4241,17 @@ fn check_public_inherent_method_body_coverage(
     scopes: &sai_driver::Phase1PackageScopes,
     method_resolutions: &sai_driver::TraitImplMemberTestOnlyResolutions,
 ) -> bool {
+    // Test owners are test-only analysis: plain `sai check` never
+    // lowers their bodies, so they neither gate nor count toward
+    // coverage.
+    let non_test_owner_count = scopes
+        .top_level_owners
+        .iter()
+        .filter(|owner| owner.kind != sai_driver::TopLevelOwnerKind::Test)
+        .count();
     if !source_is_candidate
         || scopes.modules.is_empty()
-        || scopes.top_level_owners.len() != 2
+        || non_test_owner_count != 2
         || method_resolutions.owners().len() != 1
         || scopes
             .top_level_owners
@@ -4239,7 +4268,9 @@ fn check_public_inherent_method_body_coverage(
         || scopes.top_level_owners.iter().any(|owner| {
             !matches!(
                 owner.kind,
-                sai_driver::TopLevelOwnerKind::Struct | sai_driver::TopLevelOwnerKind::Impl
+                sai_driver::TopLevelOwnerKind::Struct
+                    | sai_driver::TopLevelOwnerKind::Impl
+                    | sai_driver::TopLevelOwnerKind::Test
             )
         })
     {
