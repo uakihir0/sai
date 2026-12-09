@@ -862,3 +862,21 @@ is found.
 
 Next frontier candidates by estimated value: unknown — needs per-package
 bisect automation (harness stub: /tmp/bisect_pkg.sh incomplete).
+
+## EPIC COMPLETE (PRs #710-#716 all merged)
+
+The multi-instantiation epic is fully landed in main:
+- #710 per-binding tracked instantiation bodies
+- #711 constructor seeding at instantiation-known positions
+- #712 record constructor field values verified per-site
+- #713 indexed match scrutinee keying (+payload seeding re-key priority)
+- #714 indexed-projection let binding seeding (+early keying walk)
+- #715 per-callsite generic call verification (filter liberalization,
+  scan-side post-check, copy propagation; corpus-neutral but soundness-
+  preserving)
+- #716 constructor payloads seeded per-callsite at call argument
+  positions — merged after macOS queue delay; cumulative merged PRs: 25
+
+Post-epic: corpus 8/110. The frontier shifted to orthogonal features —
+see FRONTIER-POST-MULTIINST.md: test-item skip (PR #717), then
+user-enums-in-Result (ConstructorFieldType::Enum) as the next big slice.
