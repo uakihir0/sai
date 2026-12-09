@@ -15851,8 +15851,7 @@ fn check_function_body_primitive_local_block(
     // Indexed-scrutinee pattern instantiations, collected inside the
     // source-file conditional where the composite field table is in
     // scope and merged into `pattern_instantiations` once it exists.
-    let mut indexed_pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> =
-        HashMap::new();
+    let mut indexed_pattern_instantiations: HashMap<HirId, Vec<InstantiationLeaf>> = HashMap::new();
     // Variant identity per constructor site — the per-site payload
     // rebuild needs to know whether a Result constructor is `Ok` (`T`)
     // or `Err` (`E`), which the substituted leaves no longer show.
@@ -18152,12 +18151,9 @@ fn check_function_body_primitive_local_block(
                     let Some(base_binding) =
                         resolved_plain_local_path_binding(base_path, locals, inputs)
                     else {
-                        eprintln!("IDXSCRUT-STOP-binding");
                         return;
                     };
-                    let Some(record_name) = nominal_binding_record_names.get(&base_binding)
-                    else {
-                        eprintln!("IDXSCRUT-STOP-recordname");
+                    let Some(record_name) = nominal_binding_record_names.get(&base_binding) else {
                         return;
                     };
                     let Ok(field_spelling) = symbols.resolve(name.sym) else {
@@ -18172,7 +18168,6 @@ fn check_function_body_primitive_local_block(
                         .get(record_name.as_str())
                         .and_then(|composite| composite.get(normalized_field.as_str()))
                     else {
-                        eprintln!("IDXSCRUT-STOP-typetext");
                         return;
                     };
                     let Some((element_text, _)) =
@@ -18191,7 +18186,6 @@ fn check_function_body_primitive_local_block(
                     let Some(leaves) = leaves else {
                         return;
                     };
-                    eprintln!("IDXSCRUT-KEY leaves={:?}", leaves);
                     for arm in arms.iter() {
                         indexed_pattern_instantiations.insert(arm.pat.hir_id, leaves.clone());
                     }
@@ -19010,7 +19004,32 @@ fn check_function_body_primitive_local_block(
                                                 .map(|(_, leaf)| *leaf)
                                         })
                                     } else {
-                                        site.payload.get(index).copied()
+                                        // Per-site pattern instantiations
+                                        // (indexed scrutinees, multi-track
+                                        // bodies) speak louder than the
+                                        // mono-substituted payload: the
+                                        // projection admission below types
+                                        // the binding, and the body-wide
+                                        // table cannot speak for an element
+                                        // type the record field declares.
+                                        indexed_pattern_instantiations
+                                            .get(&site_hir_id)
+                                            .and_then(|inst| inst.get(index))
+                                            .map(|leaf| match leaf {
+                                                InstantiationLeaf::Primitive(primitive) => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive)
+                                                }
+                                                InstantiationLeaf::Str => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Str
+                                                }
+                                                InstantiationLeaf::Nominal(nominal_def) => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Record(*nominal_def)
+                                                }
+                                                InstantiationLeaf::Unit => {
+                                                    sai_ty::typeck::body::ConstructorFieldType::Unit
+                                                }
+                                            })
+                                            .or_else(|| site.payload.get(index).copied())
                                     };
                                     let Some(sai_ty::typeck::body::ConstructorFieldType::Record(
                                         leaf_def,
@@ -20959,7 +20978,6 @@ fn check_function_body_primitive_local_block(
             .as_ref()
             .and_then(|defs| defs.get("Result").copied());
         for (hir_id, instantiation) in &pattern_instantiations {
-            eprintln!("PATREKEY hir={:?} site_present={:?}", hir_id, enum_pattern_sites.get(hir_id).is_some());
             let Some(site) = enum_pattern_sites.get(hir_id).cloned() else {
                 continue;
             };

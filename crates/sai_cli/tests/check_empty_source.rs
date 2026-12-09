@@ -7549,6 +7549,30 @@ fn generic_let_annotations_check() {
 }
 
 #[test]
+fn indexed_match_scrutinee_patterns_check_in_multi_instantiation_bodies() {
+    // `match p.rules[0]` over a record-field array of `Option<Rule>`
+    // types the arm payloads at the field-declared instantiation even
+    // when the body-wide table seeds `Option` at a different leaf —
+    // the projection `r.id` must admit through the per-site keying.
+    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nmatch p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+    let out = run_check(src, "", &[], &[]);
+    assert!(
+        out.status.success(),
+        "indexed scrutinee should check: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // Soundness: a payload use inconsistent with the declared element
+    // type still surfaces as a type error rather than passing.
+    let wrong = run_check(
+        "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { match p.rules[0] {\nSome(r) => r\nNone => 0\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!wrong.status.success(), "payload leaf misuse must not pass");
+}
+
+#[test]
 fn generic_record_use_positions_check() {
     // Generic records construct, project, and return under a
     // consistent instantiation; construction without any mention stays
