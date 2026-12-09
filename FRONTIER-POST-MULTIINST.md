@@ -166,3 +166,24 @@ match-userresult*, early-ret-err*.
   should not assume ConstructorFieldType::Enum alone fixes it — trace
   why `match x { Err(_) => ... }` gates even though the pattern binds
   nothing.
+
+## CORRECTION on scope (supersedes E-position theory)
+
+- `match` on `Result<ErrEnum, U32>` (enum in T position): FAIL — NOT
+  E-position-specific
+- `match` on `Result<U32, RecRecord>` (record in E): PASS
+- `match` on `Option<ErrEnum>`: PASS (confirmed) — Result-specific, not
+  core-generic-wide
+- Yet `Ok(Err.Bad)` construction passes while `Err(Err.Bad)` and `Err(e)`
+  fail — construction and matching gate differently.
+
+Revised boundary: matching ANY `Result` with a user-defined enum in
+EITHER parameter position gates; constructing the enum-carrying variant
+gates (Err with enum payload) but `Ok` with enum payload does not;
+Option is unaffected everywhere. The interaction is plural — implementer
+must trace match scrutinee admission for Result instantiations carrying
+user enum nominals AND the constructor admission asymmetry. The
+ConstructorFieldType-no-Enum finding likely explains construction;
+match admission is a separate site to find (start from the scrutinee
+type admission path — primitive-E matches pass, so something whitelists
+E/T leaf kinds).
