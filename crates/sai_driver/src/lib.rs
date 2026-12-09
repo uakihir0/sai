@@ -20861,13 +20861,37 @@ fn check_function_body_primitive_local_block(
                         continue;
                     }
                     let ExprKind::Path(path) = arg.expr.kind else {
-                        // Non-path arguments at instantiation-bearing
+                        // Constructor calls at instantiation-bearing
+                        // positions seed their payload through the
+                        // callee's track — the freshly built value
+                        // carries exactly that instantiation, so the
+                        // flow is sound by construction; any tracked
+                        // path inside the payload is a use of its own.
+                        if matches!(arg.expr.kind, ExprKind::Call { .. })
+                            && enum_tuple_variant_sites.contains_key(&arg.expr.hir_id)
+                        {
+                            if let Some(instantiation) = parameters
+                                .and_then(|params| params.get(index))
+                                .and_then(|param| match param {
+                                    sai_ty::typeck::body::PrimitiveCallParameter::Record(def) => {
+                                        callee_map.get(def)
+                                    }
+                                    _ => None,
+                                })
+                            {
+                                seed_expectation_constructors(
+                                    arg.expr,
+                                    instantiation,
+                                    &mut constructor_instantiations,
+                                );
+                            }
+                            continue;
+                        }
+                        // Other non-path arguments at instantiation-bearing
                         // positions: literals never appear here (the
-                        // position types nominal), constructors check
-                        // payload leaves through the kernel and any
-                        // tracked path inside them is a use of its own —
-                        // but composite/nested shapes the scan cannot
-                        // model must not slip through divergent calls.
+                        // position types nominal), but composite/nested
+                        // shapes the scan cannot model must not slip
+                        // through divergent calls.
                         if !matches!(arg.expr.kind, ExprKind::Path(_) | ExprKind::Lit(_))
                             && callee_map
                                 .iter()
