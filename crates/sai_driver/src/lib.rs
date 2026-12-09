@@ -15721,6 +15721,40 @@ fn unknown_enum_variant_diagnostic(
         .map_err(|_| OwnerControlFlowResolutionError::InvalidSourceLocation(owner))
 }
 
+/// Constructor expectations propagate structurally: a constructor in
+/// an instantiation-known position (annotated initializer, return
+/// position) types match-arm and if-branch values at the same track —
+/// `let x: Option<U32> = match c { .. }` keys arm constructors at
+/// `[U32]`, and so on recursively through nested blocks.
+fn seed_expectation_constructors(
+    expression: &HirExpr<'_>,
+    instantiation: &Vec<InstantiationLeaf>,
+    constructor_instantiations: &mut HashMap<HirId, Vec<InstantiationLeaf>>,
+) {
+    constructor_instantiations.insert(expression.hir_id, instantiation.clone());
+    match expression.kind {
+        ExprKind::Match { arms, .. } => {
+            for arm in arms.iter() {
+                seed_expectation_constructors(arm.body, instantiation, constructor_instantiations);
+            }
+        }
+        ExprKind::If { then, els, .. } => {
+            if let Some(tail) = then.tail {
+                seed_expectation_constructors(tail, instantiation, constructor_instantiations);
+            }
+            if let Some(els) = els {
+                seed_expectation_constructors(els, instantiation, constructor_instantiations);
+            }
+        }
+        ExprKind::Block(inner) => {
+            if let Some(tail) = inner.tail {
+                seed_expectation_constructors(tail, instantiation, constructor_instantiations);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn check_function_body_primitive_local_block(
     owner: &HirOwner<'_>,
     sig: sai_hir::body::FnSig<'_>,
@@ -17334,7 +17368,11 @@ fn check_function_body_primitive_local_block(
                             // Option<U32> = None` types `None` at `[U32]`
                             // regardless of what other bindings instantiate.
                             let _ = annotated_def;
-                            constructor_instantiations.insert(init.hir_id, annotated_instantiation);
+                            seed_expectation_constructors(
+                                init,
+                                &annotated_instantiation,
+                                &mut constructor_instantiations,
+                            );
                         }
                     }
                     if let ExprKind::Call { .. } = init.kind {
@@ -20591,6 +20629,29 @@ fn check_function_body_primitive_local_block(
                     {
                         whitelisted.insert(operand.hir_id);
                     }
+                });
+            }
+            // Constructors at return positions key their payload through
+            // the output instantiation — `Ok(quote)` as the tail of a
+            // `-> Result<BillQuote, BillError>` body types at the output
+            // track regardless of other instantiations in the body.
+            if let Some(output_instantiation) = &output_instantiation {
+                if let Some(tail) = body_block.tail {
+                    seed_expectation_constructors(
+                        tail,
+                        output_instantiation,
+                        &mut constructor_instantiations,
+                    );
+                }
+                visit_block_expressions(body_block, &mut |expression| {
+                    let ExprKind::Return(Some(operand)) = expression.kind else {
+                        return;
+                    };
+                    seed_expectation_constructors(
+                        operand,
+                        output_instantiation,
+                        &mut constructor_instantiations,
+                    );
                 });
             }
             // Any non-whitelisted path use of a multi-instantiated
