@@ -492,3 +492,54 @@ into binding_instantiations scan-side, soften the call-return conflict hard
 gate to keep-first ONLY for defs with at least one tracked seed, and relax
 `signatures_covered_by_body` for output-only conflicts. Ordering: per-callsite
 table first (no behavior change), scan seeding second (probes), coverage last.
+
+## Slice-2 scope expansion — THREE additional required pieces (probed, post-#710)
+
+Representative analysis of `access-policy-review` (the corpus-dominant shape):
+its `decide` body instantiates `Option` at THREE tracks (U32, Role, Rule) and
+exercises every remaining gap in one function. Mono versions of ALL shapes
+below already pass on main — the gaps are multi-instantiation-only. Probes
+live in /tmp/sai-multiinst (`multi-*` prefix, all currently WRONG(FAIL) =
+gated, want PASS):
+
+1. **multi-indexed-scrutinee** — `match policy.rules[index]` / `match xs[i]`:
+   pattern re-substitution keys off scrutinee path BINDINGS only; indexed or
+   field-projected scrutinees have no binding → erased fallback → gate.
+   Fix: derive the array element type scan-side (annotation-driven array
+   shapes for direct arrays; record field types via `record_composite_fields`
+   for projected ones), resolve the element's generic nominal instantiation,
+   key pattern_instantiations by scrutinee-expression shape. NOTE: mono
+   bodies handle this fine today (`indexed-scrutinee-mono`/
+   `indexed-scrutinee-field` PASS) because the mono table carries the single
+   instantiation — only multi bodies need the per-site keying.
+
+2. **multi-call-arg** — `lowest_rule_id(matching_allow, rule.id)` with tracked
+   `matching_allow: Option<U32>`: the flow verifier gates ALL call-argument
+   uses of tracked bindings. Fix = the per-callsite argument verification
+   already designed above (pre-pass syntactic seeds + per-def comparison
+   against callee param instantiations). This is the circular-dependency
+   piece — the hardest of the three.
+
+3. **multi-record-field-ctor** — `Decision(rule_id: Some(rule_id))`:
+   constructors in record-constructor FIELD positions erase in multi bodies.
+   Fix: seed constructor_instantiations for record-constructor field values
+   from the field's annotated type — the scan's record tables
+   (`record_composite_fields`/`records`) carry field types, mechanical.
+
+Also confirmed: `call-arg-matching`/`record-field-ctor` mono baselines pass,
+so no kernel work is needed — all three are scan-overlay keying gaps.
+
+Slice-2 completion definition (unblocks the dominant corpus shape):
+call-output tracking (a/c/d) + pieces 1-3 above. Ordering suggestion:
+3 (mechanical) → 1 (moderate) → a/c/d (call outputs) → 2 (hardest, needs
+pre-pass). access-policy-review is the acid test — when it checks end-to-end,
+the dominant shape is unlocked.
+
+wip commit on devin/epic-slice2-call-instantiation: per-callsite output
+instantiation table collected owner-side (`body_call_output_instantiations`
+inputs field, both adoption call sites) — NO consumers yet, behavior-neutral
+(probes 15/15). Scan-side seeding deliberately withheld: seeding without
+conflict softening is useless (conflicts hard-gate before scan) and risky
+(false-positive gates on currently-passing bodies whose untracked z flows
+freely-but-soundly at the single table track). Seeding MUST land together
+with the conflict softening + coverage relaxation.
