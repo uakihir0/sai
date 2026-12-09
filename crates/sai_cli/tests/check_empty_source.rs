@@ -7642,6 +7642,21 @@ fn per_callsite_instantiation_verification_checks() {
 }
 
 #[test]
+fn constructor_arguments_seed_per_callsite() {
+    // A constructor at an instantiation-bearing call position seeds its
+    // payload through the callee's track: `Some(3)` types at `U32`
+    // because `lowest` instantiates `Option` there, even though the
+    // body-wide table carries `Rule` for the scrutinee.
+    let src = "pub type Rule {\npub id: U32\n}\npub fn lowest(current: Option<U32>, candidate: U32) -> Option<U32> {\ncurrent\n}\npub fn f(x: Option<Rule>) -> U32 { var m: Option<U32> = None\nm = lowest(Some(3), 0)\nmatch x {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+    let out = run_check(src, "", &[], &[]);
+    assert!(
+        out.status.success(),
+        "constructor argument should seed per-callsite: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
 fn generic_record_use_positions_check() {
     // Generic records construct, project, and return under a
     // consistent instantiation; construction without any mention stays
