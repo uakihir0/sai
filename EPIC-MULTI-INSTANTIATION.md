@@ -791,3 +791,45 @@ free-shipping-check, greenhouse-freeze-alert, library-loan-policy,
 open-source-license-review, temperature-converter. Next frontier remains
 multi-call-arg for the packages whose bodies pass Option values across
 function boundaries.
+
+
+## BREAKTHROUGH — multi-call-arg slice COMPLETE (per-callsite verification), probe ladder 44/44
+
+The final slice of the multi-instantiation epic is implemented and verified:
+
+**Architecture** (differs from the original pinned plan — no pre-pass needed):
+1. `signatures_covered_by_body` no longer filters — every generic signature is
+   visible to every body. Soundness moved entirely scan-side (rejection is
+   always sound; over-signing is contained because the scan gates acceptance).
+2. `adopt_called_signature_instantiations` now also collects per-callsite
+   callee instantiation maps (`body_call_signature_instantiations` inputs
+   field, owner-tagged, both call sites + interface_use_queries initializer).
+3. Scan-side verification (inserted before the flow verifier):
+   - argument paths to tracked bindings must match the callee's per-def
+     instantiation exactly (whitelisted when matching; mismatch rejects)
+   - untracked path args sound only when callee agrees with the body table
+   - non-path non-literal args at instantiation-bearing positions reject in
+     divergent calls (nested call outputs — documented conservative gap)
+   - param positions typed primitive/Str skip verification (position-aware
+     via kernel signature parameters)
+   - call outputs flowing into tracked bindings must match the target track;
+     untracked targets verify against the body table
+4. `let z = make()` call-result bindings SEED binding_instantiations from the
+   per-callsite output instantiation (in seed_let_binding; annotations still
+   win) — piece (a) landed. Copy propagation composes naturally.
+
+**Verification**: probe ladder 44/44 correct — multi-call-arg, zz-callarg-*,
+zz-callout-only ALL pass; cross/monoincons/cross-assign soundness probes all
+correctly fail. Shard 824/824 green. One test updated
+(call_return_instantiation_propagation_check): independent conflicting
+call-output tracks now correctly check (was the old conservative gate);
+added cross-assignment negative assertion. Corpus 8/110 unchanged — no
+regression, no new adds: remaining packages need ORTHOGONAL features
+(tuple match, const generics, process+borrow, `?`), not more multi-inst.
+
+**Remaining conservative gaps** (documented, sound):
+- constructor calls with payloads as call args in divergent calls reject
+- nested call outputs as arguments reject in divergent calls
+- method-call instantiation verification unchanged (pre-existing erasure)
+- zz-callout-only passed unexpectedly — payload-free unit variant args are
+  safe by construction
