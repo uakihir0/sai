@@ -100,3 +100,28 @@ Corpus idiom frequency: `for x in mod.fn()` direct-call iteration appears
 in corpus-search-ranker, reading-log, clockwork-escape-room,
 api-rate-limit-simulator, robust-statistics-lab, turn-based-duel (sampled) —
 likely the most common remaining single gate shape in pure-logic packages.
+
+## RESOLVED: call-output array iteration (PR #719, open)
+
+Three surgical edits to sai_driver/src/lib.rs:
+1. let-walk seeds composite_initial_bindings from PrimitiveCallOutput::Composite
+   array shapes (~17510, inside the existing ExprKind::Call init branch)
+2. range_for_stmt_shape_is_supported admits ExprKind::Call iterables when the
+   callee signs Composite Array output (~28580)
+3. iteration-element keying reads Nominal elem defs through direct_call_signatures
+   for call iterables (~20345) — same shape as the path/projection cases
+Verified: iter direct/bound for primitive+record elems PASS; soundness —
+non-array iteration and elem type mismatches still reject; ladder unchanged;
+shard 829/829.
+
+## Still open (next-turn candidates, prioritized)
+
+- `.len()` on call results (`nums().len()`) FAILS — len receiver walk doesn't
+  read call-output shapes; same flavor as this slice, probably small.
+- corpus-search-ranker remaining gates: split_whitespace iteration (3 uses!),
+  borrow mut params (insert_ranked) — package stays gated without them.
+- borrow/borrow-mut non-receiver params: signature-level gate, ALL types.
+  Stage-0 typecheck of borrow types is arguably correct scoping (borrow
+  CHECKING is stage 1) but is a design decision + large slice. 10/77 pkgs.
+- The len receiver walk also doesn't key `.len()` for call outputs — check
+  body.rs:10672 consumption of array tables when implementing.
