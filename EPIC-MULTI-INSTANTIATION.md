@@ -543,3 +543,52 @@ conflict softening is useless (conflicts hard-gate before scan) and risky
 (false-positive gates on currently-passing bodies whose untracked z flows
 freely-but-soundly at the single table track). Seeding MUST land together
 with the conflict softening + coverage relaxation.
+
+## CRITICAL discriminator finding — record constructors with generic fields gate UPSTREAM of field-init checking (post-#711 investigation)
+
+Probe matrix (all in /tmp/sai-multiinst):
+- `zz-scalarrec` (scalar-only record constructor in multi body) — PASS
+- `zz-genericrec-nocons` (`D(rule_id: o)` — generic field, value is a plain
+  param, NO constructor involved) — FAIL
+- `zz-bare`/`zz-matchonly`/`zz-nomatch` — FAIL
+=> The gate is NOT constructor keying. Instrumentation proof: the record
+constructor walk's args loop NEVER FIRES in multi bodies (fires 3x in mono).
+
+ROOT CAUSE (lib.rs ~17864): the record-constructor walk ABANDONS the whole
+constructor (`return`) unless EVERY field resolves via `composite_field_def`,
+and that helper enforces mono-table consistency: instantiation-spelled field
+types (`Option<U32>`) must match the body table's seed for the base def
+exactly. In a multi body the table seeds the first track (e.g. Rule), the
+field declares U32 -> mismatch -> helper returns None -> constructor abandoned
+-> body bails (umbrella error) BEFORE any field-init or constructor-in-field
+keying runs.
+
+FIX DESIGN (next slice piece, prerequisite for multi-record-field-ctor):
+record constructor generic fields need PER-SITE instantiation keying like
+everything else in the epic:
+1. Parse the field type text once per constructor site: split_generic_type_text
+   + resolve_text_instantiation_leaf -> (field_def, leaves), keyed by
+   (constructor hir id, field symbol) or per-field-value hir id.
+2. ConstructorFieldType::Record stays bare kernel-side; soundness comes from
+   scan verification of the VALUE flows: field-value positions become a new
+   whitelisted class ONLY when the value's instantiation matches the
+   field-declared leaves exactly (constructor values seed from the declared
+   leaves — the seeding implemented in the wip commit; path/copy values
+   compare instantiations like copy ends). Mismatch/untracked -> not
+   whitelisted -> verifier gates.
+3. The mono-table consistency check in composite_field_def stays for mono
+   bodies; in multi bodies the per-site table takes over. Simplest correct
+   gate change: admit the field when EITHER the table consistency holds OR
+   the body multi-instantiates the base def (per-site verification then
+   guards). NOTE: abandoning the constructor walk also loses the structural
+   diagnostics — keep the walk running and only loosen the leaf consistency.
+
+wip state on devin/epic-slice2-call-instantiation (local, unpushed):
+- per-callsite output instantiation table (owner-side collection only)
+- record-field constructor seeding (constructor_instantiations keyed from
+  declared field types) — correct in principle but INSUFFICIENT alone:
+  blocked by the upstream gate above. Sound because seeding is inert until
+  consumed; keep for the per-site field slice.
+- probe harness /tmp/sai-multiinst/run.sh: 20 pass + 7 documented WRONG
+  (multi-call-arg, multi-indexed-scrutinee, multi-record-field-ctor, zz-*)
+  which are exactly the remaining slice-2 scope.
