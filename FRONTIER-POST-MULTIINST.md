@@ -151,3 +151,18 @@ match-userresult*, early-ret-err*.
 - PR #716 (constructor per-callsite seeding): ubuntu+windows green,
   macOS queued >1h — merge when green.
 - PR #717 (test-item skip): CI started. Local shard 827/827 green.
+
+## Refinement probes (same session)
+
+- `match` on `Option<ErrEnum>` (enum in T position): PASS — matching works
+- `Err(e)` where e is a pre-bound enum VARIABLE (no constructor literal):
+  FAIL — the gate is not literal-constructor-specific
+- So: identical `Nominal→Record` substitution mistyping exists for both
+  Some/Ok (index 0) and Err (index 1), yet ONLY the E position fails —
+  in every use form (construct-literal, construct-variable, match wild,
+  match binding). Either the kernel's Record-typed payload handling
+  accidentally covers enum unit variants in the index-0 paths, or an
+  additional E/Err-specific gate exists downstream. The implementer
+  should not assume ConstructorFieldType::Enum alone fixes it — trace
+  why `match x { Err(_) => ... }` gates even though the pattern binds
+  nothing.
