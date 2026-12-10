@@ -168,3 +168,56 @@ bisects must mutate copies of the FULL package (/tmp/dw-full layout works).
    (var flags + while + nested if/else-if chains + match-as-statement with
    arm assignments) — corpus-ubiquitous imperative shape, likely blocks
    many other packages too.
+
+## SESSION 4 LATE — decisive re-measurement, previous attribution was WRONG
+Rebuilt owner instrumentation (SAI_DEBUG_OWNERS prints UNSUPPORTED-FN-OWNER
+at final attribution, not gate-fire time). Ground truth for drinking-water
+at commit 6238ee9a (inference slice + tuple whitelist):
+- **Exactly ONE unsupported owner in the entire package: DefIndex(9).**
+  XINST-GATE fires (10 hits) are NOT final failures — the scan retries owners
+  in different modes and most eventually succeed. Gate-fire counting is
+  meaningless; only UNSUPPORTED-FN-OWNER attribution counts. All earlier
+  per-owner gate attributions (7 functions) were artifacts of this confusion.
+- DefIndex(9) identity not yet confirmed by name, but strong circumstantial
+  candidate: `site_name` (detection.sai:12, first function in the package).
+  NEXT TURN FIRST TASK: confirm by printing owner NAME in instrumentation
+  (one-line change) or correct-constructor neuter bisect.
+
+## The drinking-water umbrella error is emitted ONCE GLOBALLY
+FEATURE_NOT_IMPLEMENTED "stage 0" is the catch-all for ANY gate anywhere —
+not stage-0 specific. Mixed probe (one passing + one gated fn) — needs
+reverification; empty packages also emit it. Error COUNT is useless for
+bisecting; use UNSUPPORTED-FN-OWNER attribution only.
+
+## NEW CRISP GATE: early return inside while in a Str-returning body
+Probe matrix (all single-file, committed binary 6238ee9a):
+- `str-while-litret` FAIL: fn -> Str, while loop, `if cond { return "found" }`
+  inside loop, string-literal tail. Even a LITERAL early return gates.
+- `u32-while-litret` PASS: identical shape returning U32.
+- `u32-while-fieldret` PASS: return site.id (field of indexed record) fine.
+- `str-noloop` PASS: Str field projection without loop fine.
+- `str-while-idxret` FAIL: the exact site_name shape (return site.name).
+=> The gate is Str-body + while-loop early-return, NOT field projection.
+  Investigation coordinates: the Str body validation machinery
+  (str_stmt_block_unit family, lib.rs ~41299; previous session added Assign
+  there). The Str admission walk likely lacks while-loop-with-returns.
+  NOTE: `site_name` in detection.sai is exactly this shape — if DefIndex(9)
+  is confirmed as site_name, this single slice may flip drinking-water.
+CAUTION — probe-authoring bug pattern: `return index` where index: USize in a
+U32-returning fn is a TYPE ERROR not a gate (u32-while-idxret was such a false
+signal). Always match probe types exactly.
+
+## Cross-module verification: NOT the gate
+Two-file probes work fine (twofile PASS: cross-module record ctor + qualified
+call + field projection). xmod probe: cross-module version of latest_qualified
+shape (field-projection array len/index, Option<M> var assigned in nested
+match inside while, multi-line and/or chains, snapshot-by-value call in chain)
+ALL PASS. The xreal "reproduction" was a false positive caused by empty-package
+umbrella behavior, NOT a real gate reproduction.
+
+## Infrastructure notes
+- Instrumented binary (owner + XINST tags) currently in target/debug/sai —
+  tree is CLEAN at 6238ee9a; rebuilding loses it. Keep or rebuild with
+  /tmp/owner-instrumentation.patch + 2-line tag insertion (see history).
+- Probe corpus: /tmp/sai-multiinst — many stale entries; trust only post-6238
+  probes listed in this file.
