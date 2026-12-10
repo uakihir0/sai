@@ -21607,6 +21607,22 @@ fn check_function_body_primitive_local_block(
             partial_eq_nominals.insert(variant_def);
         }
     }
+    // The core `Option`/`Result`/`Ordering` enums derive their
+    // comparison traits by spec (16.5.5) — the synthesized core types
+    // carry no source-level derive a scan could witness, so their
+    // evidence seeds directly. Asserts on `Option` fields —
+    // `report.findings[0].sensor_sample_id == Some(1001)` — are the
+    // corpus's commonest test shape.
+    for core_name in ["Option", "Result", "Ordering"] {
+        if let Some(core_def) = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(core_name).copied())
+        {
+            partial_eq_nominals.insert(core_def);
+        }
+    }
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
         None
     } else {

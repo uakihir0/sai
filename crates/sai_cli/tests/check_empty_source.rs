@@ -39605,6 +39605,46 @@ fn constructor_leaves_in_composite_call_arguments_check() {
 }
 
 #[test]
+fn core_option_equality_checks() {
+    // The core `Option`/`Result`/`Ordering` enums derive their
+    // comparison traits by spec (16.5.5) — the synthesized types carry
+    // no source-level derive, so their evidence seeds directly. The
+    // corpus's commonest assert shape compares an `Option` field
+    // against a constructor: `report.findings[0].id == Some(1001)`.
+    for (label, source) in [
+        (
+            "typed-operands",
+            "fn f(x: Option<U32>, y: Option<U32>) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "constructor-right-side",
+            "fn f(x: Option<U32>) -> Bool {\n    x == Some(1001)\n}\n",
+        ),
+        (
+            "field-against-constructor",
+            "type M {\n    v: Option<U32>\n}\n\nfn f(m: M) -> Bool {\n    m.v == Some(1001)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A scalar against an `Option` is a type mismatch, not evidence —
+    // it must still diagnose.
+    let output = run_check(
+        "fn f(x: Option<U32>) -> Bool {\n    x == 5\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "scalar-against-option must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn enum_field_assignment_place_checks() {
     // `updated.room = Room.Archive` — assigning an enum value into a
     // record field projection — resolves the place through the nominal
