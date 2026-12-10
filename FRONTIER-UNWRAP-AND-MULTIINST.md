@@ -111,3 +111,60 @@ Scan-side `primitive_method_receiver_is_chain`/`_root_path` now admit
      integer-method dispatch ordering); NOT yet root-caused.
 - `arr-opt-idxbind`/`arr-opt-idxmatch` PASS — match/binding uses of indexed
   Option elements work at parity (they did before this slice too).
+
+## SESSION 4 BREAKTHROUGH: multi-instantiation inference slice LANDED (commit 6238ee9a)
+Two-part slice eliminating ALL instantiation gates in drinking-water:
+1. **Constructor-inference for unannotated lets**: `let sensor_id = match sensor
+   { Some(v) => Some(v.id), None => None }` — the scan now infers the binding's
+   instantiation from constructor-bearing match/if/block initializers, seeding
+   binding_instantiations + constructor sites. ORDERING IS LOAD-BEARING:
+   inference must run BEFORE match-pattern seeding (which reads
+   binding_instantiations for scrutinee paths). Implemented as scan_lets
+   closure in check_function_body_primitive_local_block (lib.rs ~20907-21140);
+   constructor_instantiations/record_field_value_instantiations hoisted to
+   function level.
+2. **Tuple scrutinees whitelisted**: `match (sensor, lab)` of
+   multi-instantiated bindings no longer counts as untracked use in verifier.
+Soundness preserved (probes sound-crosstrack/sound-confusion FAIL correctly).
+Shard 840/840 green, regression test multi_instantiation_bodies_with_tracked_flows_check.
+
+## REMAINING drinking-water gates are NOT instantiation gates
+Owner-attributed scan (XINST instrumentation, now stripped from tree):
+- XINST-GATE-22542 = KERNEL Unsupported return (sai_ty body.rs
+  check_primitive_local_block_body — only 4 return points; the dominant one
+  is `check_block` Err → Unsupported, i.e. some statement shape inside the
+  kernel walk rejects). Hits: latest_qualified, finding_for (detection),
+  rejection_reason (quality), recovery_evidence_ready,
+  finding_is_exposed_to_zone (response).
+- XINST-GATE-22255 = scan-side primitive_let_statement_shape_is_supported
+  false in statement walk. Hits: decide_zone, assess (response).
+- Owner attribution caveat: mapping DefIndex→function was inferred from scan
+  ordering, NOT verified. Probe evidence is contradictory: near-verbatim
+  single-file probes of finding_is_exposed_to_zone (while-idxrec2) and
+  recovery_evidence_ready shapes (tupscrut-fieldproj, match4-or) all PASS.
+  Either attribution is wrong or the gate needs the full cross-module context.
+- Umbrella error: all gates funnel into FEATURE_NOT_IMPLEMENTED stage-0
+  diagnostic with count 1 — error count useless for bisecting; per-owner
+  instrumentation is the ONLY attribution mechanism. Instrumentation recipe:
+  /tmp/owner-instrumentation.patch + gate tags (see session history).
+- `loop {}` diverging body FAILS — not usable as neutral trivial body in
+  bisect experiments.
+
+## Multi-file probe infrastructure pitfall
+Reduced multi-file probe packages (subset of drinking-water files + custom
+lib.sai) fail at STAGE 0 with bare FEATURE_NOT_IMPLEMENTED even though the
+full package gets past stage 0. Cause unknown — possibly module-tree or
+use-resolution constraints. Single-file probes are reliable; multi-file
+bisects must mutate copies of the FULL package (/tmp/dw-full layout works).
+
+## NEXT (priority order)
+1. Rebuild owner instrumentation, scan /tmp/dw-full, get VERIFIED per-function
+   gate attribution (numbers may differ from the guess above).
+2. Kernel-side: instrument check_block Err paths in sai_ty body.rs to find
+   which statement shape rejects in latest_qualified/rejection_reason —
+   both are small functions; prime suspects: while-loop bodies with
+   early `return`, nested if-return shapes, comparisons of field projections.
+3. Scan-side 22255 in decide_zone/assess: bool accumulation loops
+   (var flags + while + nested if/else-if chains + match-as-statement with
+   arm assignments) — corpus-ubiquitous imperative shape, likely blocks
+   many other packages too.
