@@ -106,3 +106,42 @@ Package still fails post-slice. quality.sai needs bare-`None`-equality
 (above). Unverified: detection.sai, fixtures*.sai shapes — next bisect
 target after the None slice. File-level bisect script: /tmp/fnbisect.py
 (weak: only detects single-function gates).
+
+## Round 3 probe results (unfixed — next queue)
+
+### SLICE CANDIDATE: match arms returning a DIFFERENT Option instantiation
+
+Probe matrix (all minimal, verified):
+- `match x { Some(v) => Some(v), None => None }` with x/out BOTH
+  Option<U32> — PASS
+- same shape but x: Option<M> in, Option<U32> out — FAIL (even with
+  annotated `let out: Option<U32> = match ...`)
+- `Some(m.n)` constructor with projection arg OUTSIDE match — PASS
+- record payload projection `value.n` inside arms — PASS
+- two different Option instantiations in simple positions — PASS
+
+Hypothesis: constructor expressions in match ARM TAILS key their payload
+through the body-wide/scrutinee instantiation instead of the expected
+arm result type. This is THE drinking-water shape (detection.sai lines
+116-121: `match sensor { Some(value) => Some(value.id), None => None }`
+mapping Option<Measurement> to Option<U32>). Fix direction: expected-type
+propagation into match arm tail constructor checking — kernel
+constructor_instantiations machinery (driver lib.rs:21378-21460)
+currently re-keys only in "instantiation-known positions (annotated
+initializers today)" — match arm tails with a known expected type are
+exactly such a position.
+
+### Other probe results
+
+- `var x: Option<M> = None; x = Some(m)` — PASS (mutable Option assignment)
+- array literal of direct-call results in tail position — PASS
+- bare `None` equality still the top confirmed gate for quality.sai
+
+### Remaining drinking-water gate inventory (exhaustive shapes probed)
+
+1. bare-`None` comparison (quality.sai:79) — pinned slice, scan-side
+2. cross-instantiation match arm constructors (detection.sai:116-121) —
+   pinned above
+3. fixtures*.sai unexamined — possibly record literals with Option fields,
+   which pass per `some-field` probe. If those two slices land and the
+   package still fails, bisect fixture files next.
