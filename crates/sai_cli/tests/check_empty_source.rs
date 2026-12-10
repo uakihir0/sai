@@ -39395,3 +39395,34 @@ pub fn f(x: Option<Rule>) -> D {
         }
     }
 }
+
+#[test]
+fn record_array_field_indexing_checks() {
+    // `s.sites[0].id` — indexing an array-of-records field projection —
+    // keys the element through the array-typed projection exactly like a
+    // parameter array does, and copies of the projection carry the
+    // composite shape, so direct chains, element bindings, and bound-copy
+    // indexing all admit.
+    for (label, source) in [
+        (
+            "direct-chain",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario) -> U32 {\n    s.sites[0].id\n}\n",
+        ),
+        (
+            "element-let-binding",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario) -> U32 {\n    let site = s.sites[0]\n    site.id\n}\n",
+        ),
+        (
+            "bound-copy-indexing",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario) -> U32 {\n    let arr = s.sites\n    arr[0].id\n}\n",
+        ),
+        (
+            "primitive-copy-indexing",
+            "pub type Buf {\n    pub bytes: Array<U32, 4>\n}\npub fn f(b: Buf) -> U32 {\n    let arr = b.bytes\n    arr[0] + arr[1]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
