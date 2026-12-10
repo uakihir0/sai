@@ -140,3 +140,5 @@ admission (search: receiver_augmented_signatures construction ~lib.rs:16254,
 the len receiver walk near array_field_projections len consumption) and add
 the call case mirroring the field case. Estimated small slice — same pattern
 as PR #719's three edits.
+
+## len refinement post-#719: `let ns = nums(); ns.len()` PASSES — bound-copy len is FIXED by the composite seeding. Only DIRECT `nums().len()` still gates, scan-side (kernel handles Call receivers already via type_method_receiver/check_direct_call). Narrow slice: find scan admission of len builtin receivers and add the direct-call case.
