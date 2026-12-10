@@ -3534,6 +3534,64 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // of exactly that nominal type. The leaf binds nothing
                 // and never makes the arm irrefutable, mirroring the
                 // literal leaf rule.
+                // A payload constructor leaf — `(Some(sensor_value),
+                // Some(sensor_minute))` — narrows the arm to one variant
+                // and binds the payload positions leaf-wise exactly like
+                // a top-level payload constructor arm does: the site
+                // keys the variant against the element's nominal
+                // identity, and each positional binding installs at the
+                // variant's payload type.
+                PatKind::Ctor {
+                    args: Some(ctor_args),
+                    ..
+                } => {
+                    let LocalType::Nominal(enum_def) = element_type else {
+                        return Err(());
+                    };
+                    let Some(site) = self
+                        .input
+                        .enum_pattern_sites
+                        .and_then(|sites| sites.get(&pattern.hir_id))
+                    else {
+                        return Err(());
+                    };
+                    if site.def != enum_def || site.variant == usize::MAX {
+                        return Err(());
+                    }
+                    for (index, arg) in ctor_args.iter().enumerate() {
+                        if matches!(arg.pat.kind, PatKind::Wild) {
+                            continue;
+                        }
+                        let Some(payload_type) = Self::pattern_payload_leaf(site, index, arg)
+                        else {
+                            return Err(());
+                        };
+                        let PatKind::Binding {
+                            mode: mode @ (BindingMode::Value | BindingMode::Var),
+                            binding,
+                            sub: None,
+                            ..
+                        } = arg.pat.kind
+                        else {
+                            return Err(());
+                        };
+                        let local_type = match payload_type {
+                            ConstructorFieldType::Primitive(primitive) => {
+                                LocalType::Concrete(primitive)
+                            }
+                            ConstructorFieldType::Str => LocalType::Str,
+                            ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                            ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                                return Err(());
+                            }
+                        };
+                        self.binding_nodes.insert(binding, arg.pat.hir_id);
+                        if mode == BindingMode::Var {
+                            self.mutable_bindings.insert(binding);
+                        }
+                        self.known_bindings.insert(binding, local_type);
+                    }
+                }
                 PatKind::Ctor { args: None, .. } => {
                     let LocalType::Nominal(enum_def) = element_type else {
                         return Err(());

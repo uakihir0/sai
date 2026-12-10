@@ -39649,6 +39649,50 @@ fn core_option_equality_checks() {
 }
 
 #[test]
+fn tuple_match_payload_constructor_leaves_check() {
+    // `(Some(sensor_value), Some(sensor_minute))` — payload constructor
+    // leaves inside tuple patterns — narrow the arm to one variant per
+    // element and bind the payload positions leaf-wise exactly like a
+    // top-level payload constructor arm. The Option-of-evidence tuple
+    // match is the drinking-water coordinator's core idiom.
+    for (label, source) in [
+        (
+            "option-pair",
+            "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(a), Some(b)) => a + b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "user-enum-pair",
+            "enum E {\n    Val(U32)\n    Empty\n}\n\npub fn f(x: E, y: E) -> U32 {\n    match (x, y) {\n        (E.Val(a), E.Val(b)) => a + b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "four-wide-options",
+            "pub fn f(a: Option<U32>, b: Option<U32>, c: Option<U32>, d: Option<U32>) -> U32 {\n    match (a, b, c, d) {\n        (Some(w), Some(x), Some(y), Some(z)) => w + x + y + z,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "wildcard-payload",
+            "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(_), Some(b)) => b,\n        _ => 0,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Payload constructor leaves are refutable — without a catch-all
+    // the match stays non-exhaustive.
+    let output = run_check(
+        "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(a), Some(b)) => a + b,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn enum_field_assignment_place_checks() {
     // `updated.room = Room.Archive` — assigning an enum value into a
     // record field projection — resolves the place through the nominal

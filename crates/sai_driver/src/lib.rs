@@ -22958,6 +22958,33 @@ fn tuple_pattern_leaf_bindings_mode(
             // and the match-arm-only admission mirrors the literal
             // rule since the leaf is refutable exactly alike.
             PatKind::Ctor { args: None, .. } if admit_literals => {}
+            // Payload constructor leaves — `(Some(sensor_value), _)`
+            // — bind their positional payload exactly like a
+            // top-level payload constructor arm: plain bindings and
+            // wildcards in payload positions admit, anything deeper
+            // stays outside the slice. The leaf is refutable exactly
+            // like the unit constructor leaf.
+            PatKind::Ctor {
+                args: Some(ctor_args),
+                ..
+            } if admit_literals => {
+                for arg in ctor_args {
+                    match arg.pat.kind {
+                        PatKind::Wild => {}
+                        PatKind::Binding {
+                            mode:
+                                sai_hir::patterns::BindingMode::Value
+                                | sai_hir::patterns::BindingMode::Var,
+                            binding,
+                            sub: None,
+                            ..
+                        } => {
+                            bindings.insert(binding);
+                        }
+                        _ => return false,
+                    }
+                }
+            }
             PatKind::Wild => {}
             PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
