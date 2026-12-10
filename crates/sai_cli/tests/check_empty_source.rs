@@ -37254,6 +37254,61 @@ fn core_option_result_resolve_and_check() {
 }
 
 #[test]
+fn option_unwrap_checks() {
+    // `x.unwrap()` on a core `Option` receiver yields the payload type
+    // (spec 16.7.1): the body-wide unique instantiation carries the
+    // primitive leaf exactly like the integer `checked_*` output does.
+    // Over half the corpus's `Option` use is this method — insertion
+    // sorts unwrap their sorted prefix slots, parsers unwrap lookahead.
+    for (label, source) in [
+        (
+            "parameter receiver",
+            "pub fn f(x: Option<U32>) -> U32 {\nx.unwrap()\n}\n",
+        ),
+        (
+            "local binding receiver",
+            "pub fn make() -> Option<U32> {\nSome(1)\n}\npub fn f() -> U32 {\nlet x = make()\nx.unwrap()\n}\n",
+        ),
+        (
+            "unwrap feeds arithmetic",
+            "pub fn f(x: Option<U32>) -> U32 {\nx.unwrap() + 1\n}\n",
+        ),
+        (
+            "unwrap in match arm",
+            "pub fn f(x: Option<U32>) -> U32 {\nmatch x {\nOption.Some(v) => v,\nOption.None => x.unwrap(),\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness: a non-Option receiver has no `unwrap`, a payload used
+    // at the wrong type mismatches, and a body mentioning two different
+    // instantiations gates conservatively with the multi-instantiation
+    // slice.
+    for (label, source) in [
+        (
+            "non-Option receiver",
+            "pub fn f(x: U32) -> U32 {\nx.unwrap()\n}\n",
+        ),
+        (
+            "payload type mismatch",
+            "pub fn f(x: Option<U32>) -> U32 {\nlet y: USize = x.unwrap()\ny\n}\n",
+        ),
+        (
+            "multi-instantiation body",
+            "pub fn f(a: Option<U32>, b: Option<USize>) -> U32 {\na.unwrap()\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should fail");
+    }
+}
+
+#[test]
 fn foreign_record_composite_constructor_fields_check() {
     // Foreign record construction validates bare-nominal composite
     // fields nominally: `util.Holder2(w: util.Color.Red, p: 1)` with

@@ -13903,6 +13903,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // builtin path for it, bottoming out at the chain's root
             // path. Anything else stays outside the slice.
             ExprKind::Call { .. } => self.check_direct_call(receiver),
+            // An indexed receiver — `ordered[position].unwrap()` —
+            // types as the array's element through the same builtin
+            // index walk value positions use: the corpus's dominant
+            // `unwrap` receiver shape is exactly this.
+            ExprKind::Index(base, index) => self.check_builtin_index(base, index),
             // `policy.rules.len()` — an array-typed field projection
             // receiver interns its composite type exactly like the
             // initializer-position synthesis, so the builtin `len`
@@ -14293,6 +14298,38 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         LocalType::Concrete(PrimTy::USize),
                     );
                     return Ok(LocalType::Concrete(PrimTy::USize));
+                }
+            }
+        }
+        // `x.unwrap()` on a core `Option` receiver yields the payload
+        // type (spec 16.7.1 — the `None` path panics, which typechecking
+        // sees only as divergence). The payload leaf rides the body-wide
+        // unique instantiation exactly like the integer `checked_*`
+        // family's output does: mono-instantiation bodies carry one
+        // primitive leaf, anything else stays gated with the
+        // multi-instantiation slice. Over half the corpus's Option use
+        // is this method.
+        if let ExprKind::Field {
+            base: receiver,
+            name,
+            args: None,
+        } = callee.kind
+            && args.is_empty()
+            && self
+                .input
+                .symbols
+                .resolve(name.sym)
+                .is_ok_and(|method| &*method == "unwrap")
+        {
+            if let Ok(LocalType::Nominal(receiver_def)) = self.type_method_receiver(receiver) {
+                if Some(receiver_def) == self.input.core_option_def {
+                    if let Some(Some(payload)) = self.input.core_option_primitive_leaf {
+                        self.record_expression_type(
+                            expression.hir_id,
+                            LocalType::Concrete(payload),
+                        );
+                        return Ok(LocalType::Concrete(payload));
+                    }
                 }
             }
         }
