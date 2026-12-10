@@ -39522,3 +39522,42 @@ fn tuple_match_literal_leaf_patterns_check() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn tuple_match_inline_scrutinee_checks() {
+    // `match (a, b)` — an inline tuple construction as the scrutinee —
+    // synthesizes the composite type element-wise exactly like an
+    // unannotated `let` initializer, so destructuring arms check
+    // against the same shapes a bound copy drives.
+    for (label, source) in [
+        (
+            "binding-leaves",
+            "pub fn f(a: U32, b: U32) -> U32 {\n    match (a, b) {\n        (x, y) => x + y,\n    }\n}\n",
+        ),
+        (
+            "literal-leaves",
+            "pub fn f(a: U32, b: U32) -> U32 {\n    match (a, b) {\n        (0, 0) => 0,\n        (x, y) => x + y,\n    }\n}\n",
+        ),
+        (
+            "let-bound-elements",
+            "pub fn f() -> U32 {\n    let a = 1\n    let b = 2\n    match (a, b) {\n        (x, y) => x + y,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A literal-leaf-only match is non-exhaustive without a catch-all,
+    // inline scrutinee or not.
+    let output = run_check(
+        "pub fn f(a: U32, b: U32) -> U32 {\n    match (a, b) {\n        (0, 0) => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

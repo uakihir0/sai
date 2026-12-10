@@ -7384,6 +7384,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_str_match_arms(scrutinee, arms);
         }
+        // `match (a, b)` — an inline tuple construction — synthesizes
+        // the composite scrutinee type element-wise exactly like an
+        // unannotated `let` initializer does, so the destructuring
+        // arms check against the same shapes a bound copy drives.
+        if matches!(scrutinee.kind, ExprKind::Tuple(_)) {
+            if let Ok(check) = self.check_initializer_value(scrutinee, None) {
+                if let LocalType::Composite(composite) = check.local_type {
+                    return self.check_tuple_match_arms(
+                        scrutinee,
+                        arms,
+                        composite,
+                        EnumMatchMode::Unit,
+                    );
+                }
+            }
+        }
         if matches!(scrutinee.kind, ExprKind::Path(_))
             && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
         {
@@ -11969,6 +11985,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .is_ok_and(|local_type| matches!(local_type, LocalType::Str))
         {
             return self.check_str_match_tail(scrutinee, arms, expected);
+        }
+        // `match (a, b)` — an inline tuple construction — synthesizes
+        // the composite scrutinee type element-wise exactly like an
+        // unannotated `let` initializer does, so the destructuring
+        // arms check against the same shapes a bound copy drives.
+        if matches!(scrutinee.kind, ExprKind::Tuple(_)) {
+            if let Ok(check) = self.check_initializer_value(scrutinee, None) {
+                if let LocalType::Composite(composite) = check.local_type {
+                    return self
+                        .check_tuple_match_arms(
+                            scrutinee,
+                            arms,
+                            composite,
+                            EnumMatchMode::Expected(expected),
+                        )
+                        .map(|_| expected);
+                }
+            }
         }
         // A tuple scrutinee — `match t { (a, b) => .. }` — destructures
         // leaf-wise through the same walk tuple `let` destructuring
