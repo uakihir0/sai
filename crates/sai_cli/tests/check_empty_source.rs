@@ -39456,3 +39456,30 @@ fn call_output_array_iteration_and_binding_checks() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn builtin_methods_on_direct_call_receivers_check() {
+    // `nums().len()` — a builtin method on a direct-call receiver —
+    // chains exactly like the method links above it: the kernel types
+    // the call output through the callee's signature, so the builtin
+    // method table validates the receiver exactly as it does for a
+    // path receiver.
+    for (label, source) in [
+        (
+            "array-len-on-call",
+            "pub fn nums() -> Array<U32, 2> {\n    [1, 2]\n}\npub fn f() -> USize {\n    nums().len()\n}\n",
+        ),
+        (
+            "primitive-abs-on-call",
+            "pub fn neg() -> I32 {\n    0 - 3\n}\npub fn f() -> I32 {\n    neg().abs()\n}\n",
+        ),
+        (
+            "chained-with-arithmetic",
+            "pub fn nums() -> Array<U32, 2> {\n    [1, 2]\n}\npub fn f() -> USize {\n    nums().len() + 1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
