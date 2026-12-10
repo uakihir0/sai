@@ -142,3 +142,19 @@ the call case mirroring the field case. Estimated small slice — same pattern
 as PR #719's three edits.
 
 ## len refinement post-#719: `let ns = nums(); ns.len()` PASSES — bound-copy len is FIXED by the composite seeding. Only DIRECT `nums().len()` still gates, scan-side (kernel handles Call receivers already via type_method_receiver/check_direct_call). Narrow slice: find scan admission of len builtin receivers and add the direct-call case.
+
+## len scan-side investigation pointers (exact search results)
+
+- receiver-method signing walk: sai_driver/src/lib.rs:19869-20637
+  (scan_receiver closure at ~20461, receiver_augmented_signatures mutated
+  at 20609) — this signs RECORD inherent methods, NOT array len builtins.
+- Array len builtin has NO dedicated scan walk found yet — grep for
+  len/USize in scan region 16000-22000 yields only array_filled machinery.
+  Since `s.sites.len()` passes, len admission either rides the general
+  method-call verification or a builtin path not yet located. Next step:
+  instrument or read how `array_field_projection_len_method_checks` test's
+  shape flows — find where the len call's primitive output is keyed for
+  field receivers, then mirror for direct-call receivers reading
+  direct_call_signatures Composite outputs.
+- State: #719 in CI (ubuntu/windows green, macOS queued). After merge:
+  rebase len work onto main.
