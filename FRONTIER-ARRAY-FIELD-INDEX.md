@@ -125,3 +125,18 @@ shard 829/829.
   CHECKING is stage 1) but is a design decision + large slice. 10/77 pkgs.
 - The len receiver walk also doesn't key `.len()` for call outputs — check
   body.rs:10672 consumption of array tables when implementing.
+
+## #718 MERGED (930a12e2, cumulative 27). #719 rebased onto it, in CI.
+
+## len-on-call-output investigation head start (next turn)
+
+KERNEL SIDE ALREADY WORKS: type_method_receiver (sai_ty/typeck/body.rs:~13729)
+handles ExprKind::Call receivers via check_direct_call — composite array
+outputs type correctly kernel-side. Therefore `nums().len()` gates SCAN-side:
+the receiver-method signing / len admission walk in sai_driver accepts path
+and field-projection receivers (array_field_projections) but never consults
+direct_call_signatures for Composite outputs. Find the scan-side len receiver
+admission (search: receiver_augmented_signatures construction ~lib.rs:16254,
+the len receiver walk near array_field_projections len consumption) and add
+the call case mirroring the field case. Estimated small slice — same pattern
+as PR #719's three edits.
