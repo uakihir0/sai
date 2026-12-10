@@ -16252,6 +16252,29 @@ fn check_function_body_primitive_local_block(
     // admission reads it outside that scope — the variable lives at
     // function level so both see the same entries.
     let mut receiver_augmented_signatures = direct_call_signatures.cloned().unwrap_or_default();
+    // Record field-type tables live at function level: the constructor
+    // scan inside the block walk below populates them, and the
+    // constructor-payload instantiation inference after the walk reads
+    // them to type payload projection chains.
+    let mut records: HashMap<String, HashMap<String, sai_resolve::prelude::PrimTy>> =
+        HashMap::new();
+    // Record-typed fields: record key → field name → normalized
+    // field type text. Resolved against `records` at
+    // construction-scan time, so forward references work.
+    let mut record_composite_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
+    // (type name span, candidate field spellings in declaration
+    // order, every normalized field name, `Str` field names) —
+    // the metadata unknown-field diagnostics and `Str`
+    // projections need beyond the primitive field types.
+    let mut record_meta: HashMap<
+        String,
+        (
+            sai_diagnostics::Span,
+            Vec<String>,
+            HashSet<String>,
+            HashSet<String>,
+        ),
+    > = HashMap::new();
     if let ExprKind::Block(body_block) = body.value.kind {
         use sai_syntax::ast::AstNode as _;
         // Let annotations pin the body's generic instantiations too:
@@ -16345,26 +16368,6 @@ fn check_function_body_primitive_local_block(
             }
         }
         if let Some(source_file) = ast::SourceFile::cast(inputs.root.clone()) {
-            let mut records: HashMap<String, HashMap<String, sai_resolve::prelude::PrimTy>> =
-                HashMap::new();
-            // Record-typed fields: record key → field name → normalized
-            // field type text. Resolved against `records` at
-            // construction-scan time, so forward references work.
-            let mut record_composite_fields: HashMap<String, HashMap<String, String>> =
-                HashMap::new();
-            // (type name span, candidate field spellings in declaration
-            // order, every normalized field name, `Str` field names) —
-            // the metadata unknown-field diagnostics and `Str`
-            // projections need beyond the primitive field types.
-            let mut record_meta: HashMap<
-                String,
-                (
-                    sai_diagnostics::Span,
-                    Vec<String>,
-                    HashSet<String>,
-                    HashSet<String>,
-                ),
-            > = HashMap::new();
             // Signature-transitive instantiation seeding: a parameter
             // or return type mentioning a record transitively mentions
             // every instantiation spelled in that record's field types
@@ -20839,6 +20842,310 @@ fn check_function_body_primitive_local_block(
             _ => {}
         });
     }
+    // Constructor-payload instantiation inference for unannotated lets:
+    // `let x = match sensor { Some(v) => Some(v.id), None => None }`
+    // carries no annotation, yet every arm tail is a constructor whose
+    // payload type decides the instantiation locally — the corpus's
+    // dominant Option-mapping idiom (drinking-water maps six
+    // `Option<Measurement>` fields to `Option<U32>` exactly this way).
+    // The inference is deliberately narrow: the scrutinee must be a
+    // tracked core-`Option` binding, every arm a `Some`/`None`
+    // constructor pattern, every arm tail a `Some`/`None` constructor,
+    // and payloads resolve through the arm's pattern bindings and
+    // record field projections only. Anything else infers nothing and
+    // the body gates exactly as before — inference only ever adds the
+    // track the verifier needs, never weakens a check.
+    if let ExprKind::Block(body_block) = body.value.kind {
+        let core_option_def = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get("Option").copied());
+        if let Some(option_def) = core_option_def {
+            let mut scan_lets = |block: &HirBlock<'_>| {
+                for stmt in block.stmts {
+                    let StmtKind::Let {
+                        pat,
+                        ty: None,
+                        init,
+                        ..
+                    } = stmt.kind
+                    else {
+                        continue;
+                    };
+                    let PatKind::Binding { binding, .. } = pat.kind else {
+                        continue;
+                    };
+                    if binding_instantiations.contains_key(&binding) {
+                        continue;
+                    }
+                    let ExprKind::Match {
+                        scrutinee, arms, ..
+                    } = init.kind
+                    else {
+                        continue;
+                    };
+                    let ExprKind::Path(scrutinee_path) = scrutinee.kind else {
+                        continue;
+                    };
+                    let Some(scrutinee_binding) =
+                        resolved_plain_local_path_binding(scrutinee_path, locals, inputs)
+                    else {
+                        continue;
+                    };
+                    let Some((scrutinee_def, scrutinee_leaves)) =
+                        binding_instantiations.get(&scrutinee_binding).cloned()
+                    else {
+                        continue;
+                    };
+                    if scrutinee_def != option_def {
+                        continue;
+                    }
+                    let mut inferred: Option<Vec<InstantiationLeaf>> = None;
+                    let mut consistent = true;
+                    for arm in arms.iter() {
+                        // The arm pattern decides the payload bindings:
+                        // `Some(v)` binds `v` at the scrutinee leaf,
+                        // `None` binds nothing. Any other pattern shape
+                        // aborts the inference for this let.
+                        let mut arm_leaves: HashMap<sai_hir::BindingId, InstantiationLeaf> =
+                            HashMap::new();
+                        let mut pattern_is_constructor = false;
+                        if let sai_hir::patterns::PatKind::Ctor {
+                            path,
+                            args: pattern_args,
+                            ..
+                        } = arm.pat.kind
+                        {
+                            if let Some(variant_name) = path
+                                .segments
+                                .last()
+                                .and_then(|segment| symbols.resolve(segment.name.sym).ok())
+                            {
+                                let variant_name: &str = variant_name.as_ref();
+                                if variant_name == "None" {
+                                    pattern_is_constructor = true;
+                                } else if variant_name == "Some" {
+                                    if let Some([payload_pat]) = pattern_args {
+                                        if let sai_hir::patterns::PatKind::Binding {
+                                            binding: payload_binding,
+                                            ..
+                                        } = payload_pat.pat.kind
+                                        {
+                                            if let Some(leaf) = scrutinee_leaves.first() {
+                                                arm_leaves.insert(payload_binding, *leaf);
+                                                pattern_is_constructor = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !pattern_is_constructor {
+                            consistent = false;
+                            break;
+                        }
+                        // The arm tail must be a constructor expression:
+                        // a `Some(payload)` call or a bare/`None` path.
+                        let tail_expr = match arm.body.kind {
+                            ExprKind::Block(inner) => inner.tail,
+                            _ => Some(arm.body),
+                        };
+                        let Some(tail_expr) = tail_expr else {
+                            consistent = false;
+                            break;
+                        };
+                        let mut arm_instantiation: Option<Vec<InstantiationLeaf>> = None;
+                        let mut tail_is_constructor = false;
+                        match tail_expr.kind {
+                            ExprKind::Call {
+                                callee,
+                                args: call_args,
+                                base: None,
+                                ..
+                            } => {
+                                let callee_name = match callee.kind {
+                                    ExprKind::Path(path) => {
+                                        path.segments.last().map(|segment| segment.name)
+                                    }
+                                    ExprKind::Field { name, .. } => Some(name),
+                                    _ => None,
+                                }
+                                .and_then(|name| symbols.resolve(name.sym).ok());
+                                if let Some(name) = callee_name {
+                                    let name: &str = name.as_ref();
+                                    if name == "Some" && call_args.len() == 1 {
+                                        // Peel field-projection layers off
+                                        // the payload: the base must be an
+                                        // arm binding leaf, every layer a
+                                        // nominal record field.
+                                        let mut current = call_args[0].expr;
+                                        let mut field_names = Vec::new();
+                                        while let ExprKind::Field {
+                                            base,
+                                            name,
+                                            args: None,
+                                        } = current.kind
+                                        {
+                                            field_names.push(name);
+                                            current = base;
+                                        }
+                                        field_names.reverse();
+                                        let payload_leaf = (|| {
+                                            let ExprKind::Path(path) = current.kind else {
+                                                return None;
+                                            };
+                                            let binding = resolved_plain_local_path_binding(
+                                                path, locals, inputs,
+                                            )?;
+                                            let mut leaf = *arm_leaves.get(&binding)?;
+                                            for field_name in field_names {
+                                                let field_text =
+                                                    symbols.resolve(field_name.sym).ok()?;
+                                                let normalized_field =
+                                                    sai_syntax::normalize_identifier(
+                                                        field_text
+                                                            .strip_prefix("r#")
+                                                            .unwrap_or(field_text.as_ref()),
+                                                    );
+                                                let InstantiationLeaf::Nominal(record_def) = leaf
+                                                else {
+                                                    return None;
+                                                };
+                                                // Foreign scans key by def
+                                                // directly; same-file records
+                                                // reverse-lookup their
+                                                // scope-visible name.
+                                                let mut next_leaf = None;
+                                                if let Some(scan) = inputs
+                                                    .foreign_record_scans
+                                                    .borrow()
+                                                    .as_ref()
+                                                    .and_then(|scans| {
+                                                        scans.get(&record_def).cloned()
+                                                    })
+                                                {
+                                                    if let Some(primitive) =
+                                                        scan.fields.get(normalized_field.as_str())
+                                                    {
+                                                        next_leaf =
+                                                            Some(InstantiationLeaf::Primitive(
+                                                                *primitive,
+                                                            ));
+                                                    } else if scan
+                                                        .str_fields
+                                                        .contains(normalized_field.as_str())
+                                                    {
+                                                        next_leaf = Some(InstantiationLeaf::Str);
+                                                    }
+                                                }
+                                                if next_leaf.is_none() {
+                                                    let record_name = inputs
+                                                        .record_type_defs
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .and_then(|defs| {
+                                                            defs.iter().find_map(|(name, def)| {
+                                                                (*def == record_def)
+                                                                    .then(|| name.clone())
+                                                            })
+                                                        })?;
+                                                    if let Some(fields) =
+                                                        records.get(record_name.as_str())
+                                                    {
+                                                        if let Some(primitive) =
+                                                            fields.get(normalized_field.as_str())
+                                                        {
+                                                            next_leaf =
+                                                                Some(InstantiationLeaf::Primitive(
+                                                                    *primitive,
+                                                                ));
+                                                        }
+                                                    }
+                                                    if next_leaf.is_none() {
+                                                        if let Some((_, _, _, str_fields)) =
+                                                            record_meta.get(record_name.as_str())
+                                                        {
+                                                            if str_fields
+                                                                .contains(normalized_field.as_str())
+                                                            {
+                                                                next_leaf =
+                                                                    Some(InstantiationLeaf::Str);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                leaf = next_leaf?;
+                                            }
+                                            Some(leaf)
+                                        })(
+                                        );
+                                        if let Some(leaf) = payload_leaf {
+                                            arm_instantiation = Some(vec![leaf]);
+                                            tail_is_constructor = true;
+                                        }
+                                    } else if name == "None" && call_args.is_empty() {
+                                        tail_is_constructor = true;
+                                    }
+                                }
+                            }
+                            ExprKind::Path(path) => {
+                                if let Some(name) = path
+                                    .segments
+                                    .last()
+                                    .and_then(|segment| symbols.resolve(segment.name.sym).ok())
+                                {
+                                    if &*name == "None" {
+                                        tail_is_constructor = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if !tail_is_constructor {
+                            consistent = false;
+                            break;
+                        }
+                        if let Some(instantiation) = arm_instantiation {
+                            match &inferred {
+                                None => inferred = Some(instantiation),
+                                Some(existing) if *existing == instantiation => {}
+                                _ => {
+                                    consistent = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if consistent {
+                        if let Some(instantiation) = inferred {
+                            binding_instantiations
+                                .insert(binding, (option_def, instantiation.clone()));
+                            seed_expectation_constructors(
+                                init,
+                                &instantiation,
+                                &mut constructor_instantiations,
+                            );
+                        }
+                    }
+                }
+            };
+            scan_lets(body_block);
+            visit_block_expressions(body_block, &mut |expression| match expression.kind {
+                ExprKind::Block(inner) => scan_lets(inner),
+                ExprKind::If { then, els, .. } => {
+                    scan_lets(then);
+                    if let Some(els) = els {
+                        if let ExprKind::Block(inner) = els.kind {
+                            scan_lets(inner);
+                        }
+                    }
+                }
+                ExprKind::Loop { body, .. } => scan_lets(body),
+                _ => {}
+            });
+        }
+    }
     // Match pattern payloads instantiate through the scrutinee binding:
     // `match x { Some(r) => .. }` with `x: Option<Rule>` types `r` at
     // `Rule` regardless of other instantiations in the body. Keyed per
@@ -21251,6 +21558,20 @@ fn check_function_body_primitive_local_block(
                 ExprKind::Match { scrutinee, .. } => {
                     if matches!(scrutinee.kind, ExprKind::Path(_)) {
                         whitelisted.insert(scrutinee.hir_id);
+                    }
+                    // A tuple-constructed scrutinee — `match (sensor, lab)`
+                    // — evaluates its element paths into pattern positions
+                    // exactly like a plain scrutinee does: the kernel's
+                    // per-element pattern substitution (tuple payload
+                    // constructor leaves) resolves each element at its own
+                    // track, so the element uses are as verified as the
+                    // plain scrutinee path is.
+                    if let ExprKind::Tuple(elements) = scrutinee.kind {
+                        for element in elements.iter() {
+                            if matches!(element.kind, ExprKind::Path(_)) {
+                                whitelisted.insert(element.hir_id);
+                            }
+                        }
                     }
                 }
                 ExprKind::Block(inner) => collect_copy_ends(

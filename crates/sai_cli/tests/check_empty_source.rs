@@ -39143,6 +39143,110 @@ pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
 }
 
 #[test]
+fn constructor_payload_instantiation_inference_check() {
+    // `let x = match sensor { Some(v) => Some(v.id), None => None }`
+    // carries no annotation, yet the constructor payloads decide the
+    // instantiation locally — the corpus's dominant Option-mapping
+    // idiom. The scan infers the binding's track from the payload
+    // leaves, keys the constructors per-site, and the flow verifier
+    // admits the verified positions — including the value flowing
+    // into a record constructor field at the matching track.
+    for (label, source) in [
+        (
+            "inferred track flows into record field",
+            r#"pub type M {
+    pub id: U32
+}
+pub type Finding {
+    pub sensor_sample_id: Option<U32>
+}
+pub fn f(sensor: Option<M>) -> Finding {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    Finding(sensor_sample_id: x)
+}
+"#,
+        ),
+        (
+            "inferred track consumed by match",
+            r#"pub type M {
+    pub id: U32
+}
+pub fn f(sensor: Option<M>) -> U32 {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    match x {
+        Some(id) => id
+        None => 0
+    }
+}
+"#,
+        ),
+        (
+            "tuple scrutinee elements stay tracked",
+            r#"pub type M {
+    pub id: U32
+}
+pub type Finding {
+    pub sensor_sample_id: Option<U32>
+}
+pub fn f(sensor: Option<M>, lab: Option<M>) -> Finding {
+    var confirmed = false
+    match (sensor, lab) {
+        (Some(s), Some(l)) => {
+            confirmed = s.id == l.id
+        }
+        _ => {}
+    }
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    Finding(sensor_sample_id: x)
+}
+"#,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness: an inferred-track value flowing into a context at a
+    // different instantiation of the same nominal still gates — the
+    // kernel compares bare nominal identities, so the scan rejects
+    // every position it cannot verify leaf-wise.
+    for (label, source) in [
+        (
+            "inferred value passed at wrong track",
+            r#"pub type M {
+    pub id: U32
+}
+pub fn take_m(x: Option<M>) -> U32 {
+    0
+}
+pub fn f(sensor: Option<M>) -> U32 {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    take_m(x)
+}
+"#,
+        ),
+        (
+            "inferred value copied onto wrong track",
+            r#"pub type M {
+    pub id: U32
+}
+pub fn f(sensor: Option<M>) -> U32 {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    let y: Option<M> = x
+    0
+}
+"#,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should fail");
+    }
+}
+
+#[test]
 fn multi_instantiation_bodies_with_tracked_flows_check() {
     let cases = [
         (
