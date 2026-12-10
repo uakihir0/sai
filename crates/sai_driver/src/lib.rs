@@ -22778,6 +22778,12 @@ fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
             callee, base: None, ..
         } => {
             matches!(callee.kind, ExprKind::Field { base, args: None, .. } if primitive_method_receiver_is_chain(base))
+                // A direct-call receiver — `nums().len()` — chains
+                // exactly like the method links above it: the kernel
+                // types the call's output through the callee's
+                // signature, so the builtin method table validates
+                // the receiver type exactly as it does for a path.
+                || matches!(callee.kind, ExprKind::Path(_))
         }
         _ => false,
     }
