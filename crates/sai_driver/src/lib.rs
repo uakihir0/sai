@@ -23145,8 +23145,31 @@ fn composite_call_argument_element_shape_is_supported(
 ) -> bool {
     match expression.kind {
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
-        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
-            .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        ExprKind::Path(path) => {
+            inputs
+                .enum_unit_variant_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || resolved_plain_local_path_binding(path, locals, inputs)
+                    .is_some_and(|binding| preceding_bindings.contains(&binding))
+        }
+        // A keyed unit-constructor leaf — `[Action.Look, Action.Wait]`
+        // — checks against the array's enum element type through the
+        // same nominal machinery the annotated initializer uses.
+        ExprKind::Field { .. } => inputs
+            .enum_unit_variant_sites
+            .borrow()
+            .as_ref()
+            .is_some_and(|sites| sites.contains_key(&expression.hir_id)),
+        // A keyed record-constructor leaf — `[P(n: 1), P(n: 2)]` — the
+        // kernel checks its arguments leaf-wise through the constructor
+        // site exactly like the annotated initializer does.
+        ExprKind::Call { .. } => inputs
+            .record_constructor_sites
+            .borrow()
+            .as_ref()
+            .is_some_and(|sites| sites.contains_key(&expression.hir_id)),
         ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
             composite_call_argument_element_shape_is_supported(
                 element,

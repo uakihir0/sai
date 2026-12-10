@@ -39564,6 +39564,47 @@ fn str_assignments_in_branch_blocks_check() {
 }
 
 #[test]
+fn constructor_leaves_in_composite_call_arguments_check() {
+    // `count([Action.Look, Action.Wait])` — an array literal in call
+    // argument position whose leaves are unit constructors or record
+    // constructors — checks leaf-wise through the same composite walk
+    // the annotated initializer uses: constructor leaves key their
+    // sites in expression position already, so admission only mirrors
+    // them. Fixture-passing is the corpus idiom this unlocks.
+    for (label, source) in [
+        (
+            "enum-constructor-leaves",
+            "enum Action {\n    Look\n    Wait\n}\n\nfn count(actions: Array<Action, 2>) -> USize {\n    actions.len()\n}\n\npub fn f() -> USize {\n    count([Action.Look, Action.Wait])\n}\n",
+        ),
+        (
+            "record-constructor-leaves",
+            "@derive(Copy, Clone)\ntype P {\n    n: U32\n}\n\nfn count(xs: Array<P, 2>) -> USize {\n    xs.len()\n}\n\npub fn f() -> USize {\n    count([P(n: 1), P(n: 2)])\n}\n",
+        ),
+        (
+            "constructor-leaf-tuple",
+            "enum D {\n    Up\n    Down\n}\n\nfn first(pair: (D, U32)) -> U32 {\n    pair.1\n}\n\npub fn f() -> U32 {\n    first((D.Up, 7))\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Element types still verify — an integer leaf in an enum array
+    // argument must diagnose instead of passing.
+    let output = run_check(
+        "enum Action {\n    Look\n    Wait\n}\n\nfn count(actions: Array<Action, 2>) -> USize {\n    actions.len()\n}\n\npub fn f() -> USize {\n    count([1, 2])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "mismatched leaves must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn enum_field_assignment_place_checks() {
     // `updated.room = Room.Archive` — assigning an enum value into a
     // record field projection — resolves the place through the nominal
