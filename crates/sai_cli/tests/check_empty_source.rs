@@ -39581,6 +39581,10 @@ fn constructor_leaves_in_composite_call_arguments_check() {
             "@derive(Copy, Clone)\ntype P {\n    n: U32\n}\n\nfn count(xs: Array<P, 2>) -> USize {\n    xs.len()\n}\n\npub fn f() -> USize {\n    count([P(n: 1), P(n: 2)])\n}\n",
         ),
         (
+            "direct-call-leaves",
+            "type P {\n    n: U32\n}\n\nfn make(n: U32) -> P {\n    P(n: n)\n}\n\nfn count(xs: Array<P, 2>) -> USize {\n    xs.len()\n}\n\npub fn f() -> USize {\n    count([make(1), make(2)])\n}\n",
+        ),
+        (
             "constructor-leaf-tuple",
             "enum D {\n    Up\n    Down\n}\n\nfn first(pair: (D, U32)) -> U32 {\n    pair.1\n}\n\npub fn f() -> U32 {\n    first((D.Up, 7))\n}\n",
         ),

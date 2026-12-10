@@ -23158,6 +23158,7 @@ fn composite_call_argument_element_shape_is_supported(
     preceding_bindings: &HashSet<sai_hir::BindingId>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     match expression.kind {
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
@@ -23178,24 +23179,58 @@ fn composite_call_argument_element_shape_is_supported(
             .borrow()
             .as_ref()
             .is_some_and(|sites| sites.contains_key(&expression.hir_id)),
-        // A keyed record-constructor leaf — `[P(n: 1), P(n: 2)]` — the
-        // kernel checks its arguments leaf-wise through the constructor
-        // site exactly like the annotated initializer does.
-        ExprKind::Call { .. } => inputs
-            .record_constructor_sites
-            .borrow()
-            .as_ref()
-            .is_some_and(|sites| sites.contains_key(&expression.hir_id)),
+        // A keyed constructor or direct-call leaf — `[P(n: 1), P(n: 2)]`
+        // / `[make(1), make(2)]` — the kernel checks constructor
+        // arguments leaf-wise through the constructor site and direct
+        // calls through their keyed signature exactly like the
+        // annotated initializer does. Direct-call arguments recurse so
+        // un-keyed trees inside them still gate.
+        ExprKind::Call { args, .. } => {
+            let keyed = inputs
+                .record_constructor_sites
+                .borrow()
+                .as_ref()
+                .is_some_and(|sites| sites.contains_key(&expression.hir_id))
+                || direct_call_signatures
+                    .is_some_and(|signatures| signatures.contains_key(&expression.hir_id));
+            keyed
+                && args.iter().all(|argument| {
+                    argument.name.is_some()
+                        || composite_call_argument_element_shape_is_supported(
+                            argument.expr,
+                            preceding_bindings,
+                            locals,
+                            inputs,
+                            direct_call_signatures,
+                        )
+                })
+        }
         ExprKind::Tuple(elements) | ExprKind::Array(elements) => elements.iter().all(|element| {
             composite_call_argument_element_shape_is_supported(
                 element,
                 preceding_bindings,
                 locals,
                 inputs,
+                direct_call_signatures,
             )
         }),
         _ => false,
     }
+}
+
+// A plain local path in argument position — the leaf shape every
+// admission mirror already accepts for scalar arguments.
+fn resolved_plain_local_path_argument(
+    expression: &HirExpr<'_>,
+    preceding_bindings: &HashSet<sai_hir::BindingId>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    let ExprKind::Path(path) = expression.kind else {
+        return false;
+    };
+    resolved_plain_local_path_binding(path, locals, inputs)
+        .is_some_and(|binding| preceding_bindings.contains(&binding))
 }
 
 fn is_supported_direct_call_argument_shape(
@@ -23287,6 +23322,7 @@ fn is_supported_direct_call_argument_shape(
                 preceding_bindings,
                 locals,
                 inputs,
+                direct_call_signatures,
             )
         }),
         // A `{ ...; e }` argument admits like an inner block: `bump({ 1 })`
@@ -29456,6 +29492,7 @@ fn is_supported_direct_call_leaf_argument_shape(
                 preceding_bindings,
                 locals,
                 inputs,
+                None,
             )
         }),
         ExprKind::Field { .. } => {
