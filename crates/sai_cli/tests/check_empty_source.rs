@@ -37314,6 +37314,14 @@ fn option_unwrap_checks() {
             "multi-instantiation body",
             "pub fn f(a: Option<U32>, b: Option<USize>) -> U32 {\na.unwrap()\n}\n",
         ),
+        (
+            "nested-array-instantiation body",
+            "pub fn f(x: Option<U32>, arr: Array<Option<USize>, 2>, i: USize) -> U32 {\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "shadowing user Option",
+            "enum Option<T> {\n    Yes(T)\n    No\n}\n\npub fn f(x: Option<U32>) -> U32 {\nx.unwrap()\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         assert!(!output.status.success(), "{label} should fail");
@@ -39781,11 +39789,13 @@ fn constructor_leaves_in_composite_call_arguments_check() {
 
 #[test]
 fn core_option_equality_checks() {
-    // The core `Option`/`Result`/`Ordering` enums derive their
-    // comparison traits by spec (16.5.5) — the synthesized types carry
-    // no source-level derive, so their evidence seeds directly. The
-    // corpus's commonest assert shape compares an `Option` field
-    // against a constructor: `report.findings[0].id == Some(1001)`.
+    // The core `Option`/`Result` enums derive their comparison traits
+    // by spec (16.5.5) — the synthesized types carry
+    // no source-level derive, so their evidence seeds directly when
+    // the generic instantiation leaves evidence the trait too (spec
+    // 5.12.1). The corpus's commonest assert shape compares an
+    // `Option` field against a constructor:
+    // `report.findings[0].id == Some(1001)`.
     for (label, source) in [
         (
             "typed-operands",
@@ -39809,7 +39819,19 @@ fn core_option_equality_checks() {
         ),
         (
             "bare-none-call-result",
-            "enum Q {\n    Late\n    Missing\n}\n\nfn rr(i: U32) -> Option<Q> {\n    None\n}\n\nfn is_accepted(i: U32) -> Bool {\n    rr(i) == None\n}\n",
+            "@derive(PartialEq)\nenum Q {\n    Late\n    Missing\n}\n\nfn rr(i: U32) -> Option<Q> {\n    None\n}\n\nfn is_accepted(i: U32) -> Bool {\n    rr(i) == None\n}\n",
+        ),
+        (
+            "derived-record-payload",
+            "@derive(PartialEq)\ntype Payload {\n    x: U32\n}\n\nfn f(a: Option<Payload>, b: Option<Payload>) -> Bool {\n    a == b\n}\n",
+        ),
+        (
+            "shadowing-derived-option-uses-own-derive",
+            "@derive(PartialEq)\nenum Option {\n    Yes\n    No\n}\n\nfn f(x: Option, y: Option) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "result-primitive-leaves",
+            "fn f(a: Result<U32, U32>, b: Result<U32, U32>) -> Bool {\n    a == b\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
@@ -39829,6 +39851,43 @@ fn core_option_equality_checks() {
         "scalar-against-option must not pass: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+    // The core derives are conditional like every generic derive
+    // (spec 5.12.1): `Option<T>: PartialEq` only when `T: PartialEq`.
+    // A payload type without the implementation must not acquire the
+    // impl just because the outer type is core `Option`.
+    for (label, source) in [
+        (
+            "non-derived-enum-payload",
+            "enum Q {\n    Late\n    Missing\n}\n\nfn rr(i: U32) -> Option<Q> {\n    None\n}\n\nfn is_accepted(i: U32) -> Bool {\n    rr(i) == None\n}\n",
+        ),
+        (
+            "non-derived-record-payload",
+            "type Opaque {\n    x: U32\n}\n\nfn f(a: Option<Opaque>, b: Option<Opaque>) -> Bool {\n    a == b\n}\n",
+        ),
+        (
+            "non-derived-result-error-payload",
+            "type Opaque {\n    x: U32\n}\n\nfn f(a: Result<U32, Opaque>, b: Result<U32, Opaque>) -> Bool {\n    a == b\n}\n",
+        ),
+        (
+            "shadowing-non-derived-option",
+            "enum Option {\n    Yes\n    No\n}\n\nfn f(x: Option, y: Option) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "shadowing-generic-non-derived-option",
+            "enum Option<T> {\n    Yes(T)\n    No\n}\n\nfn f(x: Option<U32>, y: Option<U32>) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "shadowing-non-derived-ordering",
+            "enum Ordering {\n    Less\n    Greater\n}\n\nfn f(x: Ordering, y: Ordering) -> Bool {\n    x == y\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must not pass without payload evidence: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }
 
 #[test]
@@ -39855,6 +39914,14 @@ fn tuple_match_payload_constructor_leaves_check() {
             "wildcard-payload",
             "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(_), Some(b)) => b,\n        _ => 0,\n    }\n}\n",
         ),
+        (
+            "multi-instantiation-elements",
+            "pub type Rule {\n    pub id: U32\n}\n\npub fn f(x: Option<Rule>) -> U32 {\n    var y: Option<U32> = None\n    y = Some(3)\n    match (x, y) {\n        (Some(r), Some(n)) => r.id + n,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "multi-instantiation-elements-reversed",
+            "pub type Rule {\n    pub id: U32\n}\n\npub fn f(x: Option<Rule>) -> U32 {\n    var y: Option<U32> = None\n    y = Some(3)\n    match (y, x) {\n        (Some(n), Some(r)) => r.id + n,\n        _ => 0,\n    }\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -39872,6 +39939,60 @@ fn tuple_match_payload_constructor_leaves_check() {
         !output.status.success(),
         "missing catch-all must not pass: {}",
         String::from_utf8_lossy(&output.stdout)
+    );
+    // A plain element binding copies the whole multi-instantiated value
+    // onto a binding the flow verifier cannot see. That must keep gating:
+    // constructor leaves verify their payloads per tuple position, but a
+    // whole-element copy does not.
+    let output = run_check(
+        "pub type Rule {\n    pub id: U32\n}\n\npub fn f(x: Option<Rule>) -> U32 {\n    var y: Option<U32> = None\n    y = Some(3)\n    match (x, y) {\n        (copied, _) => 0,\n        _ => 1,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "untracked whole-element copy must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // Constructor arity still applies inside tuple leaves: a missing
+    // payload never becomes an implicit wildcard without `..` (spec
+    // 6.21.3), so `Some()` and bare `Some` are arity errors rather
+    // than match-all `Some` patterns. `None()` is the unit-variant
+    // spelling of the same error.
+    for (label, pattern) in [
+        ("empty-payload-parens", "Some()"),
+        ("bare-payload-constructor", "Some"),
+        ("unit-with-parens", "None()"),
+    ] {
+        let output = run_check(
+            &format!(
+                "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {{\n    match (x, y) {{\n        ({pattern}, Some(b)) => b,\n        _ => 0,\n    }}\n}}\n"
+            ),
+            "",
+            &[],
+            &[],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("PATTERN_ARITY_MISMATCH")
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} must diagnose PATTERN_ARITY_MISMATCH: {stdout}"
+        );
+    }
+    // With `..`, though, the missing trailing payload positions are
+    // explicit wildcards, so the leaf is well-formed and the arm still
+    // narrows to `Some`.
+    let output = run_check(
+        "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(..), Some(b)) => b,\n        _ => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "rest payload wildcard should check: {stdout}"
     );
 }
 

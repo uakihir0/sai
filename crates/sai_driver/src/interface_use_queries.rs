@@ -7214,6 +7214,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         })
         .collect();
     CurrentOwnerInputs {
+        core_package: input.core_package,
         source: Arc::clone(&input.source),
         root: input.root.clone(),
         ast_ids: input.ast_ids.clone(),

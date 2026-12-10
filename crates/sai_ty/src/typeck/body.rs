@@ -3543,6 +3543,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // variant's payload type.
                 PatKind::Ctor {
                     args: Some(ctor_args),
+                    has_rest,
                     ..
                 } => {
                     let LocalType::Nominal(enum_def) = element_type else {
@@ -3558,13 +3559,43 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if site.def != enum_def || site.variant == usize::MAX {
                         return Err(());
                     }
+                    // Arity is part of the pattern's type correctness
+                    // exactly like at a top-level constructor arm: a
+                    // missing payload never becomes an implicit wildcard
+                    // without `..`, and `E.V()` on a unit variant is an
+                    // arity error of its own. Record-shaped patterns key
+                    // fields by name, so their missing/unknown-field
+                    // validation stays with the scan.
+                    let payload_len = site.payload.len();
+                    let arg_count = ctor_args.len();
+                    let arity_wrong = site.record.is_none()
+                        && if has_rest {
+                            arg_count > payload_len
+                        } else {
+                            arg_count != payload_len
+                        };
+                    let unit_with_parens = site.record.is_none() && payload_len == 0 && !has_rest;
+                    if arity_wrong || unit_with_parens {
+                        self.errors.push(PrimitiveBodyError {
+                            node: pattern.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: payload_len,
+                                found: arg_count,
+                            },
+                        });
+                    }
                     for (index, arg) in ctor_args.iter().enumerate() {
                         if matches!(arg.pat.kind, PatKind::Wild) {
                             continue;
                         }
                         let Some(payload_type) = Self::pattern_payload_leaf(site, index, arg)
                         else {
-                            return Err(());
+                            // Out-of-range tuple positions already
+                            // produced the arity diagnostic, and unknown
+                            // record fields were diagnosed by the scan —
+                            // skip them for recovery exactly like the
+                            // top-level constructor-arm walk does.
+                            continue;
                         };
                         let PatKind::Binding {
                             mode: mode @ (BindingMode::Value | BindingMode::Var),
@@ -3603,11 +3634,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     else {
                         return Err(());
                     };
-                    if site.def != enum_def
-                        || site.variant == usize::MAX
-                        || !site.payload.is_empty()
-                        || site.record.is_some()
-                    {
+                    if site.def != enum_def || site.variant == usize::MAX {
+                        return Err(());
+                    }
+                    // A bare tuple-variant constructor is not an implicit
+                    // wildcard either: without parentheses the payload is
+                    // missing, which is `PATTERN_ARITY_MISMATCH` exactly
+                    // like at a top-level constructor arm (spec 6.21.3).
+                    if site.record.is_none() && !site.payload.is_empty() {
+                        self.errors.push(PrimitiveBodyError {
+                            node: pattern.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: site.payload.len(),
+                                found: 0,
+                            },
+                        });
+                        continue;
+                    }
+                    if site.record.is_some() {
                         return Err(());
                     }
                 }

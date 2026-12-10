@@ -1162,6 +1162,7 @@ impl Drop for StagedPhase1InputGuard {
 }
 
 struct OwnedPhase1ModuleInput {
+    core_package: Option<PackageId>,
     filtered: TargetFilterResult,
     ast_ids: sai_syntax::ast::AstIdMap,
     parser_diagnostics: Vec<sai_diagnostics::Diagnostic>,
@@ -15991,9 +15992,13 @@ fn check_function_body_primitive_local_block(
                 // constructed or projected yet, so every use gates.
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
-                    if nominal_type_derives_partial_eq(*parameter.ty, inputs)
-                        || foreign_scan_derives_partial_eq(def, inputs)
-                    {
+                    if nominal_instantiation_partial_eq_evidence(
+                        def,
+                        inputs,
+                        symbols,
+                        &generic_instantiations,
+                        0,
+                    ) {
                         partial_eq_nominals.insert(def);
                     }
                     if let TyKind::Path(path) = parameter.ty.kind {
@@ -16858,7 +16863,7 @@ fn check_function_body_primitive_local_block(
                 let instantiation = generic_instantiations.get(&option_def);
                 enum_variant_order.insert(
                     "Option".to_owned(),
-                    vec!["Some".to_owned(), "None".to_owned()],
+                    vec!["None".to_owned(), "Some".to_owned()],
                 );
                 enum_unit_variants.insert("Option".to_owned(), HashSet::from(["None".to_owned()]));
                 if let Some(payload) = substitute_core_param_leaf("T", &["T"], instantiation) {
@@ -18320,20 +18325,54 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
-                    let ExprKind::Path(path) = scrutinee.kind else {
+                    if let ExprKind::Path(path) = scrutinee.kind {
+                        let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                        else {
+                            return;
+                        };
+                        let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                            return;
+                        };
+                        for arm in arms.iter() {
+                            indexed_pattern_instantiations
+                                .entry(arm.pat.hir_id)
+                                .or_insert_with(|| instantiation.clone());
+                        }
+                        return;
+                    }
+                    // Tuple scrutinees key constructor leaves element-wise:
+                    // in `match (sensor, lab) { (Some(reading), Some(limit))
+                    // => .. }`, each leaf's payload instantiates through the
+                    // binding at the same tuple position rather than through
+                    // the body-wide table. The early table carries the leaf
+                    // pattern's own hir id — the scan keys constructor sites
+                    // by that id, unlike the whole-arm key a plain scrutinee
+                    // uses.
+                    let ExprKind::Tuple(elements) = scrutinee.kind else {
                         return;
                     };
-                    let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
-                    else {
-                        return;
-                    };
-                    let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
-                        return;
-                    };
-                    for arm in arms.iter() {
-                        indexed_pattern_instantiations
-                            .entry(arm.pat.hir_id)
-                            .or_insert_with(|| instantiation.clone());
+                    for (index, element) in elements.iter().enumerate() {
+                        let ExprKind::Path(path) = element.kind else {
+                            continue;
+                        };
+                        let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+                        else {
+                            continue;
+                        };
+                        let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                            continue;
+                        };
+                        for arm in arms.iter() {
+                            let PatKind::Tuple(patterns) = arm.pat.kind else {
+                                continue;
+                            };
+                            let Some(pattern) = patterns.get(index) else {
+                                continue;
+                            };
+                            indexed_pattern_instantiations
+                                .entry(pattern.hir_id)
+                                .or_insert_with(|| instantiation.clone());
+                        }
                     }
                 });
             }
@@ -20856,11 +20895,11 @@ fn check_function_body_primitive_local_block(
     // the body gates exactly as before — inference only ever adds the
     // track the verifier needs, never weakens a check.
     if let ExprKind::Block(body_block) = body.value.kind {
-        let core_option_def = inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get("Option").copied());
+        let core_option_def = synthesized_core_type_def(
+            inputs,
+            "Option",
+            sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+        );
         if let Some(option_def) = core_option_def {
             let mut scan_lets = |block: &HirBlock<'_>| {
                 for stmt in block.stmts {
@@ -21160,17 +21199,44 @@ fn check_function_body_primitive_local_block(
             else {
                 return;
             };
-            let ExprKind::Path(path) = scrutinee.kind else {
+            if let ExprKind::Path(path) = scrutinee.kind {
+                let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
+                    return;
+                };
+                let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                    return;
+                };
+                for arm in arms.iter() {
+                    pattern_instantiations.insert(arm.pat.hir_id, instantiation.clone());
+                }
+                return;
+            }
+            // Copy-propagated and inferred tuple element bindings key
+            // post-scan exactly like plain scrutinee paths do. The leaf
+            // pattern's own hir id is the constructor-site key; using the
+            // whole arm's id here would never resolve a nested leaf.
+            let ExprKind::Tuple(elements) = scrutinee.kind else {
                 return;
             };
-            let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
-                return;
-            };
-            let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
-                return;
-            };
-            for arm in arms.iter() {
-                pattern_instantiations.insert(arm.pat.hir_id, instantiation.clone());
+            for (index, element) in elements.iter().enumerate() {
+                let ExprKind::Path(path) = element.kind else {
+                    continue;
+                };
+                let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) else {
+                    continue;
+                };
+                let Some((_, instantiation)) = binding_instantiations.get(&binding) else {
+                    continue;
+                };
+                for arm in arms.iter() {
+                    let PatKind::Tuple(patterns) = arm.pat.kind else {
+                        continue;
+                    };
+                    let Some(pattern) = patterns.get(index) else {
+                        continue;
+                    };
+                    pattern_instantiations.insert(pattern.hir_id, instantiation.clone());
+                }
             }
         });
     }
@@ -21555,20 +21621,30 @@ fn check_function_body_primitive_local_block(
                     }
                 };
             visit_block_expressions(body_block, &mut |expression| match expression.kind {
-                ExprKind::Match { scrutinee, .. } => {
-                    if matches!(scrutinee.kind, ExprKind::Path(_)) {
+                ExprKind::Match {
+                    scrutinee, arms, ..
+                } => {
+                    if matches!(scrutinee.kind, ExprKind::Path(_))
+                        && arms
+                            .iter()
+                            .all(|arm| tuple_scrutinee_element_pattern_is_verified(&arm.pat))
+                    {
                         whitelisted.insert(scrutinee.hir_id);
                     }
                     // A tuple-constructed scrutinee — `match (sensor, lab)`
                     // — evaluates its element paths into pattern positions
-                    // exactly like a plain scrutinee does: the kernel's
-                    // per-element pattern substitution (tuple payload
-                    // constructor leaves) resolves each element at its own
-                    // track, so the element uses are as verified as the
-                    // plain scrutinee path is.
+                    // exactly like a plain scrutinee does only when the
+                    // arm patterns do not copy those elements onto fresh
+                    // untracked bindings. Constructor, literal, and
+                    // wildcard leaves verify per-site; plain element
+                    // bindings (including a binding of the whole tuple)
+                    // are flow positions the verifier cannot see, so the
+                    // scrutinee path must remain unwhitelisted and gate.
                     if let ExprKind::Tuple(elements) = scrutinee.kind {
-                        for element in elements.iter() {
-                            if matches!(element.kind, ExprKind::Path(_)) {
+                        for (index, element) in elements.iter().enumerate() {
+                            if matches!(element.kind, ExprKind::Path(_))
+                                && tuple_scrutinee_element_use_is_verified(arms, index)
+                            {
                                 whitelisted.insert(element.hir_id);
                             }
                         }
@@ -21728,16 +21804,16 @@ fn check_function_body_primitive_local_block(
     // (`Some(T)`, `Ok(T)`, `Err(E)`); user generic enums still resolve
     // through the body-wide table.
     if !constructor_instantiations.is_empty() {
-        let core_option_def = inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get("Option").copied());
-        let core_result_def = inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get("Result").copied());
+        let core_option_def = synthesized_core_type_def(
+            inputs,
+            "Option",
+            sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+        );
+        let core_result_def = synthesized_core_type_def(
+            inputs,
+            "Result",
+            sai_resolve::prelude::CORE_RESULT_DEF_INDEX,
+        );
         for (hir_id, instantiation) in &constructor_instantiations {
             let Some((def, _)) = enum_tuple_variant_sites.get(hir_id).cloned() else {
                 continue;
@@ -21774,16 +21850,16 @@ fn check_function_body_primitive_local_block(
     // core variants index their params by declaration order — Option
     // `Some` is 0/`T`, Result `Ok` is 0/`T`, Result `Err` is 1/`E`.
     if !pattern_instantiations.is_empty() {
-        let core_option_def = inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get("Option").copied());
-        let core_result_def = inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get("Result").copied());
+        let core_option_def = synthesized_core_type_def(
+            inputs,
+            "Option",
+            sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+        );
+        let core_result_def = synthesized_core_type_def(
+            inputs,
+            "Result",
+            sai_resolve::prelude::CORE_RESULT_DEF_INDEX,
+        );
         for (hir_id, instantiation) in &pattern_instantiations {
             let Some(site) = enum_pattern_sites.get(hir_id).cloned() else {
                 continue;
@@ -21794,7 +21870,7 @@ fn check_function_body_primitive_local_block(
             if site.payload.is_empty() {
                 continue;
             }
-            let param_index = if Some(site.def) == core_option_def && site.variant == 0 {
+            let param_index = if Some(site.def) == core_option_def && site.variant == 1 {
                 0usize
             } else if Some(site.def) == core_result_def && site.variant == 0 {
                 0usize
@@ -21937,9 +22013,13 @@ fn check_function_body_primitive_local_block(
     // never appears in parameter position, so the parameter seeding
     // alone cannot witness its derivation.
     for projection_def in merged_nominal_fields.values().copied() {
-        if local_def_derives_partial_eq(projection_def, inputs, symbols)
-            || foreign_scan_derives_partial_eq(projection_def, inputs)
-        {
+        if nominal_instantiation_partial_eq_evidence(
+            projection_def,
+            inputs,
+            symbols,
+            &generic_instantiations,
+            0,
+        ) {
             partial_eq_nominals.insert(projection_def);
         }
     }
@@ -21954,26 +22034,61 @@ fn check_function_body_primitive_local_block(
         .copied()
         .chain(enum_tuple_variant_sites.values().map(|(def, _)| *def))
     {
-        if local_def_derives_partial_eq(variant_def, inputs, symbols)
-            || foreign_scan_derives_partial_eq(variant_def, inputs)
-        {
+        if nominal_instantiation_partial_eq_evidence(
+            variant_def,
+            inputs,
+            symbols,
+            &generic_instantiations,
+            0,
+        ) {
             partial_eq_nominals.insert(variant_def);
         }
     }
-    // The core `Option`/`Result`/`Ordering` enums derive their
-    // comparison traits by spec (16.5.5) — the synthesized core types
-    // carry no source-level derive a scan could witness, so their
-    // evidence seeds directly. Asserts on `Option` fields —
-    // `report.findings[0].sensor_sample_id == Some(1001)` — are the
-    // corpus's commonest test shape.
-    for core_name in ["Option", "Result", "Ordering"] {
+    // The core `Option`/`Result` enums derive their comparison traits
+    // by spec (16.5.5) — the synthesized core types carry no
+    // source-level derive a scan could witness, so their
+    // evidence seeds directly. The generic two are conditional impls
+    // like every derive (spec 5.12.1): their instantiation leaves must
+    // evidence `PartialEq` too. Asserts on primitive-payload `Option`
+    // fields — `report.findings[0].sensor_sample_id == Some(1001)` —
+    // are the corpus's commonest test shape.
+    for (core_name, core_index) in [
+        ("Option", sai_resolve::prelude::CORE_OPTION_DEF_INDEX),
+        ("Result", sai_resolve::prelude::CORE_RESULT_DEF_INDEX),
+    ] {
         if let Some(core_def) = inputs
             .record_type_defs
             .borrow()
             .as_ref()
             .and_then(|defs| defs.get(core_name).copied())
         {
-            partial_eq_nominals.insert(core_def);
+            if !synthesized_core_availability_def(core_def, inputs, core_index) {
+                // A same-named user or dependency declaration shadows
+                // the prelude. It evidences equality only through its
+                // own derive scan — never through the core impls.
+                continue;
+            }
+            // `Option`/`Result` derive conditionally like every
+            // generic type: their generated impls require each type
+            // parameter to implement `PartialEq` (spec 5.12.1), so
+            // evidence only exists when every leaf of the body's
+            // instantiation verifies.
+            let evidenced = generic_instantiations
+                .get(&core_def)
+                .is_some_and(|instantiation| {
+                    instantiation.iter().all(|leaf| {
+                        instantiation_leaf_partial_eq_evidence(
+                            *leaf,
+                            inputs,
+                            symbols,
+                            &generic_instantiations,
+                            0,
+                        )
+                    })
+                });
+            if evidenced {
+                partial_eq_nominals.insert(core_def);
+            }
         }
     }
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
@@ -22800,21 +22915,21 @@ fn check_function_body_primitive_local_block(
             nominal_initial_bindings: Some(&nominal_initial_bindings),
             partial_eq_nominals: Some(&partial_eq_nominals),
             nominal_return_def,
-            core_option_def: inputs
-                .record_type_defs
-                .borrow()
-                .as_ref()
-                .and_then(|defs| defs.get("Option").copied()),
-            core_option_primitive_leaf: inputs
-                .record_type_defs
-                .borrow()
-                .as_ref()
-                .and_then(|defs| defs.get("Option").copied())
-                .and_then(|def| generic_instantiations.get(&def))
-                .map(|leaves| match leaves.as_slice() {
-                    [InstantiationLeaf::Primitive(primitive)] => Some(*primitive),
-                    _ => None,
-                }),
+            core_option_def: synthesized_core_type_def(
+                inputs,
+                "Option",
+                sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+            ),
+            core_option_primitive_leaf: synthesized_core_type_def(
+                inputs,
+                "Option",
+                sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+            )
+            .and_then(|def| generic_instantiations.get(&def))
+            .map(|leaves| match leaves.as_slice() {
+                [InstantiationLeaf::Primitive(primitive)] => Some(*primitive),
+                _ => None,
+            }),
             record_constructor_sites: Some(&constructor_sites),
             enum_unit_variant_sites: Some(&enum_variant_sites),
             enum_tuple_variant_sites: Some(&enum_tuple_variant_sites),
@@ -23302,6 +23417,41 @@ fn tuple_pattern_leaves_irrefutable(patterns: &[sai_hir::patterns::Pat<'_>]) -> 
     })
 }
 
+/// Whether matching one tuple-scrutinee element against `pattern` avoids
+/// an unverified copy of the element's instantiation track. Constructor,
+/// literal, and wildcard leaves do not rebind the element itself — a
+/// constructor's payload bindings receive the per-site substituted
+/// payload types instead. A plain binding copies the whole element onto
+/// a fresh binding the instantiation flow verifier cannot see, so it is
+/// not a verified position for a multi-instantiated nominal.
+fn tuple_scrutinee_element_pattern_is_verified(pattern: &sai_hir::patterns::Pat<'_>) -> bool {
+    match pattern.kind {
+        PatKind::Wild | PatKind::Lit(_) | PatKind::Ctor { .. } => true,
+        PatKind::Tuple(nested) => nested
+            .iter()
+            .all(tuple_scrutinee_element_pattern_is_verified),
+        _ => false,
+    }
+}
+
+/// Whether every arm of a tuple-scrutinee match treats element `index`
+/// at a verified pattern position. A top-level wildcard binds nothing;
+/// a tuple arm must have a verified leaf at the corresponding position.
+/// Top-level bindings are specifically unsafe: they copy the whole tuple
+/// (and with it every element) onto an untracked binding.
+fn tuple_scrutinee_element_use_is_verified(
+    arms: &[sai_hir::expressions::Arm<'_>],
+    index: usize,
+) -> bool {
+    arms.iter().all(|arm| match arm.pat.kind {
+        PatKind::Wild => true,
+        PatKind::Tuple(patterns) => patterns
+            .get(index)
+            .is_some_and(|pattern| tuple_scrutinee_element_pattern_is_verified(pattern)),
+        _ => false,
+    })
+}
+
 fn tuple_pattern_leaf_bindings_mode(
     patterns: &[sai_hir::patterns::Pat<'_>],
     bindings: &mut HashSet<sai_hir::BindingId>,
@@ -23604,21 +23754,6 @@ fn composite_call_argument_element_shape_is_supported(
         }),
         _ => false,
     }
-}
-
-// A plain local path in argument position — the leaf shape every
-// admission mirror already accepts for scalar arguments.
-fn resolved_plain_local_path_argument(
-    expression: &HirExpr<'_>,
-    preceding_bindings: &HashSet<sai_hir::BindingId>,
-    locals: &LocalResolution,
-    inputs: &CurrentOwnerInputs,
-) -> bool {
-    let ExprKind::Path(path) = expression.kind else {
-        return false;
-    };
-    resolved_plain_local_path_binding(path, locals, inputs)
-        .is_some_and(|binding| preceding_bindings.contains(&binding))
 }
 
 fn is_supported_direct_call_argument_shape(
@@ -25426,6 +25561,166 @@ fn foreign_scan_derives_partial_eq(def: sai_hir::DefId, inputs: &CurrentOwnerInp
             .as_ref()
             .and_then(|scans| scans.get(&def))
             .is_some_and(|scan| scan.derives_partial_eq)
+}
+
+/// Whether `def` is one of the synthesized `sai:core` availability
+/// enums itself — not merely a user or dependency declaration whose
+/// visible name shadows the prelude. The synthesized definitions are
+/// foreign `DefId`s in the session's `sai:core` package with fixed
+/// indexes; comparing both halves keeps shadowing declarations out of
+/// the core-only evidence path.
+fn synthesized_core_availability_def(
+    def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    index: u32,
+) -> bool {
+    inputs
+        .core_package
+        .is_some_and(|core_package| def.package == core_package && def.index.raw() == index)
+}
+
+/// Resolves the scope-visible spelling of a core availability type only
+/// when it still denotes the synthesized `sai:core` definition. A user
+/// or dependency declaration may shadow the spelling; that declaration
+/// must never acquire the core type's methods, payload substitution
+/// rules, or derived impls merely because it uses the same name.
+fn synthesized_core_type_def(
+    inputs: &CurrentOwnerInputs,
+    name: &str,
+    index: u32,
+) -> Option<sai_hir::DefId> {
+    let def = inputs
+        .record_type_defs
+        .borrow()
+        .as_ref()
+        .and_then(|defs| defs.get(name).copied())?;
+    synthesized_core_availability_def(def, inputs, index).then_some(def)
+}
+
+/// Whether the owner's own declaration of `def` has type parameters.
+/// The generated impl of a generic nominal type is conditional on those
+/// parameters (`impl<T> PartialEq for N<T> where T: PartialEq`), so a
+/// bare derive spelling is evidence only after the body's instantiation
+/// leaves themselves verify.
+fn local_def_has_type_params(
+    def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+) -> bool {
+    let Some(name) = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+        defs.iter()
+            .find_map(|(name, found)| (*found == def).then(|| name.clone()))
+    }) else {
+        return false;
+    };
+    inputs
+        .filtered_item_tree
+        .items
+        .iter()
+        .filter(|entry| matches!(entry.kind, ItemTreeKind::Enum | ItemTreeKind::Struct))
+        .filter(|entry| {
+            symbols
+                .resolve(entry.name)
+                .is_ok_and(|resolved| resolved.as_ref() == name.as_str())
+        })
+        .any(|entry| {
+            entry
+                .children
+                .iter()
+                .any(|child| child.kind == ItemTreeKind::TypeParam)
+        })
+}
+
+/// Whether a foreign scan's declaration has type parameters. Foreign
+/// scans keep the ordered parameter names for substitution, so unlike
+/// the local item-tree join no source-text lookup is needed.
+fn foreign_def_has_type_params(def: sai_hir::DefId, inputs: &CurrentOwnerInputs) -> bool {
+    let record = inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .and_then(|scans| scans.get(&def))
+        .is_some_and(|scan| !scan.type_param_names.is_empty());
+    record
+        || inputs
+            .foreign_enum_scans
+            .borrow()
+            .as_ref()
+            .and_then(|scans| scans.get(&def))
+            .is_some_and(|scan| !scan.type_param_names.is_empty())
+}
+
+/// DefId-keyed `PartialEq` evidence for one instantiated nominal leaf.
+/// Non-generic declarations evidence the impl directly from their
+/// derive spelling. Generic declarations — including the synthesized
+/// core `Option`/`Result` — are conditional impls: the leaf vector the
+/// body actually instantiates them with must evidence the trait
+/// recursively. The depth cap keeps malformed recursive scan products
+/// conservative rather than recursive.
+fn nominal_instantiation_partial_eq_evidence(
+    def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    generic_instantiations: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let core_option =
+        synthesized_core_availability_def(def, inputs, sai_resolve::prelude::CORE_OPTION_DEF_INDEX);
+    let core_result =
+        synthesized_core_availability_def(def, inputs, sai_resolve::prelude::CORE_RESULT_DEF_INDEX);
+    let generic_evidence = |def: sai_hir::DefId| {
+        generic_instantiations
+            .get(&def)
+            .is_some_and(|instantiation| {
+                instantiation.iter().all(|leaf| {
+                    instantiation_leaf_partial_eq_evidence(
+                        *leaf,
+                        inputs,
+                        symbols,
+                        generic_instantiations,
+                        depth + 1,
+                    )
+                })
+            })
+    };
+    if core_option || core_result {
+        return generic_evidence(def);
+    }
+    let derives = local_def_derives_partial_eq(def, inputs, symbols)
+        || foreign_scan_derives_partial_eq(def, inputs);
+    if !derives {
+        return false;
+    }
+    if !local_def_has_type_params(def, inputs, symbols) && !foreign_def_has_type_params(def, inputs)
+    {
+        return true;
+    }
+    generic_evidence(def)
+}
+
+/// Leaf-wise `PartialEq` evidence: every primitive scalar, `Str`, and
+/// `()` implements the trait in core; nominal leaves delegate to the
+/// instantiated nominal evidence above.
+fn instantiation_leaf_partial_eq_evidence(
+    leaf: InstantiationLeaf,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    generic_instantiations: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    depth: usize,
+) -> bool {
+    match leaf {
+        InstantiationLeaf::Primitive(_) | InstantiationLeaf::Str | InstantiationLeaf::Unit => true,
+        InstantiationLeaf::Nominal(def) => nominal_instantiation_partial_eq_evidence(
+            def,
+            inputs,
+            symbols,
+            generic_instantiations,
+            depth,
+        ),
+    }
 }
 
 fn resolve_record_type_def(
@@ -48776,6 +49071,7 @@ pub type FunctionOwnerResolutionError = OwnerControlFlowResolutionError;
 pub type FunctionOwnerLabelResolutionError = FunctionOwnerResolutionError;
 
 struct CurrentOwnerInputs {
+    core_package: Option<PackageId>,
     source: Arc<SourceFile>,
     root: SyntaxNode,
     ast_ids: ast::AstIdMap,
@@ -56036,6 +56332,7 @@ impl RootDatabase {
             };
             let parser_diagnostics = parsed.parser_diagnostics().to_vec();
             owned_inputs.push(OwnedPhase1ModuleInput {
+                core_package: self.packages.intern("sai:core").ok(),
                 filtered,
                 ast_ids,
                 parser_diagnostics,
@@ -56438,6 +56735,7 @@ impl RootDatabase {
             snapshot: snapshot_file.document_version(),
         };
         Ok(CurrentOwnerInputs {
+            core_package: self.packages.intern("sai:core").ok(),
             source,
             root: parsed.root,
             ast_ids,
