@@ -158,3 +158,19 @@ as PR #719's three edits.
   direct_call_signatures Composite outputs.
 - State: #719 in CI (ubuntu/windows green, macOS queued). After merge:
   rebase len work onto main.
+
+## ROOT CAUSE PINNED: builtin-method-on-direct-call-receiver gate
+
+`primitive_method_receiver_is_chain` (sai_driver/src/lib.rs:22769) admits:
+Path / Field-recursion / Call-only-when-callee-is-Field (method chains).
+A direct call receiver `nums()` has a PATH callee → no match → tail
+admission at ~21820 rejects → umbrella. Same for primitive_method_receiver_
+root_path (22790) which returns None for direct calls — resolution-sensitive
+sites keying on the root path need a no-root-valid case. FIX SKETCH: admit
+Call receivers whose callee is a plain Path when direct_call_signatures
+keys the call (signature-validated output); root-path consumers must treat
+direct-call receivers as valid-without-local-root (nothing to resolve —
+the kernel's builtin method table validates the receiver type itself).
+Check statement-position admission sites too (same helpers reused).
+Soundness: admitting more receiver shapes is safe — kernel re-validates
+everything (builtin method table checks receiver type/method/args).
