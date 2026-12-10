@@ -57,3 +57,52 @@ state-machine packages still fail — each multi-file, multi-gate.
    state-machine packages need per-package owner-map bisect (owner
    instrumentation patch at /tmp/owner-instrumentation.patch, scan at
    /tmp/ownerscan.sh — re-apply, rebuild, scan, REVERT before committing).
+
+## Round 2 resolutions (also PR #721)
+
+5. **Option/core-enum equality** — `x == Some(1001)`, `m.v == Some(1001)`:
+   kernel nominal-equality machinery existed but `partial_eq_nominals`
+   evidence is only seeded from witnessable derivations; core enums carry
+   no source derive. Spec 16.5.5 derives their comparison traits outright —
+   evidence now seeds directly from resolved `Option`/`Result`/`Ordering`
+   defs in record_type_defs. CAREFUL: probe `enum-eq` without `@derive`
+   fails BY DESIGN — user enums need the derive.
+6. **Direct-call leaves in composite call arguments** —
+   `count([make(1), make(2)])` now admits calls keyed in
+   direct_call_signatures (recursing into args). NOTE: the secondary leaf
+   mirror `is_supported_direct_call_leaf_argument_shape` passes None for
+   the signatures (lacks the param) — extending it is future work if a
+   corpus shape needs it.
+7. **Payload constructor leaves in tuple patterns** —
+   `(Some(a), Some(b)) => a + b` for BOTH core Option and user enums,
+   any tuple arity (4-wide verified). Scan site collection was already
+   generic; admission + kernel binder were the gap. Kernel reuses
+   `pattern_payload_leaf` — instantiation of core Option payload types
+   works through the existing table.
+
+## Confirmed negative knowledge round 2
+
+- match scrutinee `xs[i].state` (index-then-field) WORKS.
+- match arm body `None => return X` (early return in arm) WORKS.
+- exhaustive enum match without `_` WORKS.
+- bare `None` in tail position WORKS; `x == Option.None` (qualified) WORKS.
+
+## NEXT SLICE (pinned precisely): bare `None` in comparison operands
+
+`x == None` / `x != None` FAIL with umbrella-only output while the
+qualified spelling passes. Used in real logic: drinking-water quality.sai
+`rejection_reason(...) == None`. Since qualified passes, kernel equality
+machinery handles None fine — the gap is bare-None keying/admission in
+comparison operand position. Bare-prelude-variant resolution logic exists
+scan-side at lib.rs ~18866 (`bare_prelude_variant` for patterns);
+expression-position keying/comparison-operand admission needs the
+parallel treatment. Kernel `check_operand_local_type` (body.rs:16583)
+falls back to `check_initializer_value(expr, None)` — verify whether the
+keyed unit-variant typing at body.rs:8107 is reachable through it.
+
+## Remaining drinking-water gates after payload-tuple slice
+
+Package still fails post-slice. quality.sai needs bare-`None`-equality
+(above). Unverified: detection.sai, fixtures*.sai shapes — next bisect
+target after the None slice. File-level bisect script: /tmp/fnbisect.py
+(weak: only detects single-function gates).
