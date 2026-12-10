@@ -94,3 +94,20 @@ the instrumentation. Working tree is clean as of this pin.
    needed by the unwrap leverage to materialize.
 3. #721 merge once CI green (10 slices accumulated — consider whether
    to keep stacking or land).
+
+## UPDATE (same session, later): indexed-receiver slice LANDED (b69972f6)
+Scan-side `primitive_method_receiver_is_chain`/`_root_path` now admit
+`ExprKind::Index` chaining to the root, kernel types via check_builtin_index.
+- PASS: `arr[i].unwrap()` direct on Array<Option<U32>,N> — THE corpus shape.
+- STILL GATED (next sub-slices, both diagnosed):
+  1. `plan.decisions[i].unwrap()` — field-projection array base: scan-side
+     `array_field_projections` keying uses ConstructorArrayElem which cannot
+     represent Option elements; kernel Field arm exists but scan never seeds
+     instantiated-generic element arrays. Fix: resolve core Option/Result in
+     the array-field element scan (line ~13405 elem_base lookup misses
+     synthetics).
+  2. `arr[i].checked_add(1)` — primitive-method-on-index: receiver chain
+     admitted but something upstream still gates (scan arg validation or
+     integer-method dispatch ordering); NOT yet root-caused.
+- `arr-opt-idxbind`/`arr-opt-idxmatch` PASS — match/binding uses of indexed
+  Option elements work at parity (they did before this slice too).
