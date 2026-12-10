@@ -42512,6 +42512,118 @@ fn str_stmt_block_unit(
                     str_let_entry(init, family, pinned, locals, &inner_bindings, inputs),
                 );
             }
+            // `place = e` inside a branch block mirrors the top-level
+            // walk for the concrete-family shapes: the place resolves
+            // to a visible mutable binding, and a literal right side
+            // either joins an unresolved literal-variable place as a
+            // constraint site or matches the place family exactly.
+            // Numeric merges and non-literal right sides the top-level
+            // walk models stay gated here exactly like before.
+            sai_hir::expressions::StmtKind::Assign { lhs, rhs } => {
+                let ExprKind::Path(path) = lhs.kind else {
+                    return Ok(None);
+                };
+                if path.root != PathRoot::Plain
+                    || path.segments.len() != 1
+                    || path.segments[0].args.is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(PathRes {
+                    base: Res::Local(binding),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = locals.paths.get(&path.hir_id)
+                else {
+                    return Ok(None);
+                };
+                if !inner_bindings.contains_key(binding) {
+                    return Ok(None);
+                }
+                if !matches!(
+                    locals.bindings.get(binding).map(|local| local.kind),
+                    Some(BindingKind::Var)
+                        | Some(BindingKind::VarParam)
+                        | Some(BindingKind::Pattern { var: true })
+                ) {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        lhs.span,
+                        sai_diagnostics::Code::AssignToImmutable,
+                        "cannot assign to an immutable place".to_owned(),
+                        "assignment target is not mutable",
+                    )?);
+                }
+                let entry = inner_bindings.get(binding).expect("place is bound");
+                let place_seed = entry
+                    .literal
+                    .clone()
+                    .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
+                let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
+                let ExprKind::Lit(literal) = rhs.kind else {
+                    return Ok(None);
+                };
+                if let Some(seed) = place_seed.as_ref() {
+                    // A literal right side joins an unresolved literal
+                    // variable as another constraint site — its range
+                    // checks when the variable resolves. Once resolved,
+                    // the numeric recheck stays with the top-level walk.
+                    if place_resolved.is_some() {
+                        return Ok(None);
+                    }
+                    if str_seed_same_kind(seed.literal, literal) {
+                        let Some(static_literal) = str_static_literal(literal) else {
+                            return Ok(None);
+                        };
+                        str_seed_root(seed)
+                            .sites
+                            .borrow_mut()
+                            .push((static_literal, rhs.span));
+                    } else {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            rhs.span,
+                            sai_diagnostics::Code::TypeMismatch,
+                            format!(
+                                "expected {}, found {}",
+                                str_seed_default_family(seed.literal),
+                                str_lit_kind_word(literal)
+                            ),
+                            "type mismatch",
+                        )?);
+                    }
+                } else {
+                    // A concrete-family place takes a literal of exactly
+                    // its family: string literals into `Str` places, bool
+                    // literals into `Bool` places, and so on.
+                    let literal_family = match literal {
+                        Lit::Str(_) => "`Str`",
+                        Lit::Bool(_) => "`Bool`",
+                        Lit::Char(_) => "`Char`",
+                        Lit::Byte(_) => "`Byte`",
+                        // Numeric literals into concrete numeric places
+                        // range-check through the top-level walk's
+                        // machinery — gated here like before.
+                        Lit::Int { .. } | Lit::Float { .. } => return Ok(None),
+                        Lit::ByteStr(_) => return Ok(None),
+                    };
+                    if entry.family != literal_family {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            rhs.span,
+                            sai_diagnostics::Code::TypeMismatch,
+                            format!("expected {}, found {}", entry.family, literal_family),
+                            "type mismatch",
+                        )?);
+                    }
+                }
+            }
             sai_hir::expressions::StmtKind::Expr(expr) => {
                 let Some(mut expr_diagnostics) = str_stmt_expr_unit(
                     owner,

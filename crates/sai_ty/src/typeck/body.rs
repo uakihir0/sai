@@ -8256,17 +8256,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // A record field place resolves its leaf type through
                 // the same projection map reads use — record parameters
                 // and constructed bindings project primitive fields.
+                // Enum-typed fields key the nominal projection map
+                // instead: the place takes the nominal identity, so the
+                // assignment checks the right side through the shared
+                // nominal walk exactly like a scalar place does.
                 ExprKind::Field { .. } => {
-                    let Some(primitive) = self
+                    if let Some(primitive) = self
                         .input
                         .self_field_projections
+                        .and_then(|fields| fields.get(&lhs.hir_id))
+                        .copied()
+                    {
+                        self.check_projection_place_mutability(lhs);
+                        return Ok(Some((LocalType::Concrete(primitive),)));
+                    }
+                    let Some(def) = self
+                        .input
+                        .nominal_field_projections
                         .and_then(|fields| fields.get(&lhs.hir_id))
                         .copied()
                     else {
                         return Err(());
                     };
                     self.check_projection_place_mutability(lhs);
-                    Ok(Some((LocalType::Concrete(primitive),)))
+                    Ok(Some((LocalType::Nominal(def),)))
                 }
                 ExprKind::Unary(UnOp::Deref, _) => Err(()),
                 _ => {

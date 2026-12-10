@@ -39524,6 +39524,69 @@ fn tuple_match_literal_leaf_patterns_check() {
 }
 
 #[test]
+fn str_assignments_in_branch_blocks_check() {
+    // `var text: Str` mutated inside a branch block of a `-> Str` body —
+    // the conditional-text-selection idiom — checks exactly like the
+    // unconditional assignment does: the place resolves through the
+    // visible bindings, a same-family literal accepts, and a mismatch
+    // diagnoses instead of gating.
+    for (label, source) in [
+        (
+            "if-else-assign",
+            "pub fn f(n: U32) -> Str {\n    var text: Str = \"\"\n    if n == 0 {\n        text = \"zero\"\n    } else {\n        text = \"other\"\n    }\n    text\n}\n",
+        ),
+        (
+            "match-arm-assign",
+            "pub fn f(n: U32) -> Str {\n    var text: Str = \"\"\n    match n {\n        0 => {\n            text = \"zero\"\n        }\n        x => {\n            text = \"other\"\n        }\n    }\n    text\n}\n",
+        ),
+        (
+            "int-assign-in-branch",
+            "pub fn f(n: U32) -> Str {\n    var out = 0\n    if n == 0 {\n        out = 1\n    } else {\n        out = 2\n    }\n    \"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A mismatched literal — an integer into a `Str` place — diagnoses
+    // instead of passing.
+    let output = run_check(
+        "pub fn f(n: U32) -> Str {\n    var text: Str = \"\"\n    if n == 0 {\n        text = 1\n    }\n    text\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "mismatched assignment must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn enum_field_assignment_place_checks() {
+    // `updated.room = Room.Archive` — assigning an enum value into a
+    // record field projection — resolves the place through the nominal
+    // projection map exactly like reads do, so the right side checks
+    // through the shared nominal walk. State machines mutate enum state
+    // fields constantly; the shape is their core idiom.
+    for (label, source) in [
+        (
+            "constructor-right-side",
+            "enum R {\n    A\n    B\n}\n\ntype S {\n    room: R\n}\n\npub fn f(state: S) -> U32 {\n    var updated = state\n    updated.room = R.B\n    0\n}\n",
+        ),
+        (
+            "copy-right-side",
+            "enum R {\n    A\n    B\n}\n\ntype S {\n    room: R\n}\n\npub fn f(state: S) -> U32 {\n    var updated = state\n    let r = R.B\n    updated.room = r\n    0\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
 fn tuple_match_constructor_leaf_patterns_check() {
     // `(Color.Red, x)` — a unit constructor leaf inside a tuple pattern —
     // narrows the arm to one variant of the element's enum: the leaf
