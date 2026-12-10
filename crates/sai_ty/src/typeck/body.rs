@@ -16653,6 +16653,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.record_expression_type(expression.hir_id, local_type);
                     return Ok(local_type);
                 }
+                // A keyed unit-variant operand — bare `None` or the
+                // qualified `Option.None` spelling — types as its enum's
+                // nominal identity without needing an annotation: a unit
+                // variant carries no payload, so there is no instantiation
+                // to infer. `rejection_reason(...) == None` compares the
+                // operands through exactly this path.
+                if let Some(def) = self
+                    .input
+                    .enum_unit_variant_sites
+                    .and_then(|sites| sites.get(&expression.hir_id))
+                    .copied()
+                {
+                    let local_type = LocalType::Nominal(def);
+                    self.record_expression_type(expression.hir_id, local_type);
+                    return Ok(local_type);
+                }
                 // A nested operand can be reached through several operand
                 // checks (e.g. once per comparison loop iteration); reuse
                 // the recorded type so a literal group created by the first

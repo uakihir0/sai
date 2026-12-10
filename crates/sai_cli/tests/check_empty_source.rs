@@ -39628,6 +39628,18 @@ fn core_option_equality_checks() {
             "field-against-constructor",
             "type M {\n    v: Option<U32>\n}\n\nfn f(m: M) -> Bool {\n    m.v == Some(1001)\n}\n",
         ),
+        (
+            "bare-none-comparison",
+            "fn f(x: Option<U32>) -> Bool {\n    x == None\n}\n",
+        ),
+        (
+            "bare-none-inequality",
+            "fn f(x: Option<U32>) -> Bool {\n    x != None\n}\n",
+        ),
+        (
+            "bare-none-call-result",
+            "enum Q {\n    Late\n    Missing\n}\n\nfn rr(i: U32) -> Option<Q> {\n    None\n}\n\nfn is_accepted(i: U32) -> Bool {\n    rr(i) == None\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);

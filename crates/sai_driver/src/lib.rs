@@ -21148,6 +21148,38 @@ fn check_function_body_primitive_local_block(
             }
         }
     }
+    // Constructors at return positions key their payload through the
+    // output instantiation regardless of whether any binding tracks a
+    // conflicting one — `Some(1)` as the tail of a `-> Option<U32>`
+    // body types at the output track even when the body's only other
+    // instantiation rides a parameter. The multi-instantiation flow
+    // verification below repeats this seeding for the bodies it
+    // covers; seeding is idempotent, so the overlap is harmless.
+    let output_instantiation_for_seeding = sig
+        .ret
+        .and_then(|ret| resolve_generic_nominal_instantiation(*ret, type_paths, symbols, inputs))
+        .map(|(_, instantiation)| instantiation);
+    if let Some(output_instantiation) = &output_instantiation_for_seeding {
+        if let ExprKind::Block(body_block) = body.value.kind {
+            if let Some(tail) = body_block.tail {
+                seed_expectation_constructors(
+                    tail,
+                    output_instantiation,
+                    &mut constructor_instantiations,
+                );
+            }
+            visit_block_expressions(body_block, &mut |expression| {
+                let ExprKind::Return(Some(operand)) = expression.kind else {
+                    return;
+                };
+                seed_expectation_constructors(
+                    operand,
+                    output_instantiation,
+                    &mut constructor_instantiations,
+                );
+            });
+        }
+    }
     if !multi_defs.is_empty() {
         if let ExprKind::Block(body_block) = body.value.kind {
             // Whitelisted uses: match scrutinee paths (pattern
