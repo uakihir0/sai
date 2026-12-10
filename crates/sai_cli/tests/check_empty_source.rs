@@ -39524,6 +39524,50 @@ fn tuple_match_literal_leaf_patterns_check() {
 }
 
 #[test]
+fn tuple_match_constructor_leaf_patterns_check() {
+    // `(Color.Red, x)` — a unit constructor leaf inside a tuple pattern —
+    // narrows the arm to one variant of the element's enum: the leaf
+    // resolves through the same scan-registered site a top-level
+    // constructor arm uses, keys against the element's nominal identity,
+    // and stays refutable exactly like a literal leaf.
+    for (label, source) in [
+        (
+            "constructor-first-leaf",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(pair: (D, U32)) -> U32 {\n    match pair {\n        (D.Up, b) => b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "constructor-both-leaves",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(pair: (D, D)) -> U32 {\n    match pair {\n        (D.Up, D.Down) => 1,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "inline-scrutinee",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(d: D, n: U32) -> U32 {\n    match (d, n) {\n        (D.Up, 0) => 0,\n        (x, y) => y,\n    }\n}\n",
+        ),
+        (
+            "mixed-constructor-literal",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(d: D, n: U32) -> U32 {\n    match (d, n) {\n        (D.Up, 0) => 1,\n        (x, y) => 0,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A constructor-leaf arm is refutable — without a catch-all the match
+    // is non-exhaustive.
+    let output = run_check(
+        "enum D {\n    Up\n    Down\n}\n\npub fn f(d: D, n: U32) -> U32 {\n    match (d, n) {\n        (D.Up, 0) => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn tuple_match_inline_scrutinee_checks() {
     // `match (a, b)` — an inline tuple construction as the scrutinee —
     // synthesizes the composite type element-wise exactly like an

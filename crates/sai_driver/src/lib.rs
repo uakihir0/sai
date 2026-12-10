@@ -18762,6 +18762,47 @@ fn check_function_body_primitive_local_block(
                             sai_hir::Span,
                         )> = Vec::new();
                         match arm.pat.kind {
+                            // Constructor leaves nested in tuple arm
+                            // patterns — `(Color.Red, x)` — resolve
+                            // through the same site machinery: collect
+                            // them like top-level constructors so the
+                            // kernel's tuple binder can key the leaf by
+                            // its own hir id.
+                            sai_hir::patterns::PatKind::Tuple(patterns) => {
+                                let mut stack: Vec<_> = patterns.iter().collect();
+                                while let Some(pattern) = stack.pop() {
+                                    match pattern.kind {
+                                        sai_hir::patterns::PatKind::Ctor {
+                                            path,
+                                            args,
+                                            has_rest,
+                                            ..
+                                        } => {
+                                            let spans = args
+                                                .map(|args| {
+                                                    args.iter()
+                                                        .filter_map(|arg| {
+                                                            arg.name.map(|name| name.span)
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                })
+                                                .unwrap_or_default();
+                                            ctor_sites.push((
+                                                pattern.hir_id,
+                                                path,
+                                                spans,
+                                                args,
+                                                has_rest,
+                                                pattern.span,
+                                            ));
+                                        }
+                                        sai_hir::patterns::PatKind::Tuple(nested) => {
+                                            stack.extend(nested.iter());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             sai_hir::patterns::PatKind::Ctor {
                                 path,
                                 args,
@@ -22895,6 +22936,12 @@ fn tuple_pattern_leaf_bindings_mode(
             // against the element type exactly like a top-level
             // literal arm, and their presence only narrows the arm.
             PatKind::Lit(_) if admit_literals => {}
+            // Unit constructor leaves — `(Color.Red, x)` — bind
+            // nothing either: the kernel keys the leaf's resolved
+            // variant site against the element's nominal identity,
+            // and the match-arm-only admission mirrors the literal
+            // rule since the leaf is refutable exactly alike.
+            PatKind::Ctor { args: None, .. } if admit_literals => {}
             PatKind::Wild => {}
             PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,

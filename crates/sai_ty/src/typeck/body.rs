@@ -3528,6 +3528,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     };
                     self.check_match_literal_pattern(literal, pattern.hir_id, primitive)?;
                 }
+                // A unit constructor leaf — `(Color.Red, x)` — narrows
+                // the arm to one variant of the element's enum: the
+                // scan-resolved site must name a payload-less variant
+                // of exactly that nominal type. The leaf binds nothing
+                // and never makes the arm irrefutable, mirroring the
+                // literal leaf rule.
+                PatKind::Ctor { args: None, .. } => {
+                    let LocalType::Nominal(enum_def) = element_type else {
+                        return Err(());
+                    };
+                    let Some(site) = self
+                        .input
+                        .enum_pattern_sites
+                        .and_then(|sites| sites.get(&pattern.hir_id))
+                    else {
+                        return Err(());
+                    };
+                    if site.def != enum_def
+                        || site.variant == usize::MAX
+                        || !site.payload.is_empty()
+                        || site.record.is_some()
+                    {
+                        return Err(());
+                    }
+                }
                 PatKind::Wild => {}
                 PatKind::Binding {
                     mode: mode @ (BindingMode::Value | BindingMode::Var),
