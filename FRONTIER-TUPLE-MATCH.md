@@ -1,46 +1,44 @@
-# Tuple-scrutinee match leaf patterns — next slice (9 corpus pkgs)
+# Tuple-scrutinee match leaf patterns — epic status (updated post-#721)
 
-## Probe-established boundary (all confirmed, binary post-#720)
+## DONE — PR #721 (open, stacked on #720)
 
-- `match pair { (a, b) => a + b }` binding-only tuple destructuring: PASS
-  (kernel machinery exists — tuple_match_patterns_destructure_leaf_wise tests)
-- `(0, b)` / `(a, 0)` literal leaves: FAIL — even all-primitive tuples
-- `(R.A, true)` enum constructor leaves: FAIL
-- tuple scrutinee form irrelevant: param, bound, inline all fail identically
-- nested scalar matches as workaround: PASS
-- Corpus: 9 pure-logic pkgs match `match \(` — accessible-audio-release-auditor,
-  civic-service-request-triage, clockwork-escape-room, drinking-water-incident-
-  coordinator, ipv4-subnet-planner, key-rotation-readiness-auditor,
-  offline-field-sync-reconciler, railway-interlocking-auditor,
-  spaceflight-mission-operations. State-machine (state, action) idiom.
+- Literal leaves `(0, b)` in tuple patterns: kernel+scan+refutability, merged
+  shape `(0,0)=>0, (x,y)=>x+y` passes; missing catch-all correctly rejects.
+- Inline tuple scrutinees `match (a, b)`: kernel synthesizes composite type
+  element-wise like unannotated let initializer; scan admits element-wise.
+  BOTH check_match_stmt and check_match_tail needed separate dispatch cases
+  (tail-position matches do NOT go through check_match_stmt!)
 
-## Slice: literal/constructor leaf patterns inside tuple destructuring
+## REMAINING — constructor leaves `(Room.Workshop, Action.Look)`
 
-Kernel tuple pattern machinery exists (body.rs CompositeType::Tuple 147-167,
-kind-mismatch diagnostics ~403-440). Work needed: leaf-wise literal/ctor
-comparison + partial-coverage exhaustiveness ((0,b) doesn't cover all → `_`
-arm required and must be understood as covering the remainder). Check scan-
-side admission too — primitive_match_tail_shape_is_supported may gate the
-leaf shapes before the kernel even runs.
+- The actual corpus idiom in all 9 packages. Probe tm-inline-enum FAILs.
+- Kernel: bind_tuple_pattern handles Lit/Wild/Binding/Tuple/Slice only —
+  no PatKind::Ctor leaf case. Element types would be LocalType::Nominal.
+  Enum machinery (check_enum_match_arms, validate/install ctor patterns)
+  exists at arm level but is elaborate; leaf-level reuse is the work.
+- Scan: tuple_pattern_leaf_bindings_mode rejects Ctor leaves (falls to `_`).
+  enum_pattern_sites keyed by hir_id is the admission key. Note the mode fn
+  takes no `inputs` — signature extension needed.
+- Refutability: ctor leaf => refutable arm => catch-all still required
+  (consistent with literal leaves; NO cross-product exhaustiveness analysis
+  in stage-0 scope).
+- UNSOLVED SUB-BINDING question: payload-carrying ctor leaves like
+  `(Action.Move(x), _)` — payload binding install leaf-wise. Recommend
+  unit-only first slice.
 
-## Corpus scan infrastructure (this turn)
+## Known gap (pinned, not blocking corpus): literal-inference corner
 
-- /tmp/ownerscan.sh + SAI_DEBUG_OWNERS=1 env var (instrumented in cli.rs
-  coverage gates, UNCOMMITTED on devin/callrecv-builtin-method — decide
-  whether to keep; currently it prints only FIRST failing owner because
-  .all() short-circuits)
-- /tmp/owner-map.txt: full per-package first-owner map. Roughly half show
-  a visible body owner; half NO-OWNER-VISIBLE (gated before body coverage —
-  signature-level or earlier: borrow params live here!)
-- Corpus still 8/110 post array-slices+builtin-methods: multi-gating universal.
+let-bound literal elements + literal leaves fail: `let a = 1; match (a, b)
+{ (0, 0) => .. }` FAILS while param-element equivalent passes. Suspected:
+element type is a literal-inference type (LiteralVariable) and
+bind_tuple_pattern's Lit case requires LocalType::Concrete. tm-lit-scrut /
+tm-bind-elem probes document. Corpus elements are enum/field typed — low
+priority.
 
-## Negative knowledge (all PASS already — do not re-probe)
+## Verification facts
 
-expr indexing xs[i-1], index assignment xs[i]=xs[i-1], record field assignment
-through var copies, `not` operator, array literals of records with enum/str
-fields, enum-field records in general.
-
-## Str methods: len/is_empty only per stage-1 spec — split_whitespace/
-contains/count are all unimplemented (probe-confirmed FAIL). Core-library
-scope decision, not a bug. corpus-search-ranker needs it + borrow mut — skip
-that package.
+- tuple param type syntax `(U32, U32)` is valid in signatures.
+- Probe harness: single .sai files in /tmp/sai-multiinst with `// want PASS`
+  first line (NOT ## — # is not a comment char!). Statements are newline-
+  terminated (no semicolons). Types capitalized: U32 not u32.
+- Shard post-#721: 832/832.
