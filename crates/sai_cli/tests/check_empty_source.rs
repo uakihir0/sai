@@ -39483,3 +39483,42 @@ fn builtin_methods_on_direct_call_receivers_check() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn tuple_match_literal_leaf_patterns_check() {
+    // `(0, b)` — a literal leaf inside a tuple pattern — checks against
+    // the element type exactly like a top-level literal arm: the arm is
+    // refutable, so the match still needs a genuine catch-all, and a
+    // type-mismatched leaf diagnoses instead of gating.
+    for (label, source) in [
+        (
+            "literal-first-leaf",
+            "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (0, b) => b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "literal-second-leaf",
+            "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (a, 0) => a,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "both-leaves-literal",
+            "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (0, 0) => 1,\n        _ => 0,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A literal-leaf arm is refutable — without a catch-all the match is
+    // non-exhaustive.
+    let output = run_check(
+        "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (0, b) => b,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

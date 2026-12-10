@@ -22869,8 +22869,32 @@ fn tuple_pattern_leaf_bindings(
     patterns: &[sai_hir::patterns::Pat<'_>],
     bindings: &mut HashSet<sai_hir::BindingId>,
 ) -> bool {
+    tuple_pattern_leaf_bindings_mode(patterns, bindings, true)
+}
+
+/// Whether every leaf of a tuple-shaped pattern is irrefutable —
+/// wildcards, plain bindings, and recursively irrefutable nested
+/// patterns. A single literal leaf makes the whole pattern refutable,
+/// so the arm can never serve as the catch-all.
+fn tuple_pattern_leaves_irrefutable(patterns: &[sai_hir::patterns::Pat<'_>]) -> bool {
+    patterns.iter().all(|pattern| match pattern.kind {
+        PatKind::Wild | PatKind::Binding { sub: None, .. } => true,
+        PatKind::Tuple(nested) => tuple_pattern_leaves_irrefutable(nested),
+        _ => false,
+    })
+}
+
+fn tuple_pattern_leaf_bindings_mode(
+    patterns: &[sai_hir::patterns::Pat<'_>],
+    bindings: &mut HashSet<sai_hir::BindingId>,
+    admit_literals: bool,
+) -> bool {
     for pattern in patterns {
         match pattern.kind {
+            // Literal leaves bind nothing — the kernel checks them
+            // against the element type exactly like a top-level
+            // literal arm, and their presence only narrows the arm.
+            PatKind::Lit(_) if admit_literals => {}
             PatKind::Wild => {}
             PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -22881,7 +22905,7 @@ fn tuple_pattern_leaf_bindings(
                 bindings.insert(binding);
             }
             PatKind::Tuple(nested) => {
-                if !tuple_pattern_leaf_bindings(nested, bindings) {
+                if !tuple_pattern_leaf_bindings_mode(nested, bindings, admit_literals) {
                     return false;
                 }
             }
@@ -22893,8 +22917,8 @@ fn tuple_pattern_leaf_bindings(
                 if matches!(rest, Some(Some(_))) {
                     return false;
                 }
-                if !tuple_pattern_leaf_bindings(before, bindings)
-                    || !tuple_pattern_leaf_bindings(after, bindings)
+                if !tuple_pattern_leaf_bindings_mode(before, bindings, admit_literals)
+                    || !tuple_pattern_leaf_bindings_mode(after, bindings, admit_literals)
                 {
                     return false;
                 }
@@ -28191,7 +28215,11 @@ fn primitive_match_tail_shape_is_supported(
                 if !tuple_pattern_leaf_bindings(patterns, &mut extended) {
                     return false;
                 }
-                catch_all = arm.guard.is_none();
+                // A literal leaf anywhere in the pattern makes the arm
+                // refutable — it never catches all, so the match still
+                // needs a genuine catch-all arm like a scalar literal
+                // arm does.
+                catch_all = arm.guard.is_none() && tuple_pattern_leaves_irrefutable(patterns);
                 arm_bindings = Some(extended);
             }
             // Slice patterns over array scrutinees — `[a, b]` /

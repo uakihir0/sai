@@ -4226,12 +4226,17 @@ fn check_public_function_body_coverage(
                 .all(|owner| owner.path_resolution().is_ok() && owner.record_field_types_validate())
         })
         && function_resolutions.owners().iter().all(|owner| {
-            owner
-                .body_type_check()
-                .is_ok_and(sai_driver::FunctionBodyTypeCheck::is_supported)
-                && owner
-                    .resolution()
-                    .is_ok_and(|resolution| resolution.diagnostics.is_empty())
+            ({
+                let supported = owner
+                    .body_type_check()
+                    .is_ok_and(sai_driver::FunctionBodyTypeCheck::is_supported);
+                if !supported && std::env::var_os("SAI_DEBUG_OWNERS").is_some() {
+                    eprintln!("UNSUPPORTED-FN-OWNER {:?}", owner.owner());
+                }
+                supported
+            }) && owner
+                .resolution()
+                .is_ok_and(|resolution| resolution.diagnostics.is_empty())
                 && owner.lowering_diagnostics().is_empty()
         })
 }
@@ -4412,12 +4417,17 @@ fn check_mixed_public_item_coverage(
                 .all(|owner| owner.path_resolution().is_ok() && owner.record_field_types_validate())
         })
         && function_resolutions.owners().iter().all(|owner| {
-            owner
-                .body_type_check()
-                .is_ok_and(sai_driver::FunctionBodyTypeCheck::is_supported)
-                && owner
-                    .resolution()
-                    .is_ok_and(|resolution| resolution.diagnostics.is_empty())
+            ({
+                let supported = owner
+                    .body_type_check()
+                    .is_ok_and(sai_driver::FunctionBodyTypeCheck::is_supported);
+                if !supported && std::env::var_os("SAI_DEBUG_OWNERS").is_some() {
+                    eprintln!("UNSUPPORTED-FN-OWNER {:?}", owner.owner());
+                }
+                supported
+            }) && owner
+                .resolution()
+                .is_ok_and(|resolution| resolution.diagnostics.is_empty())
                 && owner.lowering_diagnostics().is_empty()
         })
         && method_resolutions.owners().iter().all(|impl_owner| {

@@ -3517,6 +3517,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<(), ()> {
         for (pattern, element_type) in patterns.iter().zip(element_types.iter().copied()) {
             match pattern.kind {
+                // A literal leaf — `(0, b)` — checks against the
+                // element type exactly like a top-level literal arm
+                // checks against the scrutinee: the leaf never binds,
+                // and a mismatch diagnoses at the leaf rather than
+                // gating the arm.
+                PatKind::Lit(literal) => {
+                    let LocalType::Concrete(primitive) = element_type else {
+                        return Err(());
+                    };
+                    self.check_match_literal_pattern(literal, pattern.hir_id, primitive)?;
+                }
                 PatKind::Wild => {}
                 PatKind::Binding {
                     mode: mode @ (BindingMode::Value | BindingMode::Var),
@@ -12076,6 +12087,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// unguarded arm exhausts the match and later arms diagnose
     /// unreachable (spec 6.21.2, 6.22). Guards make their arm
     /// refutable; a match whose arms are all guarded is non-exhaustive.
+    /// Whether every leaf of a destructuring arm pattern is
+    /// irrefutable — wildcards, plain bindings, and recursively
+    /// irrefutable nested patterns. A single literal leaf makes the
+    /// whole pattern refutable, so the arm can never serve as the
+    /// catch-all.
+    fn tuple_arm_pattern_irrefutable(pattern: &Pat<'hir>) -> bool {
+        match pattern.kind {
+            PatKind::Wild
+            | PatKind::Binding {
+                mode: BindingMode::Value | BindingMode::Var,
+                sub: None,
+                ..
+            } => true,
+            PatKind::Tuple(nested) => nested.iter().all(Self::tuple_arm_pattern_irrefutable),
+            // A slice pattern on a fixed-length array is irrefutable
+            // when its leaves are: the rest marker only absorbs the
+            // middle of a length the array type already fixes.
+            PatKind::Slice { before, after, .. } => before
+                .iter()
+                .chain(after.iter())
+                .all(Self::tuple_arm_pattern_irrefutable),
+            _ => false,
+        }
+    }
+
     fn check_tuple_match_arms(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
@@ -12225,7 +12261,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             };
             guard_result?;
             body_result?;
-            if arm.guard.is_none() {
+            // Only an irrefutable unguarded arm exhausts the match:
+            // literal leaves anywhere in a destructuring pattern make
+            // it refutable, so the arm matches conditionally exactly
+            // like a scalar literal arm does.
+            if arm.guard.is_none() && Self::tuple_arm_pattern_irrefutable(&arm.pat) {
                 exhaustive = true;
             }
         }
