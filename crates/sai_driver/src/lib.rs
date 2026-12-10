@@ -22863,6 +22863,13 @@ fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
         // bottoms out at the same local the kernel types through
         // the projection tables.
         ExprKind::Field { base, .. } => primitive_method_receiver_is_chain(base),
+        // An indexed receiver — `ordered[position].unwrap()` — chains
+        // exactly like the projections above it: the kernel types the
+        // index walk through the composite array's element type, so
+        // the builtin method table validates the receiver exactly as
+        // it does for a path. The corpus's dominant `unwrap` receiver
+        // shape is this chain.
+        ExprKind::Index(base, _) => primitive_method_receiver_is_chain(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {
@@ -22890,6 +22897,7 @@ fn primitive_method_receiver_root_path<'hir>(expression: &HirExpr<'hir>) -> Opti
         // local the projection does; the kernel types the receiver
         // leaf through the projection tables either way.
         ExprKind::Field { base, .. } => primitive_method_receiver_root_path(base),
+        ExprKind::Index(base, _) => primitive_method_receiver_root_path(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {

@@ -37274,6 +37274,18 @@ fn option_unwrap_checks() {
             "pub fn f(x: Option<U32>) -> U32 {\nx.unwrap() + 1\n}\n",
         ),
         (
+            "indexed array element receiver",
+            "pub fn f(arr: Array<Option<U32>, 2>, i: USize) -> U32 {\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "indexed receiver through a binding",
+            "pub fn f(arr: Array<Option<U32>, 2>, i: USize) -> U32 {\nlet x = arr[i]\nx.unwrap()\n}\n",
+        ),
+        (
+            "match on indexed element",
+            "pub fn f(arr: Array<Option<U32>, 2>, i: USize) -> U32 {\nmatch arr[i] {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
             "unwrap in match arm",
             "pub fn f(x: Option<U32>) -> U32 {\nmatch x {\nOption.Some(v) => v,\nOption.None => x.unwrap(),\n}\n}\n",
         ),
