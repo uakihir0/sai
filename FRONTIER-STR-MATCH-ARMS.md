@@ -40,3 +40,15 @@ probes in /tmp/sai-multiinst: str-inmatch (want PASS, currently FAIL),
 str-varassign, tm-block-arm (both PASS already). Binary note: the committed
 binary post-#721 lacks SAI_DEBUG_OWNERS instrumentation (removed from PR);
 patch saved at /tmp/owner-instrumentation.patch — apply locally when needed.
+
+## CRITICAL UPDATE — not match-specific at all
+
+`str-inif` FAIL: the same Str assignment inside if/else branches gates too!
+`var text: Str = ""` + conditional assignment in ANY branch body is gated,
+while U32 mutation inside branches works (tm-block-arm PASS) and
+unconditional Str assignment works (str-varassign PASS). This is a general
+Str-family x branch-body admission gap — conditional text selection is
+ubiquitous in corpus packages, likely a LARGER frontier than tuple match.
+Priority: highest. Investigate str_admissions seeding across branch
+boundaries (lib.rs:22120) and how primitive_if_branch_tail admission
+treats assignments to outer Str vars.
