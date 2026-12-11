@@ -16536,7 +16536,7 @@ fn check_function_body_primitive_local_block(
                 if let Some((_, receiver_def)) = record_receiver {
                     transitive_pending.push(receiver_def);
                 }
-                let mut push_mention_roots = |ty: Ty<'_>, pending: &mut Vec<sai_hir::DefId>| {
+                let push_mention_roots = |ty: Ty<'_>, pending: &mut Vec<sai_hir::DefId>| {
                     if let Some(def) = resolve_record_type_def(ty, type_paths) {
                         pending.push(def);
                     }
@@ -16588,7 +16588,7 @@ fn check_function_body_primitive_local_block(
                 // spell. The walk covers nested blocks exactly like
                 // the let-annotation seeding above.
                 {
-                    let mut collect_let_mention_roots =
+                    let collect_let_mention_roots =
                         |block: &HirBlock<'_>, pending: &mut Vec<sai_hir::DefId>| {
                             for stmt in block.stmts {
                                 if let StmtKind::Let { ty: Some(ty), .. } = stmt.kind {
@@ -21703,7 +21703,7 @@ fn check_function_body_primitive_local_block(
     if !callsite_output_instantiations.is_empty() {
         if let ExprKind::Block(body_block) = body.value.kind {
             let mut unverifiable_output_flow = false;
-            let mut verify_output_positions = |block: &HirBlock<'_>, unverifiable: &mut bool| {
+            let verify_output_positions = |block: &HirBlock<'_>, unverifiable: &mut bool| {
                 for stmt in block.stmts {
                     let (target_binding, rhs) = match stmt.kind {
                         StmtKind::Let { pat, init, .. } => {
@@ -21813,7 +21813,7 @@ fn check_function_body_primitive_local_block(
             // Whitelisted uses: match scrutinee paths (pattern
             // substitution resolves them per-site) and copy/initializer
             // positions whose ends resolve to the same instantiation.
-            let mut collect_copy_ends =
+            let collect_copy_ends =
                 |block: &HirBlock<'_>,
                  whitelisted: &mut HashSet<HirId>,
                  binding_instantiations: &HashMap<
@@ -26043,10 +26043,7 @@ fn resolve_record_type_def(
 fn resolve_nominal_instantiation_argument(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
-    symbols: &Interner,
-    inputs: &CurrentOwnerInputs,
 ) -> Option<InstantiationLeaf> {
-    let _ = symbols;
     let TyKind::Path(path) = ty.kind else {
         return None;
     };
@@ -26125,12 +26122,7 @@ fn resolve_generic_nominal_instantiation(
                             ConstLiteralType::Unit => Some(InstantiationLeaf::Unit),
                         })
                         .or_else(|| {
-                            resolve_nominal_instantiation_argument(
-                                *arg_ty,
-                                Some(type_paths),
-                                symbols,
-                                inputs,
-                            )
+                            resolve_nominal_instantiation_argument(*arg_ty, Some(type_paths))
                         })?,
                 );
             }
@@ -32140,7 +32132,6 @@ enum TransparentGenericType {
 /// once per substitution exactly like a non-generic function.
 #[derive(Clone, Debug)]
 struct TransparentGenericSignature {
-    owner: OwnerId,
     /// The function's own type parameters in declaration order.
     type_params: Vec<DefId>,
     parameters: Vec<TransparentGenericType>,
@@ -32154,7 +32145,6 @@ struct TransparentGenericSignature {
 /// composite or applied positions — yields no signature at all, and
 /// the function gates exactly as before.
 fn transparent_generic_signature(
-    owner: OwnerId,
     sig: sai_hir::body::FnSig<'_>,
     generics: sai_hir::types::Generics<'_>,
     type_paths: &TypeOwnerPathResolution,
@@ -32218,7 +32208,6 @@ fn transparent_generic_signature(
         Some(ret) => position(*ret)?,
     };
     Some(TransparentGenericSignature {
-        owner,
         type_params,
         parameters,
         output,
@@ -36018,7 +36007,7 @@ fn str_literal_family_init(
     match init.kind {
         ExprKind::Lit(Lit::Str(_)) => return Ok(Some(("`Str`", Vec::new()))),
         ExprKind::FormatString(pieces)
-            if str_format_string_pieces_supported(pieces, locals, str_bindings, inputs) =>
+            if str_format_string_pieces_supported(pieces, locals, inputs) =>
         {
             let diagnostics = str_format_piece_literal_diagnostics(
                 owner.id, pieces, symbols, inputs, snapshot, target_cfg,
@@ -41945,8 +41934,7 @@ fn str_stmt_expr_unit(
                     | ExprKind::Continue { .. }
                     | ExprKind::If { .. }
                     | ExprKind::Match { .. }
-                    | ExprKind::Loop { .. }
-                    | ExprKind::Block(_) => str_stmt_expr_unit(
+                    | ExprKind::Loop { .. } => str_stmt_expr_unit(
                         owner,
                         return_ty,
                         arm.body,
@@ -42458,7 +42446,6 @@ fn str_format_piece_literal_diagnostics(
 fn str_format_string_pieces_supported(
     pieces: &[FmtPiece<'_>],
     locals: &LocalResolution,
-    str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
 ) -> bool {
     pieces.iter().all(|piece| match piece {
@@ -42504,7 +42491,7 @@ fn str_pure_init_family(
         ExprKind::Field { .. } => str_self_field_projected_family(init, inputs),
         ExprKind::Lit(Lit::Str(_)) => Some("`Str`"),
         ExprKind::FormatString(pieces)
-            if str_format_string_pieces_supported(pieces, locals, str_bindings, inputs) =>
+            if str_format_string_pieces_supported(pieces, locals, inputs) =>
         {
             Some("`Str`")
         }
@@ -45962,7 +45949,7 @@ fn check_function_str_tail(
     let format_string_tail = matches!(tail.kind, ExprKind::FormatString(_))
         && match tail.kind {
             ExprKind::FormatString(pieces) => {
-                str_format_string_pieces_supported(pieces, locals, str_bindings, inputs)
+                str_format_string_pieces_supported(pieces, locals, inputs)
             }
             _ => false,
         };
@@ -57810,7 +57797,6 @@ impl RootDatabase {
             // checks once per instantiation like a non-generic function.
             if !generics.params.is_empty() || !generics.where_preds.is_empty() {
                 if let Some(signature) = transparent_generic_signature(
-                    descriptor.owner,
                     sig,
                     generics,
                     &type_paths,
@@ -58826,27 +58812,27 @@ impl RootDatabase {
                     // finite values, NAN the canonical quiet NaN.
                     let value = match (family, kind) {
                         (f, "INFINITY") if f == "F32" => ConstScalarValue::Float32(f32::INFINITY),
-                        (f, "INFINITY") => ConstScalarValue::Float64(f64::INFINITY),
+                        (_, "INFINITY") => ConstScalarValue::Float64(f64::INFINITY),
                         (f, "NEG_INFINITY") if f == "F32" => {
                             ConstScalarValue::Float32(f32::NEG_INFINITY)
                         }
-                        (f, "NEG_INFINITY") => ConstScalarValue::Float64(f64::NEG_INFINITY),
+                        (_, "NEG_INFINITY") => ConstScalarValue::Float64(f64::NEG_INFINITY),
                         (f, "MIN_POSITIVE") if f == "F32" => {
                             ConstScalarValue::Float32(f32::MIN_POSITIVE)
                         }
-                        (f, "MIN_POSITIVE") => ConstScalarValue::Float64(f64::MIN_POSITIVE),
+                        (_, "MIN_POSITIVE") => ConstScalarValue::Float64(f64::MIN_POSITIVE),
                         (f, "NAN") if f == "F32" => ConstScalarValue::Float32(f32::NAN),
-                        (f, "NAN") => ConstScalarValue::Float64(f64::NAN),
+                        (_, "NAN") => ConstScalarValue::Float64(f64::NAN),
                         (f, "MIN") if f == "F32" => ConstScalarValue::Float32(f32::MIN),
-                        (f, "MIN") => ConstScalarValue::Float64(f64::MIN),
+                        (_, "MIN") => ConstScalarValue::Float64(f64::MIN),
                         (f, "MAX") if f == "F32" => ConstScalarValue::Float32(f32::MAX),
-                        (f, "MAX") => ConstScalarValue::Float64(f64::MAX),
+                        (_, "MAX") => ConstScalarValue::Float64(f64::MAX),
                         (f, "EPSILON") if f == "F32" => ConstScalarValue::Float32(f32::EPSILON),
-                        (f, "EPSILON") => ConstScalarValue::Float64(f64::EPSILON),
+                        (_, "EPSILON") => ConstScalarValue::Float64(f64::EPSILON),
                         (f, "PI") if f == "F32" => ConstScalarValue::Float32(std::f32::consts::PI),
-                        (f, "PI") => ConstScalarValue::Float64(std::f64::consts::PI),
+                        (_, "PI") => ConstScalarValue::Float64(std::f64::consts::PI),
                         (f, "E") if f == "F32" => ConstScalarValue::Float32(std::f32::consts::E),
-                        (f, "E") => ConstScalarValue::Float64(std::f64::consts::E),
+                        (_, "E") => ConstScalarValue::Float64(std::f64::consts::E),
                         _ => continue,
                     };
                     let def = DefId::from_foreign(core_package, sai_hir::DefIndex::from_raw(index));
@@ -63000,14 +62986,6 @@ impl RootDatabase {
                         &hir_owner,
                         &path_resolution,
                     );
-                    if let LocalRecordFieldTypesProjection::Unsupported { reason, .. } = &projection
-                    {
-                    }
-                    if let LocalRecordFieldTypesProjection::Supported { fields, .. } = &projection {
-                        for field in fields.iter() {
-                            if let Err(err) = &field.ty {}
-                        }
-                    }
                     Some(projection)
                 } else {
                     None
