@@ -37741,6 +37741,140 @@ fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn local_constructor_prelude_named_types_shadow_builtin_fields() {
+    // A local record or enum named `Str` shadows the prelude in its own
+    // module. Field scans must not treat a field of that nominal type as
+    // the builtin string merely because the spellings match.
+    for (label, str_decl) in [
+        ("record", "pub type Str {\n    pub value: Bool\n}\n"),
+        ("enum", "pub enum Str {\n    A\n}\n"),
+    ] {
+        let source = format!(
+            "{}\n{}",
+            str_decl,
+            concat!(
+                "pub type Rec {\n    pub text: Str\n}\n\n",
+                "pub fn read(rec: Rec) -> Bool {\n    rec.text == \"\"\n}\n",
+            )
+        );
+        let output = run_check(&source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} named Str must keep nominal type identity:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn local_constructor_imported_prelude_named_types_shadow_builtin_fields() {
+    // Imports participate in the same module scope: `Label as Str` makes
+    // a `Str` field nominal even though the leaf's declared name is Label.
+    let source = concat!(
+        "use acme:empty/labels.{Label as Str}\n\n",
+        "pub type Rec {\n    pub text: Str\n}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n    rec.text == \"\"\n}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[(
+            "src/labels.sai",
+            "pub type Label {\n    pub value: Bool\n}\n",
+        )],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "imported Str shadow must keep nominal type identity:\n{stdout}"
+    );
+}
+
+#[test]
+fn local_enum_prelude_named_payloads_shadow_builtin_types() {
+    // Enum payload leaves use the same scope precedence: a local record
+    // named `Str` is the payload type, not the prelude string.
+    let source = concat!(
+        "pub type Str {\n    pub value: Bool\n}\n\n",
+        "pub enum Wrap {\n    V(Str)\n}\n\n",
+        "pub fn read(value: Wrap) -> Bool {\n",
+        "    match value {\n",
+        "        Wrap.V(text) => text == \"\"\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "enum payload must keep the shadowing nominal type:\n{stdout}"
+    );
+}
+
+#[test]
+fn local_generic_leaves_prefer_type_parameters_over_prelude_names() {
+    // Type parameters are declaration-local bindings even when their names
+    // spell prelude types. A parameter named `U32` instantiated with `Str`
+    // behaves as a string, and one named `Str` instantiated with `U32`
+    // behaves as a `U32`.
+    let primitive_named = concat!(
+        "pub type Holder<U32> {\n    pub value: U32\n}\n\n",
+        "pub fn read(boxed: Holder<Str>) -> Bool {\n",
+        "    boxed.value == \"\"\n",
+        "}\n",
+    );
+    let output = run_check(primitive_named, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "type parameter named U32 must substitute before the primitive name: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let str_named = concat!(
+        "pub enum Holder<Str> {\n    V(Str)\n}\n\n",
+        "pub fn read(holder: Holder<U32>) -> U32 {\n",
+        "    match holder {\n",
+        "        Holder.V(number) => number\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(str_named, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "type parameter named Str must substitute before the prelude string: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_generic_argument_prelude_named_type_shadows_builtin_leaf() {
+    // Scan-level generic argument text uses the same scope precedence as a
+    // direct field spelling: `Option<Str>` contains the local nominal `Str`,
+    // not the prelude string, when the module binds that name.
+    let source = concat!(
+        "pub type Str {\n    pub value: Bool\n}\n\n",
+        "pub type Rec {\n    pub item: Option<Str>\n}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n",
+        "    match rec.item {\n",
+        "        Option.Some(text) => text == \"\",\n",
+        "        Option.None => false\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "generic argument named Str must keep nominal type identity:\n{stdout}"
+    );
+}
+
+#[test]
 fn foreign_constructor_prelude_named_types_shadow_builtin_fields() {
     // A producer enum named `Str` shadows the prelude in its own
     // module. Foreign scans must not keep the builtin leaf type merely
