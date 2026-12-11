@@ -37742,30 +37742,146 @@ fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
 
 #[test]
 fn foreign_constructor_alias_fields_do_not_capture_consumer_names() {
-    // The producer field is a transparent alias, which this constructor
-    // slice does not support. A consumer record happening to use the same
-    // name must not become the field type: the name means what the
-    // producer module means, so the unsupported alias stays gated.
+    // Transparent aliases expand in the producer's scope. A consumer record
+    // with the same spelling must not become the field type: construction
+    // and projection both see the alias's scalar target.
     let util = "pub type Missing = U32\n\npub type Holder {\n    pub value: Missing\n}\n";
-    let source = "use acme:empty/util.{Holder}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn holder() -> I32 {\n    let holder = Holder(value: Missing(id: 1))\n    0\n}\n";
+    let source = "use acme:empty/util.{Holder}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn holder() -> U32 {\n    let holder = Holder(value: 1)\n    holder.value\n}\n";
     let output = run_check(source, "", &[("src/util.sai", util)], &[]);
-    assert_check_stays_gated(
-        &output,
-        "producer alias field captured by a consumer record",
+    assert!(
+        output.status.success(),
+        "producer alias fields must expand transparently: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
+}
+
+#[test]
+fn foreign_constructor_transparent_alias_fields_check() {
+    // Alias expansion uses the same fixpoint as other const-constructor
+    // positions: chained aliases, flat instantiation leaves, and aliases of
+    // nominal records all keep their exact target identity.
+    let util = concat!(
+        "pub type Missing = U32\n",
+        "pub type Chain = Missing\n\n",
+        "pub type Inner {\n    pub value: U32\n}\n\n",
+        "pub type InnerAlias = Inner\n\n",
+        "pub type Holder {\n",
+        "    pub scalar: Chain\n",
+        "    pub maybe: Option<Chain>\n",
+        "    pub inner: InnerAlias\n",
+        "}\n",
+    );
+    let source = concat!(
+        "use acme:empty/util.{Holder}\n\n",
+        "pub fn scalar(holder: Holder) -> U32 {\n    holder.scalar\n}\n",
+        "pub fn maybe(holder: Holder) -> U32 {\n",
+        "    match holder.maybe {\n",
+        "        Some(value) => value,\n",
+        "        None => 0,\n",
+        "    }\n",
+        "}\n",
+        "pub fn inner(holder: Holder) -> U32 {\n    holder.inner.value\n}\n",
+    );
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert!(
+        output.status.success(),
+        "transparent foreign alias fields must resolve end to end: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn foreign_module_qualified_alias_fields_check() {
+    // Module-qualified aliases use the producer's module member bindings as
+    // well: scalar targets expand in place, and nominal aliases retain the
+    // expanded record identity for projection.
+    let inner = concat!(
+        "pub type Meters = U32\n\n",
+        "pub type Inner {\n    pub value: U32\n}\n\n",
+        "pub type InnerAlias = Inner\n",
+    );
+    let model = concat!(
+        "use acme:empty/inner\n\n",
+        "pub type Holder {\n",
+        "    pub scalar: inner.Meters\n",
+        "    pub inner: inner.InnerAlias\n",
+        "}\n",
+    );
+    let source = concat!(
+        "use acme:empty/model.{Holder}\n\n",
+        "pub fn scalar(holder: Holder) -> U32 {\n    holder.scalar\n}\n",
+        "pub fn inner(holder: Holder) -> U32 {\n    holder.inner.value\n}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "module-qualified foreign aliases must resolve end to end: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn foreign_generic_leaves_prefer_type_parameters_over_same_named_types() {
+    // Generic parameters are declaration-local bindings. Neither a nominal
+    // type nor a transparent alias with the same spelling in the producer's
+    // module may capture a payload or record-field leaf.
+    for (label, shadow) in [
+        ("nominal", "pub type T {\n    pub id: U32\n}\n"),
+        ("alias", "pub type T = U32\n"),
+    ] {
+        let util = format!(
+            "{shadow}\npub type Holder<T> {{\n    pub value: T\n}}\n\npub enum Wrap<T> {{\n    V(T)\n}}\n"
+        );
+        let source = concat!(
+            "use acme:empty/util.{Holder, Wrap}\n\n",
+            "pub fn field(value: Holder<U32>) -> U32 {\n    value.value\n}\n",
+            "pub fn payload(value: Wrap<U32>) -> U32 {\n",
+            "    match value {\n",
+            "        Wrap.V(payload) => payload\n",
+            "    }\n",
+            "}\n",
+        );
+        let output = run_check(source, "", &[("src/util.sai", &util)], &[]);
+        assert!(
+            output.status.success(),
+            "{label}: declaration-local type parameters must win: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn foreign_distinct_alias_fields_stay_gated() {
+    // Distinct nominals remain outside the foreign record projection slice.
+    // A transparent alias must not launder one into the record/enum leaf
+    // identity used by that projection machinery.
+    let util = concat!(
+        "pub distinct UserId = U32\n\n",
+        "pub type UserAlias = UserId\n\n",
+        "pub type Holder {\n    pub value: UserAlias\n}\n",
+    );
+    let source = "use acme:empty/util.{Holder}\n\npub fn read(holder: Holder) -> U32 {\n    holder.value\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(&output, "distinct nominal behind a transparent alias");
 }
 
 #[test]
 fn foreign_enum_alias_payloads_do_not_capture_consumer_names() {
     // Enum payload leaves use the declaring module's meaning too. The
-    // alias payload is outside this slice; a consumer record with the
-    // same spelling must not make its fields projectable.
+    // consumer's same-named record must not capture a transparent scalar
+    // alias payload.
     let util = "pub type Missing = U32\n\npub enum Wrap {\n    V(Missing)\n}\n";
-    let source = "use acme:empty/util.{Wrap}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn payload_id(value: Wrap) -> U32 {\n    match value {\n        Wrap.V(payload) => payload.id\n    }\n}\n";
+    let source = "use acme:empty/util.{Wrap}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn payload_id(value: Wrap) -> U32 {\n    match value {\n        Wrap.V(payload) => payload\n    }\n}\n";
     let output = run_check(source, "", &[("src/util.sai", util)], &[]);
-    assert_check_stays_gated(
-        &output,
-        "producer alias enum payload captured by a consumer record",
+    assert!(
+        output.status.success(),
+        "producer alias enum payloads must expand transparently: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
