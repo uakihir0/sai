@@ -2699,8 +2699,8 @@ fn field_type_leaf_is_verifiable(
     ) {
         return true;
     }
-    if text == "Str" {
-        return !str_shadowed;
+    if text == "Str" && !str_shadowed {
+        return true;
     }
     if text == "()" {
         return true;

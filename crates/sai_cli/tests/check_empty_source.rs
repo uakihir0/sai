@@ -37851,6 +37851,30 @@ fn local_generic_leaves_prefer_type_parameters_over_prelude_names() {
 }
 
 #[test]
+fn local_generic_argument_prelude_named_type_shadows_builtin_leaf() {
+    // Scan-level generic argument text uses the same scope precedence as a
+    // direct field spelling: `Option<Str>` contains the local nominal `Str`,
+    // not the prelude string, when the module binds that name.
+    let source = concat!(
+        "pub type Str {\n    pub value: Bool\n}\n\n",
+        "pub type Rec {\n    pub item: Option<Str>\n}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n",
+        "    match rec.item {\n",
+        "        Option.Some(text) => text == \"\",\n",
+        "        Option.None => false\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "generic argument named Str must keep nominal type identity:\n{stdout}"
+    );
+}
+
+#[test]
 fn foreign_constructor_prelude_named_types_shadow_builtin_fields() {
     // A producer enum named `Str` shadows the prelude in its own
     // module. Foreign scans must not keep the builtin leaf type merely

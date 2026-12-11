@@ -26708,7 +26708,7 @@ fn resolve_text_instantiation_leaf(
     if let Some(primitive) = primitive_method_field_type(&normalized) {
         return Some(InstantiationLeaf::Primitive(primitive));
     }
-    if normalized == "Str" {
+    if normalized == "Str" && !*inputs.str_type_shadowed.borrow() {
         return Some(InstantiationLeaf::Str);
     }
     if normalized == "()" {
