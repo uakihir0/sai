@@ -13848,10 +13848,10 @@ fn foreign_direct_payload_leaf(direct: FunctionDirectType) -> ForeignPayloadLeaf
     })
 }
 
-/// Whether the foreign declaration's module scope binds this bare type
-/// spelling. User declarations and imports shadow prelude type names in type
-/// positions, so primitive-looking spellings must keep their user meaning.
-fn foreign_scope_shadows_type_name(
+/// Whether a module scope binds this bare type spelling. User declarations
+/// and imports shadow prelude type names in type positions, so
+/// primitive-looking spellings must keep their user meaning.
+fn module_scope_shadows_type_name(
     type_text: &str,
     module_scope: &Phase1ModuleScopes,
     symbols: &Interner,
@@ -13887,7 +13887,7 @@ fn foreign_payload_leaf(
     if let Some(index) = type_param_names.iter().position(|name| *name == normalized) {
         return Some(ForeignPayloadLeaf::Param(index));
     }
-    let prelude_shadowed = foreign_scope_shadows_type_name(trimmed, module_scope, symbols);
+    let prelude_shadowed = module_scope_shadows_type_name(trimmed, module_scope, symbols);
     if !prelude_shadowed && let Some(primitive) = primitive_method_field_type(trimmed) {
         return Some(ForeignPayloadLeaf::Resolved(
             sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive),
@@ -13989,7 +13989,7 @@ fn foreign_instantiation_leaf(
     if normalized.contains('<') || type_param_names.iter().any(|param| *param == normalized) {
         return None;
     }
-    let prelude_shadowed = foreign_scope_shadows_type_name(text, module_scope, symbols);
+    let prelude_shadowed = module_scope_shadows_type_name(text, module_scope, symbols);
     if !prelude_shadowed && let Some(primitive) = primitive_method_field_type(&normalized) {
         return Some(InstantiationLeaf::Primitive(primitive));
     }
@@ -14422,7 +14422,7 @@ fn scan_foreign_record_fields(
                         symbols,
                     );
                     let prelude_shadowed =
-                        foreign_scope_shadows_type_name(ty_text.as_str(), module_scope, symbols);
+                        module_scope_shadows_type_name(ty_text.as_str(), module_scope, symbols);
                     all_fields.insert(normalized_field.clone());
                     candidates.push(spelling.strip_prefix("r#").unwrap_or(&spelling).to_owned());
                     if let Some(index) = type_param_names.iter().position(|name| {
@@ -16229,6 +16229,7 @@ fn check_function_body_primitive_local_block(
     OwnerControlFlowResolutionError,
 > {
     *inputs.const_path_sites.borrow_mut() = const_path_types.cloned();
+    let str_type_shadowed = *inputs.str_type_shadowed.borrow();
     // Member-access consts (`helper.LIMIT`) desugar to the same leaves
     // `self.<field>` projections use: merge the const sites into the
     // projection maps so every existing Field-leaf admission accepts
@@ -17604,6 +17605,49 @@ fn check_function_body_primitive_local_block(
                                 _ => None,
                             }
                         };
+                        // Payload type names resolve from the inside out:
+                        // declaration-local parameters first, then nominal
+                        // types visible in the module, and only then the
+                        // prelude spellings. This keeps both a parameter and
+                        // a user type named `Str` from being captured by the
+                        // builtin string leaf.
+                        let resolve_payload_leaf = |trimmed: &str,
+                                                    enum_param_names: &[String],
+                                                    enum_instantiation: Option<
+                            &Vec<InstantiationLeaf>,
+                        >| {
+                            let normalized = sai_syntax::normalize_identifier(
+                                trimmed.strip_prefix("r#").unwrap_or(trimmed),
+                            );
+                            if enum_param_names.iter().any(|name| *name == normalized) {
+                                return substitute_param_leaf(
+                                    trimmed,
+                                    enum_param_names,
+                                    enum_instantiation,
+                                );
+                            }
+                            if let Some(def) = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(normalized.as_str()).copied())
+                            {
+                                return Some(sai_ty::typeck::body::ConstructorFieldType::Record(
+                                    def,
+                                ));
+                            }
+                            if let Some(primitive) = primitive_method_field_type(trimmed) {
+                                return Some(
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                        primitive,
+                                    ),
+                                );
+                            }
+                            if trimmed == "Str" && !str_type_shadowed {
+                                return Some(sai_ty::typeck::body::ConstructorFieldType::Str);
+                            }
+                            None
+                        };
                         let mut unit_variants = HashSet::new();
                         let mut tuple_variants: HashMap<
                             String,
@@ -17652,36 +17696,11 @@ fn check_function_body_primitive_local_block(
                                                 .chars()
                                                 .filter(|c| !c.is_whitespace())
                                                 .collect();
-                                            primitive_method_field_type(&trimmed)
-                                                .map(sai_ty::typeck::body::ConstructorFieldType::Primitive)
-                                                .or_else(|| {
-                                                    (trimmed == "Str").then_some(
-                                                        sai_ty::typeck::body::ConstructorFieldType::Str,
-                                                    )
-                                                })
-                                                .or_else(|| {
-                                                    let normalized =
-                                                        sai_syntax::normalize_identifier(
-                                                            trimmed
-                                                                .strip_prefix("r#")
-                                                                .unwrap_or(&trimmed),
-                                                        );
-                                                    inputs
-                                                        .record_type_defs
-                                                        .borrow()
-                                                        .as_ref()
-                                                        .and_then(|defs| {
-                                                            defs.get(normalized.as_str()).copied()
-                                                        })
-                                                        .map(sai_ty::typeck::body::ConstructorFieldType::Record)
-                                                })
-                                                .or_else(|| {
-                                                    substitute_param_leaf(
-                                                        &trimmed,
-                                                        &enum_param_names,
-                                                        enum_instantiation.as_ref(),
-                                                    )
-                                                })
+                                            resolve_payload_leaf(
+                                                &trimmed,
+                                                &enum_param_names,
+                                                enum_instantiation.as_ref(),
+                                            )
                                         })
                                         .collect();
                                     if let Some(payload) = payload {
@@ -17712,36 +17731,11 @@ fn check_function_body_primitive_local_block(
                                                 .chars()
                                                 .filter(|c| !c.is_whitespace())
                                                 .collect();
-                                            let leaf = primitive_method_field_type(&trimmed)
-                                                .map(sai_ty::typeck::body::ConstructorFieldType::Primitive)
-                                                .or_else(|| {
-                                                    (trimmed == "Str").then_some(
-                                                        sai_ty::typeck::body::ConstructorFieldType::Str,
-                                                    )
-                                                })
-                                                .or_else(|| {
-                                                    let normalized =
-                                                        sai_syntax::normalize_identifier(
-                                                            trimmed
-                                                                .strip_prefix("r#")
-                                                                .unwrap_or(&trimmed),
-                                                        );
-                                                    inputs
-                                                        .record_type_defs
-                                                        .borrow()
-                                                        .as_ref()
-                                                        .and_then(|defs| {
-                                                            defs.get(normalized.as_str()).copied()
-                                                        })
-                                                        .map(sai_ty::typeck::body::ConstructorFieldType::Record)
-                                                })
-                                                .or_else(|| {
-                                                    substitute_param_leaf(
-                                                        &trimmed,
-                                                        &enum_param_names,
-                                                        enum_instantiation.as_ref(),
-                                                    )
-                                                })?;
+                                            let leaf = resolve_payload_leaf(
+                                                &trimmed,
+                                                &enum_param_names,
+                                                enum_instantiation.as_ref(),
+                                            )?;
                                             Some((
                                                 sai_syntax::normalize_identifier(
                                                     name.strip_prefix("r#").unwrap_or(&name),
@@ -17828,26 +17822,20 @@ fn check_function_body_primitive_local_block(
                         for (field_name, type_text, spelling) in &parsed.fields {
                             all_fields.insert(field_name.clone());
                             candidates.push(spelling.clone());
-                            if let Some(primitive) = primitive_method_field_type(type_text) {
-                                fields.insert(field_name.clone(), primitive);
-                            } else if type_text == "Str" {
-                                str_fields.insert(field_name.clone());
-                            } else {
-                                let normalized_field_type = sai_syntax::normalize_identifier(
-                                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
-                                );
-                                // A parameter leaf substitutes through
-                                // the instantiation when it resolves to
-                                // a primitive; other leaves keep the
-                                // composite/nominal path.
-                                let param_index = record_param_names
-                                    .iter()
-                                    .position(|name| *name == normalized_field_type);
-                                let substitution = param_index.and_then(|index| {
-                                    record_instantiation
-                                        .as_ref()
-                                        .and_then(|inst| inst.get(index).copied())
-                                });
+                            let normalized_field_type = sai_syntax::normalize_identifier(
+                                type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
+                            );
+                            // Declaration-local parameters are the innermost
+                            // binding: even a parameter spelled `Str` must
+                            // substitute before the prelude spelling is
+                            // considered.
+                            let param_index = record_param_names
+                                .iter()
+                                .position(|name| *name == normalized_field_type);
+                            if let Some(index) = param_index {
+                                let substitution = record_instantiation
+                                    .as_ref()
+                                    .and_then(|inst| inst.get(index).copied());
                                 match substitution {
                                     Some(InstantiationLeaf::Primitive(primitive)) => {
                                         fields.insert(field_name.clone(), primitive);
@@ -17887,6 +17875,13 @@ fn check_function_body_primitive_local_block(
                                             .insert(field_name.clone(), normalized_field_type);
                                     }
                                 }
+                            } else if let Some(primitive) = primitive_method_field_type(type_text) {
+                                fields.insert(field_name.clone(), primitive);
+                            } else if type_text == "Str" && !str_type_shadowed {
+                                str_fields.insert(field_name.clone());
+                            } else {
+                                composite_type_texts
+                                    .insert(field_name.clone(), normalized_field_type);
                             }
                         }
                         let key = sai_syntax::normalize_identifier(
@@ -49928,6 +49923,10 @@ struct CurrentOwnerInputs {
     record_constructor_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
+    // Whether this inputs instance's module scope binds `Str`. Module
+    // bindings shadow the prelude, so constructor scans must not treat that
+    // spelling as the builtin string while this is set.
+    str_type_shadowed: std::cell::RefCell<bool>,
     // The owner-level body instantiation table — signature mentions
     // plus instantiations adopted from directly-called callees — set
     // before the body walk so the in-body scan seeding sees exactly
@@ -57619,6 +57618,7 @@ impl RootDatabase {
             array_field_projections: std::cell::RefCell::new(None),
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
+            str_type_shadowed: std::cell::RefCell::new(false),
             body_generic_instantiations: std::cell::RefCell::new(None),
             body_call_output_instantiations: std::cell::RefCell::new(None),
             body_call_signature_instantiations: std::cell::RefCell::new(None),
@@ -60095,6 +60095,14 @@ impl RootDatabase {
                                     // nominal identity through it.
                                     *inputs.receiver_method_signatures.borrow_mut() =
                                         Some(std::sync::Arc::clone(&receiver_method_signatures));
+                                    *inputs.str_type_shadowed.borrow_mut() =
+                                        module_scope.as_ref().ok().is_some_and(|scope| {
+                                            module_scope_shadows_type_name(
+                                                "Str",
+                                                scope,
+                                                &self.symbols,
+                                            )
+                                        });
                                     *inputs.record_type_defs.borrow_mut() = match &module_scope {
                                         Ok(module_scope) => Some(
                                             module_scope
@@ -70587,6 +70595,12 @@ impl RootDatabase {
                                         Some(std::sync::Arc::clone(&receiver_method_signatures));
                                     let const_type_aliases =
                                         &primitive_function_call_signature_aliases;
+                                    *inputs.str_type_shadowed.borrow_mut() =
+                                        module_scope_shadows_type_name(
+                                            "Str",
+                                            module_scope,
+                                            &self.symbols,
+                                        );
                                     *inputs.record_type_defs.borrow_mut() = Some(
                                         module_scope
                                             .scope
