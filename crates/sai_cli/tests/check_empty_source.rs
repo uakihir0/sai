@@ -26874,6 +26874,7 @@ fn format_string_piece_literals_check_ranges() {
     }
 }
 
+#[test]
 fn format_string_unsupported_pieces_remain_gated() {
     for source in [
         // Call interpolation pieces stay behind the stage gate.
@@ -26885,6 +26886,7 @@ fn format_string_unsupported_pieces_remain_gated() {
     }
 }
 
+#[test]
 fn str_scrutinee_match_check() {
     for source in [
         // String literal arms byte-compare against the `Str` scrutinee;
@@ -29809,7 +29811,7 @@ fn enum_matches_check_in_unit_and_initializer_positions() {
 #[test]
 fn enum_matches_check_variant_patterns() {
     // `match c` over an enum types variant patterns through the
-    /// driver's pattern-site table: unit and tuple variants with
+    // driver's pattern-site table: unit and tuple variants with
     // positional payload bindings, exhaustiveness over the declared
     // variants, and unreachable arms after a catch-all.
     let cases: &[(&str, &[(&str, usize)])] = &[
@@ -37175,6 +37177,7 @@ fn bare_prelude_variant_patterns_check() {
     );
 }
 
+#[test]
 fn core_option_result_resolve_and_check() {
     // The synthesized `sai:core` availability types resolve in type
     // position, construct through qualified variant paths, and match
