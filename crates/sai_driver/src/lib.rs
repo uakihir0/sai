@@ -9695,6 +9695,7 @@ fn composite_binding_shape_display(shape: &sai_ty::typeck::body::CompositeBindin
     use sai_ty::typeck::body::CompositeBindingShape;
     match shape {
         CompositeBindingShape::Primitive(primitive) => const_primitive_name(*primitive).to_string(),
+        CompositeBindingShape::Str => "Str".to_string(),
         CompositeBindingShape::Nominal(_) => "nominal".to_string(),
         CompositeBindingShape::Tuple(elements) => {
             let rendered = elements
@@ -18323,7 +18324,9 @@ fn check_function_body_primitive_local_block(
                                 sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
                                     Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
                                 }
-                                sai_ty::typeck::body::ConstructorArrayElem::Str => None,
+                                sai_ty::typeck::body::ConstructorArrayElem::Str => {
+                                    Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+                                }
                             };
                             if let Some(elem_shape) = elem_shape {
                                 composite_initial_bindings.insert(
@@ -21231,7 +21234,9 @@ fn check_function_body_primitive_local_block(
                             sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
                                 Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
                             }
-                            sai_ty::typeck::body::ConstructorArrayElem::Str => None,
+                            sai_ty::typeck::body::ConstructorArrayElem::Str => {
+                                Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+                            }
                         };
                         if let Some(elem_shape) = elem_shape {
                             composite_initial_bindings.insert(
@@ -23249,6 +23254,7 @@ fn check_function_body_primitive_local_block(
     // shape gate below consults it. `Str` lets anywhere in the body
     // seed the receiver set alongside the `Str` parameters.
     let mut str_call_receivers = str_admissions.locals.clone();
+    let mut inferred_str_array_bindings = HashSet::new();
     let mut str_call_scanned = HashSet::new();
     index_str_method_call_receivers(
         block,
@@ -23257,6 +23263,8 @@ fn check_function_body_primitive_local_block(
         symbols,
         type_paths,
         direct_call_signatures,
+        Some(&composite_initial_bindings),
+        &mut inferred_str_array_bindings,
         &mut str_call_receivers,
         &mut str_call_scanned,
     );
@@ -23267,6 +23275,8 @@ fn check_function_body_primitive_local_block(
         locals,
         inputs,
         symbols,
+        Some(&composite_initial_bindings),
+        Some(&inferred_str_array_bindings),
         &mut augmented_call_signatures,
     );
     let direct_call_signatures = if augmented_call_signatures.is_empty() {
@@ -33001,9 +33011,9 @@ fn nominal_composite_leaf_def(
 }
 
 /// Resolve a parameter type into the kernel's composite binding shape:
-/// primitive leaves resolve through the direct fragment, tuple elements
-/// and array element types recurse (spec 6.5.1/5.4.2). `Str` and nominal
-/// leaves stay outside this slice.
+/// primitive and `Str` leaves resolve through the direct fragment, tuple
+/// elements and array element types recurse (spec 6.5.1/5.4.2), and
+/// nominal leaves keep their exact definition identity.
 fn resolve_composite_binding_shape(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
@@ -33011,12 +33021,16 @@ fn resolve_composite_binding_shape(
     inputs: &CurrentOwnerInputs,
     target_cfg: &TargetCfg,
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
-    if let Some(FunctionDirectType::Primitive(primitive)) =
-        resolve_function_direct_type(ty, type_paths, symbols, inputs)
-    {
-        return Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
-            primitive,
-        ));
+    match resolve_function_direct_type(ty, type_paths, symbols, inputs) {
+        Some(FunctionDirectType::Primitive(primitive)) => {
+            return Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                primitive,
+            ));
+        }
+        Some(FunctionDirectType::Str) => {
+            return Some(sai_ty::typeck::body::CompositeBindingShape::Str);
+        }
+        _ => {}
     }
     match ty.kind {
         TyKind::Tuple(elements) if !elements.is_empty() => {
@@ -34212,6 +34226,7 @@ fn str_method_call_signatures(
         .filter(|(_, entry)| entry.family == "`Str`")
         .map(|(binding, _)| *binding)
         .collect();
+    let mut inferred_str_arrays = HashSet::new();
     let mut scanned = HashSet::new();
     index_str_method_call_receivers(
         block,
@@ -34220,15 +34235,55 @@ fn str_method_call_signatures(
         symbols,
         type_paths,
         call_signatures,
+        None,
+        &mut inferred_str_arrays,
         &mut receivers,
         &mut scanned,
     );
-    index_str_method_call_sites(block, &receivers, locals, inputs, symbols, &mut calls);
+    index_str_method_call_sites(
+        block,
+        &receivers,
+        locals,
+        inputs,
+        symbols,
+        None,
+        Some(&inferred_str_arrays),
+        &mut calls,
+    );
     if calls.len() > before {
         Some(calls)
     } else {
         None
     }
+}
+
+// Whether an unannotated array literal's elements all yield `Str`. This
+// deliberately mirrors the scalar `Str` initializer scan rather than the
+// kernel's full array unification: false negatives only gate, while any
+// over-admission still diagnoses in the kernel's element checks.
+fn str_array_literal_is_str(
+    elements: &[HirExpr<'_>],
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    str_bindings: &HashSet<sai_hir::BindingId>,
+    symbols: &Interner,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> bool {
+    !elements.is_empty()
+        && elements.iter().all(|element| {
+            let mut fuel = STR_LOOP_SCAN_FUEL;
+            str_shaped_local_init(
+                element,
+                locals,
+                inputs,
+                str_bindings,
+                symbols,
+                type_paths,
+                call_signatures,
+                &mut fuel,
+            )
+        })
 }
 
 // The `let` bindings whose initializer yields `Str` — the receivers a
@@ -34245,6 +34300,10 @@ fn index_str_method_call_receivers(
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    composite_initial_bindings: Option<
+        &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    >,
+    inferred_str_arrays: &mut HashSet<sai_hir::BindingId>,
     receivers: &mut HashSet<sai_hir::BindingId>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -34268,6 +34327,8 @@ fn index_str_method_call_receivers(
                     symbols,
                     type_paths,
                     call_signatures,
+                    composite_initial_bindings,
+                    inferred_str_arrays,
                     receivers,
                     scanned,
                 );
@@ -34279,7 +34340,36 @@ fn index_str_method_call_receivers(
                         )
                     });
                     let mut str_scan_fuel = STR_LOOP_SCAN_FUEL;
+                    let inferred_str_array = ty.is_none()
+                        && match init.kind {
+                            ExprKind::Array(elements) => str_array_literal_is_str(
+                                elements,
+                                locals,
+                                inputs,
+                                receivers,
+                                symbols,
+                                type_paths,
+                                call_signatures,
+                            ),
+                            ExprKind::Path(path) => {
+                                resolved_plain_local_path_binding(path, locals, inputs)
+                                    .is_some_and(|source| inferred_str_arrays.contains(&source))
+                            }
+                            _ => false,
+                        };
+                    if inferred_str_array {
+                        inferred_str_arrays.insert(binding);
+                    }
+                    let indexed_str = ty.is_none()
+                        && str_indexed_method_receiver_is_str(
+                            init,
+                            locals,
+                            inputs,
+                            composite_initial_bindings,
+                            Some(&*inferred_str_arrays),
+                        );
                     if str_annotated
+                        || indexed_str
                         || (ty.is_none()
                             && str_shaped_local_init(
                                 init,
@@ -34303,6 +34393,8 @@ fn index_str_method_call_receivers(
                         symbols,
                         type_paths,
                         call_signatures,
+                        composite_initial_bindings,
+                        inferred_str_arrays,
                         receivers,
                         scanned,
                     );
@@ -34316,6 +34408,8 @@ fn index_str_method_call_receivers(
                     symbols,
                     type_paths,
                     call_signatures,
+                    composite_initial_bindings,
+                    inferred_str_arrays,
                     receivers,
                     scanned,
                 );
@@ -34326,6 +34420,8 @@ fn index_str_method_call_receivers(
                     symbols,
                     type_paths,
                     call_signatures,
+                    composite_initial_bindings,
+                    inferred_str_arrays,
                     receivers,
                     scanned,
                 );
@@ -34338,6 +34434,8 @@ fn index_str_method_call_receivers(
                     symbols,
                     type_paths,
                     call_signatures,
+                    composite_initial_bindings,
+                    inferred_str_arrays,
                     receivers,
                     scanned,
                 );
@@ -34349,6 +34447,8 @@ fn index_str_method_call_receivers(
                         symbols,
                         type_paths,
                         call_signatures,
+                        composite_initial_bindings,
+                        inferred_str_arrays,
                         receivers,
                         scanned,
                     );
@@ -34361,6 +34461,8 @@ fn index_str_method_call_receivers(
                 symbols,
                 type_paths,
                 call_signatures,
+                composite_initial_bindings,
+                inferred_str_arrays,
                 receivers,
                 scanned,
             ),
@@ -34374,6 +34476,8 @@ fn index_str_method_call_receivers(
             symbols,
             type_paths,
             call_signatures,
+            composite_initial_bindings,
+            inferred_str_arrays,
             receivers,
             scanned,
         );
@@ -34392,6 +34496,10 @@ fn index_str_method_call_receivers_in_expr(
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    composite_initial_bindings: Option<
+        &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    >,
+    inferred_str_arrays: &mut HashSet<sai_hir::BindingId>,
     receivers: &mut HashSet<sai_hir::BindingId>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -34405,6 +34513,8 @@ fn index_str_method_call_receivers_in_expr(
             symbols,
             type_paths,
             call_signatures,
+            composite_initial_bindings,
+            inferred_str_arrays,
             receivers,
             scanned,
         ),
@@ -34415,6 +34525,8 @@ fn index_str_method_call_receivers_in_expr(
             symbols,
             type_paths,
             call_signatures,
+            composite_initial_bindings,
+            inferred_str_arrays,
             receivers,
             scanned,
         ),
@@ -34425,6 +34537,8 @@ fn index_str_method_call_receivers_in_expr(
             symbols,
             type_paths,
             call_signatures,
+            composite_initial_bindings,
+            inferred_str_arrays,
             receivers,
             scanned,
         ),
@@ -34435,6 +34549,8 @@ fn index_str_method_call_receivers_in_expr(
             symbols,
             type_paths,
             call_signatures,
+            composite_initial_bindings,
+            inferred_str_arrays,
             receivers,
             scanned,
         ),
@@ -34474,18 +34590,68 @@ fn str_method_call_receiver_is_str(
     }
 }
 
+// Whether an indexed receiver reads a `Str` array element. Path bases use
+// the driver-projected composite binding shape (parameters, annotated or
+// `.filled` bindings, and copies); field bases use the array projection
+// table keyed in the declaring module.
+fn str_indexed_method_receiver_is_str(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    composite_initial_bindings: Option<
+        &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    >,
+    inferred_str_arrays: Option<&HashSet<sai_hir::BindingId>>,
+) -> bool {
+    let ExprKind::Index(base, _) = expression.kind else {
+        return false;
+    };
+    match base.kind {
+        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
+            .is_some_and(|binding| {
+                composite_initial_bindings
+                    .and_then(|shapes| shapes.get(&binding))
+                    .is_some_and(|shape| {
+                        matches!(
+                            shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. }
+                                if matches!(
+                                    elem.as_ref(),
+                                    sai_ty::typeck::body::CompositeBindingShape::Str
+                                )
+                        )
+                    })
+                    || inferred_str_arrays.is_some_and(|arrays| arrays.contains(&binding))
+            }),
+        ExprKind::Field { .. } => inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .and_then(|fields| fields.get(&base.hir_id))
+            .is_some_and(|(elem, _)| {
+                matches!(elem, sai_ty::typeck::body::ConstructorArrayElem::Str)
+            }),
+        _ => false,
+    }
+}
+
 // `s.len()` and `s.is_empty()` calls whose receiver resolves to a
-// `Str` — a `Str`-tracked local path, a `Str` literal, or a `self`
-// field of `Str` family in the `-> Str` method walk — are registered
-// as zero-parameter primitive calls. Arity mismatches (`s.len(1)`),
-// explicit generics (`s.len::<T>()`), and other `Str` methods
-// (`s.trim()`) are not registered and stay gated.
+// `Str` — a `Str`-tracked local path, a `Str` literal, an indexed
+// `Str` array element, or a `self` field of `Str` family in the
+// `-> Str` method walk — are registered as zero-parameter primitive
+// calls. Arity mismatches (`s.len(1)`), explicit generics
+// (`s.len::<T>()`), and other `Str` methods (`s.trim()`) are not
+// registered and stay gated.
 fn index_str_method_call_sites(
     block: &HirBlock<'_>,
     receivers: &HashSet<sai_hir::BindingId>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     symbols: &Interner,
+    composite_initial_bindings: Option<
+        &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    >,
+    inferred_str_arrays: Option<&HashSet<sai_hir::BindingId>>,
     calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
 ) {
     visit_block_expressions(block, &mut |expression| {
@@ -34520,7 +34686,15 @@ fn index_str_method_call_sites(
         let Some(output) = str_method_call_output(name, symbols) else {
             return;
         };
-        if str_method_call_receiver_is_str(base, receivers, locals, inputs) {
+        if str_method_call_receiver_is_str(base, receivers, locals, inputs)
+            || str_indexed_method_receiver_is_str(
+                base,
+                locals,
+                inputs,
+                composite_initial_bindings,
+                inferred_str_arrays,
+            )
+        {
             calls.entry(expression.hir_id).or_insert(
                 sai_ty::typeck::body::PrimitiveCallSignature {
                     callee: callee.hir_id,

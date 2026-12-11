@@ -138,11 +138,12 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
 }
 
 /// A composite parameter or binding shape projected by the owner-aware
-/// driver for tuple and array type positions. Primitive leaves keep the
-/// direct primitive fragment; composites recurse.
+/// driver for tuple and array type positions. Primitive and `Str` leaves
+/// keep the direct scalar fragment; composites recurse.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompositeBindingShape {
     Primitive(PrimTy),
+    Str,
     Nominal(sai_hir::DefId),
     Tuple(Vec<CompositeBindingShape>),
     Array {
@@ -157,6 +158,7 @@ fn intern_composite_shape(
 ) -> LocalType {
     match shape {
         CompositeBindingShape::Primitive(primitive) => LocalType::Concrete(*primitive),
+        CompositeBindingShape::Str => LocalType::Str,
         CompositeBindingShape::Nominal(def) => LocalType::Nominal(*def),
         CompositeBindingShape::Tuple(elements) => {
             let elements = elements
@@ -1842,6 +1844,10 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.unify_composite_element(synthesized, local_type, expression.hir_id)
                 }
             }
+            LocalType::Str => {
+                self.check_str_annotated_initializer(expression)?;
+                Ok(())
+            }
             LocalType::Nominal(def) => {
                 // Keyed unit variants arrive as either spelling — the
                 // bare prelude path `None` or the qualified field
@@ -1878,13 +1884,14 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 
     /// Rebuilds the driver-facing tree of an interned composite shape
-    /// for diagnostic display. Leaves must be concrete primitives —
+    /// for diagnostic display. Leaves must be concrete primitives or `Str` —
     /// driver-projected shapes always are; anything else (a literal
     /// variable inside a body-constructed composite) has no certain
     /// display and stays gated.
     fn composite_shape_tree(&self, local_type: LocalType) -> Option<CompositeBindingShape> {
         match local_type {
             LocalType::Concrete(primitive) => Some(CompositeBindingShape::Primitive(primitive)),
+            LocalType::Str => Some(CompositeBindingShape::Str),
             LocalType::Composite(index) => match self.composite_types.get(index)? {
                 CompositeType::Tuple(elements) => elements
                     .iter()
@@ -1932,7 +1939,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .unwrap_or_else(|| literal_variable_default_type(variable.kind)),
                 ))
             }
-            LocalType::Concrete(_) => self.composite_shape_tree(local_type),
+            LocalType::Concrete(_) | LocalType::Str => self.composite_shape_tree(local_type),
             LocalType::Composite(index) => match self.composite_types.get(index)? {
                 CompositeType::Tuple(elements) => elements
                     .iter()
@@ -2003,6 +2010,35 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     Ok(())
                 }
                 other => self.check_annotated_path(other, primitive, node),
+            },
+            LocalType::Str => match synthesized {
+                LocalType::Str | LocalType::Error(_) => Ok(()),
+                LocalType::Concrete(found) => {
+                    self.errors.push(PrimitiveBodyError {
+                        node,
+                        kind: PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                            expected: ScalarType::Str,
+                            found: ScalarType::Primitive(found),
+                        },
+                    });
+                    Ok(())
+                }
+                LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                    let kind = self
+                        .literal_variables
+                        .get(id)
+                        .map(|variable| variable.kind)
+                        .unwrap_or(PrimitiveLiteralKind::Integer);
+                    self.errors.push(PrimitiveBodyError {
+                        node,
+                        kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                            expected: ScalarType::Str,
+                            found: ScalarLiteralKind::Primitive(kind),
+                        },
+                    });
+                    Ok(())
+                }
+                _ => Err(()),
             },
             // An inference-position leaf (a composite built without an
             // annotation keeps its literals as variables): concrete right
@@ -5973,6 +6009,37 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 });
                 Ok(LocalType::Str)
             }
+            // An indexed `Str` element validates its array base and index
+            // through builtin indexing, then binds like any other `Str`
+            // initializer.
+            ExprKind::Index(base, index) => match self.check_builtin_index(base, index)? {
+                found @ (LocalType::Str | LocalType::Error(_)) => Ok(found),
+                LocalType::Concrete(found) => {
+                    self.errors.push(PrimitiveBodyError {
+                        node: init.hir_id,
+                        kind: PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                            expected: ScalarType::Str,
+                            found: ScalarType::Primitive(found),
+                        },
+                    });
+                    Ok(LocalType::Str)
+                }
+                LocalType::LiteralVariable(_) | LocalType::ErrorLiteralVariable(_) => Err(()),
+                LocalType::Nominal(_) => Err(()),
+                found @ LocalType::Composite(_) => {
+                    let Some(tree) = self.composite_shape_tree(found) else {
+                        return Err(());
+                    };
+                    self.errors.push(PrimitiveBodyError {
+                        node: init.hir_id,
+                        kind: PrimitiveBodyErrorKind::CompositeValueTypeMismatch {
+                            expected: ScalarType::Str,
+                            found: tree,
+                        },
+                    });
+                    Ok(LocalType::Str)
+                }
+            },
             // `let s: Str = make_str()` — a `-> Str` call's output
             // binds directly; a primitive output reports against
             // `Str` like a scalar path.
@@ -13590,6 +13657,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // literal receiver (`"a".len()`) validates by construction.
             ExprKind::Path(_) | ExprKind::Lit(_) => Ok(()),
             ExprKind::Call { .. } => self.check_direct_call(base).map(|_| ()),
+            // An indexed receiver validates its array base and index
+            // through the same builtin indexing walk value positions use.
+            ExprKind::Index(base, index) => self.check_builtin_index(base, index).map(|_| ()),
             ExprKind::Field { .. } => {
                 let ExprKind::Field { base: inner, .. } = base.kind else {
                     return Err(());
