@@ -8165,9 +8165,7 @@ enum ConstLiteralType {
 /// A leaf argument of a generic instantiation (`MyOpt<Point>`): every
 /// leaf kind the constructor scans can represent. Nominal leaves map
 /// onto `ConstructorFieldType::Record` exactly like non-generic
-/// nominal payloads. Unlike const literals this table never carries
-/// `Unit` — a unit instantiation argument fails the extraction and the
-/// body gates conservatively.
+/// nominal payloads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InstantiationLeaf {
     Primitive(sai_resolve::prelude::PrimTy),
@@ -13658,6 +13656,9 @@ fn foreign_instantiation_leaf(
     }
     if normalized == "Str" {
         return Some(InstantiationLeaf::Str);
+    }
+    if normalized == "()" {
+        return Some(InstantiationLeaf::Unit);
     }
     foreign_scope_nominal_def(
         text,
@@ -26310,6 +26311,9 @@ fn resolve_text_instantiation_leaf(
     }
     if normalized == "Str" {
         return Some(InstantiationLeaf::Str);
+    }
+    if normalized == "()" {
+        return Some(InstantiationLeaf::Unit);
     }
     let def = inputs
         .record_type_defs

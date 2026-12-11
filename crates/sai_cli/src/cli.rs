@@ -2675,6 +2675,9 @@ fn field_type_leaf_is_verifiable(
     if text == "Str" {
         return !str_shadowed;
     }
+    if text == "()" {
+        return true;
+    }
     let normalized = normalize_type_name(text);
     if type_param_names.contains(&normalized) {
         return true;

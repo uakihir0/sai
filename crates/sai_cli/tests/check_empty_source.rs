@@ -37674,6 +37674,21 @@ fn foreign_constructor_scalar_instantiations_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn foreign_constructor_unit_instantiation_leaves_check() {
+    // Unit is a flat instantiation leaf too: foreign scan text extraction
+    // must carry it through `Result<(), E>` exactly like direct type
+    // annotations do.
+    let util = "pub enum ApiError {\n    Bad\n}\n\npub type Holder {\n    pub outcome: Result<(), ApiError>\n}\n";
+    let source = "use acme:empty/util.{Holder}\n\npub fn holder() -> I32 {\n    let holder = Holder(outcome: Ok(()))\n    0\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert!(
+        output.status.success(),
+        "unit instantiation leaves in foreign constructor fields must check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn foreign_constructor_nested_array_instantiations_resolve_in_declaring_scope() {
     // Nested generic array elements carry their instantiation leaves
     // from the producer too: `Site` is imported only by the declaring
