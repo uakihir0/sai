@@ -37780,6 +37780,35 @@ fn foreign_constructor_nominal_fields_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn foreign_duplicate_record_projections_use_exact_leaf_identity() {
+    // `Site` is imported only by the producer modules while a sibling
+    // declares an incompatible record with the same name. Projection
+    // reverse lookup starts from the exact payload `DefId`, so hash
+    // iteration over the two foreign scans must never decide whether
+    // `site.id` resolves. Repeat the subprocess check because the
+    // capture this regression pins was hash-order dependent.
+    let site = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let shadow_site = "pub type Site {\n    pub wrong: I32\n}\n";
+    let model = "use acme:empty/site.{Site}\n\npub type Scenario {\n    pub sites: Array<Option<Site>, 2>\n}\n";
+    let fixture_sites = "use acme:empty/site.{Site}\n\npub fn sites() -> Array<Option<Site>, 2> {\n    [Some(Site(id: 1, name: \"a\")), None]\n}\n";
+    let source = "use acme:empty/fixture_sites\nuse acme:empty/model.{Scenario}\n\npub fn first_id() -> U32 {\n    let window = Scenario(sites: fixture_sites.sites())\n    match window.sites[0] {\n        Some(site) => site.id,\n        None => 0\n    }\n}\n";
+    let files = [
+        ("src/site.sai", site),
+        ("src/shadow.sai", shadow_site),
+        ("src/model.sai", model),
+        ("src/fixture_sites.sai", fixture_sites),
+    ];
+    for iteration in 0..6 {
+        let output = run_check(source, "", &files, &[]);
+        assert!(
+            output.status.success(),
+            "duplicate foreign record names must not capture exact payload projections (iteration {iteration}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn foreign_record_nominal_field_projections_check() {
     // A foreign record's composite field type text means what the
     // declaring module means by the name: `w: Color` inside

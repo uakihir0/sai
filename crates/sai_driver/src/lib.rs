@@ -13517,12 +13517,19 @@ fn scan_qualified_constructor_sites(
     sites
 }
 
-// A foreign record's declared name backs the scan tables regardless
-// of imports (IR-1369), so reverse lookups that key a record's DefId
-// back to its scan-table name fall back here when the owner's scope
-// cannot name the type — the value-without-import shape projects
-// exactly like the imported one.
-fn foreign_declared_record_name(
+// Reverse lookups that key a record's DefId back into the projection
+// tables fall back to the foreign scan when the owner's scope cannot
+// name the type. Unique scans key by their declared names (IR-1369);
+// duplicate declared names use exact internal keys instead so one
+// module's record cannot capture projections of its sibling.
+
+/// Internal projection-table key for one exact foreign record. The
+/// angle-bracketed spelling cannot collide with a source identifier.
+fn foreign_record_exact_projection_key(def: sai_hir::DefId) -> String {
+    format!("<foreign-record:{}:{}>", def.package.raw(), def.index.raw())
+}
+
+fn foreign_record_projection_key(
     inputs: &CurrentOwnerInputs,
     def: sai_hir::DefId,
 ) -> Option<String> {
@@ -13531,7 +13538,7 @@ fn foreign_declared_record_name(
         .borrow()
         .as_ref()
         .and_then(|foreign| foreign.get(&def))
-        .map(|scan| scan.declared_name.clone())
+        .map(|scan| scan.projection_key.clone())
 }
 
 /// Inject the synthesized `sai:core` availability types into a
@@ -13702,6 +13709,30 @@ fn foreign_composite_instantiation_leaves(
         .collect()
 }
 
+fn finalize_foreign_record_scans(
+    mut scans: HashMap<DefId, ForeignRecordScan>,
+    enum_scans: HashMap<DefId, ForeignEnumScan>,
+) -> (
+    HashMap<DefId, ForeignRecordScan>,
+    HashMap<DefId, ForeignEnumScan>,
+) {
+    let mut declared_name_counts: HashMap<String, usize> = HashMap::new();
+    for scan in scans.values() {
+        *declared_name_counts
+            .entry(scan.declared_name.clone())
+            .or_default() += 1;
+    }
+    for (def, scan) in scans.iter_mut() {
+        if declared_name_counts
+            .get(scan.declared_name.as_str())
+            .is_some_and(|count| *count > 1)
+        {
+            scan.projection_key = foreign_record_exact_projection_key(*def);
+        }
+    }
+    (scans, enum_scans)
+}
+
 fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
@@ -13714,7 +13745,7 @@ fn scan_foreign_record_fields(
     let mut scans = HashMap::new();
     let mut enum_scans: HashMap<DefId, ForeignEnumScan> = HashMap::new();
     if collection.scopes.modules.len() != collection.module_tree.modules.len() {
-        return (scans, enum_scans);
+        return finalize_foreign_record_scans(scans, enum_scans);
     }
     for (module_scope, module) in collection
         .scopes
@@ -14151,6 +14182,7 @@ fn scan_foreign_record_fields(
                     ForeignRecordScan {
                         type_name_span,
                         declared_name: normalized_type.clone(),
+                        projection_key: normalized_type.clone(),
                         fields,
                         candidates,
                         all_fields,
@@ -14169,7 +14201,7 @@ fn scan_foreign_record_fields(
             }
         }
     }
-    (scans, enum_scans)
+    finalize_foreign_record_scans(scans, enum_scans)
 }
 
 fn is_direct_self_value_expression(expression: &HirExpr<'_>) -> bool {
@@ -16194,14 +16226,9 @@ fn check_function_body_primitive_local_block(
                             // the record has no scope-visible name — seed
                             // the declared name from the foreign scan so
                             // projections on the parameter resolve (IR-1369).
-                            if let Some(scan) = inputs
-                                .foreign_record_scans
-                                .borrow()
-                                .as_ref()
-                                .and_then(|foreign| foreign.get(&def))
-                            {
+                            if let Some(record_name) = foreign_record_projection_key(inputs, def) {
                                 nominal_binding_record_names
-                                    .insert(body_parameter.binding, scan.declared_name.clone());
+                                    .insert(body_parameter.binding, record_name);
                             }
                         }
                     }
@@ -17806,7 +17833,7 @@ fn check_function_body_primitive_local_block(
                                             })
                                         })
                                 })
-                                .or_else(|| foreign_declared_record_name(inputs, *output_def))
+                                .or_else(|| foreign_record_projection_key(inputs, *output_def))
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
                             }
@@ -17840,15 +17867,7 @@ fn check_function_body_primitive_local_block(
                                 .borrow()
                                 .as_ref()
                                 .and_then(|sites| sites.get(&init.hir_id))
-                                .and_then(|site| {
-                                    inputs.foreign_record_scans.borrow().as_ref().and_then(
-                                        |foreign| {
-                                            foreign
-                                                .get(&site.def)
-                                                .map(|scan| scan.declared_name.clone())
-                                        },
-                                    )
-                                })
+                                .and_then(|site| foreign_record_projection_key(inputs, site.def))
                             {
                                 nominal_binding_record_names.insert(binding, record_name);
                             }
@@ -18015,6 +18034,35 @@ fn check_function_body_primitive_local_block(
                         if !merged_composite.is_empty() {
                             record_composite_fields
                                 .insert(scan.declared_name.clone(), merged_composite);
+                        }
+                    }
+                    // Duplicate declared names cannot key projection
+                    // metadata soundly: reverse lookup starts from the
+                    // exact leaf `DefId`, so keep an additional
+                    // collision-free entry for each ambiguous scan.
+                    for (def, scan) in foreign.iter() {
+                        let key = scan.projection_key.clone();
+                        if key == scan.declared_name || records.contains_key(key.as_str()) {
+                            continue;
+                        }
+                        let (merged_fields, composite_additions, str_additions) =
+                            merged_scan_fields(def, scan);
+                        records.insert(key.clone(), merged_fields);
+                        let mut merged_str_fields = scan.str_fields.clone();
+                        merged_str_fields.extend(str_additions);
+                        record_meta.insert(
+                            key.clone(),
+                            (
+                                scan.type_name_span,
+                                scan.candidates.clone(),
+                                scan.all_fields.clone(),
+                                merged_str_fields,
+                            ),
+                        );
+                        let mut merged_composite = scan.composite_type_texts.clone();
+                        merged_composite.extend(composite_additions);
+                        if !merged_composite.is_empty() {
+                            record_composite_fields.insert(key, merged_composite);
                         }
                     }
                 }
@@ -19638,14 +19686,7 @@ fn check_function_body_primitive_local_block(
                                                     })
                                                 })
                                         })
-                                        .or_else(|| {
-                                            inputs
-                                                .foreign_record_scans
-                                                .borrow()
-                                                .as_ref()
-                                                .and_then(|foreign| foreign.get(&leaf_def))
-                                                .map(|scan| scan.declared_name.clone())
-                                        })
+                                        .or_else(|| foreign_record_projection_key(inputs, leaf_def))
                                     {
                                         nominal_binding_record_names.insert(binding, record_name);
                                     }
@@ -20345,7 +20386,7 @@ fn check_function_body_primitive_local_block(
                                             .then(|| name.clone())
                                         })
                                     })
-                                    .or_else(|| foreign_declared_record_name(inputs, output_def))
+                                    .or_else(|| foreign_record_projection_key(inputs, output_def))
                                 else {
                                     return;
                                 };
@@ -20371,14 +20412,7 @@ fn check_function_body_primitive_local_block(
                                             .then(|| name.clone())
                                     })
                                 })
-                                .or_else(|| {
-                                    inputs
-                                        .foreign_record_scans
-                                        .borrow()
-                                        .as_ref()
-                                        .and_then(|foreign| foreign.get(inner_def))
-                                        .map(|scan| scan.declared_name.clone())
-                                })
+                                .or_else(|| foreign_record_projection_key(inputs, *inner_def))
                             else {
                                 return;
                             };
@@ -20832,7 +20866,7 @@ fn check_function_body_primitive_local_block(
                                     (*def == element_def).then(|| name.clone())
                                 })
                             })
-                            .or_else(|| foreign_declared_record_name(inputs, element_def))
+                            .or_else(|| foreign_record_projection_key(inputs, element_def))
                         else {
                             return;
                         };
@@ -22473,15 +22507,10 @@ fn check_function_body_primitive_local_block(
                 .or_insert_with(|| site.clone());
             // Name direct construction projection bases (`util.Point(...).x`)
             // after the declared record so field projections resolve (IR-1369).
-            if let Some(scan) = inputs
-                .foreign_record_scans
-                .borrow()
-                .as_ref()
-                .and_then(|foreign| foreign.get(&site.def))
-            {
+            if let Some(record_name) = foreign_record_projection_key(inputs, site.def) {
                 constructor_record_names
                     .entry(*hir_id)
-                    .or_insert_with(|| scan.declared_name.clone());
+                    .or_insert(record_name);
             }
         }
     }
@@ -49654,6 +49683,11 @@ struct ForeignRecordScan {
     // walk's name-keyed tables under this name, since no scope binding
     // provides one (IR-1369).
     declared_name: String,
+    // Key used in the body-local projection tables. This is normally
+    // the declared name; when another foreign record declares the same
+    // name it is the exact DefId key instead, so reverse lookup from a
+    // leaf identity cannot capture the sibling's fields.
+    projection_key: String,
     fields: HashMap<String, sai_resolve::prelude::PrimTy>,
     candidates: Vec<String>,
     all_fields: HashSet<String>,
