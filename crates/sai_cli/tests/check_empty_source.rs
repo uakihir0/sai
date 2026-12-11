@@ -37598,6 +37598,35 @@ fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn foreign_constructor_alias_fields_do_not_capture_consumer_names() {
+    // The producer field is a transparent alias, which this constructor
+    // slice does not support. A consumer record happening to use the same
+    // name must not become the field type: the name means what the
+    // producer module means, so the unsupported alias stays gated.
+    let util = "pub type Missing = U32\n\npub type Holder {\n    pub value: Missing\n}\n";
+    let source = "use acme:empty/util.{Holder}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn holder() -> I32 {\n    let holder = Holder(value: Missing(id: 1))\n    0\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(
+        &output,
+        "producer alias field captured by a consumer record",
+    );
+}
+
+#[test]
+fn foreign_enum_alias_payloads_do_not_capture_consumer_names() {
+    // Enum payload leaves use the declaring module's meaning too. The
+    // alias payload is outside this slice; a consumer record with the
+    // same spelling must not make its fields projectable.
+    let util = "pub type Missing = U32\n\npub enum Wrap {\n    V(Missing)\n}\n";
+    let source = "use acme:empty/util.{Wrap}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn payload_id(value: Wrap) -> U32 {\n    match value {\n        Wrap.V(payload) => payload.id\n    }\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(
+        &output,
+        "producer alias enum payload captured by a consumer record",
+    );
+}
+
+#[test]
 fn foreign_constructor_scalar_instantiations_resolve_in_declaring_scope() {
     // Scalar generic fields carry their instantiation leaves from the
     // producer as well: the consumer only sees the producing function

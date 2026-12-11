@@ -13332,8 +13332,6 @@ fn scan_qualified_constructor_sites(
     module_paths: &ModuleResolution,
     members: &ModuleMemberIndex<'_>,
     foreign_records: &HashMap<DefId, ForeignRecordScan>,
-    foreign_enums: &HashMap<DefId, ForeignEnumScan>,
-    record_type_defs: Option<&HashMap<String, DefId>>,
     requesting_package: PackageId,
     symbols: &Interner,
 ) -> HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> {
@@ -13420,15 +13418,13 @@ fn scan_qualified_constructor_sites(
                     .composite_type_instantiations
                     .get(normalized.as_str())
                     .cloned();
-                // Bare nominal composite fields validate nominally:
-                // the type text means what the declaring module means
-                // by the name, so resolution scans the foreign tables
-                // by declared name exactly like projection keying —
-                // the kernel then checks the constructor payload
-                // against the identical def. Instantiated generic
-                // field types stay out of this scan: their leaf
-                // consistency depends on the body's instantiation
-                // table, which does not exist yet at this scan point.
+                // Composite fields validate through the nominal identity
+                // resolved in the declaring module when the scan was built.
+                // There is deliberately no consumer-scope fallback: an
+                // unresolved producer name must gate rather than capture a
+                // same-named type in the consuming body. Instantiated
+                // generics additionally require every flat leaf to have
+                // resolved in that producer scope.
                 if let Some((elem_text, array_len)) = parse_array_constructor_field_text(type_text)
                 {
                     let elem_base = elem_text.split('<').next().unwrap_or(elem_text.as_str());
@@ -13444,24 +13440,7 @@ fn scan_qualified_constructor_sites(
                     } else if normalized_elem.as_str() == "Str" {
                         Some(sai_ty::typeck::body::ConstructorArrayElem::Str)
                     } else {
-                        producer_def
-                            .map(sai_ty::typeck::body::ConstructorArrayElem::Record)
-                            .or_else(|| {
-                                foreign_records
-                                    .iter()
-                                    .find_map(|(def, scan)| {
-                                        (scan.declared_name.as_str() == normalized_elem.as_str())
-                                            .then_some(*def)
-                                    })
-                                    .or_else(|| {
-                                        foreign_enums.iter().find_map(|(def, scan)| {
-                                            (scan.declared_name.as_str()
-                                                == normalized_elem.as_str())
-                                            .then_some(*def)
-                                        })
-                                    })
-                                    .map(sai_ty::typeck::body::ConstructorArrayElem::Record)
-                            })
+                        producer_def.map(sai_ty::typeck::body::ConstructorArrayElem::Record)
                     };
                     if let Some(elem) = elem {
                         site_fields.push((
@@ -13474,50 +13453,12 @@ fn scan_qualified_constructor_sites(
                         continue;
                     }
                 }
-                if let Some((base, arg_texts)) = split_generic_type_text(type_text) {
+                if split_generic_type_text(type_text).is_some() {
                     // Scalar instantiated-generic fields (`Option<U32>`)
-                    // resolve to the base nominal exactly like the local
-                    // constructor scan: prelude generics are never foreign
-                    // declarations, so they resolve through the injected
-                    // record-type-defs table, and every argument must be a
-                    // verifiable leaf so the kernel's instantiation table
-                    // types the initializer values.
-                    let normalized_base = sai_syntax::normalize_identifier(
-                        base.strip_prefix("r#").unwrap_or(base.as_str()),
-                    );
-                    let base_def = producer_def
-                        .or_else(|| {
-                            record_type_defs
-                                .and_then(|defs| defs.get(normalized_base.as_str()).copied())
-                        })
-                        .or_else(|| {
-                            foreign_records.iter().find_map(|(def, scan)| {
-                                (scan.declared_name.as_str() == normalized_base.as_str())
-                                    .then_some(*def)
-                            })
-                        })
-                        .or_else(|| {
-                            foreign_enums.iter().find_map(|(def, scan)| {
-                                (scan.declared_name.as_str() == normalized_base.as_str())
-                                    .then_some(*def)
-                            })
-                        });
-                    let args_are_leaves = producer_leaves.is_some()
-                        || arg_texts.iter().all(|arg| {
-                            let normalized_arg = sai_syntax::normalize_identifier(
-                                arg.strip_prefix("r#").unwrap_or(arg.as_str()),
-                            );
-                            primitive_method_field_type(normalized_arg.as_str()).is_some()
-                                || normalized_arg.as_str() == "Str"
-                                || foreign_records
-                                    .iter()
-                                    .any(|(_, scan)| scan.declared_name == normalized_arg)
-                                || foreign_enums
-                                    .iter()
-                                    .any(|(_, scan)| scan.declared_name == normalized_arg)
-                                || record_type_defs
-                                    .is_some_and(|defs| defs.contains_key(normalized_arg.as_str()))
-                        });
+                    // validate as their producer-resolved base nominal once
+                    // every flat argument leaf resolved in the same scope.
+                    let base_def = producer_def;
+                    let args_are_leaves = producer_leaves.is_some();
                     let Some(base_def) = base_def else {
                         valid = false;
                         break;
@@ -13532,23 +13473,7 @@ fn scan_qualified_constructor_sites(
                     ));
                     continue;
                 }
-                let normalized_type = sai_syntax::normalize_identifier(
-                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
-                );
-                let resolved = producer_def.or_else(|| {
-                    foreign_records
-                        .iter()
-                        .find_map(|(def, scan)| {
-                            (scan.declared_name.as_str() == normalized_type.as_str())
-                                .then_some(*def)
-                        })
-                        .or_else(|| {
-                            foreign_enums.iter().find_map(|(def, scan)| {
-                                (scan.declared_name.as_str() == normalized_type.as_str())
-                                    .then_some(*def)
-                            })
-                        })
-                });
+                let resolved = producer_def;
                 let Some(nominal_def) = resolved else {
                     valid = false;
                     break;
@@ -13636,12 +13561,21 @@ fn inject_core_prelude_defs(packages: &PackageInterner, defs: &mut HashMap<Strin
 /// the core prelude exactly like ordinary type resolution does.
 fn foreign_scope_nominal_def(
     nominal_text: &str,
+    declared_records: &HashMap<String, DefId>,
+    declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<DefId> {
     let normalized =
         sai_syntax::normalize_identifier(nominal_text.strip_prefix("r#").unwrap_or(nominal_text));
+    if let Some(def) = declared_records
+        .get(normalized.as_str())
+        .copied()
+        .or_else(|| declared_enums.get(normalized.as_str()).copied())
+    {
+        return Some(def);
+    }
     for (symbol, binding) in module_scope.scope.iter() {
         let Ok(name) = symbols.resolve(*symbol) else {
             continue;
@@ -13673,6 +13607,8 @@ fn foreign_scope_nominal_def(
 fn foreign_composite_nominal_def(
     type_text: &str,
     type_param_names: &[String],
+    declared_records: &HashMap<String, DefId>,
+    declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
     symbols: &Interner,
     core_package: Option<PackageId>,
@@ -13691,7 +13627,14 @@ fn foreign_composite_nominal_def(
     if type_param_names.iter().any(|param| *param == normalized) {
         return None;
     }
-    foreign_scope_nominal_def(nominal_text.as_str(), module_scope, symbols, core_package)
+    foreign_scope_nominal_def(
+        nominal_text.as_str(),
+        declared_records,
+        declared_enums,
+        module_scope,
+        symbols,
+        core_package,
+    )
 }
 
 /// Resolve one flat generic argument of a foreign composite field type
@@ -13700,6 +13643,8 @@ fn foreign_composite_nominal_def(
 fn foreign_instantiation_leaf(
     text: &str,
     type_param_names: &[String],
+    declared_records: &HashMap<String, DefId>,
+    declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
     symbols: &Interner,
     core_package: Option<PackageId>,
@@ -13714,8 +13659,15 @@ fn foreign_instantiation_leaf(
     if normalized == "Str" {
         return Some(InstantiationLeaf::Str);
     }
-    foreign_scope_nominal_def(text, module_scope, symbols, core_package)
-        .map(InstantiationLeaf::Nominal)
+    foreign_scope_nominal_def(
+        text,
+        declared_records,
+        declared_enums,
+        module_scope,
+        symbols,
+        core_package,
+    )
+    .map(InstantiationLeaf::Nominal)
 }
 
 /// Resolve the flat instantiation arguments of a foreign composite
@@ -13724,6 +13676,8 @@ fn foreign_instantiation_leaf(
 fn foreign_composite_instantiation_leaves(
     type_text: &str,
     type_param_names: &[String],
+    declared_records: &HashMap<String, DefId>,
+    declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
     symbols: &Interner,
     core_package: Option<PackageId>,
@@ -13734,7 +13688,15 @@ fn foreign_composite_instantiation_leaves(
     let (_, args) = split_generic_type_text(nominal_text.as_str())?;
     args.iter()
         .map(|text| {
-            foreign_instantiation_leaf(text, type_param_names, module_scope, symbols, core_package)
+            foreign_instantiation_leaf(
+                text,
+                type_param_names,
+                declared_records,
+                declared_enums,
+                module_scope,
+                symbols,
+                core_package,
+            )
         })
         .collect()
 }
@@ -13743,7 +13705,6 @@ fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
     symbols: &Interner,
-    record_type_defs: Option<&HashMap<String, DefId>>,
     core_package: Option<PackageId>,
 ) -> (
     HashMap<DefId, ForeignRecordScan>,
@@ -13897,37 +13858,27 @@ fn scan_foreign_record_fields(
                                             )
                                         })
                                         .or_else(|| {
-                                            let normalized = sai_syntax::normalize_identifier(
-                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
-                                            );
-                                            // A nominal leaf means what
-                                            // the *declaring* module means
-                                            // by the name — the enum's own
-                                            // file — so its declared types
-                                            // resolve first; the owner's
-                                            // scope is only a fallback for
-                                            // shapes outside this slice
-                                            // (spec 6.21).
-                                            declared_records
-                                                .get(normalized.as_str())
-                                                .copied()
-                                                .or_else(|| {
-                                                    declared_enums
-                                                        .get(normalized.as_str())
-                                                        .copied()
-                                                })
-                                                .or_else(|| {
-                                                    record_type_defs.and_then(|defs| {
-                                                        defs.get(normalized.as_str()).copied()
-                                                    })
-                                                })
-                                                .map(|def| {
-                                                    ForeignPayloadLeaf::Resolved(
-                                                        sai_ty::typeck::body::ConstructorFieldType::Record(
-                                                            def,
-                                                        ),
-                                                    )
-                                                })
+                                            // A nominal leaf means what the
+                                            // declaring module means by the
+                                            // name. There is no consuming
+                                            // body's scope to fall back to:
+                                            // that fallback can capture a
+                                            // same-named consumer type.
+                                            foreign_scope_nominal_def(
+                                                &trimmed,
+                                                &declared_records,
+                                                &declared_enums,
+                                                module_scope,
+                                                symbols,
+                                                core_package,
+                                            )
+                                            .map(|def| {
+                                                ForeignPayloadLeaf::Resolved(
+                                                    sai_ty::typeck::body::ConstructorFieldType::Record(
+                                                        def,
+                                                    ),
+                                                )
+                                            })
                                         })
                                         .or_else(|| {
                                             let normalized = sai_syntax::normalize_identifier(
@@ -13993,29 +13944,21 @@ fn scan_foreign_record_fields(
                                             )
                                         })
                                         .or_else(|| {
-                                            let normalized = sai_syntax::normalize_identifier(
-                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
-                                            );
-                                            declared_records
-                                                .get(normalized.as_str())
-                                                .copied()
-                                                .or_else(|| {
-                                                    declared_enums
-                                                        .get(normalized.as_str())
-                                                        .copied()
-                                                })
-                                                .or_else(|| {
-                                                    record_type_defs.and_then(|defs| {
-                                                        defs.get(normalized.as_str()).copied()
-                                                    })
-                                                })
-                                                .map(|def| {
-                                                    ForeignPayloadLeaf::Resolved(
-                                                        sai_ty::typeck::body::ConstructorFieldType::Record(
-                                                            def,
-                                                        ),
-                                                    )
-                                                })
+                                            foreign_scope_nominal_def(
+                                                &trimmed,
+                                                &declared_records,
+                                                &declared_enums,
+                                                module_scope,
+                                                symbols,
+                                                core_package,
+                                            )
+                                            .map(|def| {
+                                                ForeignPayloadLeaf::Resolved(
+                                                    sai_ty::typeck::body::ConstructorFieldType::Record(
+                                                        def,
+                                                    ),
+                                                )
+                                            })
                                         })
                                         .or_else(|| {
                                             let normalized = sai_syntax::normalize_identifier(
@@ -14178,6 +14121,8 @@ fn scan_foreign_record_fields(
                         if let Some(nominal_def) = foreign_composite_nominal_def(
                             normalized_ty.as_str(),
                             &type_param_names,
+                            &declared_records,
+                            &declared_enums,
                             module_scope,
                             symbols,
                             core_package,
@@ -14187,6 +14132,8 @@ fn scan_foreign_record_fields(
                         if let Some(leaves) = foreign_composite_instantiation_leaves(
                             normalized_ty.as_str(),
                             &type_param_names,
+                            &declared_records,
+                            &declared_enums,
                             module_scope,
                             symbols,
                             core_package,
@@ -16965,36 +16912,12 @@ fn check_function_body_primitive_local_block(
                                 });
                                 continue;
                             }
-                            if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
-                                let normalized_base = sai_syntax::normalize_identifier(
-                                    base.strip_prefix("r#").unwrap_or(base.as_str()),
-                                );
-                                let base_def = producer_def.or_else(|| {
-                                    inputs
-                                        .record_type_defs
-                                        .borrow()
-                                        .as_ref()
-                                        .and_then(|defs| {
-                                            defs.get(normalized_base.as_str()).copied()
-                                        })
-                                        .or_else(|| {
-                                            foreign_nominal_defs
-                                                .get(normalized_base.as_str())
-                                                .copied()
-                                        })
-                                });
+                            if let Some((_, arg_texts)) = split_generic_type_text(&type_text) {
+                                let base_def = producer_def;
                                 let Some(base_def) = base_def else {
                                     continue;
                                 };
-                                let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves
-                                    .or_else(|| {
-                                        arg_texts
-                                            .iter()
-                                            .map(|text| {
-                                                resolve_text_instantiation_leaf(text, inputs)
-                                            })
-                                            .collect()
-                                    });
+                                let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves;
                                 if leaves.is_none()
                                     && arg_texts.iter().any(|text| {
                                         type_text_mentions_type_parameter(
@@ -17042,19 +16965,7 @@ fn check_function_body_primitive_local_block(
                                 {
                                     return Ok(None);
                                 }
-                                let normalized = sai_syntax::normalize_identifier(
-                                    type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
-                                );
-                                let field_def = producer_def.or_else(|| {
-                                    inputs
-                                        .record_type_defs
-                                        .borrow()
-                                        .as_ref()
-                                        .and_then(|defs| defs.get(normalized.as_str()).copied())
-                                        .or_else(|| {
-                                            foreign_nominal_defs.get(normalized.as_str()).copied()
-                                        })
-                                });
+                                let field_def = producer_def;
                                 if let Some(field_def) = field_def {
                                     transitive_pending.push(field_def);
                                 }
@@ -18261,6 +18172,23 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
+                    // A scanned record already resolved the composite field
+                    // names written in its declaring module. Falling back to
+                    // this body's scope when that resolution is absent can
+                    // capture a same-named consumer type, so absence stays
+                    // conservative for those source-written fields. Composite
+                    // entries added by parameter substitution are different:
+                    // they already come from an exact instantiation leaf and
+                    // only need a scope-visible name for the existing scan
+                    // table representation.
+                    let producer_composite_text_present = |field: &str| {
+                        inputs
+                            .foreign_record_scans
+                            .borrow()
+                            .as_ref()
+                            .and_then(|foreign| foreign.get(&def))
+                            .is_some_and(|scan| scan.composite_type_texts.contains_key(field))
+                    };
                     let producer_composite_def = |field: &str| {
                         inputs
                             .foreign_record_scans
@@ -18321,19 +18249,29 @@ fn check_function_body_primitive_local_block(
                             return None;
                         }
                         let def = producer_def.or_else(|| {
-                            inputs
-                                .record_type_defs
-                                .borrow()
-                                .as_ref()
-                                .and_then(|defs| defs.get(base.as_str()).copied())
+                            if producer_composite_text_present(field) {
+                                None
+                            } else {
+                                inputs
+                                    .record_type_defs
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(base.as_str()).copied())
+                            }
                         })?;
                         if let Some(leaf_texts) = leaf_texts {
                             let leaves: Option<Vec<InstantiationLeaf>> =
                                 producer_leaves.or_else(|| {
-                                    leaf_texts
-                                        .iter()
-                                        .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                        .collect()
+                                    if producer_composite_text_present(field) {
+                                        None
+                                    } else {
+                                        leaf_texts
+                                            .iter()
+                                            .map(|text| {
+                                                resolve_text_instantiation_leaf(text, inputs)
+                                            })
+                                            .collect()
+                                    }
                                 });
                             match (leaves, generic_instantiations.get(&def)) {
                                 // Fields consistent with the body-wide
@@ -18367,12 +18305,15 @@ fn check_function_body_primitive_local_block(
                         } else if normalized_elem.as_str() == "Str" {
                             sai_ty::typeck::body::ConstructorArrayElem::Str
                         } else {
-                            let elem_def =
-                                producer_composite_def(field).or_else(|| {
+                            let elem_def = producer_composite_def(field).or_else(|| {
+                                if producer_composite_text_present(field) {
+                                    None
+                                } else {
                                     inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
                                         defs.get(normalized_elem.as_str()).copied()
                                     })
-                                })?;
+                                }
+                            })?;
                             sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
                         };
                         Some((elem, array_len))
@@ -18485,14 +18426,20 @@ fn check_function_body_primitive_local_block(
                                     let leaves: Option<Vec<InstantiationLeaf>> =
                                         producer_composite_leaves(normalized_field.as_str())
                                             .or_else(|| {
-                                                argument_texts
-                                                    .iter()
-                                                    .map(|text| {
-                                                        resolve_text_instantiation_leaf(
-                                                            text, inputs,
-                                                        )
-                                                    })
-                                                    .collect()
+                                                if producer_composite_text_present(
+                                                    normalized_field.as_str(),
+                                                ) {
+                                                    None
+                                                } else {
+                                                    argument_texts
+                                                        .iter()
+                                                        .map(|text| {
+                                                            resolve_text_instantiation_leaf(
+                                                                text, inputs,
+                                                            )
+                                                        })
+                                                        .collect()
+                                                }
                                             });
                                     if let Some(leaves) = leaves {
                                         constructor_instantiations
@@ -18500,13 +18447,19 @@ fn check_function_body_primitive_local_block(
                                         let field_def =
                                             producer_composite_def(normalized_field.as_str())
                                                 .or_else(|| {
-                                                    inputs
-                                                        .record_type_defs
-                                                        .borrow()
-                                                        .as_ref()
-                                                        .and_then(|defs| {
-                                                            defs.get(base.as_str()).copied()
-                                                        })
+                                                    if producer_composite_text_present(
+                                                        normalized_field.as_str(),
+                                                    ) {
+                                                        None
+                                                    } else {
+                                                        inputs
+                                                            .record_type_defs
+                                                            .borrow()
+                                                            .as_ref()
+                                                            .and_then(|defs| {
+                                                                defs.get(base.as_str()).copied()
+                                                            })
+                                                    }
                                                 });
                                         if let Some(field_def) = field_def {
                                             // Positions diverging from the
@@ -59792,7 +59745,6 @@ impl RootDatabase {
                                             collection,
                                             snapshot,
                                             &self.symbols,
-                                            inputs.record_type_defs.borrow().as_ref(),
                                             inputs.core_package,
                                         );
                                     let qualified_sites = match module_paths.as_ref() {
@@ -59801,8 +59753,6 @@ impl RootDatabase {
                                             module_paths,
                                             &module_members,
                                             &foreign_records,
-                                            &foreign_enums,
-                                            inputs.record_type_defs.borrow().as_ref(),
                                             collection.module_tree.package,
                                             &self.symbols,
                                         ),
