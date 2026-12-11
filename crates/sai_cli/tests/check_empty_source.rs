@@ -37919,6 +37919,45 @@ fn foreign_duplicate_array_element_projections_use_producer_identity() {
 }
 
 #[test]
+fn foreign_record_projection_copies_use_exact_leaf_identity() {
+    // `let inner = outer.inner` copies the projection's exact record
+    // identity into the binding. The leaf type need not be importable by
+    // the consuming module, and a same-named sibling must not capture the
+    // copy merely because reverse lookup has no scope-visible name.
+    let inner = "pub type Inner {\n    pub value: I32\n}\n";
+    let shadow_inner = "pub type Inner {\n    pub wrong: I32\n}\n";
+    let model = "use acme:empty/inner.{Inner}\n\npub type Outer {\n    pub inner: Inner\n}\n";
+    let source = concat!(
+        "use acme:empty/model.{Outer}\n\n",
+        "pub fn read_copy(outer: Outer) -> I32 {\n",
+        "    let inner = outer.inner\n",
+        "    inner.value\n",
+        "}\n",
+        "pub fn read_block_copy(outer: Outer) -> I32 {\n",
+        "    let inner = { outer.inner }\n",
+        "    inner.value\n",
+        "}\n",
+        "pub fn read_if_copy(outer: Outer) -> I32 {\n",
+        "    let inner = if true { outer.inner } else { outer.inner }\n",
+        "    inner.value\n",
+        "}\n",
+    );
+    let files = [
+        ("src/inner.sai", inner),
+        ("src/shadow.sai", shadow_inner),
+        ("src/model.sai", model),
+    ];
+    for iteration in 0..6 {
+        let output = run_check(source, "", &files, &[]);
+        assert!(
+            output.status.success(),
+            "foreign projection copies must retain the exact leaf identity (iteration {iteration}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn foreign_record_nominal_field_projections_check() {
     // A foreign record's composite field type text means what the
     // declaring module means by the name: `w: Color` inside
