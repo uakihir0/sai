@@ -37598,6 +37598,129 @@ fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn foreign_constructor_alias_fields_do_not_capture_consumer_names() {
+    // The producer field is a transparent alias, which this constructor
+    // slice does not support. A consumer record happening to use the same
+    // name must not become the field type: the name means what the
+    // producer module means, so the unsupported alias stays gated.
+    let util = "pub type Missing = U32\n\npub type Holder {\n    pub value: Missing\n}\n";
+    let source = "use acme:empty/util.{Holder}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn holder() -> I32 {\n    let holder = Holder(value: Missing(id: 1))\n    0\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(
+        &output,
+        "producer alias field captured by a consumer record",
+    );
+}
+
+#[test]
+fn foreign_enum_alias_payloads_do_not_capture_consumer_names() {
+    // Enum payload leaves use the declaring module's meaning too. The
+    // alias payload is outside this slice; a consumer record with the
+    // same spelling must not make its fields projectable.
+    let util = "pub type Missing = U32\n\npub enum Wrap {\n    V(Missing)\n}\n";
+    let source = "use acme:empty/util.{Wrap}\n\npub type Missing {\n    pub id: U32\n}\n\npub fn payload_id(value: Wrap) -> U32 {\n    match value {\n        Wrap.V(payload) => payload.id\n    }\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(
+        &output,
+        "producer alias enum payload captured by a consumer record",
+    );
+}
+
+#[test]
+fn foreign_constructor_scalar_instantiations_resolve_in_declaring_scope() {
+    // Scalar generic fields carry their instantiation leaves from the
+    // producer as well: the consumer only sees the producing function
+    // and the foreign record constructor, never the leaf type itself.
+    let rule = "pub type Rule {\n    pub id: U32\n}\n";
+    let shadow_rule = "pub type Rule {\n    pub wrong: I32\n}\n";
+    let model = "use acme:empty/rule.{Rule}\n\npub type Holder {\n    pub rule: Option<Rule>\n}\n";
+    let fixture_rule =
+        "use acme:empty/rule.{Rule}\n\npub fn rule() -> Option<Rule> {\n    Some(Rule(id: 1))\n}\n";
+    let source = "use acme:empty/fixture_rule\nuse acme:empty/model.{Holder}\n\npub fn holder() -> Holder {\n    Holder(rule: fixture_rule.rule())\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[
+            ("src/rule.sai", rule),
+            ("src/shadow.sai", shadow_rule),
+            ("src/model.sai", model),
+            ("src/fixture_rule.sai", fixture_rule),
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "scalar generic instantiations must resolve in the declaring module's scope: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let wrong_rule = "use acme:empty/shadow.{Rule}\n\npub fn rule() -> Option<Rule> {\n    Some(Rule(wrong: 1))\n}\n";
+    let wrong_source = "use acme:empty/wrong_rule\nuse acme:empty/model.{Holder}\n\npub fn holder() -> Holder {\n    Holder(rule: wrong_rule.rule())\n}\n";
+    let wrong_output = run_check(
+        wrong_source,
+        "",
+        &[
+            ("src/rule.sai", rule),
+            ("src/shadow.sai", shadow_rule),
+            ("src/model.sai", model),
+            ("src/wrong_rule.sai", wrong_rule),
+        ],
+        &[],
+    );
+    assert!(
+        !wrong_output.status.success(),
+        "the shadow module's Rule must not satisfy the producer's scalar instantiation"
+    );
+}
+
+#[test]
+fn foreign_constructor_nested_array_instantiations_resolve_in_declaring_scope() {
+    // Nested generic array elements carry their instantiation leaves
+    // from the producer too: `Site` is imported only by the declaring
+    // and producing modules, while a sibling declares an incompatible
+    // type with the same name.
+    let site = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let shadow_site = "pub type Site {\n    pub wrong: I32\n}\n";
+    let model = "use acme:empty/site.{Site}\n\npub type Scenario {\n    pub sites: Array<Option<Site>, 2>\n}\n";
+    let fixture_sites = "use acme:empty/site.{Site}\n\npub fn sites() -> Array<Option<Site>, 2> {\n    [Some(Site(id: 1, name: \"a\")), None]\n}\n";
+    let source = "use acme:empty/fixture_sites\nuse acme:empty/model.{Scenario}\n\npub fn incident_window() -> Scenario {\n    Scenario(sites: fixture_sites.sites())\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[
+            ("src/site.sai", site),
+            ("src/shadow.sai", shadow_site),
+            ("src/model.sai", model),
+            ("src/fixture_sites.sai", fixture_sites),
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "nested array instantiations must resolve in the declaring module's scope: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let wrong_sites = "use acme:empty/shadow.{Site}\n\npub fn sites() -> Array<Option<Site>, 2> {\n    [Some(Site(wrong: 1)), None]\n}\n";
+    let wrong_source = "use acme:empty/wrong_sites\nuse acme:empty/model.{Scenario}\n\npub fn incident_window() -> Scenario {\n    Scenario(sites: wrong_sites.sites())\n}\n";
+    let wrong_output = run_check(
+        wrong_source,
+        "",
+        &[
+            ("src/site.sai", site),
+            ("src/shadow.sai", shadow_site),
+            ("src/model.sai", model),
+            ("src/wrong_sites.sai", wrong_sites),
+        ],
+        &[],
+    );
+    assert!(
+        !wrong_output.status.success(),
+        "the shadow module's Site must not satisfy the producer's nested instantiation"
+    );
+}
+
+#[test]
 fn foreign_constructor_nominal_fields_resolve_in_declaring_scope() {
     // Bare nominal fields use the same producer-scope identity as array
     // elements: `Color` is imported only by the declaring module, while a
