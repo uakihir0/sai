@@ -20995,8 +20995,11 @@ fn check_function_body_primitive_local_block(
                             continue;
                         };
                         let projection_def = &projection_def;
-                        if let Some(record_name) =
-                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                        if let Some(record_name) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| {
                                 defs.iter()
                                     .find_map(|(name, def)| {
                                         (*def == *projection_def
@@ -21009,6 +21012,7 @@ fn check_function_body_primitive_local_block(
                                         })
                                     })
                             })
+                            .or_else(|| foreign_record_projection_key(inputs, *projection_def))
                         {
                             nominal_binding_record_names.insert(*binding, record_name);
                         }
@@ -21208,8 +21212,11 @@ fn check_function_body_primitive_local_block(
                         ) else {
                             continue;
                         };
-                        if let Some(record_name) =
-                            inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                        if let Some(record_name) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| {
                                 // Prefer the declared name — the
                                 // field-projection walk keys `records` by
                                 // it — and fall back to any scope name
@@ -21227,6 +21234,7 @@ fn check_function_body_primitive_local_block(
                                         })
                                     })
                             })
+                            .or_else(|| foreign_record_projection_key(inputs, def))
                         {
                             nominal_binding_record_names.insert(*binding, record_name);
                         }
