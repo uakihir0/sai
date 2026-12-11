@@ -13857,6 +13857,33 @@ fn module_scope_shadows_type_name(
     })
 }
 
+/// Transparent aliases visible in one module scope whose expansion is a
+/// scalar constructor leaf, keyed by normalized scope-visible spelling.
+fn module_scope_transparent_scalar_aliases(
+    module_scope: &Phase1ModuleScopes,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
+    symbols: &Interner,
+) -> HashMap<String, FunctionDirectType> {
+    module_scope
+        .scope
+        .iter()
+        .filter_map(|(symbol, binding)| {
+            let Res::Def(DefKind::Alias, alias_def) = binding.res else {
+                return None;
+            };
+            let direct = match const_type_aliases.get(&alias_def)? {
+                ConstConstructorType::Scalar(direct) => direct,
+                _ => return None,
+            };
+            let name = symbols.resolve(*symbol).ok()?;
+            Some((
+                sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref())),
+                *direct,
+            ))
+        })
+        .collect()
+}
+
 /// Resolve one foreign enum payload leaf in the declaring module. Generic
 /// parameters are declaration-local bindings, so they win over same-named
 /// module items, imports, aliases, and prelude primitive spellings.
@@ -17664,6 +17691,29 @@ fn check_function_body_primitive_local_block(
                                     enum_instantiation,
                                 );
                             }
+                            if let Some(direct) = inputs
+                                .transparent_scalar_aliases
+                                .borrow()
+                                .as_ref()
+                                .and_then(|aliases| aliases.get(normalized.as_str()).copied())
+                            {
+                                return Some(match direct {
+                                    FunctionDirectType::Primitive(primitive) => {
+                                        sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                            primitive,
+                                        )
+                                    }
+                                    FunctionDirectType::Str => {
+                                        sai_ty::typeck::body::ConstructorFieldType::Str
+                                    }
+                                    FunctionDirectType::Unit => {
+                                        sai_ty::typeck::body::ConstructorFieldType::Unit
+                                    }
+                                    FunctionDirectType::Record(def) => {
+                                        sai_ty::typeck::body::ConstructorFieldType::Record(def)
+                                    }
+                                });
+                            }
                             if let Some(def) = inputs
                                 .record_type_defs
                                 .borrow()
@@ -17911,6 +17961,28 @@ fn check_function_body_primitive_local_block(
                                     _ => {
                                         composite_type_texts
                                             .insert(field_name.clone(), normalized_field_type);
+                                    }
+                                }
+                            } else if let Some(direct) = inputs
+                                .transparent_scalar_aliases
+                                .borrow()
+                                .as_ref()
+                                .and_then(|aliases| {
+                                    aliases.get(normalized_field_type.as_str()).copied()
+                                })
+                            {
+                                match direct {
+                                    FunctionDirectType::Primitive(primitive) => {
+                                        fields.insert(field_name.clone(), primitive);
+                                    }
+                                    FunctionDirectType::Str => {
+                                        str_fields.insert(field_name.clone());
+                                    }
+                                    FunctionDirectType::Unit | FunctionDirectType::Record(_) => {
+                                        composite_type_texts.insert(
+                                            field_name.clone(),
+                                            normalized_field_type.clone(),
+                                        );
                                     }
                                 }
                             } else if let Some(primitive) = primitive_method_field_type(type_text) {
@@ -26751,6 +26823,19 @@ fn resolve_text_instantiation_leaf(
     let normalized = sai_syntax::normalize_identifier(text.strip_prefix("r#").unwrap_or(text));
     if normalized.contains('<') {
         return None;
+    }
+    if let Some(direct) = inputs
+        .transparent_scalar_aliases
+        .borrow()
+        .as_ref()
+        .and_then(|aliases| aliases.get(normalized.as_str()).copied())
+    {
+        return Some(match direct {
+            FunctionDirectType::Primitive(primitive) => InstantiationLeaf::Primitive(primitive),
+            FunctionDirectType::Str => InstantiationLeaf::Str,
+            FunctionDirectType::Unit => InstantiationLeaf::Unit,
+            FunctionDirectType::Record(def) => InstantiationLeaf::Nominal(def),
+        });
     }
     if let Some(primitive) = primitive_method_field_type(&normalized) {
         return Some(InstantiationLeaf::Primitive(primitive));
@@ -49974,6 +50059,11 @@ struct CurrentOwnerInputs {
     // bindings shadow the prelude, so constructor scans must not treat that
     // spelling as the builtin string while this is set.
     str_type_shadowed: std::cell::RefCell<bool>,
+    // Transparent aliases visible in this module whose expansion is one
+    // scalar leaf, keyed by their normalized scope-visible spelling. Record
+    // construction scans use these producer-side facts instead of treating
+    // alias spellings as unresolved nominal text.
+    transparent_scalar_aliases: std::cell::RefCell<Option<HashMap<String, FunctionDirectType>>>,
     // The owner-level body instantiation table — signature mentions
     // plus instantiations adopted from directly-called callees — set
     // before the body walk so the in-body scan seeding sees exactly
@@ -57671,6 +57761,7 @@ impl RootDatabase {
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             str_type_shadowed: std::cell::RefCell::new(false),
+            transparent_scalar_aliases: std::cell::RefCell::new(None),
             body_generic_instantiations: std::cell::RefCell::new(None),
             body_call_output_instantiations: std::cell::RefCell::new(None),
             body_call_signature_instantiations: std::cell::RefCell::new(None),
@@ -60152,6 +60243,14 @@ impl RootDatabase {
                                             module_scope_shadows_type_name(
                                                 "Str",
                                                 scope,
+                                                &self.symbols,
+                                            )
+                                        });
+                                    *inputs.transparent_scalar_aliases.borrow_mut() =
+                                        module_scope.as_ref().ok().map(|scope| {
+                                            module_scope_transparent_scalar_aliases(
+                                                scope,
+                                                const_type_aliases.as_ref(),
                                                 &self.symbols,
                                             )
                                         });
@@ -70653,6 +70752,12 @@ impl RootDatabase {
                                             module_scope,
                                             &self.symbols,
                                         );
+                                    *inputs.transparent_scalar_aliases.borrow_mut() =
+                                        Some(module_scope_transparent_scalar_aliases(
+                                            module_scope,
+                                            const_type_aliases,
+                                            &self.symbols,
+                                        ));
                                     *inputs.record_type_defs.borrow_mut() = Some(
                                         module_scope
                                             .scope

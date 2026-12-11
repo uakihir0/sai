@@ -37990,6 +37990,170 @@ fn local_generic_argument_prelude_named_type_shadows_builtin_leaf() {
 }
 
 #[test]
+fn local_constructor_transparent_scalar_aliases_expand_in_scan_fields() {
+    // A transparent scalar alias is the underlying leaf everywhere a scan
+    // sees it: directly, through an alias chain, and inside a flat generic
+    // argument.
+    let source = concat!(
+        "pub type Meters = U32\n",
+        "pub type Chain = Meters\n\n",
+        "pub type Rec {\n    pub scalar: Chain,\n    pub maybe: Option<Chain>\n}\n\n",
+        "pub fn make() -> Rec {\n    Rec(scalar: 1, maybe: Option.Some(2))\n}\n\n",
+        "pub fn scalar(rec: Rec) -> U32 {\n    rec.scalar\n}\n\n",
+        "pub fn maybe(rec: Rec) -> U32 {\n",
+        "    match rec.maybe {\n",
+        "        Option.Some(value) => value,\n",
+        "        Option.None => 0\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "transparent scalar aliases must check as their underlying leaf: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_constructor_transparent_scalar_alias_errors_use_the_expansion() {
+    // Checking through the alias must not merely admit the field: a wrong
+    // constructor payload is a mismatch against the expanded scalar type.
+    let source = concat!(
+        "pub type Meters = U32\n\n",
+        "pub type Rec {\n    pub value: Meters\n}\n\n",
+        "pub fn make() -> Rec {\n    Rec(value: true)\n}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "transparent scalar alias constructor mismatch must use the expansion:\n{stdout}"
+    );
+}
+
+#[test]
+fn local_constructor_str_transparent_scalar_aliases_expand() {
+    // The `Str` scalar leaf expands through an alias exactly like a
+    // primitive leaf, in both construction and projection positions.
+    let source = concat!(
+        "pub type Text = Str\n\n",
+        "pub type Rec {\n    pub text: Text\n}\n\n",
+        "pub fn make() -> Rec {\n    Rec(text: \"hello\")\n}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n    rec.text.is_empty()\n}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "transparent aliases to Str must expand in constructor scans: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_enum_transparent_scalar_alias_payloads_expand() {
+    let source = concat!(
+        "pub type Meters = U32\n\n",
+        "pub enum Wrap {\n    V(Meters)\n}\n\n",
+        "pub fn make(number: U32) -> Wrap {\n    Wrap.V(number)\n}\n\n",
+        "pub fn read(value: Wrap) -> U32 {\n",
+        "    match value {\n",
+        "        Wrap.V(number) => number\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "transparent scalar aliases must expand in enum payloads: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_constructor_imported_transparent_scalar_aliases_expand() {
+    // The scope-visible spelling keys the alias: importing `Meters` under a
+    // new local name still resolves the alias's scalar expansion.
+    let source = concat!(
+        "use acme:empty/aliases.{Meters as LocalMeters}\n\n",
+        "pub type Rec {\n    pub value: LocalMeters\n}\n\n",
+        "pub fn read(rec: Rec) -> U32 {\n    rec.value\n}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/aliases.sai", "pub type Meters = U32\n")],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "imported transparent scalar aliases must expand under their bound spelling: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_prelude_named_transparent_scalar_aliases_expand() {
+    // `Str` is a normal type-binding spelling. A transparent alias with
+    // that name wins over the prelude string in scan leaves.
+    let source = concat!(
+        "pub type Str = U32\n\n",
+        "pub type Rec {\n    pub value: Str,\n    pub maybe: Option<Str>\n}\n\n",
+        "pub fn scalar(rec: Rec) -> U32 {\n    rec.value\n}\n\n",
+        "pub fn maybe(rec: Rec) -> U32 {\n",
+        "    match rec.maybe {\n",
+        "        Option.Some(value) => value,\n",
+        "        Option.None => 0\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "a transparent scalar alias named Str must shadow the builtin string: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_transparent_scalar_aliases_do_not_capture_type_parameters() {
+    // Declaration-local type parameters bind inside the declaration even
+    // when the module has a same-named transparent alias.
+    let source = concat!(
+        "pub type T = Bool\n\n",
+        "pub type Holder<T> {\n    pub value: T\n}\n\n",
+        "pub enum Wrap<T> {\n    V(T)\n}\n\n",
+        "pub fn field(holder: Holder<U32>) -> U32 {\n    holder.value\n}\n\n",
+        "pub fn payload(holder: Wrap<U32>) -> U32 {\n",
+        "    match holder {\n",
+        "        Wrap.V(value) => value\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "type parameters must substitute before same-named transparent aliases: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_constructor_distinct_aliases_stay_composite_gated() {
+    // Distinct types are nominal even when reached through a transparent
+    // alias spelling; the scalar scan must not launder them into `U32`.
+    let source = concat!(
+        "pub distinct UserId = U32\n",
+        "pub type UserAlias = UserId\n\n",
+        "pub type Rec {\n    pub value: UserAlias\n}\n\n",
+        "pub fn read(rec: Rec) -> U32 {\n    rec.value\n}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert_check_stays_gated(&output, "local distinct behind a transparent alias");
+}
+
+#[test]
 fn foreign_constructor_prelude_named_types_shadow_builtin_fields() {
     // A producer enum named `Str` shadows the prelude in its own
     // module. Foreign scans must not keep the builtin leaf type merely
