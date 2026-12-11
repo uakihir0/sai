@@ -13617,17 +13617,17 @@ fn inject_core_prelude_defs(packages: &PackageInterner, defs: &mut HashMap<Strin
     }
 }
 
-/// Resolve a module-qualified nominal spelling (`inner.Inner`) in a foreign
+/// Resolve a module-qualified member spelling (`inner.Inner`) in a foreign
 /// declaration's own module scope. Every intermediate prefix must resolve to
-/// a module-like member; the final member must be a record or enum. Deferred
-/// or inaccessible members stay unresolved so the scan remains conservative.
-fn foreign_qualified_nominal_def(
+/// a module-like member. Deferred or inaccessible members stay unresolved so
+/// the scan remains conservative.
+fn foreign_qualified_member_res(
     nominal_text: &str,
     module_scope: &Phase1ModuleScopes,
     module_members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
     symbols: &Interner,
-) -> Option<DefId> {
+) -> Option<Res> {
     let segments = nominal_text
         .split('.')
         .map(|segment| {
@@ -13647,14 +13647,53 @@ fn foreign_qualified_nominal_def(
             return None;
         };
         if index + 2 == segments.len() {
-            return match binding.res {
-                Res::Def(DefKind::Struct, def) | Res::Def(DefKind::Enum, def) => Some(def),
-                _ => None,
-            };
+            return Some(binding.res);
         }
         res = binding.res;
     }
     None
+}
+
+/// Resolve a module-qualified nominal spelling (`inner.Inner`) in a foreign
+/// declaration's own module scope.
+fn foreign_qualified_nominal_def(
+    nominal_text: &str,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> Option<DefId> {
+    match foreign_qualified_member_res(
+        nominal_text,
+        module_scope,
+        module_members,
+        requesting_package,
+        symbols,
+    )? {
+        Res::Def(DefKind::Struct, def) | Res::Def(DefKind::Enum, def) => Some(def),
+        _ => None,
+    }
+}
+
+/// Resolve a module-qualified transparent-alias spelling (`inner.Meters`) in
+/// a foreign declaration's own module scope.
+fn foreign_qualified_alias_def(
+    nominal_text: &str,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> Option<DefId> {
+    match foreign_qualified_member_res(
+        nominal_text,
+        module_scope,
+        module_members,
+        requesting_package,
+        symbols,
+    )? {
+        Res::Def(DefKind::Alias, def) => Some(def),
+        _ => None,
+    }
 }
 
 /// Resolve one bare nominal name in a foreign field declaration's own
@@ -13667,6 +13706,7 @@ fn foreign_scope_nominal_def(
     module_scope: &Phase1ModuleScopes,
     module_members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<DefId> {
@@ -13679,7 +13719,24 @@ fn foreign_scope_nominal_def(
             module_members,
             requesting_package,
             symbols,
-        );
+        )
+        .or_else(|| {
+            let alias_def = foreign_qualified_alias_def(
+                normalized.as_str(),
+                module_scope,
+                module_members,
+                requesting_package,
+                symbols,
+            )?;
+            match const_type_aliases.get(&alias_def) {
+                Some(ConstConstructorType::Nominal(nominal))
+                    if matches!(nominal.kind, DefKind::Struct | DefKind::Enum) =>
+                {
+                    Some(nominal.def_id)
+                }
+                _ => None,
+            }
+        });
     }
     if let Some(def) = declared_records
         .get(normalized.as_str())
@@ -13699,6 +13756,14 @@ fn foreign_scope_nominal_def(
         }
         return match binding.res {
             Res::Def(DefKind::Struct, def) | Res::Def(DefKind::Enum, def) => Some(def),
+            Res::Def(DefKind::Alias, alias_def) => match const_type_aliases.get(&alias_def) {
+                Some(ConstConstructorType::Nominal(nominal))
+                    if matches!(nominal.kind, DefKind::Struct | DefKind::Enum) =>
+                {
+                    Some(nominal.def_id)
+                }
+                _ => None,
+            },
             _ => None,
         };
     }
@@ -13710,6 +13775,137 @@ fn foreign_scope_nominal_def(
     use sai_intern::Idx as _;
     core_package
         .map(|package| DefId::from_foreign(package, sai_hir::DefIndex::from_raw(core_index)))
+}
+
+/// Resolve one transparent-alias spelling in a foreign declaration's own
+/// module scope. Only aliases already converted into the bounded const
+/// constructor slice are usable; cyclic, generic, refined, or otherwise
+/// unsupported aliases remain absent exactly like their other use positions.
+fn foreign_scope_alias_def(
+    nominal_text: &str,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> Option<DefId> {
+    let normalized =
+        sai_syntax::normalize_identifier(nominal_text.strip_prefix("r#").unwrap_or(nominal_text));
+    if normalized.contains('.') {
+        return foreign_qualified_alias_def(
+            normalized.as_str(),
+            module_scope,
+            module_members,
+            requesting_package,
+            symbols,
+        );
+    }
+    for (symbol, binding) in module_scope.scope.iter() {
+        let Ok(name) = symbols.resolve(*symbol) else {
+            continue;
+        };
+        let normalized_name =
+            sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()));
+        if normalized_name == normalized
+            && let Res::Def(DefKind::Alias, alias_def) = binding.res
+        {
+            return Some(alias_def);
+        }
+    }
+    None
+}
+
+/// Expand a foreign transparent alias when its target is one scalar leaf.
+fn foreign_alias_direct_type(
+    nominal_text: &str,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
+    symbols: &Interner,
+) -> Option<FunctionDirectType> {
+    let alias_def = foreign_scope_alias_def(
+        nominal_text,
+        module_scope,
+        module_members,
+        requesting_package,
+        symbols,
+    )?;
+    match const_type_aliases.get(&alias_def) {
+        Some(ConstConstructorType::Scalar(direct)) => Some(*direct),
+        _ => None,
+    }
+}
+
+/// Constructor-leaf representation of one transparent alias scalar target.
+fn foreign_direct_payload_leaf(direct: FunctionDirectType) -> ForeignPayloadLeaf {
+    ForeignPayloadLeaf::Resolved(match direct {
+        FunctionDirectType::Primitive(primitive) => {
+            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive)
+        }
+        FunctionDirectType::Str => sai_ty::typeck::body::ConstructorFieldType::Str,
+        FunctionDirectType::Unit => sai_ty::typeck::body::ConstructorFieldType::Unit,
+        FunctionDirectType::Record(def) => sai_ty::typeck::body::ConstructorFieldType::Record(def),
+    })
+}
+
+/// Resolve one foreign enum payload leaf in the declaring module. Generic
+/// parameters are declaration-local bindings, so they win over same-named
+/// module items, imports, aliases, and prelude primitive spellings.
+#[allow(clippy::too_many_arguments)]
+fn foreign_payload_leaf(
+    trimmed: &str,
+    declared_records: &HashMap<String, DefId>,
+    declared_enums: &HashMap<String, DefId>,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
+    symbols: &Interner,
+    core_package: Option<PackageId>,
+    type_param_names: &[String],
+) -> Option<ForeignPayloadLeaf> {
+    let normalized =
+        sai_syntax::normalize_identifier(trimmed.strip_prefix("r#").unwrap_or(trimmed));
+    if let Some(index) = type_param_names.iter().position(|name| *name == normalized) {
+        return Some(ForeignPayloadLeaf::Param(index));
+    }
+    if let Some(primitive) = primitive_method_field_type(trimmed) {
+        return Some(ForeignPayloadLeaf::Resolved(
+            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive),
+        ));
+    }
+    if trimmed == "Str" {
+        return Some(ForeignPayloadLeaf::Resolved(
+            sai_ty::typeck::body::ConstructorFieldType::Str,
+        ));
+    }
+    if let Some(direct) = foreign_alias_direct_type(
+        trimmed,
+        module_scope,
+        module_members,
+        requesting_package,
+        const_type_aliases,
+        symbols,
+    ) {
+        return Some(foreign_direct_payload_leaf(direct));
+    }
+    // A nominal leaf means what the declaring module means by the name.
+    // There is no consuming body's scope to fall back to: that fallback can
+    // capture a same-named consumer type.
+    foreign_scope_nominal_def(
+        trimmed,
+        declared_records,
+        declared_enums,
+        module_scope,
+        module_members,
+        requesting_package,
+        const_type_aliases,
+        symbols,
+        core_package,
+    )
+    .map(|def| {
+        ForeignPayloadLeaf::Resolved(sai_ty::typeck::body::ConstructorFieldType::Record(def))
+    })
 }
 
 /// Resolve the nominal leaf named by a foreign record field's composite
@@ -13724,6 +13920,7 @@ fn foreign_composite_nominal_def(
     module_scope: &Phase1ModuleScopes,
     module_members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<DefId> {
@@ -13748,6 +13945,7 @@ fn foreign_composite_nominal_def(
         module_scope,
         module_members,
         requesting_package,
+        const_type_aliases,
         symbols,
         core_package,
     )
@@ -13764,6 +13962,7 @@ fn foreign_instantiation_leaf(
     module_scope: &Phase1ModuleScopes,
     module_members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<InstantiationLeaf> {
@@ -13780,6 +13979,21 @@ fn foreign_instantiation_leaf(
     if normalized == "()" {
         return Some(InstantiationLeaf::Unit);
     }
+    if let Some(direct) = foreign_alias_direct_type(
+        text,
+        module_scope,
+        module_members,
+        requesting_package,
+        const_type_aliases,
+        symbols,
+    ) {
+        return Some(match direct {
+            FunctionDirectType::Primitive(primitive) => InstantiationLeaf::Primitive(primitive),
+            FunctionDirectType::Str => InstantiationLeaf::Str,
+            FunctionDirectType::Unit => InstantiationLeaf::Unit,
+            FunctionDirectType::Record(def) => InstantiationLeaf::Nominal(def),
+        });
+    }
     foreign_scope_nominal_def(
         text,
         declared_records,
@@ -13787,6 +14001,7 @@ fn foreign_instantiation_leaf(
         module_scope,
         module_members,
         requesting_package,
+        const_type_aliases,
         symbols,
         core_package,
     )
@@ -13804,6 +14019,7 @@ fn foreign_composite_instantiation_leaves(
     module_scope: &Phase1ModuleScopes,
     module_members: &ModuleMemberIndex<'_>,
     requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<Vec<InstantiationLeaf>> {
@@ -13821,6 +14037,7 @@ fn foreign_composite_instantiation_leaves(
                 module_scope,
                 module_members,
                 requesting_package,
+                const_type_aliases,
                 symbols,
                 core_package,
             )
@@ -13856,6 +14073,7 @@ fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
     module_members: &ModuleMemberIndex<'_>,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> (
@@ -13978,71 +14196,30 @@ fn scan_foreign_record_fields(
                         variant_order.push(normalized_variant.clone());
                         if let Some(shape) = variant.tuple_shape() {
                             use sai_syntax::ast::AstNode as _;
-                            // Leaves resolve like the local scan —
-                            // primitive, then nominal, then parameter —
-                            // except parameter leaves stay unsubstituted:
-                            // the scan is body-independent, so the
-                            // per-body consumption merge substitutes
-                            // them through the body's unique
-                            // instantiation.
+                            // Parameter leaves stay unsubstituted: the scan
+                            // is body-independent, so the per-body
+                            // consumption merge substitutes them through the
+                            // body's unique instantiation.
                             let payload: Option<Vec<ForeignPayloadLeaf>> = shape
                                 .types()
                                 .map(|ty| {
                                     let range = ty.syntax().text_range();
-                                    let text = foreign_text.get(
-                                        range.start().to_usize()..range.end().to_usize(),
-                                    )?;
+                                    let text = foreign_text
+                                        .get(range.start().to_usize()..range.end().to_usize())?;
                                     let trimmed: String =
                                         text.chars().filter(|c| !c.is_whitespace()).collect();
-                                    primitive_method_field_type(&trimmed)
-                                        .map(|primitive| {
-                                            ForeignPayloadLeaf::Resolved(
-                                                sai_ty::typeck::body::ConstructorFieldType::Primitive(
-                                                    primitive,
-                                                ),
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            (trimmed == "Str").then_some(
-                                                ForeignPayloadLeaf::Resolved(
-                                                    sai_ty::typeck::body::ConstructorFieldType::Str,
-                                                ),
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            // A nominal leaf means what the
-                                            // declaring module means by the
-                                            // name. There is no consuming
-                                            // body's scope to fall back to:
-                                            // that fallback can capture a
-                                            // same-named consumer type.
-                                            foreign_scope_nominal_def(
-                                                &trimmed,
-                                                &declared_records,
-                                                &declared_enums,
-                                                module_scope,
-                                                module_members,
-                                                collection.module_tree.package,
-                                                symbols,
-                                                core_package,
-                                            )
-                                            .map(|def| {
-                                                ForeignPayloadLeaf::Resolved(
-                                                    sai_ty::typeck::body::ConstructorFieldType::Record(
-                                                        def,
-                                                    ),
-                                                )
-                                            })
-                                        })
-                                        .or_else(|| {
-                                            let normalized = sai_syntax::normalize_identifier(
-                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
-                                            );
-                                            type_param_names
-                                                .iter()
-                                                .position(|name| *name == normalized)
-                                                .map(ForeignPayloadLeaf::Param)
-                                        })
+                                    foreign_payload_leaf(
+                                        &trimmed,
+                                        &declared_records,
+                                        &declared_enums,
+                                        module_scope,
+                                        module_members,
+                                        collection.module_tree.package,
+                                        const_type_aliases,
+                                        symbols,
+                                        core_package,
+                                        &type_param_names,
+                                    )
                                 })
                                 .collect();
                             if let Some(payload) = payload {
@@ -14082,49 +14259,18 @@ fn scan_foreign_record_fields(
                                         .get(range.start().to_usize()..range.end().to_usize())?;
                                     let trimmed: String =
                                         text.chars().filter(|c| !c.is_whitespace()).collect();
-                                    let leaf = primitive_method_field_type(&trimmed)
-                                        .map(|primitive| {
-                                            ForeignPayloadLeaf::Resolved(
-                                                sai_ty::typeck::body::ConstructorFieldType::Primitive(
-                                                    primitive,
-                                                ),
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            (trimmed == "Str").then_some(
-                                                ForeignPayloadLeaf::Resolved(
-                                                    sai_ty::typeck::body::ConstructorFieldType::Str,
-                                                ),
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            foreign_scope_nominal_def(
-                                                &trimmed,
-                                                &declared_records,
-                                                &declared_enums,
-                                                module_scope,
-                                                module_members,
-                                                collection.module_tree.package,
-                                                symbols,
-                                                core_package,
-                                            )
-                                            .map(|def| {
-                                                ForeignPayloadLeaf::Resolved(
-                                                    sai_ty::typeck::body::ConstructorFieldType::Record(
-                                                        def,
-                                                    ),
-                                                )
-                                            })
-                                        })
-                                        .or_else(|| {
-                                            let normalized = sai_syntax::normalize_identifier(
-                                                trimmed.strip_prefix("r#").unwrap_or(&trimmed),
-                                            );
-                                            type_param_names
-                                                .iter()
-                                                .position(|name| *name == normalized)
-                                                .map(ForeignPayloadLeaf::Param)
-                                        })?;
+                                    let leaf = foreign_payload_leaf(
+                                        &trimmed,
+                                        &declared_records,
+                                        &declared_enums,
+                                        module_scope,
+                                        module_members,
+                                        collection.module_tree.package,
+                                        const_type_aliases,
+                                        symbols,
+                                        core_package,
+                                        &type_param_names,
+                                    )?;
                                     Some((
                                         sai_syntax::normalize_identifier(
                                             name.strip_prefix("r#").unwrap_or(&name),
@@ -14247,13 +14393,17 @@ fn scan_foreign_record_fields(
                     };
                     let ty_text: String =
                         ty_source.chars().filter(|c| !c.is_whitespace()).collect();
+                    let alias_direct = foreign_alias_direct_type(
+                        ty_text.as_str(),
+                        module_scope,
+                        module_members,
+                        collection.module_tree.package,
+                        const_type_aliases,
+                        symbols,
+                    );
                     all_fields.insert(normalized_field.clone());
                     candidates.push(spelling.strip_prefix("r#").unwrap_or(&spelling).to_owned());
-                    if let Some(primitive) = primitive_method_field_type(&ty_text) {
-                        fields.insert(normalized_field, primitive);
-                    } else if ty_text == "Str" {
-                        str_fields.insert(normalized_field);
-                    } else if let Some(index) = type_param_names.iter().position(|name| {
+                    if let Some(index) = type_param_names.iter().position(|name| {
                         *name
                             == sai_syntax::normalize_identifier(
                                 ty_text.strip_prefix("r#").unwrap_or(ty_text.as_str()),
@@ -14264,6 +14414,14 @@ fn scan_foreign_record_fields(
                         // composite texts, so a same-named record cannot
                         // capture it.
                         param_fields.insert(normalized_field, index);
+                    } else if let Some(primitive) = primitive_method_field_type(&ty_text) {
+                        fields.insert(normalized_field, primitive);
+                    } else if ty_text == "Str" {
+                        str_fields.insert(normalized_field);
+                    } else if let Some(FunctionDirectType::Primitive(primitive)) = alias_direct {
+                        fields.insert(normalized_field, primitive);
+                    } else if alias_direct == Some(FunctionDirectType::Str) {
+                        str_fields.insert(normalized_field);
                     } else {
                         // The type text means what the declaring module
                         // means by the name. Resolve its nominal leaf in
@@ -14282,6 +14440,7 @@ fn scan_foreign_record_fields(
                             module_scope,
                             module_members,
                             collection.module_tree.package,
+                            const_type_aliases,
                             symbols,
                             core_package,
                         ) {
@@ -14295,6 +14454,7 @@ fn scan_foreign_record_fields(
                             module_scope,
                             module_members,
                             collection.module_tree.package,
+                            const_type_aliases,
                             symbols,
                             core_package,
                         ) {
@@ -26338,7 +26498,11 @@ fn resolve_record_type_def(
                 return None;
             }
             match type_paths.const_aliases().get(alias_def) {
-                Some(ConstConstructorType::Nominal(nominal)) => Some(nominal.def_id),
+                Some(ConstConstructorType::Nominal(nominal))
+                    if matches!(nominal.kind, DefKind::Struct | DefKind::Enum) =>
+                {
+                    Some(nominal.def_id)
+                }
                 _ => None,
             }
         }
@@ -32213,6 +32377,7 @@ enum ConstConstructorType {
 #[derive(Clone, Debug)]
 struct ConstNominalType {
     def_id: DefId,
+    kind: DefKind,
     name: String,
 }
 
@@ -32354,11 +32519,14 @@ fn resolve_const_constructor_type(
         return Some(expansion.clone());
     }
     let Some(PathRes {
-        base: Res::Def(DefKind::Struct | DefKind::Enum | DefKind::Distinct, def_id),
+        base: res @ Res::Def(DefKind::Struct | DefKind::Enum | DefKind::Distinct, _),
         resolved_segments,
         segment_count: resolved_segment_count,
     }) = resolution
     else {
+        return None;
+    };
+    let Res::Def(kind, def_id) = res else {
         return None;
     };
     if resolved_segments != segment_count || resolved_segment_count != segment_count {
@@ -32372,6 +32540,7 @@ fn resolve_const_constructor_type(
         .to_string();
     Some(ConstConstructorType::Nominal(ConstNominalType {
         def_id,
+        kind,
         name,
     }))
 }
@@ -34405,10 +34574,12 @@ fn const_constructor_target(
 
 fn const_constructor_nominal_type(
     def_id: DefId,
+    kind: DefKind,
     constructors: &ConstTypeConstructorIndex,
 ) -> ConstConstructorType {
     ConstConstructorType::Nominal(ConstNominalType {
         def_id,
+        kind,
         name: constructors
             .type_names
             .get(&def_id)
@@ -34421,14 +34592,14 @@ fn const_constructor_target_output(
     target: ConstConstructorTarget,
     constructors: &ConstTypeConstructorIndex,
 ) -> ConstConstructorType {
-    let def_id = match target {
-        ConstConstructorTarget::Record { def_id }
-        | ConstConstructorTarget::Distinct { def_id }
-        | ConstConstructorTarget::Variant {
+    let (def_id, kind) = match target {
+        ConstConstructorTarget::Record { def_id } => (def_id, DefKind::Struct),
+        ConstConstructorTarget::Distinct { def_id } => (def_id, DefKind::Distinct),
+        ConstConstructorTarget::Variant {
             enum_def: def_id, ..
-        } => def_id,
+        } => (def_id, DefKind::Enum),
     };
-    const_constructor_nominal_type(def_id, constructors)
+    const_constructor_nominal_type(def_id, kind, constructors)
 }
 
 fn infer_const_nominal_expression_type(
@@ -34445,6 +34616,7 @@ fn infer_const_nominal_expression_type(
     if let Some((enum_def, _)) = const_variant_target(value, context, None) {
         return Some(const_constructor_nominal_type(
             enum_def,
+            DefKind::Enum,
             context.constructors,
         ));
     }
@@ -35269,7 +35441,8 @@ fn check_const_nominal_constructor(
     if let Some((enum_def, variant_def)) =
         const_variant_target(value, context, Some(expected.def_id))
     {
-        let output_type = const_constructor_nominal_type(enum_def, context.constructors);
+        let output_type =
+            const_constructor_nominal_type(enum_def, DefKind::Enum, context.constructors);
         if output_type != expected_type {
             return Ok(Some(vec![const_constructor_type_mismatch(
                 owner.id,
@@ -59956,6 +60129,7 @@ impl RootDatabase {
                                             collection,
                                             snapshot,
                                             &module_members,
+                                            const_type_aliases.as_ref(),
                                             &self.symbols,
                                             inputs.core_package,
                                         );
