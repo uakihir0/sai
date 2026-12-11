@@ -12288,6 +12288,43 @@ fn use_shadows_str(module_scope: &Phase1ModuleScopes, symbols: &Interner) -> boo
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum InherentMethodScalarFieldType {
+    Primitive(sai_resolve::prelude::PrimTy),
+    Str,
+}
+
+// Scalar field classification for records declared in the impl file's own
+// module. Transparent aliases visible in that module expand before the
+// primitive/`Str` fast paths; foreign record text must not use this helper,
+// since its names belong to the declaring module instead.
+fn inherent_method_local_scalar_field_type(
+    ty_text: &str,
+    inputs: &CurrentOwnerInputs,
+    str_name_taken: bool,
+) -> Option<InherentMethodScalarFieldType> {
+    let normalized =
+        sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
+    if let Some(direct) = inputs
+        .transparent_scalar_aliases
+        .borrow()
+        .as_ref()
+        .and_then(|aliases| aliases.get(normalized.as_str()).copied())
+    {
+        return match direct {
+            FunctionDirectType::Primitive(primitive) => {
+                Some(InherentMethodScalarFieldType::Primitive(primitive))
+            }
+            FunctionDirectType::Str => Some(InherentMethodScalarFieldType::Str),
+            FunctionDirectType::Unit | FunctionDirectType::Record(_) => None,
+        };
+    }
+    if let Some(primitive) = primitive_method_field_type(ty_text) {
+        return Some(InherentMethodScalarFieldType::Primitive(primitive));
+    }
+    (ty_text == "Str" && !str_name_taken).then_some(InherentMethodScalarFieldType::Str)
+}
+
 fn inherent_method_primitive_field_types(
     self_ty: Ty<'_>,
     symbols: &Interner,
@@ -12404,15 +12441,18 @@ fn inherent_method_primitive_field_types(
             ) == name
         })
     };
-    // Any record in the file named `Str` shadows the prelude string —
-    // a `Str`-spelled field then names that record, not core `Str`.
-    let str_name_taken = records.iter().any(|record| {
-        sai_syntax::normalize_identifier(
-            record
-                .type_name
-                .strip_prefix("r#")
-                .unwrap_or(&record.type_name),
-        ) == "Str"
+    // Any type declaration in the file named `Str` shadows the prelude
+    // string — including aliases and malformed/generic records that do not
+    // parse into this scan's record table. A `Str`-spelled field then keeps
+    // that user meaning rather than the core string.
+    let str_name_taken = type_decls.iter().any(|type_decl| {
+        type_decl
+            .name()
+            .and_then(|name| name.token())
+            .is_some_and(|token| {
+                let text = token.text();
+                sai_syntax::normalize_identifier(text.strip_prefix("r#").unwrap_or(text)) == "Str"
+            })
     }) || str_use_shadow
         // An enum named `Str` shadows the prelude string exactly like a
         // record does: a `Str`-spelled field then names the enum, which
@@ -12434,36 +12474,38 @@ fn inherent_method_primitive_field_types(
         let mut record_str_fields = HashSet::new();
         let mut record_candidates = Vec::new();
         for (field_name, ty_text, spelling) in &record.fields {
-            if let Some(field_type) = primitive_method_field_type(ty_text) {
-                if record_fields_map
-                    .insert(field_name.clone(), field_type)
-                    .is_some()
-                {
-                    return None;
-                }
-            // `ty` spelled `Str` is the core string only while no record
-            // in the file is named `Str` — a user `type Str` shadows the
-            // prelude name and makes the field record-typed instead.
-            } else if ty_text == "Str" && !str_name_taken {
-                record_str_fields.insert(field_name.clone());
-            } else {
-                let normalized_ty =
-                    sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
-                if impl_file_record_field_target_is_admissible(
-                    normalized_ty.as_ref(),
-                    module_scope,
-                    symbols,
-                    &records,
-                    foreign_records,
-                ) {
-                    if record_record_fields
-                        .insert(field_name.clone(), normalized_ty)
+            match inherent_method_local_scalar_field_type(ty_text, inputs, str_name_taken) {
+                Some(InherentMethodScalarFieldType::Primitive(field_type)) => {
+                    if record_fields_map
+                        .insert(field_name.clone(), field_type)
                         .is_some()
                     {
                         return None;
                     }
-                } else {
-                    return None;
+                }
+                Some(InherentMethodScalarFieldType::Str) => {
+                    record_str_fields.insert(field_name.clone());
+                }
+                None => {
+                    let normalized_ty = sai_syntax::normalize_identifier(
+                        ty_text.strip_prefix("r#").unwrap_or(ty_text),
+                    );
+                    if impl_file_record_field_target_is_admissible(
+                        normalized_ty.as_ref(),
+                        module_scope,
+                        symbols,
+                        &records,
+                        foreign_records,
+                    ) {
+                        if record_record_fields
+                            .insert(field_name.clone(), normalized_ty)
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
                 }
             }
             record_candidates.push(spelling.clone());
@@ -12585,7 +12627,23 @@ fn inherent_method_primitive_field_types(
     let mut nonprojectable_fields = HashSet::new();
     let mut candidate_names = Vec::new();
     for (field_name, ty_text, spelling) in &self_record.fields {
-        if let Some(field_type) = primitive_method_field_type(ty_text) {
+        let local_scalar = if self_is_foreign {
+            None
+        } else {
+            inherent_method_local_scalar_field_type(ty_text, inputs, str_name_taken)
+        };
+        if let Some(scalar) = local_scalar {
+            match scalar {
+                InherentMethodScalarFieldType::Primitive(field_type) => {
+                    if field_types.insert(field_name.clone(), field_type).is_some() {
+                        return None;
+                    }
+                }
+                InherentMethodScalarFieldType::Str => {
+                    str_field_types.insert(field_name.clone());
+                }
+            }
+        } else if let Some(field_type) = primitive_method_field_type(ty_text) {
             if field_types.insert(field_name.clone(), field_type).is_some() {
                 return None;
             }
@@ -14726,6 +14784,23 @@ struct InherentMethodStrFields {
     str_name_taken: bool,
 }
 
+// The family a field type in the impl file contributes to the Str walk.
+// Alias expansion happens in the module scope before this spelling-level
+// classification.
+fn inherent_method_local_str_field_family(
+    ty: &str,
+    inputs: &CurrentOwnerInputs,
+    str_name_taken: bool,
+) -> Option<&'static str> {
+    match inherent_method_local_scalar_field_type(ty, inputs, str_name_taken) {
+        Some(InherentMethodScalarFieldType::Primitive(primitive)) => {
+            str_prim_family_name(primitive)
+        }
+        Some(InherentMethodScalarFieldType::Str) => Some("`Str`"),
+        None => None,
+    }
+}
+
 // The family a record field type contributes to the Str walk: `Str`
 // for `Str`, the literal-family name for scalars, `None` for types
 // the walk cannot model.
@@ -15306,15 +15381,18 @@ fn str_inherent_method_field_types(
             ) == name
         })
     };
-    // Any record in the file named `Str` shadows the prelude string —
-    // a `Str`-spelled field then names that record, not core `Str`.
-    let str_name_taken = records.iter().any(|record| {
-        sai_syntax::normalize_identifier(
-            record
-                .type_name
-                .strip_prefix("r#")
-                .unwrap_or(&record.type_name),
-        ) == "Str"
+    // Any type declaration in the file named `Str` shadows the prelude
+    // string — including aliases and malformed/generic records that do not
+    // parse into this scan's record table. A `Str`-spelled field then keeps
+    // that user meaning rather than the core string.
+    let str_name_taken = type_decls.iter().any(|type_decl| {
+        type_decl
+            .name()
+            .and_then(|name| name.token())
+            .is_some_and(|token| {
+                let text = token.text();
+                sai_syntax::normalize_identifier(text.strip_prefix("r#").unwrap_or(text)) == "Str"
+            })
     }) || str_use_shadow
         // An enum named `Str` shadows the prelude string exactly like a
         // record does: a `Str`-spelled field then names the enum, which
@@ -15335,6 +15413,18 @@ fn str_inherent_method_field_types(
         let mut record_record_fields = HashMap::new();
         let mut record_candidates = Vec::new();
         for (field_name, ty_text, spelling) in &record.fields {
+            if let Some(field_family) =
+                inherent_method_local_str_field_family(ty_text, inputs, str_name_taken)
+            {
+                if record_fields_map
+                    .insert(field_name.clone(), field_family)
+                    .is_some()
+                {
+                    return None;
+                }
+                record_candidates.push(spelling.clone());
+                continue;
+            }
             // A field spelled `Str` while any record in the file is
             // named `Str` names that record — it continues a
             // `self.<a>.<b>` chain like any other record-typed field.
@@ -15504,7 +15594,17 @@ fn str_inherent_method_field_types(
         }
         let normalized_ty =
             sai_syntax::normalize_identifier(ty_text.strip_prefix("r#").unwrap_or(ty_text));
-        if self_is_foreign && ty_text == "Str" {
+        if !self_is_foreign
+            && let Some(field_family) =
+                inherent_method_local_str_field_family(ty_text, inputs, str_name_taken)
+        {
+            if field_types
+                .insert(field_name.clone(), field_family)
+                .is_some()
+            {
+                return None;
+            }
+        } else if self_is_foreign && ty_text == "Str" {
             if field_types.insert(field_name.clone(), "`Str`").is_some() {
                 return None;
             }

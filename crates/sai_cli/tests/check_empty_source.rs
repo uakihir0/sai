@@ -38154,6 +38154,114 @@ fn local_constructor_distinct_aliases_stay_composite_gated() {
 }
 
 #[test]
+fn local_inherent_transparent_scalar_aliases_expand_in_method_fields() {
+    // Inherent-method record scans use the same module-scope alias facts as
+    // free-function constructor scans: a transparent scalar alias projects
+    // as its underlying primitive leaf.
+    let source = concat!(
+        "pub type Meters = U32\n\n",
+        "pub type Rec {\n    pub value: Meters\n}\n\n",
+        "impl Rec {\n",
+        "    pub fn read(self: borrow Self) -> U32 {\n",
+        "        self.value\n",
+        "    }\n",
+        "}\n\n",
+        "pub fn read(rec: Rec) -> U32 {\n    rec.read()\n}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "inherent method fields must expand transparent scalar aliases: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_inherent_prelude_named_transparent_scalar_aliases_expand() {
+    // A transparent alias itself can bind the prelude spelling. Inherent
+    // scans must use that expansion rather than falling back to the builtin
+    // string leaf.
+    let source = concat!(
+        "type Str = U32\n\n",
+        "type Rec {\n    value: Str\n}\n\n",
+        "impl Rec {\n",
+        "    pub fn read(self: borrow Self) -> U32 {\n",
+        "        self.value\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "an inherent field alias named Str must shadow the builtin string: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_inherent_str_transparent_scalar_aliases_expand_in_method_receivers() {
+    // A transparent alias to `Str` also keys the string receiver leaf in a
+    // primitive-returning inherent method.
+    let source = concat!(
+        "pub type Text = Str\n\n",
+        "pub type Rec {\n    pub text: Text\n}\n\n",
+        "impl Rec {\n",
+        "    pub fn empty(self: borrow Self) -> Bool {\n",
+        "        self.text.is_empty()\n",
+        "    }\n",
+        "}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n    rec.empty()\n}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "inherent method string receivers must expand transparent aliases: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_inherent_str_transparent_scalar_aliases_expand_in_str_method_fields() {
+    // The `-> Str` inherent scan has its own family table. Alias expansion
+    // must happen there too, not only in primitive-returning methods.
+    let source = concat!(
+        "type Text = Str\n\n",
+        "type Rec {\n    text: Text\n}\n\n",
+        "impl Rec {\n",
+        "    pub fn read(self: borrow Self) -> Str {\n",
+        "        self.text\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "Str-returning inherent methods must expand transparent aliases: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_inherent_distinct_scalar_aliases_stay_gated() {
+    // A distinct alias is nominal even when its underlying type is scalar.
+    // Inherent scans must not project it as the underlying primitive.
+    let source = concat!(
+        "distinct UserId = U32\n",
+        "type UserAlias = UserId\n\n",
+        "type Rec {\n    value: UserAlias\n}\n\n",
+        "impl Rec {\n",
+        "    pub fn read(self: borrow Self) -> U32 {\n",
+        "        self.value\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_check_stays_gated(
+        &run_check(source, "", &[], &[]),
+        "distinct inherent field alias",
+    );
+}
+
+#[test]
 fn foreign_constructor_prelude_named_types_shadow_builtin_fields() {
     // A producer enum named `Str` shadows the prelude in its own
     // module. Foreign scans must not keep the builtin leaf type merely
