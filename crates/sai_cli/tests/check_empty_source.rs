@@ -4339,6 +4339,86 @@ fn public_fields_naming_private_imported_leaves_stay_gated() {
 }
 
 #[test]
+fn foreign_module_qualified_instantiation_fields_check() {
+    // Module-qualified nominals occupy the same flat instantiation positions
+    // the foreign-record scan already supports: prelude leaves, array
+    // elements, and one-level generic bases. The producer-side scan resolves
+    // each spelling to the exact declaration identity.
+    let inner = concat!(
+        "pub type Inner {\n    pub value: I32\n}\n\n",
+        "pub type Wrap<T> {\n    pub value: T\n}\n",
+    );
+    let model = concat!(
+        "use acme:empty/inner\n\n",
+        "pub type Outer {\n",
+        "    pub option: Option<inner.Inner>\n",
+        "    pub array: Array<inner.Inner, 2>\n",
+        "    pub wrapped: inner.Wrap<I32>\n",
+        "}\n",
+    );
+    let source = concat!(
+        "use acme:empty/model.{Outer}\n\n",
+        "pub fn read_option(outer: Outer) -> I32 {\n",
+        "    match outer.option {\n",
+        "        Some(value) => value.value,\n",
+        "        None => 0,\n",
+        "    }\n",
+        "}\n",
+        "pub fn read_array(outer: Outer) -> I32 {\n",
+        "    outer.array[0].value\n",
+        "}\n",
+        "pub fn read_wrapped(outer: Outer) -> I32 {\n",
+        "    outer.wrapped.value\n",
+        "}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "module-qualified foreign instantiation fields must project end to end: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn public_field_naming_private_module_imported_type_stays_gated() {
+    // Module-qualified spellings use the same exact visibility inventory as
+    // item-imported spellings: a package-private leaf in a public field is
+    // still the PRIVATE_TYPE_IN_PUBLIC_API shape the gate cannot diagnose.
+    let inner = "type Inner {\n    value: I32\n}\n";
+    let model = "use acme:empty/inner\n\npub type Outer {\n    pub inner: inner.Inner\n}\n";
+    let source = "use acme:empty/model.{Outer}\n\npub fn f(outer: Outer) -> I32 {\n    0\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert_check_stays_gated(&output, "private module-qualified type in pub field");
+}
+
+#[test]
+fn module_qualified_leaves_do_not_bypass_instantiation_shape() {
+    // A qualified leaf inside a composite type is not itself a bare
+    // module-qualified nominal. It must still pass the enclosing `Array`
+    // arity/shape validation instead of short-circuiting that validation.
+    let inner = "pub type Inner {\n    pub value: I32\n}\n";
+    let model = "use acme:empty/inner\n\npub type Outer {\n    pub inner: Array<inner.Inner>\n}\n";
+    let source = "use acme:empty/model.{Outer}\n\npub fn f(outer: Outer) -> I32 {\n    0\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert_check_stays_gated(&output, "malformed array with module-qualified leaf");
+}
+
+#[test]
 fn self_keyword_field_type_stays_gated() {
     // `Self` is invalid outside `impl`/`trait` headers — a `type r#Self`
     // decl must not let `s: Self` pass as a record name (IR-1135
@@ -37690,6 +37770,36 @@ fn foreign_enum_alias_payloads_do_not_capture_consumer_names() {
 }
 
 #[test]
+fn foreign_module_qualified_enum_payloads_check() {
+    // Enum payload leaves use the same producer-side nominal resolution as
+    // record fields. A module-qualified payload can project its exact leaf
+    // in the consumer without importing the leaf type there.
+    let inner = "pub type Inner {\n    pub value: I32\n}\n";
+    let choice =
+        "use acme:empty/inner\n\npub enum Choice {\n    Wrap(inner.Inner),\n    Empty,\n}\n";
+    let source = concat!(
+        "use acme:empty/choice.{Choice}\n\n",
+        "pub fn read(choice: Choice) -> I32 {\n",
+        "    match choice {\n",
+        "        Choice.Wrap(value) => value.value,\n",
+        "        Choice.Empty => 0,\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/choice.sai", choice)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "module-qualified foreign enum payloads must check end to end: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn foreign_constructor_scalar_instantiations_resolve_in_declaring_scope() {
     // Scalar generic fields carry their instantiation leaves from the
     // producer as well: the consumer only sees the producing function
@@ -37980,6 +38090,41 @@ fn foreign_record_projection_copies_use_exact_leaf_identity() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+}
+
+#[test]
+fn foreign_module_qualified_record_field_projections_check() {
+    // A producer may spell a record field through a module-qualified path.
+    // The scan resolves that path in the producer's own module bindings, so
+    // the consumer sees the exact leaf identity without importing `Inner`.
+    let inner = "pub type Inner {\n    pub value: I32\n}\n";
+    let shadow_inner = "pub type Inner {\n    pub wrong: I32\n}\n";
+    let model = "use acme:empty/inner\n\npub type Outer {\n    pub inner: inner.Inner\n}\n";
+    let source = concat!(
+        "use acme:empty/model.{Outer}\n\n",
+        "pub fn read_direct(outer: Outer) -> I32 {\n",
+        "    outer.inner.value\n",
+        "}\n",
+        "pub fn read_copy(outer: Outer) -> I32 {\n",
+        "    let inner = { outer.inner }\n",
+        "    inner.value\n",
+        "}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[
+            ("src/inner.sai", inner),
+            ("src/shadow.sai", shadow_inner),
+            ("src/model.sai", model),
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "module-qualified foreign record fields must project end to end: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]

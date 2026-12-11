@@ -13617,6 +13617,46 @@ fn inject_core_prelude_defs(packages: &PackageInterner, defs: &mut HashMap<Strin
     }
 }
 
+/// Resolve a module-qualified nominal spelling (`inner.Inner`) in a foreign
+/// declaration's own module scope. Every intermediate prefix must resolve to
+/// a module-like member; the final member must be a record or enum. Deferred
+/// or inaccessible members stay unresolved so the scan remains conservative.
+fn foreign_qualified_nominal_def(
+    nominal_text: &str,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    symbols: &Interner,
+) -> Option<DefId> {
+    let segments = nominal_text
+        .split('.')
+        .map(|segment| {
+            sai_syntax::normalize_identifier(segment.strip_prefix("r#").unwrap_or(segment))
+        })
+        .collect::<Vec<_>>();
+    if segments.len() < 2 || segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    let first = symbols.intern(&segments[0]).ok()?;
+    let mut res = module_scope.scope.get(&first)?.res;
+    for (index, segment) in segments[1..].iter().enumerate() {
+        let name = symbols.intern(segment).ok()?;
+        let ModuleMemberLookup::Found(binding) =
+            module_members.lookup(res, name, requesting_package)
+        else {
+            return None;
+        };
+        if index + 2 == segments.len() {
+            return match binding.res {
+                Res::Def(DefKind::Struct, def) | Res::Def(DefKind::Enum, def) => Some(def),
+                _ => None,
+            };
+        }
+        res = binding.res;
+    }
+    None
+}
+
 /// Resolve one bare nominal name in a foreign field declaration's own
 /// module scope. User declarations and imports in the producer shadow
 /// the core prelude exactly like ordinary type resolution does.
@@ -13625,11 +13665,22 @@ fn foreign_scope_nominal_def(
     declared_records: &HashMap<String, DefId>,
     declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<DefId> {
     let normalized =
         sai_syntax::normalize_identifier(nominal_text.strip_prefix("r#").unwrap_or(nominal_text));
+    if normalized.contains('.') {
+        return foreign_qualified_nominal_def(
+            normalized.as_str(),
+            module_scope,
+            module_members,
+            requesting_package,
+            symbols,
+        );
+    }
     if let Some(def) = declared_records
         .get(normalized.as_str())
         .copied()
@@ -13671,6 +13722,8 @@ fn foreign_composite_nominal_def(
     declared_records: &HashMap<String, DefId>,
     declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<DefId> {
@@ -13693,6 +13746,8 @@ fn foreign_composite_nominal_def(
         declared_records,
         declared_enums,
         module_scope,
+        module_members,
+        requesting_package,
         symbols,
         core_package,
     )
@@ -13707,6 +13762,8 @@ fn foreign_instantiation_leaf(
     declared_records: &HashMap<String, DefId>,
     declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<InstantiationLeaf> {
@@ -13728,6 +13785,8 @@ fn foreign_instantiation_leaf(
         declared_records,
         declared_enums,
         module_scope,
+        module_members,
+        requesting_package,
         symbols,
         core_package,
     )
@@ -13743,6 +13802,8 @@ fn foreign_composite_instantiation_leaves(
     declared_records: &HashMap<String, DefId>,
     declared_enums: &HashMap<String, DefId>,
     module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<Vec<InstantiationLeaf>> {
@@ -13758,6 +13819,8 @@ fn foreign_composite_instantiation_leaves(
                 declared_records,
                 declared_enums,
                 module_scope,
+                module_members,
+                requesting_package,
                 symbols,
                 core_package,
             )
@@ -13792,6 +13855,7 @@ fn finalize_foreign_record_scans(
 fn scan_foreign_record_fields(
     collection: &Phase1PackageScopesCollection,
     snapshot: &WorkspaceSnapshot,
+    module_members: &ModuleMemberIndex<'_>,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> (
@@ -13957,6 +14021,8 @@ fn scan_foreign_record_fields(
                                                 &declared_records,
                                                 &declared_enums,
                                                 module_scope,
+                                                module_members,
+                                                collection.module_tree.package,
                                                 symbols,
                                                 core_package,
                                             )
@@ -14037,6 +14103,8 @@ fn scan_foreign_record_fields(
                                                 &declared_records,
                                                 &declared_enums,
                                                 module_scope,
+                                                module_members,
+                                                collection.module_tree.package,
                                                 symbols,
                                                 core_package,
                                             )
@@ -14212,6 +14280,8 @@ fn scan_foreign_record_fields(
                             &declared_records,
                             &declared_enums,
                             module_scope,
+                            module_members,
+                            collection.module_tree.package,
                             symbols,
                             core_package,
                         ) {
@@ -14223,6 +14293,8 @@ fn scan_foreign_record_fields(
                             &declared_records,
                             &declared_enums,
                             module_scope,
+                            module_members,
+                            collection.module_tree.package,
                             symbols,
                             core_package,
                         ) {
@@ -59883,6 +59955,7 @@ impl RootDatabase {
                                         scan_foreign_record_fields(
                                             collection,
                                             snapshot,
+                                            &module_members,
                                             &self.symbols,
                                             inputs.core_package,
                                         );

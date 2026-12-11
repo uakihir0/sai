@@ -2638,9 +2638,34 @@ fn split_field_type_instantiation(text: &str) -> Option<(String, Vec<String>)> {
     Some((base.to_owned(), args))
 }
 
+// Resolve one module-qualified nominal spelling in the scanner's package
+// inventory. The inventory currently exposes two-segment type paths; deeper
+// module trees stay conservative here even though the driver's member index
+// can traverse them.
+fn qualified_field_type_text_is_verifiable(
+    text: &str,
+    import_visibility: Option<ScannerImportVisibility<'_>>,
+) -> bool {
+    let segments = text.split('.').map(normalize_type_name).collect::<Vec<_>>();
+    if segments.len() != 2 || segments.iter().any(|segment| segment.is_empty()) {
+        return false;
+    }
+    import_visibility.is_some_and(|visibility| {
+        visibility
+            .module_bindings
+            .get(segments[0].as_str())
+            .is_some_and(|module_path| {
+                visibility
+                    .inventory
+                    .resolve_type(module_path, segments[1].as_str())
+                    .is_some()
+            })
+    })
+}
+
 // One instantiation leaf as the record-field gate can verify it: a
-// primitive name, `Str`, a type parameter, or a bare declared/imported
-// type name. Nested instantiations stay unverifiable — the scan layer
+// primitive name, `Str`, a type parameter, or a bare declared/imported or
+// module-qualified type name. Nested instantiations stay unverifiable — the scan layer
 // cannot represent their leaves, and the coverage gate would pass them
 // silently.
 fn field_type_leaf_is_verifiable(
@@ -2649,6 +2674,7 @@ fn field_type_leaf_is_verifiable(
     type_names: &HashSet<String>,
     imported_names: &HashSet<String>,
     str_shadowed: bool,
+    import_visibility: Option<ScannerImportVisibility<'_>>,
 ) -> bool {
     if text.contains('<') {
         return false;
@@ -2692,6 +2718,7 @@ fn field_type_leaf_is_verifiable(
         || imported_names
             .iter()
             .any(|name| normalize_type_name(name) == normalized)
+        || qualified_field_type_text_is_verifiable(text, import_visibility)
 }
 
 #[derive(Clone, Copy)]
@@ -2831,12 +2858,32 @@ fn check_type_decl_primitive_fields(
                         // package type inventory and verify an imported
                         // type's exact visibility; file-local callers
                         // keep the conservative imported-name fallback.
-                        // Name resolution itself stays syntactic here,
+                        // Unqualified name resolution stays syntactic here,
                         // exactly like the instantiated-field arms below:
                         // an unresolved import still reaches the driver
-                        // for its own diagnostic. The inventory is only
-                        // for visibility of a name this file can bind.
-                        let known = declared || imported;
+                        // for its own diagnostic. Qualified module paths are
+                        // different: nothing in the file-local binding sets
+                        // can even syntactically represent them, so multi-file
+                        // candidates use the same module inventory that enum
+                        // payloads already use.
+                        let qualified_bare_nominal = normalized.contains('.')
+                            && !normalized.chars().any(|ch| {
+                                ch.is_whitespace()
+                                    || matches!(ch, '<' | '>' | '(' | ')' | '[' | ']' | ',')
+                            });
+                        let known = if qualified_bare_nominal {
+                            import_visibility.is_some_and(|visibility| {
+                                type_uses_known_names(
+                                    &ty,
+                                    type_names,
+                                    visibility.item_imports,
+                                    visibility.module_bindings,
+                                    visibility.inventory,
+                                )
+                            })
+                        } else {
+                            declared || imported
+                        };
                         let public_surface_visible =
                             exact_public_surface_visible.unwrap_or_else(|| {
                                 !(imported
@@ -2895,7 +2942,11 @@ fn check_type_decl_primitive_fields(
                                     || imported_names.iter().any(|name| {
                                         normalize_type_name(name) == normalized_elem_base
                                     })
-                                    || matches!(normalized_elem_base.as_str(), "Option" | "Result");
+                                    || matches!(normalized_elem_base.as_str(), "Option" | "Result")
+                                    || qualified_field_type_text_is_verifiable(
+                                        &elem_base,
+                                        import_visibility,
+                                    );
                                 elem_base_known
                                     && elem_args.iter().all(|arg| {
                                         field_type_leaf_is_verifiable(
@@ -2904,6 +2955,7 @@ fn check_type_decl_primitive_fields(
                                             type_names,
                                             imported_names,
                                             str_shadowed,
+                                            import_visibility,
                                         )
                                     })
                             } else {
@@ -2913,6 +2965,7 @@ fn check_type_decl_primitive_fields(
                                     type_names,
                                     imported_names,
                                     str_shadowed,
+                                    import_visibility,
                                 )
                             };
                             return elem_ok;
@@ -2924,7 +2977,9 @@ fn check_type_decl_primitive_fields(
                             .iter()
                             .any(|name| normalize_type_name(name) == normalized_base);
                         let base_prelude = matches!(normalized_base.as_str(), "Option" | "Result");
-                        (base_declared || base_imported || base_prelude)
+                        let base_qualified =
+                            qualified_field_type_text_is_verifiable(&base, import_visibility);
+                        (base_declared || base_imported || base_prelude || base_qualified)
                             && !(decl_is_public
                                 && field.pub_token().is_some()
                                 && exact_public_surface_visible.is_none()
@@ -2940,6 +2995,7 @@ fn check_type_decl_primitive_fields(
                                     type_names,
                                     imported_names,
                                     str_shadowed,
+                                    import_visibility,
                                 )
                             })
                     }
