@@ -37545,6 +37545,103 @@ fn foreign_record_composite_constructor_fields_check() {
 }
 
 #[test]
+fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
+    // The array element type inside a foreign record declaration means
+    // what the declaring module means by the name, regardless of what
+    // the consuming module imports. Here `model.Site` itself arrives
+    // through an import and another module declares a conflicting
+    // `Site`; construction must still use the producer's exact leaf so
+    // the array returned by `fixture_sites.sites()` checks.
+    let site = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let shadow_site = "pub type Site {\n    pub wrong: I32\n}\n";
+    let model =
+        "use acme:empty/site.{Site}\n\npub type Scenario {\n    pub sites: Array<Site, 2>\n}\n";
+    let fixture_sites = "use acme:empty/site.{Site}\n\npub fn sites() -> Array<Site, 2> {\n    [Site(id: 1, name: \"a\"), Site(id: 2, name: \"b\")]\n}\n";
+    let source = "use acme:empty/fixture_sites\nuse acme:empty/model.{Scenario}\n\npub fn incident_window() -> Scenario {\n    Scenario(sites: fixture_sites.sites())\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[
+            ("src/site.sai", site),
+            ("src/shadow.sai", shadow_site),
+            ("src/model.sai", model),
+            ("src/fixture_sites.sai", fixture_sites),
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "foreign constructor array elements must resolve in the declaring module's scope: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // The conflicting declaration is not merely noise: an array of that
+    // other `Site` is a different leaf type and must never squeeze
+    // through the constructor's bare-def comparison silently.
+    let wrong_fixture_sites = "use acme:empty/shadow.{Site}\n\npub fn sites() -> Array<Site, 2> {\n    [Site(wrong: 1), Site(wrong: 2)]\n}\n";
+    let wrong_source = "use acme:empty/wrong_fixture_sites\nuse acme:empty/model.{Scenario}\n\npub fn incident_window() -> Scenario {\n    Scenario(sites: wrong_fixture_sites.sites())\n}\n";
+    let wrong_output = run_check(
+        wrong_source,
+        "",
+        &[
+            ("src/site.sai", site),
+            ("src/shadow.sai", shadow_site),
+            ("src/model.sai", model),
+            ("src/wrong_fixture_sites.sai", wrong_fixture_sites),
+        ],
+        &[],
+    );
+    assert!(
+        !wrong_output.status.success(),
+        "an array of the conflicting Site type must not pass as the producer's Site"
+    );
+}
+
+#[test]
+fn foreign_constructor_nominal_fields_resolve_in_declaring_scope() {
+    // Bare nominal fields use the same producer-scope identity as array
+    // elements: `Color` is imported only by the declaring module, while a
+    // sibling module declares a conflicting enum with the same name.
+    let color = "pub enum Color {\n    Red,\n    Green\n}\n";
+    let shadow_color = "pub enum Color {\n    Blue,\n    Yellow\n}\n";
+    let model = "use acme:empty/color.{Color}\n\npub type Holder {\n    color: Color\n}\n";
+    let source = "use acme:empty/color\nuse acme:empty/model.{Holder}\n\npub fn f() -> Holder {\n    Holder(color: color.Color.Red)\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[
+            ("src/color.sai", color),
+            ("src/shadow_color.sai", shadow_color),
+            ("src/model.sai", model),
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "foreign constructor nominal fields must resolve in the declaring module's scope: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // A variant of the conflicting enum is a certain nominal mismatch,
+    // not an interchangeable value of the producer's `Color`.
+    let wrong_source = "use acme:empty/shadow_color\nuse acme:empty/model.{Holder}\n\npub fn f() -> Holder {\n    Holder(color: shadow_color.Color.Blue)\n}\n";
+    let wrong_output = run_check(
+        wrong_source,
+        "",
+        &[
+            ("src/color.sai", color),
+            ("src/shadow_color.sai", shadow_color),
+            ("src/model.sai", model),
+        ],
+        &[],
+    );
+    assert!(
+        !wrong_output.status.success(),
+        "a variant of the conflicting Color type must not pass as the producer's Color"
+    );
+}
+
+#[test]
 fn foreign_record_nominal_field_projections_check() {
     // A foreign record's composite field type text means what the
     // declaring module means by the name: `w: Color` inside
