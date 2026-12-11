@@ -13560,6 +13560,43 @@ fn foreign_record_projection_display_name(
         .map(|scan| scan.declared_name.clone())
 }
 
+/// Consumer-side nominal lookup used only for composite text that did
+/// not come from a foreign producer scan. Scope-visible definitions win,
+/// then legacy foreign declared-name scans retain the pre-producer-key
+/// behavior for local and mixed scan tables.
+fn resolve_consumer_or_foreign_nominal_def(
+    inputs: &CurrentOwnerInputs,
+    normalized_name: &str,
+) -> Option<DefId> {
+    inputs
+        .record_type_defs
+        .borrow()
+        .as_ref()
+        .and_then(|defs| defs.get(normalized_name).copied())
+        .or_else(|| {
+            inputs
+                .foreign_record_scans
+                .borrow()
+                .as_ref()
+                .and_then(|foreign| {
+                    foreign.iter().find_map(|(def, scan)| {
+                        (scan.declared_name.as_str() == normalized_name).then_some(*def)
+                    })
+                })
+        })
+        .or_else(|| {
+            inputs
+                .foreign_enum_scans
+                .borrow()
+                .as_ref()
+                .and_then(|foreign| {
+                    foreign.iter().find_map(|(def, scan)| {
+                        (scan.declared_name.as_str() == normalized_name).then_some(*def)
+                    })
+                })
+        })
+}
+
 /// Inject the synthesized `sai:core` availability types into a
 /// scope-keyed nominal def table — `Option` and `Result` resolve in
 /// type and constructor positions exactly like the prelude design
@@ -20554,43 +20591,10 @@ fn check_function_body_primitive_local_block(
                                         if producer.is_some() {
                                             None
                                         } else {
-                                            inputs
-                                                .record_type_defs
-                                                .borrow()
-                                                .as_ref()
-                                                .and_then(|defs| {
-                                                    defs.get(normalized_elem.as_str()).copied()
-                                                })
-                                                .or_else(|| {
-                                                    inputs
-                                                        .foreign_record_scans
-                                                        .borrow()
-                                                        .as_ref()
-                                                        .and_then(|foreign| {
-                                                            foreign.iter().find_map(
-                                                                |(def, scan)| {
-                                                                    (scan.declared_name.as_str()
-                                                                        == normalized_elem.as_str())
-                                                                    .then_some(*def)
-                                                                },
-                                                            )
-                                                        })
-                                                })
-                                                .or_else(|| {
-                                                    inputs
-                                                        .foreign_enum_scans
-                                                        .borrow()
-                                                        .as_ref()
-                                                        .and_then(|foreign| {
-                                                            foreign.iter().find_map(
-                                                                |(def, scan)| {
-                                                                    (scan.declared_name.as_str()
-                                                                        == normalized_elem.as_str())
-                                                                    .then_some(*def)
-                                                                },
-                                                            )
-                                                        })
-                                                })
+                                            resolve_consumer_or_foreign_nominal_def(
+                                                inputs,
+                                                normalized_elem.as_str(),
+                                            )
                                         }
                                     })?;
                                     sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
@@ -20667,37 +20671,10 @@ fn check_function_body_primitive_local_block(
                                     if producer.is_some() {
                                         None
                                     } else {
-                                        inputs
-                                            .record_type_defs
-                                            .borrow()
-                                            .as_ref()
-                                            .and_then(|defs| defs.get(base.as_str()).copied())
-                                            .or_else(|| {
-                                                inputs
-                                                    .foreign_record_scans
-                                                    .borrow()
-                                                    .as_ref()
-                                                    .and_then(|foreign| {
-                                                        foreign.iter().find_map(|(def, scan)| {
-                                                            (scan.declared_name.as_str()
-                                                                == base.as_str())
-                                                            .then_some(*def)
-                                                        })
-                                                    })
-                                            })
-                                            .or_else(|| {
-                                                inputs
-                                                    .foreign_enum_scans
-                                                    .borrow()
-                                                    .as_ref()
-                                                    .and_then(|foreign| {
-                                                        foreign.iter().find_map(|(def, scan)| {
-                                                            (scan.declared_name.as_str()
-                                                                == base.as_str())
-                                                            .then_some(*def)
-                                                        })
-                                                    })
-                                            })
+                                        resolve_consumer_or_foreign_nominal_def(
+                                            inputs,
+                                            base.as_str(),
+                                        )
                                     }
                                 })?;
                                 if let Some(leaf_texts) = leaf_texts {
