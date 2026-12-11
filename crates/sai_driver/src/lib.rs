@@ -8907,7 +8907,15 @@ fn check_function_body_shape_dispatch(
                         .and_then(str_parameter_family);
                 if let Some(family) = family {
                     families.push(Some(family));
-                } else if resolve_record_type_def(*parameter.ty, type_paths).is_some() {
+                } else if resolve_record_type_def(*parameter.ty, type_paths).is_some()
+                    || str_array_parameter_type_is_str_array(
+                        *parameter.ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        target_cfg,
+                    )
+                {
                     families.push(None);
                 } else {
                     all_resolve = false;
@@ -8923,12 +8931,26 @@ fn check_function_body_shape_dispatch(
                 )
             {
                 let mut str_bindings = StrLocalBindings::default();
-                for ((_, body_parameter), family) in pairs.iter().zip(families.iter()) {
+                for ((parameter, body_parameter), family) in pairs.iter().zip(families.iter()) {
                     if let Some(family) = family {
                         str_bindings.insert(
                             body_parameter.binding,
                             StrLocalEntry {
                                 family,
+                                literal: None,
+                            },
+                        );
+                    } else if str_array_parameter_type_is_str_array(
+                        *parameter.ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        target_cfg,
+                    ) {
+                        str_bindings.insert(
+                            body_parameter.binding,
+                            StrLocalEntry {
+                                family: STR_ARRAY_FAMILY,
                                 literal: None,
                             },
                         );
@@ -9011,7 +9033,14 @@ fn check_function_body_shape_dispatch(
         // consults, so `-> Str` bodies can return them.
         let nominal_parameter = matches!(parameter_direct, Some(FunctionDirectType::Record(_)))
             || resolve_record_type_def(*parameter.ty, type_paths).is_some();
-        if (parameter_family.is_some() || nominal_parameter)
+        let str_array_parameter = str_array_parameter_type_is_str_array(
+            *parameter.ty,
+            type_paths,
+            symbols,
+            inputs,
+            target_cfg,
+        );
+        if (parameter_family.is_some() || nominal_parameter || str_array_parameter)
             && matches!(
                 sig.ret.and_then(|ty| {
                     resolve_function_direct_type(*ty, type_paths, symbols, inputs)
@@ -9030,6 +9059,14 @@ fn check_function_body_shape_dispatch(
                     body_parameter.binding,
                     StrLocalEntry {
                         family: parameter_family,
+                        literal: None,
+                    },
+                );
+            } else if str_array_parameter {
+                str_bindings.insert(
+                    body_parameter.binding,
+                    StrLocalEntry {
+                        family: STR_ARRAY_FAMILY,
                         literal: None,
                     },
                 );
@@ -9261,10 +9298,18 @@ fn check_function_body_shape_dispatch(
         // Record parameters admit without a family exactly like the
         // single-parameter walk — they seed nothing and their field
         // projections resolve through the scan tables.
-        let first_admits =
-            first_family.is_some() || resolve_record_type_def(*first.ty, type_paths).is_some();
-        let second_admits =
-            second_family.is_some() || resolve_record_type_def(*second.ty, type_paths).is_some();
+        let first_str_array = str_array_parameter_type_is_str_array(
+            *first.ty, type_paths, symbols, inputs, target_cfg,
+        );
+        let second_str_array = str_array_parameter_type_is_str_array(
+            *second.ty, type_paths, symbols, inputs, target_cfg,
+        );
+        let first_admits = first_family.is_some()
+            || resolve_record_type_def(*first.ty, type_paths).is_some()
+            || first_str_array;
+        let second_admits = second_family.is_some()
+            || resolve_record_type_def(*second.ty, type_paths).is_some()
+            || second_str_array;
         if first_admits
             && second_admits
             && matches!(
@@ -9285,12 +9330,28 @@ fn check_function_body_shape_dispatch(
                         literal: None,
                     },
                 );
+            } else if first_str_array {
+                str_bindings.insert(
+                    first_body.binding,
+                    StrLocalEntry {
+                        family: STR_ARRAY_FAMILY,
+                        literal: None,
+                    },
+                );
             }
             if let Some(second_family) = second_family {
                 str_bindings.insert(
                     second_body.binding,
                     StrLocalEntry {
                         family: second_family,
+                        literal: None,
+                    },
+                );
+            } else if second_str_array {
+                str_bindings.insert(
+                    second_body.binding,
+                    StrLocalEntry {
+                        family: STR_ARRAY_FAMILY,
                         literal: None,
                     },
                 );
@@ -34226,7 +34287,15 @@ fn str_method_call_signatures(
         .filter(|(_, entry)| entry.family == "`Str`")
         .map(|(binding, _)| *binding)
         .collect();
-    let mut inferred_str_arrays = HashSet::new();
+    // The `-> Str` walker tracks array parameters through its family
+    // marker rather than the primitive scan's composite table. Seed the
+    // scan's known-string-array set with those bindings; indexed receivers
+    // only need the element fact, not the array's length.
+    let mut inferred_str_arrays: HashSet<_> = str_bindings
+        .iter()
+        .filter(|(_, entry)| entry.family == STR_ARRAY_FAMILY)
+        .map(|(binding, _)| *binding)
+        .collect();
     let mut scanned = HashSet::new();
     index_str_method_call_receivers(
         block,
@@ -36533,6 +36602,11 @@ fn demanded_family(op: BinOp, place_family: &'static str) -> &'static str {
 
 type StrLocalBindings = std::collections::BTreeMap<sai_hir::BindingId, StrLocalEntry>;
 
+// Family marker for a built-in array whose elements are `Str`. The `Str`
+// walker is family-based rather than shape-based, so the array itself needs
+// a non-scalar marker; only indexed reads of that marker classify as `Str`.
+const STR_ARRAY_FAMILY: &str = "`Array<Str>`";
+
 // A `Lit` from an owner body as a `'static` value — every scalar kind
 // carries owned data; `ByteStr` borrows and never becomes a seed.
 fn str_static_literal(literal: Lit<'_>) -> Option<Lit<'static>> {
@@ -36676,6 +36750,52 @@ fn str_binding_entry(
         // A const reference binds like a `let` of its declared type:
         // `let s = NAME` sees `Str`, `let n = LIMIT` the primitive.
         _ => str_const_entry(path.hir_id, inputs),
+    }
+}
+
+fn str_array_composite_shape_is_str_array(
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+) -> bool {
+    matches!(
+        shape,
+        sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. }
+            if matches!(elem.as_ref(), sai_ty::typeck::body::CompositeBindingShape::Str)
+    )
+}
+
+fn str_array_parameter_type_is_str_array(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    target_cfg: &TargetCfg,
+) -> bool {
+    resolve_composite_binding_shape(ty, type_paths, symbols, inputs, target_cfg)
+        .is_some_and(|shape| str_array_composite_shape_is_str_array(&shape))
+}
+
+// Whether an index base is known to be an array of `Str`: either a local
+// carrying the array family marker, or an array-typed record-field
+// projection whose element leaf the scan resolved in the declaring module.
+fn str_array_index_base_is_str(
+    base: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    match base.kind {
+        ExprKind::Path(_) => {
+            str_binding_family(base, locals, str_bindings, inputs) == Some(STR_ARRAY_FAMILY)
+        }
+        ExprKind::Field { .. } => inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .and_then(|fields| fields.get(&base.hir_id))
+            .is_some_and(|(elem, _)| {
+                matches!(elem, sai_ty::typeck::body::ConstructorArrayElem::Str)
+            }),
+        _ => false,
     }
 }
 
@@ -36981,6 +37101,14 @@ fn str_literal_family_init(
     let Some(entry) = str_binding_entry(init, locals, str_bindings, inputs) else {
         return Ok(None);
     };
+    // The array marker is a binding fact for indexing, not an exact value
+    // family: it does not retain length. Generic scalar joins and operand
+    // folds must not treat two markers as the same composite type. Array
+    // copies bind through a dedicated initializer case below, where the
+    // copy itself preserves the source's exact type.
+    if entry.family == STR_ARRAY_FAMILY {
+        return Ok(None);
+    }
     // A literal-variable path resolves to the demanded primitive like
     // `resolve_literal_variable`: the seed literal range-checks against
     // it (anchored at the seed's origin); a literal kind the pin cannot
@@ -37056,7 +37184,13 @@ fn str_condition_operand_family(
         ExprKind::Lit(Lit::Str(_)) => Some("`Str`"),
         ExprKind::Lit(literal) => str_scalar_family_name(literal),
         ExprKind::Field { .. } => str_self_field_projected_family(expr, inputs),
-        _ => str_binding_family(expr, locals, str_bindings, inputs),
+        // Array bindings carry only an element fact for indexing, not an
+        // exact composite identity: their length is not represented in the
+        // family marker. Treating two markers as the same type would equate
+        // `Array<Str, 2>` with `Array<Str, 3>`, so arrays stay outside the
+        // comparison fast path.
+        _ => str_binding_family(expr, locals, str_bindings, inputs)
+            .filter(|family| *family != STR_ARRAY_FAMILY),
     }
 }
 
@@ -37106,6 +37240,39 @@ fn str_expr_family(
         // `()` arm or operand compares against the join like the
         // checker's unit type).
         ExprKind::Tuple(elements) if elements.is_empty() => Ok(Some(("`()`", Vec::new()))),
+        ExprKind::Index(base, index)
+            if str_array_index_base_is_str(base, locals, str_bindings, inputs) =>
+        {
+            let Some((index_family, mut diagnostics)) = str_expr_family(
+                owner,
+                return_ty,
+                index,
+                locals,
+                str_bindings,
+                Some(sai_resolve::prelude::PrimTy::USize),
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            if index_family != "`USize`" && index_family != "`!`" {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    index.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!("expected `USize`, found {index_family}"),
+                    "type mismatch",
+                )?);
+            }
+            Ok(Some(("`Str`", diagnostics)))
+        }
         ExprKind::Unary(operator, operand) => {
             // `-`/`~` on a literal operand takes the numeric expectation
             // like the checker's `check_direct_call_bitwise_not_literal`
@@ -39761,13 +39928,14 @@ fn str_condition(
         // report the checker's `expected <left>, found <right>` on the
         // right operand.
         let mut operand_diagnostics = Vec::new();
-        // Call operands evaluate first — their argument checking can
-        // resolve a literal variable the other operand reads
-        // (`n == self.echo(n)` pins `n` through `echo`'s parameter).
+        // Call and indexed operands evaluate first — their interior
+        // checking can resolve a literal variable the other operand reads
+        // (`n == self.echo(n)` pins `n` through `echo`'s parameter), and an
+        // array index validates against `USize` before joining the compare.
         let mut calls_failed = false;
         let mut call_families = [None, None];
         for (index, operand) in [lhs, rhs].into_iter().enumerate() {
-            if !matches!(operand.kind, ExprKind::Call { .. }) {
+            if !matches!(operand.kind, ExprKind::Call { .. } | ExprKind::Index(..)) {
                 continue;
             }
             let Some((family, mut diagnostics)) = str_expr_family(
@@ -40528,6 +40696,13 @@ fn check_function_str_local_block(
                                 }
                             }
                         }
+                    } else if expected_family == STR_ARRAY_FAMILY || rhs_family == STR_ARRAY_FAMILY
+                    {
+                        // The marker does not retain array length, so even
+                        // marker-equal assignments cannot prove the exact
+                        // composite types match. Array reassignment stays
+                        // outside this scalar-family walker.
+                        return Ok(None);
                     } else if rhs_family != expected_family && rhs_family != "`!`" {
                         diagnostics.push(const_literal_diagnostic(
                             owner.id,
@@ -41639,6 +41814,87 @@ fn check_function_str_local_block(
             },
             None => (None, None),
         };
+        // Copying an array binding is exact even though the marker omits
+        // the length: the copy simply carries the source value's type.
+        // This dedicated case keeps array paths out of the scalar family
+        // walker, where marker equality would erase length differences.
+        if ty.is_none()
+            && let ExprKind::Path(_) = init.kind
+            && str_binding_entry(init, locals, str_bindings, inputs)
+                .is_some_and(|entry| entry.family == STR_ARRAY_FAMILY)
+        {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            str_bindings.insert(
+                binding,
+                StrLocalEntry {
+                    family: STR_ARRAY_FAMILY,
+                    literal: None,
+                },
+            );
+            continue;
+        }
+        // An unannotated homogeneous `Str` array literal binds the array
+        // family marker. Every element evaluates through the value walk,
+        // so calls and literals keep their own diagnostics; mixed or
+        // unresolved arrays stay conservatively gated rather than borrowing
+        // the marker.
+        if ty.is_none()
+            && let ExprKind::Array(elements) = init.kind
+            && !elements.is_empty()
+        {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            let mut all_str = true;
+            for element in elements {
+                let Some((family, mut element_diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    element,
+                    locals,
+                    str_bindings,
+                    None,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut element_diagnostics);
+                if family != "`Str`" && family != "`!`" {
+                    all_str = false;
+                }
+            }
+            if !all_str {
+                return Ok(None);
+            }
+            str_bindings.insert(
+                binding,
+                StrLocalEntry {
+                    family: STR_ARRAY_FAMILY,
+                    literal: None,
+                },
+            );
+            continue;
+        }
         // Literal and copy initializers bind their own family — a scalar
         // literal still carries its default-type range check, and an
         // annotation pins the binding to `Str` (a scalar init then
@@ -46472,6 +46728,39 @@ fn check_function_str_tail(
 
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if let ExprKind::Index(base, _) = tail.kind
+        && str_array_index_base_is_str(base, locals, str_bindings, inputs)
+    {
+        let Some((family, mut diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            tail,
+            locals,
+            str_bindings,
+            None,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        if family != "`Str`" && family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                tail.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected `Str`, found {family}"),
+                "type mismatch",
+            )?);
+        }
+        return Ok(Some(diagnostics));
+    }
     if let Some(family) = str_self_field_projected_family(tail, inputs)
         .or_else(|| str_binding_family(tail, locals, str_bindings, inputs))
     {
