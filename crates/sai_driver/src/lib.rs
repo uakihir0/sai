@@ -13416,6 +13416,10 @@ fn scan_qualified_constructor_sites(
                 sai_ty::typeck::body::ConstructorFieldType::Str
             } else if let Some(type_text) = scan.composite_type_texts.get(normalized.as_str()) {
                 let producer_def = scan.composite_type_defs.get(normalized.as_str()).copied();
+                let producer_leaves = scan
+                    .composite_type_instantiations
+                    .get(normalized.as_str())
+                    .cloned();
                 // Bare nominal composite fields validate nominally:
                 // the type text means what the declaring module means
                 // by the name, so resolution scans the foreign tables
@@ -13498,21 +13502,22 @@ fn scan_qualified_constructor_sites(
                                     .then_some(*def)
                             })
                         });
-                    let args_are_leaves = arg_texts.iter().all(|arg| {
-                        let normalized_arg = sai_syntax::normalize_identifier(
-                            arg.strip_prefix("r#").unwrap_or(arg.as_str()),
-                        );
-                        primitive_method_field_type(normalized_arg.as_str()).is_some()
-                            || normalized_arg.as_str() == "Str"
-                            || foreign_records
-                                .iter()
-                                .any(|(_, scan)| scan.declared_name == normalized_arg)
-                            || foreign_enums
-                                .iter()
-                                .any(|(_, scan)| scan.declared_name == normalized_arg)
-                            || record_type_defs
-                                .is_some_and(|defs| defs.contains_key(normalized_arg.as_str()))
-                    });
+                    let args_are_leaves = producer_leaves.is_some()
+                        || arg_texts.iter().all(|arg| {
+                            let normalized_arg = sai_syntax::normalize_identifier(
+                                arg.strip_prefix("r#").unwrap_or(arg.as_str()),
+                            );
+                            primitive_method_field_type(normalized_arg.as_str()).is_some()
+                                || normalized_arg.as_str() == "Str"
+                                || foreign_records
+                                    .iter()
+                                    .any(|(_, scan)| scan.declared_name == normalized_arg)
+                                || foreign_enums
+                                    .iter()
+                                    .any(|(_, scan)| scan.declared_name == normalized_arg)
+                                || record_type_defs
+                                    .is_some_and(|defs| defs.contains_key(normalized_arg.as_str()))
+                        });
                     let Some(base_def) = base_def else {
                         valid = false;
                         break;
@@ -13626,28 +13631,17 @@ fn inject_core_prelude_defs(packages: &PackageInterner, defs: &mut HashMap<Strin
     }
 }
 
-/// Resolve the nominal leaf named by a foreign record field's composite
-/// type text in the field declaration's own module scope. Array fields
-/// resolve their element leaf; instantiated generics resolve their base
-/// nominal. User declarations and imports in the producer shadow the
-/// core prelude exactly like ordinary type resolution does.
-fn foreign_composite_nominal_def(
-    type_text: &str,
+/// Resolve one bare nominal name in a foreign field declaration's own
+/// module scope. User declarations and imports in the producer shadow
+/// the core prelude exactly like ordinary type resolution does.
+fn foreign_scope_nominal_def(
+    nominal_text: &str,
     module_scope: &Phase1ModuleScopes,
     symbols: &Interner,
     core_package: Option<PackageId>,
 ) -> Option<DefId> {
-    let nominal_text = parse_array_constructor_field_text(type_text)
-        .map(|(elem_text, _)| elem_text)
-        .unwrap_or_else(|| type_text.to_string());
-    let nominal_text = split_generic_type_text(nominal_text.as_str())
-        .map(|(base, _)| base)
-        .unwrap_or(nominal_text);
-    let normalized = sai_syntax::normalize_identifier(
-        nominal_text
-            .strip_prefix("r#")
-            .unwrap_or(nominal_text.as_str()),
-    );
+    let normalized =
+        sai_syntax::normalize_identifier(nominal_text.strip_prefix("r#").unwrap_or(nominal_text));
     for (symbol, binding) in module_scope.scope.iter() {
         let Ok(name) = symbols.resolve(*symbol) else {
             continue;
@@ -13670,6 +13664,79 @@ fn foreign_composite_nominal_def(
     use sai_intern::Idx as _;
     core_package
         .map(|package| DefId::from_foreign(package, sai_hir::DefIndex::from_raw(core_index)))
+}
+
+/// Resolve the nominal leaf named by a foreign record field's composite
+/// type text in the field declaration's own module scope. Array fields
+/// resolve their element leaf; instantiated generics resolve their base
+/// nominal.
+fn foreign_composite_nominal_def(
+    type_text: &str,
+    type_param_names: &[String],
+    module_scope: &Phase1ModuleScopes,
+    symbols: &Interner,
+    core_package: Option<PackageId>,
+) -> Option<DefId> {
+    let nominal_text = parse_array_constructor_field_text(type_text)
+        .map(|(elem_text, _)| elem_text)
+        .unwrap_or_else(|| type_text.to_string());
+    let nominal_text = split_generic_type_text(nominal_text.as_str())
+        .map(|(base, _)| base)
+        .unwrap_or(nominal_text);
+    let normalized = sai_syntax::normalize_identifier(
+        nominal_text
+            .strip_prefix("r#")
+            .unwrap_or(nominal_text.as_str()),
+    );
+    if type_param_names.iter().any(|param| *param == normalized) {
+        return None;
+    }
+    foreign_scope_nominal_def(nominal_text.as_str(), module_scope, symbols, core_package)
+}
+
+/// Resolve one flat generic argument of a foreign composite field type
+/// in the declaring module's scope. Nested generic arguments stay
+/// unresolved because the scan-level instantiation table is flat.
+fn foreign_instantiation_leaf(
+    text: &str,
+    type_param_names: &[String],
+    module_scope: &Phase1ModuleScopes,
+    symbols: &Interner,
+    core_package: Option<PackageId>,
+) -> Option<InstantiationLeaf> {
+    let normalized = sai_syntax::normalize_identifier(text.strip_prefix("r#").unwrap_or(text));
+    if normalized.contains('<') || type_param_names.iter().any(|param| *param == normalized) {
+        return None;
+    }
+    if let Some(primitive) = primitive_method_field_type(&normalized) {
+        return Some(InstantiationLeaf::Primitive(primitive));
+    }
+    if normalized == "Str" {
+        return Some(InstantiationLeaf::Str);
+    }
+    foreign_scope_nominal_def(text, module_scope, symbols, core_package)
+        .map(InstantiationLeaf::Nominal)
+}
+
+/// Resolve the flat instantiation arguments of a foreign composite
+/// field's nominal leaf. Array fields instantiate their element type;
+/// non-generic leaves carry no table entry.
+fn foreign_composite_instantiation_leaves(
+    type_text: &str,
+    type_param_names: &[String],
+    module_scope: &Phase1ModuleScopes,
+    symbols: &Interner,
+    core_package: Option<PackageId>,
+) -> Option<Vec<InstantiationLeaf>> {
+    let nominal_text = parse_array_constructor_field_text(type_text)
+        .map(|(elem_text, _)| elem_text)
+        .unwrap_or_else(|| type_text.to_string());
+    let (_, args) = split_generic_type_text(nominal_text.as_str())?;
+    args.iter()
+        .map(|text| {
+            foreign_instantiation_leaf(text, type_param_names, module_scope, symbols, core_package)
+        })
+        .collect()
 }
 
 fn scan_foreign_record_fields(
@@ -14050,6 +14117,8 @@ fn scan_foreign_record_fields(
             let mut candidates: Vec<String> = Vec::new();
             let mut composite_type_texts: HashMap<String, String> = HashMap::new();
             let mut composite_type_defs: HashMap<String, DefId> = HashMap::new();
+            let mut composite_type_instantiations: HashMap<String, Vec<InstantiationLeaf>> =
+                HashMap::new();
             let mut param_fields: HashMap<String, usize> = HashMap::new();
             let mut admissible = true;
             if let Some(field_list) = struct_def.fields() {
@@ -14108,11 +14177,21 @@ fn scan_foreign_record_fields(
                         );
                         if let Some(nominal_def) = foreign_composite_nominal_def(
                             normalized_ty.as_str(),
+                            &type_param_names,
                             module_scope,
                             symbols,
                             core_package,
                         ) {
                             composite_type_defs.insert(normalized_field.clone(), nominal_def);
+                        }
+                        if let Some(leaves) = foreign_composite_instantiation_leaves(
+                            normalized_ty.as_str(),
+                            &type_param_names,
+                            module_scope,
+                            symbols,
+                            core_package,
+                        ) {
+                            composite_type_instantiations.insert(normalized_field.clone(), leaves);
                         }
                         composite_type_texts.insert(normalized_field, normalized_ty);
                     }
@@ -14130,6 +14209,7 @@ fn scan_foreign_record_fields(
                         str_fields,
                         composite_type_texts,
                         composite_type_defs,
+                        composite_type_instantiations,
                         type_param_names,
                         param_fields,
                         derives_partial_eq: foreign_attrs_derive_partial_eq(
@@ -16802,9 +16882,9 @@ fn check_function_body_primitive_local_block(
                     }
                     // Foreign records carry no local declaration, but
                     // their scan preserves the composite field type
-                    // texts: walk them with the same instantiation
-                    // parsing, resolving names in the foreign module's
-                    // scope through the flattened table.
+                    // texts together with the producer-scope nominal
+                    // identities and instantiation leaves resolved when
+                    // the declaring module was scanned.
                     let local_record = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
                         defs.iter().find_map(|(name, record_def)| {
                             (*record_def == def).then(|| name.clone())
@@ -16833,19 +16913,32 @@ fn check_function_body_primitive_local_block(
                         })
                     });
                     if declaration.is_none() {
-                        let (foreign_texts, foreign_type_param_names): (Vec<String>, Vec<String>) =
-                            inputs
-                                .foreign_record_scans
-                                .borrow()
-                                .as_ref()
-                                .and_then(|foreign| foreign.get(&def))
-                                .map(|scan| {
-                                    (
-                                        scan.composite_type_texts.values().cloned().collect(),
-                                        scan.type_param_names.clone(),
-                                    )
-                                })
-                                .unwrap_or_default();
+                        let (foreign_texts, foreign_type_param_names) = inputs
+                            .foreign_record_scans
+                            .borrow()
+                            .as_ref()
+                            .and_then(|foreign| foreign.get(&def))
+                            .map(|scan| {
+                                (
+                                    scan.composite_type_texts
+                                        .iter()
+                                        .map(|(field, type_text)| ForeignCompositeTypeText {
+                                            type_text: type_text.clone(),
+                                            through_array: false,
+                                            producer_def: scan
+                                                .composite_type_defs
+                                                .get(field)
+                                                .copied(),
+                                            producer_leaves: scan
+                                                .composite_type_instantiations
+                                                .get(field)
+                                                .cloned(),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                    scan.type_param_names.clone(),
+                                )
+                            })
+                            .unwrap_or_default();
                         // Array elements erase to the body-wide table at
                         // indexed positions, unlike scalar record-field
                         // positions which have per-site flow verification.
@@ -16853,36 +16946,55 @@ fn check_function_body_primitive_local_block(
                         // traversal: conflicts beneath an array remain
                         // fatal, while direct generic field instantiations
                         // keep the first seed and verify per position.
-                        let mut foreign_text_worklist: Vec<(String, bool)> = foreign_texts
-                            .into_iter()
-                            .map(|type_text| (type_text, false))
-                            .collect();
-                        while let Some((type_text, through_array)) = foreign_text_worklist.pop() {
+                        let mut foreign_text_worklist = foreign_texts;
+                        while let Some(ForeignCompositeTypeText {
+                            type_text,
+                            through_array,
+                            producer_def,
+                            producer_leaves,
+                        }) = foreign_text_worklist.pop()
+                        {
                             if let Some((elem_text, _)) =
                                 parse_array_constructor_field_text(&type_text)
                             {
-                                foreign_text_worklist.push((elem_text, true));
+                                foreign_text_worklist.push(ForeignCompositeTypeText {
+                                    type_text: elem_text,
+                                    through_array: true,
+                                    producer_def,
+                                    producer_leaves,
+                                });
                                 continue;
                             }
                             if let Some((base, arg_texts)) = split_generic_type_text(&type_text) {
                                 let normalized_base = sai_syntax::normalize_identifier(
                                     base.strip_prefix("r#").unwrap_or(base.as_str()),
                                 );
-                                let base_def = inputs
-                                    .record_type_defs
-                                    .borrow()
-                                    .as_ref()
-                                    .and_then(|defs| defs.get(normalized_base.as_str()).copied())
-                                    .or_else(|| {
-                                        foreign_nominal_defs.get(normalized_base.as_str()).copied()
-                                    });
+                                let base_def = producer_def.or_else(|| {
+                                    inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| {
+                                            defs.get(normalized_base.as_str()).copied()
+                                        })
+                                        .or_else(|| {
+                                            foreign_nominal_defs
+                                                .get(normalized_base.as_str())
+                                                .copied()
+                                        })
+                                });
                                 let Some(base_def) = base_def else {
                                     continue;
                                 };
-                                let leaves: Option<Vec<InstantiationLeaf>> = arg_texts
-                                    .iter()
-                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                    .collect();
+                                let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves
+                                    .or_else(|| {
+                                        arg_texts
+                                            .iter()
+                                            .map(|text| {
+                                                resolve_text_instantiation_leaf(text, inputs)
+                                            })
+                                            .collect()
+                                    });
                                 if leaves.is_none()
                                     && arg_texts.iter().any(|text| {
                                         type_text_mentions_type_parameter(
@@ -16933,14 +17045,16 @@ fn check_function_body_primitive_local_block(
                                 let normalized = sai_syntax::normalize_identifier(
                                     type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
                                 );
-                                let field_def = inputs
-                                    .record_type_defs
-                                    .borrow()
-                                    .as_ref()
-                                    .and_then(|defs| defs.get(normalized.as_str()).copied())
-                                    .or_else(|| {
-                                        foreign_nominal_defs.get(normalized.as_str()).copied()
-                                    });
+                                let field_def = producer_def.or_else(|| {
+                                    inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| defs.get(normalized.as_str()).copied())
+                                        .or_else(|| {
+                                            foreign_nominal_defs.get(normalized.as_str()).copied()
+                                        })
+                                });
                                 if let Some(field_def) = field_def {
                                     transitive_pending.push(field_def);
                                 }
@@ -18155,6 +18269,14 @@ fn check_function_body_primitive_local_block(
                             .and_then(|foreign| foreign.get(&def))
                             .and_then(|scan| scan.composite_type_defs.get(field).copied())
                     };
+                    let producer_composite_leaves = |field: &str| {
+                        inputs
+                            .foreign_record_scans
+                            .borrow()
+                            .as_ref()
+                            .and_then(|foreign| foreign.get(&def))
+                            .and_then(|scan| scan.composite_type_instantiations.get(field).cloned())
+                    };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
                     // this slice. An instantiation-spelled field type
@@ -18180,12 +18302,17 @@ fn check_function_body_primitive_local_block(
                         // seeded instantiation is positive evidence the
                         // base is a real generic whose pinned leaves match
                         // the field spelling exactly.
-                        let producer_def =
-                            if parse_array_constructor_field_text(ty.as_str()).is_some() {
-                                None
-                            } else {
-                                producer_composite_def(field)
-                            };
+                        let is_array = parse_array_constructor_field_text(ty.as_str()).is_some();
+                        let producer_def = if is_array {
+                            None
+                        } else {
+                            producer_composite_def(field)
+                        };
+                        let producer_leaves = if is_array {
+                            None
+                        } else {
+                            producer_composite_leaves(field)
+                        };
                         if leaf_texts.is_none()
                             && producer_def.is_none()
                             && !records.contains_key(base.as_str())
@@ -18201,10 +18328,13 @@ fn check_function_body_primitive_local_block(
                                 .and_then(|defs| defs.get(base.as_str()).copied())
                         })?;
                         if let Some(leaf_texts) = leaf_texts {
-                            let leaves: Option<Vec<InstantiationLeaf>> = leaf_texts
-                                .iter()
-                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                .collect();
+                            let leaves: Option<Vec<InstantiationLeaf>> =
+                                producer_leaves.or_else(|| {
+                                    leaf_texts
+                                        .iter()
+                                        .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                        .collect()
+                                });
                             match (leaves, generic_instantiations.get(&def)) {
                                 // Fields consistent with the body-wide
                                 // seed validate exactly as before; fields
@@ -18344,35 +18474,55 @@ fn check_function_body_primitive_local_block(
                         if let Some(type_text) = composite_fields
                             .and_then(|composite| composite.get(normalized_field.as_str()))
                         {
-                            if let Some((base, argument_texts)) =
-                                split_generic_type_text(type_text.as_str())
-                            {
-                                let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
-                                    .iter()
-                                    .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                    .collect();
-                                if let Some(leaves) = leaves {
-                                    constructor_instantiations
-                                        .insert(argument.expr.hir_id, leaves.clone());
-                                    let field_def = inputs
-                                        .record_type_defs
-                                        .borrow()
-                                        .as_ref()
-                                        .and_then(|defs| defs.get(base.as_str()).copied());
-                                    if let Some(field_def) = field_def {
-                                        // Positions diverging from the
-                                        // body-wide seed verify per-site;
-                                        // consistent ones still whitelist
-                                        // matching paths so the multi
-                                        // flow verifier does not gate
-                                        // legitimate same-track embeds.
-                                        let diverging = !generic_instantiations
-                                            .get(&field_def)
-                                            .is_some_and(|seeded| *seeded == leaves);
-                                        record_field_value_instantiations.insert(
-                                            argument.expr.hir_id,
-                                            (field_def, leaves, diverging),
-                                        );
+                            // Array fields store instantiation leaves for
+                            // their element type, not for the array value
+                            // itself; scalar generic seeding must not read
+                            // them as the value's own instantiation.
+                            if parse_array_constructor_field_text(type_text.as_str()).is_none() {
+                                if let Some((base, argument_texts)) =
+                                    split_generic_type_text(type_text.as_str())
+                                {
+                                    let leaves: Option<Vec<InstantiationLeaf>> =
+                                        producer_composite_leaves(normalized_field.as_str())
+                                            .or_else(|| {
+                                                argument_texts
+                                                    .iter()
+                                                    .map(|text| {
+                                                        resolve_text_instantiation_leaf(
+                                                            text, inputs,
+                                                        )
+                                                    })
+                                                    .collect()
+                                            });
+                                    if let Some(leaves) = leaves {
+                                        constructor_instantiations
+                                            .insert(argument.expr.hir_id, leaves.clone());
+                                        let field_def =
+                                            producer_composite_def(normalized_field.as_str())
+                                                .or_else(|| {
+                                                    inputs
+                                                        .record_type_defs
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .and_then(|defs| {
+                                                            defs.get(base.as_str()).copied()
+                                                        })
+                                                });
+                                        if let Some(field_def) = field_def {
+                                            // Positions diverging from the
+                                            // body-wide seed verify per-site;
+                                            // consistent ones still whitelist
+                                            // matching paths so the multi
+                                            // flow verifier does not gate
+                                            // legitimate same-track embeds.
+                                            let diverging = !generic_instantiations
+                                                .get(&field_def)
+                                                .is_some_and(|seeded| *seeded == leaves);
+                                            record_field_value_instantiations.insert(
+                                                argument.expr.hir_id,
+                                                (field_def, leaves, diverging),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -49538,6 +49688,17 @@ struct CurrentOwnerInputs {
     foreign_enum_scans: std::cell::RefCell<Option<HashMap<DefId, ForeignEnumScan>>>,
 }
 
+// One foreign composite field type carried through the transitive
+// instantiation scan. The nominal identity and flat instantiation
+// leaves are producer-scope facts; `through_array` is traversal-local
+// provenance used by the body-wide seeding rules.
+struct ForeignCompositeTypeText {
+    type_text: String,
+    through_array: bool,
+    producer_def: Option<DefId>,
+    producer_leaves: Option<Vec<InstantiationLeaf>>,
+}
+
 // Field scan of a record declared in a sibling module — the same data
 // the same-file scan keys by normalized name, keyed here by the
 // record's `DefId` so scope resolution picks the right declaration.
@@ -49562,6 +49723,12 @@ struct ForeignRecordScan {
     // field declaration, and same-named foreign types otherwise become
     // ambiguous.
     composite_type_defs: HashMap<String, DefId>,
+    // Flat generic arguments for each instantiated composite field,
+    // resolved in the same producer scope as `composite_type_defs`.
+    // Array fields store the element type's arguments rather than the
+    // array length. Nested generic arguments remain absent: the
+    // scan-level instantiation representation is deliberately flat.
+    composite_type_instantiations: HashMap<String, Vec<InstantiationLeaf>>,
     // Generic records: ordered type parameter names plus the fields
     // typed by one of them (field name → parameter index). The scan is
     // body-independent, so substitution happens in the per-body
