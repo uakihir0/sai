@@ -4276,6 +4276,44 @@ fn public_field_naming_private_type_stays_gated() {
 }
 
 #[test]
+fn public_field_naming_public_imported_type_checks() {
+    // Multi-file record coverage resolves the imported field type's
+    // exact visibility instead of rejecting every imported bare nominal
+    // in a `pub` field. The public leaf projects end to end here.
+    let inner = "pub type Inner {\n    pub value: I32\n}\n";
+    let model = "use acme:empty/inner.{Inner}\n\npub type Outer {\n    pub inner: Inner\n}\n";
+    let source = "use acme:empty/model.{Outer}\n\npub fn read(outer: Outer) -> I32 {\n    outer.inner.value\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "a public imported record field type must admit direct projections: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn public_field_naming_private_imported_type_stays_gated() {
+    // The same exact visibility lookup keeps the private-leaf shape
+    // gated: this is the PRIVATE_TYPE_IN_PUBLIC_API shape the coverage
+    // gate cannot yet diagnose rather than an admissible public import.
+    let inner = "type Inner {\n    value: I32\n}\n";
+    let model = "use acme:empty/inner.{Inner}\n\npub type Outer {\n    pub inner: Inner\n}\n";
+    let source = "use acme:empty/model.{Outer}\n\npub fn f(outer: Outer) -> I32 {\n    0\n}\n";
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert_check_stays_gated(&output, "private imported type in pub field");
+}
+
+#[test]
 fn self_keyword_field_type_stays_gated() {
     // `Self` is invalid outside `impl`/`trait` headers — a `type r#Self`
     // decl must not let `s: Self` pass as a record name (IR-1135
