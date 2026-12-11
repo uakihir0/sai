@@ -3517,6 +3517,144 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     ) -> Result<(), ()> {
         for (pattern, element_type) in patterns.iter().zip(element_types.iter().copied()) {
             match pattern.kind {
+                // A literal leaf — `(0, b)` — checks against the
+                // element type exactly like a top-level literal arm
+                // checks against the scrutinee: the leaf never binds,
+                // and a mismatch diagnoses at the leaf rather than
+                // gating the arm.
+                PatKind::Lit(literal) => {
+                    let LocalType::Concrete(primitive) = element_type else {
+                        return Err(());
+                    };
+                    self.check_match_literal_pattern(literal, pattern.hir_id, primitive)?;
+                }
+                // A unit constructor leaf — `(Color.Red, x)` — narrows
+                // the arm to one variant of the element's enum: the
+                // scan-resolved site must name a payload-less variant
+                // of exactly that nominal type. The leaf binds nothing
+                // and never makes the arm irrefutable, mirroring the
+                // literal leaf rule.
+                // A payload constructor leaf — `(Some(sensor_value),
+                // Some(sensor_minute))` — narrows the arm to one variant
+                // and binds the payload positions leaf-wise exactly like
+                // a top-level payload constructor arm does: the site
+                // keys the variant against the element's nominal
+                // identity, and each positional binding installs at the
+                // variant's payload type.
+                PatKind::Ctor {
+                    args: Some(ctor_args),
+                    has_rest,
+                    ..
+                } => {
+                    let LocalType::Nominal(enum_def) = element_type else {
+                        return Err(());
+                    };
+                    let Some(site) = self
+                        .input
+                        .enum_pattern_sites
+                        .and_then(|sites| sites.get(&pattern.hir_id))
+                    else {
+                        return Err(());
+                    };
+                    if site.def != enum_def || site.variant == usize::MAX {
+                        return Err(());
+                    }
+                    // Arity is part of the pattern's type correctness
+                    // exactly like at a top-level constructor arm: a
+                    // missing payload never becomes an implicit wildcard
+                    // without `..`, and `E.V()` on a unit variant is an
+                    // arity error of its own. Record-shaped patterns key
+                    // fields by name, so their missing/unknown-field
+                    // validation stays with the scan.
+                    let payload_len = site.payload.len();
+                    let arg_count = ctor_args.len();
+                    let arity_wrong = site.record.is_none()
+                        && if has_rest {
+                            arg_count > payload_len
+                        } else {
+                            arg_count != payload_len
+                        };
+                    let unit_with_parens = site.record.is_none() && payload_len == 0 && !has_rest;
+                    if arity_wrong || unit_with_parens {
+                        self.errors.push(PrimitiveBodyError {
+                            node: pattern.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: payload_len,
+                                found: arg_count,
+                            },
+                        });
+                    }
+                    for (index, arg) in ctor_args.iter().enumerate() {
+                        if matches!(arg.pat.kind, PatKind::Wild) {
+                            continue;
+                        }
+                        let Some(payload_type) = Self::pattern_payload_leaf(site, index, arg)
+                        else {
+                            // Out-of-range tuple positions already
+                            // produced the arity diagnostic, and unknown
+                            // record fields were diagnosed by the scan —
+                            // skip them for recovery exactly like the
+                            // top-level constructor-arm walk does.
+                            continue;
+                        };
+                        let PatKind::Binding {
+                            mode: mode @ (BindingMode::Value | BindingMode::Var),
+                            binding,
+                            sub: None,
+                            ..
+                        } = arg.pat.kind
+                        else {
+                            return Err(());
+                        };
+                        let local_type = match payload_type {
+                            ConstructorFieldType::Primitive(primitive) => {
+                                LocalType::Concrete(primitive)
+                            }
+                            ConstructorFieldType::Str => LocalType::Str,
+                            ConstructorFieldType::Record(def) => LocalType::Nominal(def),
+                            ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                                return Err(());
+                            }
+                        };
+                        self.binding_nodes.insert(binding, arg.pat.hir_id);
+                        if mode == BindingMode::Var {
+                            self.mutable_bindings.insert(binding);
+                        }
+                        self.known_bindings.insert(binding, local_type);
+                    }
+                }
+                PatKind::Ctor { args: None, .. } => {
+                    let LocalType::Nominal(enum_def) = element_type else {
+                        return Err(());
+                    };
+                    let Some(site) = self
+                        .input
+                        .enum_pattern_sites
+                        .and_then(|sites| sites.get(&pattern.hir_id))
+                    else {
+                        return Err(());
+                    };
+                    if site.def != enum_def || site.variant == usize::MAX {
+                        return Err(());
+                    }
+                    // A bare tuple-variant constructor is not an implicit
+                    // wildcard either: without parentheses the payload is
+                    // missing, which is `PATTERN_ARITY_MISMATCH` exactly
+                    // like at a top-level constructor arm (spec 6.21.3).
+                    if site.record.is_none() && !site.payload.is_empty() {
+                        self.errors.push(PrimitiveBodyError {
+                            node: pattern.hir_id,
+                            kind: PrimitiveBodyErrorKind::PatternArityMismatch {
+                                expected: site.payload.len(),
+                                found: 0,
+                            },
+                        });
+                        continue;
+                    }
+                    if site.record.is_some() {
+                        return Err(());
+                    }
+                }
                 PatKind::Wild => {}
                 PatKind::Binding {
                     mode: mode @ (BindingMode::Value | BindingMode::Var),
@@ -7373,6 +7511,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_str_match_arms(scrutinee, arms);
         }
+        // `match (a, b)` — an inline tuple construction — synthesizes
+        // the composite scrutinee type element-wise exactly like an
+        // unannotated `let` initializer does, so the destructuring
+        // arms check against the same shapes a bound copy drives.
+        if matches!(scrutinee.kind, ExprKind::Tuple(_)) {
+            if let Ok(check) = self.check_initializer_value(scrutinee, None) {
+                if let LocalType::Composite(composite) = check.local_type {
+                    return self.check_tuple_match_arms(
+                        scrutinee,
+                        arms,
+                        composite,
+                        EnumMatchMode::Unit,
+                    );
+                }
+            }
+        }
         if matches!(scrutinee.kind, ExprKind::Path(_))
             && let Ok(LocalType::Composite(composite)) = self.check_local_path(scrutinee)
         {
@@ -8204,17 +8358,30 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // A record field place resolves its leaf type through
                 // the same projection map reads use — record parameters
                 // and constructed bindings project primitive fields.
+                // Enum-typed fields key the nominal projection map
+                // instead: the place takes the nominal identity, so the
+                // assignment checks the right side through the shared
+                // nominal walk exactly like a scalar place does.
                 ExprKind::Field { .. } => {
-                    let Some(primitive) = self
+                    if let Some(primitive) = self
                         .input
                         .self_field_projections
+                        .and_then(|fields| fields.get(&lhs.hir_id))
+                        .copied()
+                    {
+                        self.check_projection_place_mutability(lhs);
+                        return Ok(Some((LocalType::Concrete(primitive),)));
+                    }
+                    let Some(def) = self
+                        .input
+                        .nominal_field_projections
                         .and_then(|fields| fields.get(&lhs.hir_id))
                         .copied()
                     else {
                         return Err(());
                     };
                     self.check_projection_place_mutability(lhs);
-                    Ok(Some((LocalType::Concrete(primitive),)))
+                    Ok(Some((LocalType::Nominal(def),)))
                 }
                 ExprKind::Unary(UnOp::Deref, _) => Err(()),
                 _ => {
@@ -11898,6 +12065,24 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         {
             return self.check_str_match_tail(scrutinee, arms, expected);
         }
+        // `match (a, b)` — an inline tuple construction — synthesizes
+        // the composite scrutinee type element-wise exactly like an
+        // unannotated `let` initializer does, so the destructuring
+        // arms check against the same shapes a bound copy drives.
+        if matches!(scrutinee.kind, ExprKind::Tuple(_)) {
+            if let Ok(check) = self.check_initializer_value(scrutinee, None) {
+                if let LocalType::Composite(composite) = check.local_type {
+                    return self
+                        .check_tuple_match_arms(
+                            scrutinee,
+                            arms,
+                            composite,
+                            EnumMatchMode::Expected(expected),
+                        )
+                        .map(|_| expected);
+                }
+            }
+        }
         // A tuple scrutinee — `match t { (a, b) => .. }` — destructures
         // leaf-wise through the same walk tuple `let` destructuring
         // uses (spec 6.21.2, 6.22).
@@ -12015,6 +12200,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// unguarded arm exhausts the match and later arms diagnose
     /// unreachable (spec 6.21.2, 6.22). Guards make their arm
     /// refutable; a match whose arms are all guarded is non-exhaustive.
+    /// Whether every leaf of a destructuring arm pattern is
+    /// irrefutable — wildcards, plain bindings, and recursively
+    /// irrefutable nested patterns. A single literal leaf makes the
+    /// whole pattern refutable, so the arm can never serve as the
+    /// catch-all.
+    fn tuple_arm_pattern_irrefutable(pattern: &Pat<'hir>) -> bool {
+        match pattern.kind {
+            PatKind::Wild
+            | PatKind::Binding {
+                mode: BindingMode::Value | BindingMode::Var,
+                sub: None,
+                ..
+            } => true,
+            PatKind::Tuple(nested) => nested.iter().all(Self::tuple_arm_pattern_irrefutable),
+            // A slice pattern on a fixed-length array is irrefutable
+            // when its leaves are: the rest marker only absorbs the
+            // middle of a length the array type already fixes.
+            PatKind::Slice { before, after, .. } => before
+                .iter()
+                .chain(after.iter())
+                .all(Self::tuple_arm_pattern_irrefutable),
+            _ => false,
+        }
+    }
+
     fn check_tuple_match_arms(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
@@ -12164,7 +12374,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             };
             guard_result?;
             body_result?;
-            if arm.guard.is_none() {
+            // Only an irrefutable unguarded arm exhausts the match:
+            // literal leaves anywhere in a destructuring pattern make
+            // it refutable, so the arm matches conditionally exactly
+            // like a scalar literal arm does.
+            if arm.guard.is_none() && Self::tuple_arm_pattern_irrefutable(&arm.pat) {
                 exhaustive = true;
             }
         }
@@ -13672,6 +13886,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // builtin path for it, bottoming out at the chain's root
             // path. Anything else stays outside the slice.
             ExprKind::Call { .. } => self.check_direct_call(receiver),
+            // An indexed receiver — `ordered[position].unwrap()` —
+            // types as the array's element through the same builtin
+            // index walk value positions use: the corpus's dominant
+            // `unwrap` receiver shape is exactly this.
+            ExprKind::Index(base, index) => self.check_builtin_index(base, index),
             // `policy.rules.len()` — an array-typed field projection
             // receiver interns its composite type exactly like the
             // initializer-position synthesis, so the builtin `len`
@@ -14062,6 +14281,38 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         LocalType::Concrete(PrimTy::USize),
                     );
                     return Ok(LocalType::Concrete(PrimTy::USize));
+                }
+            }
+        }
+        // `x.unwrap()` on a core `Option` receiver yields the payload
+        // type (spec 16.7.1 — the `None` path panics, which typechecking
+        // sees only as divergence). The payload leaf rides the body-wide
+        // unique instantiation exactly like the integer `checked_*`
+        // family's output does: mono-instantiation bodies carry one
+        // primitive leaf, anything else stays gated with the
+        // multi-instantiation slice. Over half the corpus's Option use
+        // is this method.
+        if let ExprKind::Field {
+            base: receiver,
+            name,
+            args: None,
+        } = callee.kind
+            && args.is_empty()
+            && self
+                .input
+                .symbols
+                .resolve(name.sym)
+                .is_ok_and(|method| &*method == "unwrap")
+        {
+            if let Ok(LocalType::Nominal(receiver_def)) = self.type_method_receiver(receiver) {
+                if Some(receiver_def) == self.input.core_option_def {
+                    if let Some(Some(payload)) = self.input.core_option_primitive_leaf {
+                        self.record_expression_type(
+                            expression.hir_id,
+                            LocalType::Concrete(payload),
+                        );
+                        return Ok(LocalType::Concrete(payload));
+                    }
                 }
             }
         }
@@ -16419,6 +16670,22 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // A member const (`helper2.LIMIT`) is a `Field` operand —
                 // its driver-resolved type stands in directly.
                 if let Some(local_type) = self.const_path_local_type(expression) {
+                    self.record_expression_type(expression.hir_id, local_type);
+                    return Ok(local_type);
+                }
+                // A keyed unit-variant operand — bare `None` or the
+                // qualified `Option.None` spelling — types as its enum's
+                // nominal identity without needing an annotation: a unit
+                // variant carries no payload, so there is no instantiation
+                // to infer. `rejection_reason(...) == None` compares the
+                // operands through exactly this path.
+                if let Some(def) = self
+                    .input
+                    .enum_unit_variant_sites
+                    .and_then(|sites| sites.get(&expression.hir_id))
+                    .copied()
+                {
+                    let local_type = LocalType::Nominal(def);
                     self.record_expression_type(expression.hir_id, local_type);
                     return Ok(local_type);
                 }

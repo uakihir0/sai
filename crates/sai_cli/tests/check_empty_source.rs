@@ -7568,20 +7568,39 @@ fn generic_let_annotations_check() {
 }
 
 #[test]
-fn indexed_match_scrutinee_patterns_check_in_multi_instantiation_bodies() {
-    // `match p.rules[0]` over a record-field array of `Option<Rule>`
-    // types the arm payloads at the field-declared instantiation even
-    // when the body-wide table seeds `Option` at a different leaf —
-    // the projection `r.id` must admit through the per-site keying.
-    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nmatch p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+fn indexed_match_scrutinee_conflicting_instantiations_gate() {
+    // A mono-instantiated record-field array keys indexed constructor
+    // patterns at the field-declared element instantiation.
+    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { match p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n";
     let out = run_check(src, "", &[], &[]);
     assert!(
         out.status.success(),
-        "indexed scrutinee should check: {}",
+        "mono-instantiated indexed scrutinee should check: {}",
         String::from_utf8_lossy(&out.stdout)
     );
-    // Soundness: a payload use inconsistent with the declared element
-    // type still surfaces as a type error rather than passing.
+    // Soundness: composite array elements do not carry per-binding
+    // instantiation tracks. Once another direct binding instantiates
+    // `Option` differently, the bare-def kernel cannot represent both
+    // the array element and that binding. The conflict must gate even
+    // when the matched payload would otherwise verify per-site.
+    for (label, source) in [
+        (
+            "conflicting direct indexed scrutinee",
+            "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nmatch p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n",
+        ),
+        (
+            "conflicting copied array element",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nlet arr = h.arr\nlet e = arr[i]\nmatch e {\nSome(v) => v\nNone => 1\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must gate rather than erase one instantiation"
+        );
+    }
+    // A payload use inconsistent with the declared element type still
+    // surfaces as a type error rather than passing in the mono case.
     let wrong = run_check(
         "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { match p.rules[0] {\nSome(r) => r\nNone => 0\n}\n}\n",
         "",
@@ -7592,17 +7611,25 @@ fn indexed_match_scrutinee_patterns_check_in_multi_instantiation_bodies() {
 }
 
 #[test]
-fn let_bound_indexed_projection_scrutinee_checks() {
-    // `let e = p.rules[0]` seeds the binding with the field-declared
-    // element instantiation, so `match e` keys payloads per-binding even
-    // when the body instantiates the same generic nominal at another
-    // leaf — exactly like a parameter-typed scrutinee.
-    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nlet e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+fn let_bound_indexed_projection_instantiation_conflicts_gate() {
+    // In a mono-instantiated body, `let e = p.rules[0]` seeds the
+    // binding with the field-declared element instantiation and the
+    // scrutinee checks exactly like a parameter-typed one.
+    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { let e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
     let out = run_check(src, "", &[], &[]);
     assert!(
         out.status.success(),
-        "let-bound indexed scrutinee should check: {}",
+        "mono-instantiated let-bound indexed scrutinee should check: {}",
         String::from_utf8_lossy(&out.stdout)
+    );
+    // The same shape must not erase a second explicit instantiation:
+    // array positions are composite values rather than tracked
+    // bindings, so the conservative boundary is rejection.
+    let conflict = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nlet e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+    let output = run_check(conflict, "", &[], &[]);
+    assert!(
+        !output.status.success(),
+        "conflicting indexed-element instantiation must gate"
     );
 }
 
@@ -37257,6 +37284,238 @@ fn core_option_result_resolve_and_check() {
 }
 
 #[test]
+fn nested_composite_generic_instantiations_gate() {
+    // Nested composite type constructors expose the same bare-def
+    // erasure boundary as arrays: a mono-instantiated tuple element
+    // signs and checks leaf-wise, but a second `Option` instantiation
+    // hidden inside the tuple must not pass invisibly.
+    let mono = run_check(
+        "fn take(arr: Array<(Option<U32>, U32), 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([(x, 0), (None, 0)])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        mono.status.success(),
+        "mono nested tuple array call should check: {}",
+        String::from_utf8_lossy(&mono.stdout)
+    );
+    let concrete_generic_record = run_check(
+        "pub type Holder<T> {\npub x: T,\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder<U32>, i: USize) -> USize {\nh.arr[i].unwrap()\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        concrete_generic_record.status.success(),
+        "concrete array fields in generic records should check: {}",
+        String::from_utf8_lossy(&concrete_generic_record.stdout)
+    );
+    for (label, source) in [
+        (
+            "matching array return",
+            "pub fn f() -> Array<Option<U32>, 2> {\nvar x: Option<U32> = None\n[x, None]\n}\n",
+        ),
+        (
+            "matching tuple return",
+            "pub fn f() -> (Option<U32>, U32) {\nvar x: Option<U32> = None\n(x, 0)\n}\n",
+        ),
+        (
+            "matching transitive field and array return",
+            "pub type Holder {\npub v: Option<USize>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[None, None]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    for (label, source) in [
+        (
+            "tuple-annotation conflict",
+            "pub fn f() -> U32 {\nvar x: Option<U32> = None\nvar pair: (Option<USize>, U32) = (None, 0)\n0\n}\n",
+        ),
+        (
+            "tuple-parameter conflict",
+            "pub fn f(x: Option<U32>, pair: (Option<USize>, U32)) -> U32 {\n0\n}\n",
+        ),
+        (
+            "nested-array call conflict",
+            "fn take(arr: Array<(Option<USize>, U32), 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([(x, 0), (None, 0)])\n}\n",
+        ),
+        (
+            "generic-record array element type parameter",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nh.arr[i]\n}\n",
+        ),
+        (
+            "generic-record nested option type parameter",
+            "pub type Holder<T> {\npub arr: Array<Option<T>, 2>\n}\npub fn f(x: Option<U32>, h: Holder<USize>, i: USize) -> U32 {\nh.arr[i].unwrap()\n}\n",
+        ),
+        (
+            "array-return tracked-payload embed",
+            "pub fn f() -> Array<Option<USize>, 2> {\nvar x: Option<U32> = None\n[x, None]\n}\n",
+        ),
+        (
+            "tuple-return tracked-payload embed",
+            "pub fn f() -> (Option<USize>, U32) {\nvar x: Option<U32> = None\n(x, 0)\n}\n",
+        ),
+        (
+            "array-return transitive-field conflict",
+            "pub type Holder {\npub v: Option<U32>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[None, None]\n}\n",
+        ),
+        (
+            "array-return transitive-field embed",
+            "pub type Holder {\npub v: Option<U32>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[h.v, None]\n}\n",
+        ),
+        (
+            "array then scalar transitive conflict",
+            "pub type ARec {\npub arr: Array<Option<USize>, 2>\n}\npub type BRec {\npub v: Option<U32>\n}\npub fn f(a: ARec, b: BRec) -> U32 {\n0\n}\n",
+        ),
+        (
+            "scalar then array transitive conflict",
+            "pub type BRec {\npub v: Option<U32>\n}\npub type ARec {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(b: BRec, a: ARec) -> U32 {\n0\n}\n",
+        ),
+        (
+            "tuple-return transitive-field conflict",
+            "pub type Holder {\npub v: Option<U32>\n}\npub fn f(h: Holder) -> (Option<USize>, U32) {\n(None, 0)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must gate rather than erase one instantiation"
+        );
+    }
+}
+
+#[test]
+fn option_unwrap_checks() {
+    // `x.unwrap()` on a core `Option` receiver yields the payload type
+    // (spec 16.7.1): the body-wide unique instantiation carries the
+    // primitive leaf exactly like the integer `checked_*` output does.
+    // Over half the corpus's `Option` use is this method — insertion
+    // sorts unwrap their sorted prefix slots, parsers unwrap lookahead.
+    for (label, source) in [
+        (
+            "parameter receiver",
+            "pub fn f(x: Option<U32>) -> U32 {\nx.unwrap()\n}\n",
+        ),
+        (
+            "local binding receiver",
+            "pub fn make() -> Option<U32> {\nSome(1)\n}\npub fn f() -> U32 {\nlet x = make()\nx.unwrap()\n}\n",
+        ),
+        (
+            "unwrap feeds arithmetic",
+            "pub fn f(x: Option<U32>) -> U32 {\nx.unwrap() + 1\n}\n",
+        ),
+        (
+            "indexed array element receiver",
+            "pub fn f(arr: Array<Option<U32>, 2>, i: USize) -> U32 {\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "indexed receiver through a binding",
+            "pub fn f(arr: Array<Option<U32>, 2>, i: USize) -> U32 {\nlet x = arr[i]\nx.unwrap()\n}\n",
+        ),
+        (
+            "match on indexed element",
+            "pub fn f(arr: Array<Option<U32>, 2>, i: USize) -> U32 {\nmatch arr[i] {\nSome(v) => v,\nNone => 0,\n}\n}\n",
+        ),
+        (
+            "unwrap in match arm",
+            "pub fn f(x: Option<U32>) -> U32 {\nmatch x {\nOption.Some(v) => v,\nOption.None => x.unwrap(),\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Foreign record array fields obey the same boundary: the mono
+    // projection types the element at its declared instantiation,
+    // while a second direct instantiation in the consuming body must
+    // not erase the foreign array element's track.
+    let foreign_array_util = "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\n";
+    let mono_foreign = run_check(
+        "use acme:empty/util\npub fn f(h: util.Holder, i: USize) -> USize {\nh.arr[i].unwrap()\n}\n",
+        "",
+        &[("src/util.sai", foreign_array_util)],
+        &[],
+    );
+    assert!(
+        mono_foreign.status.success(),
+        "mono foreign indexed unwrap should check: {}",
+        String::from_utf8_lossy(&mono_foreign.stdout)
+    );
+    let conflicting_foreign = run_check(
+        "use acme:empty/util\npub fn f(h: util.Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nh.arr[i].unwrap()\n}\n",
+        "",
+        &[("src/util.sai", foreign_array_util)],
+        &[],
+    );
+    assert!(
+        !conflicting_foreign.status.success(),
+        "conflicting foreign indexed unwrap must gate"
+    );
+    // Soundness: a non-Option receiver has no `unwrap`, a payload used
+    // at the wrong type mismatches, and a body mentioning two different
+    // instantiations gates conservatively with the multi-instantiation
+    // slice.
+    for (label, source) in [
+        (
+            "non-Option receiver",
+            "pub fn f(x: U32) -> U32 {\nx.unwrap()\n}\n",
+        ),
+        (
+            "payload type mismatch",
+            "pub fn f(x: Option<U32>) -> U32 {\nlet y: USize = x.unwrap()\ny\n}\n",
+        ),
+        (
+            "multi-instantiation body",
+            "pub fn f(a: Option<U32>, b: Option<USize>) -> U32 {\na.unwrap()\n}\n",
+        ),
+        (
+            "nested-array-instantiation body",
+            "pub fn f(x: Option<U32>, arr: Array<Option<USize>, 2>, i: USize) -> U32 {\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "local-array-instantiation body",
+            "pub fn f(i: USize) -> U32 {\nvar x: Option<U32> = None\nvar arr: Array<Option<USize>, 2> = [None, None]\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "local-array-instantiation reverse-order body",
+            "pub fn f(i: USize) -> U32 {\nvar arr: Array<Option<USize>, 2> = [None, None]\nvar x: Option<U32> = None\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "transitive-array-field-instantiation body",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nh.arr[i].unwrap()\n}\n",
+        ),
+        (
+            "copied-transitive-array-instantiation body",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nlet arr = h.arr\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "constructed-record-array-instantiation body",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(i: USize) -> U32 {\nvar x: Option<U32> = None\nlet h = Holder(arr: [None, None])\nh.arr[i].unwrap()\n}\n",
+        ),
+        (
+            "composite-call-array-instantiation body",
+            "fn take(arr: Array<Option<USize>, 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([x, None])\n}\n",
+        ),
+        (
+            "shadowing user Option",
+            "enum Option<T> {\n    Yes(T)\n    No\n}\n\npub fn f(x: Option<U32>) -> U32 {\nx.unwrap()\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should fail");
+    }
+}
+
+#[test]
 fn foreign_record_composite_constructor_fields_check() {
     // Foreign record construction validates bare-nominal composite
     // fields nominally: `util.Holder2(w: util.Color.Red, p: 1)` with
@@ -37443,10 +37702,11 @@ fn signature_transitive_instantiation_seeding_checks() {
     // `type Holder { v: MyOpt<I32> }` seeds the body table with
     // `MyOpt<I32>` exactly like an explicit mention, so projecting
     // `h.v` and matching it types the payload binding without any
-    // other mention of the enum. Explicit mentions always win —
-    // transitive seeds insert into vacant slots only — so a body
-    // annotating `MyOpt<Str>` keeps checking, with projections of the
-    // transitively conflicting field gating conservatively.
+    // other mention of the enum. Scalar generic field positions have
+    // per-site flow verification, so an explicit mention may coexist
+    // with a conflicting field while that field is never projected;
+    // array element positions do not carry those tracks and gate the
+    // body when their transitive instantiation conflicts.
     let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
     let holder = "pub type Holder {\nv: MyOpt<I32>,\n}\n";
     // Opened shapes: the direct projection match, a copy-mediated
@@ -37512,13 +37772,16 @@ fn signature_transitive_instantiation_seeding_checks() {
         "non-exhaustive projection match must diagnose: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    let src = format!(
-        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nvar x: MyOpt<Str> = MyOpt.None\nmatch h.v {{\nMyOpt.Some(y) => y,\nMyOpt.None => 0,\n}}\n}}\n"
-    );
-    assert!(
-        !run_check(&src, "", &[], &[]).status.success(),
-        "a projection conflicting with the explicit mention must gate"
-    );
+    for (label, body) in [(
+        "conflicting projection",
+        "pub fn f(h: Holder) -> I32 {\nvar x: MyOpt<Str> = MyOpt.None\nmatch h.v {\nMyOpt.Some(y) => y,\nMyOpt.None => 0,\n}\n}\n",
+    )] {
+        let src = format!("{prelude}{holder}{body}");
+        assert!(
+            !run_check(&src, "", &[], &[]).status.success(),
+            "{label} must gate rather than erase one instantiation"
+        );
+    }
     // The receiver scrutinee types the payload exactly like the
     // parameter shape, and mistyped uses diagnose TYPE_MISMATCH
     // through it.
@@ -39079,6 +39342,110 @@ pub fn f(a: Comp, o: Other) -> Array<Comp, 2> {
 }
 
 #[test]
+fn constructor_payload_instantiation_inference_check() {
+    // `let x = match sensor { Some(v) => Some(v.id), None => None }`
+    // carries no annotation, yet the constructor payloads decide the
+    // instantiation locally — the corpus's dominant Option-mapping
+    // idiom. The scan infers the binding's track from the payload
+    // leaves, keys the constructors per-site, and the flow verifier
+    // admits the verified positions — including the value flowing
+    // into a record constructor field at the matching track.
+    for (label, source) in [
+        (
+            "inferred track flows into record field",
+            r#"pub type M {
+    pub id: U32
+}
+pub type Finding {
+    pub sensor_sample_id: Option<U32>
+}
+pub fn f(sensor: Option<M>) -> Finding {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    Finding(sensor_sample_id: x)
+}
+"#,
+        ),
+        (
+            "inferred track consumed by match",
+            r#"pub type M {
+    pub id: U32
+}
+pub fn f(sensor: Option<M>) -> U32 {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    match x {
+        Some(id) => id
+        None => 0
+    }
+}
+"#,
+        ),
+        (
+            "tuple scrutinee elements stay tracked",
+            r#"pub type M {
+    pub id: U32
+}
+pub type Finding {
+    pub sensor_sample_id: Option<U32>
+}
+pub fn f(sensor: Option<M>, lab: Option<M>) -> Finding {
+    var confirmed = false
+    match (sensor, lab) {
+        (Some(s), Some(l)) => {
+            confirmed = s.id == l.id
+        }
+        _ => {}
+    }
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    Finding(sensor_sample_id: x)
+}
+"#,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    // Soundness: an inferred-track value flowing into a context at a
+    // different instantiation of the same nominal still gates — the
+    // kernel compares bare nominal identities, so the scan rejects
+    // every position it cannot verify leaf-wise.
+    for (label, source) in [
+        (
+            "inferred value passed at wrong track",
+            r#"pub type M {
+    pub id: U32
+}
+pub fn take_m(x: Option<M>) -> U32 {
+    0
+}
+pub fn f(sensor: Option<M>) -> U32 {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    take_m(x)
+}
+"#,
+        ),
+        (
+            "inferred value copied onto wrong track",
+            r#"pub type M {
+    pub id: U32
+}
+pub fn f(sensor: Option<M>) -> U32 {
+    let x = match sensor { Some(v) => Some(v.id), None => None }
+    let y: Option<M> = x
+    0
+}
+"#,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(!output.status.success(), "{label} should fail");
+    }
+}
+
+#[test]
 fn multi_instantiation_bodies_with_tracked_flows_check() {
     let cases = [
         (
@@ -39485,4 +39852,443 @@ fn builtin_methods_on_direct_call_receivers_check() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
+}
+
+#[test]
+fn tuple_match_literal_leaf_patterns_check() {
+    // `(0, b)` — a literal leaf inside a tuple pattern — checks against
+    // the element type exactly like a top-level literal arm: the arm is
+    // refutable, so the match still needs a genuine catch-all, and a
+    // type-mismatched leaf diagnoses instead of gating.
+    for (label, source) in [
+        (
+            "literal-first-leaf",
+            "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (0, b) => b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "literal-second-leaf",
+            "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (a, 0) => a,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "both-leaves-literal",
+            "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (0, 0) => 1,\n        _ => 0,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A literal-leaf arm is refutable — without a catch-all the match is
+    // non-exhaustive.
+    let output = run_check(
+        "pub fn f(pair: (U32, U32)) -> U32 {\n    match pair {\n        (0, b) => b,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn str_assignments_in_branch_blocks_check() {
+    // `var text: Str` mutated inside a branch block of a `-> Str` body —
+    // the conditional-text-selection idiom — checks exactly like the
+    // unconditional assignment does: the place resolves through the
+    // visible bindings, a same-family literal accepts, and a mismatch
+    // diagnoses instead of gating.
+    for (label, source) in [
+        (
+            "if-else-assign",
+            "pub fn f(n: U32) -> Str {\n    var text: Str = \"\"\n    if n == 0 {\n        text = \"zero\"\n    } else {\n        text = \"other\"\n    }\n    text\n}\n",
+        ),
+        (
+            "match-arm-assign",
+            "pub fn f(n: U32) -> Str {\n    var text: Str = \"\"\n    match n {\n        0 => {\n            text = \"zero\"\n        }\n        x => {\n            text = \"other\"\n        }\n    }\n    text\n}\n",
+        ),
+        (
+            "int-assign-in-branch",
+            "pub fn f(n: U32) -> Str {\n    var out = 0\n    if n == 0 {\n        out = 1\n    } else {\n        out = 2\n    }\n    \"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A mismatched literal — an integer into a `Str` place — diagnoses
+    // instead of passing.
+    let output = run_check(
+        "pub fn f(n: U32) -> Str {\n    var text: Str = \"\"\n    if n == 0 {\n        text = 1\n    }\n    text\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "mismatched assignment must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn constructor_leaves_in_composite_call_arguments_check() {
+    // `count([Action.Look, Action.Wait])` — an array literal in call
+    // argument position whose leaves are unit constructors or record
+    // constructors — checks leaf-wise through the same composite walk
+    // the annotated initializer uses: constructor leaves key their
+    // sites in expression position already, so admission only mirrors
+    // them. Fixture-passing is the corpus idiom this unlocks.
+    for (label, source) in [
+        (
+            "enum-constructor-leaves",
+            "enum Action {\n    Look\n    Wait\n}\n\nfn count(actions: Array<Action, 2>) -> USize {\n    actions.len()\n}\n\npub fn f() -> USize {\n    count([Action.Look, Action.Wait])\n}\n",
+        ),
+        (
+            "record-constructor-leaves",
+            "@derive(Copy, Clone)\ntype P {\n    n: U32\n}\n\nfn count(xs: Array<P, 2>) -> USize {\n    xs.len()\n}\n\npub fn f() -> USize {\n    count([P(n: 1), P(n: 2)])\n}\n",
+        ),
+        (
+            "direct-call-leaves",
+            "type P {\n    n: U32\n}\n\nfn make(n: U32) -> P {\n    P(n: n)\n}\n\nfn count(xs: Array<P, 2>) -> USize {\n    xs.len()\n}\n\npub fn f() -> USize {\n    count([make(1), make(2)])\n}\n",
+        ),
+        (
+            "constructor-leaf-tuple",
+            "enum D {\n    Up\n    Down\n}\n\nfn first(pair: (D, U32)) -> U32 {\n    pair.1\n}\n\npub fn f() -> U32 {\n    first((D.Up, 7))\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Element types still verify — an integer leaf in an enum array
+    // argument must diagnose instead of passing.
+    let output = run_check(
+        "enum Action {\n    Look\n    Wait\n}\n\nfn count(actions: Array<Action, 2>) -> USize {\n    actions.len()\n}\n\npub fn f() -> USize {\n    count([1, 2])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "mismatched leaves must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn core_option_equality_checks() {
+    // The core `Option`/`Result` enums derive their comparison traits
+    // by spec (16.5.5) — the synthesized types carry
+    // no source-level derive, so their evidence seeds directly when
+    // the generic instantiation leaves evidence the trait too (spec
+    // 5.12.1). The corpus's commonest assert shape compares an
+    // `Option` field against a constructor:
+    // `report.findings[0].id == Some(1001)`.
+    for (label, source) in [
+        (
+            "typed-operands",
+            "fn f(x: Option<U32>, y: Option<U32>) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "constructor-right-side",
+            "fn f(x: Option<U32>) -> Bool {\n    x == Some(1001)\n}\n",
+        ),
+        (
+            "field-against-constructor",
+            "type M {\n    v: Option<U32>\n}\n\nfn f(m: M) -> Bool {\n    m.v == Some(1001)\n}\n",
+        ),
+        (
+            "bare-none-comparison",
+            "fn f(x: Option<U32>) -> Bool {\n    x == None\n}\n",
+        ),
+        (
+            "bare-none-inequality",
+            "fn f(x: Option<U32>) -> Bool {\n    x != None\n}\n",
+        ),
+        (
+            "bare-none-call-result",
+            "@derive(PartialEq)\nenum Q {\n    Late\n    Missing\n}\n\nfn rr(i: U32) -> Option<Q> {\n    None\n}\n\nfn is_accepted(i: U32) -> Bool {\n    rr(i) == None\n}\n",
+        ),
+        (
+            "derived-record-payload",
+            "@derive(PartialEq)\ntype Payload {\n    x: U32\n}\n\nfn f(a: Option<Payload>, b: Option<Payload>) -> Bool {\n    a == b\n}\n",
+        ),
+        (
+            "shadowing-derived-option-uses-own-derive",
+            "@derive(PartialEq)\nenum Option {\n    Yes\n    No\n}\n\nfn f(x: Option, y: Option) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "result-primitive-leaves",
+            "fn f(a: Result<U32, U32>, b: Result<U32, U32>) -> Bool {\n    a == b\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A scalar against an `Option` is a type mismatch, not evidence —
+    // it must still diagnose.
+    let output = run_check(
+        "fn f(x: Option<U32>) -> Bool {\n    x == 5\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "scalar-against-option must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // The core derives are conditional like every generic derive
+    // (spec 5.12.1): `Option<T>: PartialEq` only when `T: PartialEq`.
+    // A payload type without the implementation must not acquire the
+    // impl just because the outer type is core `Option`.
+    for (label, source) in [
+        (
+            "non-derived-enum-payload",
+            "enum Q {\n    Late\n    Missing\n}\n\nfn rr(i: U32) -> Option<Q> {\n    None\n}\n\nfn is_accepted(i: U32) -> Bool {\n    rr(i) == None\n}\n",
+        ),
+        (
+            "non-derived-record-payload",
+            "type Opaque {\n    x: U32\n}\n\nfn f(a: Option<Opaque>, b: Option<Opaque>) -> Bool {\n    a == b\n}\n",
+        ),
+        (
+            "non-derived-result-error-payload",
+            "type Opaque {\n    x: U32\n}\n\nfn f(a: Result<U32, Opaque>, b: Result<U32, Opaque>) -> Bool {\n    a == b\n}\n",
+        ),
+        (
+            "shadowing-non-derived-option",
+            "enum Option {\n    Yes\n    No\n}\n\nfn f(x: Option, y: Option) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "shadowing-generic-non-derived-option",
+            "enum Option<T> {\n    Yes(T)\n    No\n}\n\nfn f(x: Option<U32>, y: Option<U32>) -> Bool {\n    x == y\n}\n",
+        ),
+        (
+            "shadowing-non-derived-ordering",
+            "enum Ordering {\n    Less\n    Greater\n}\n\nfn f(x: Ordering, y: Ordering) -> Bool {\n    x == y\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must not pass without payload evidence: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn tuple_match_payload_constructor_leaves_check() {
+    // `(Some(sensor_value), Some(sensor_minute))` — payload constructor
+    // leaves inside tuple patterns — narrow the arm to one variant per
+    // element and bind the payload positions leaf-wise exactly like a
+    // top-level payload constructor arm. The Option-of-evidence tuple
+    // match is the drinking-water coordinator's core idiom.
+    for (label, source) in [
+        (
+            "option-pair",
+            "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(a), Some(b)) => a + b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "user-enum-pair",
+            "enum E {\n    Val(U32)\n    Empty\n}\n\npub fn f(x: E, y: E) -> U32 {\n    match (x, y) {\n        (E.Val(a), E.Val(b)) => a + b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "four-wide-options",
+            "pub fn f(a: Option<U32>, b: Option<U32>, c: Option<U32>, d: Option<U32>) -> U32 {\n    match (a, b, c, d) {\n        (Some(w), Some(x), Some(y), Some(z)) => w + x + y + z,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "wildcard-payload",
+            "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(_), Some(b)) => b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "multi-instantiation-elements",
+            "pub type Rule {\n    pub id: U32\n}\n\npub fn f(x: Option<Rule>) -> U32 {\n    var y: Option<U32> = None\n    y = Some(3)\n    match (x, y) {\n        (Some(r), Some(n)) => r.id + n,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "multi-instantiation-elements-reversed",
+            "pub type Rule {\n    pub id: U32\n}\n\npub fn f(x: Option<Rule>) -> U32 {\n    var y: Option<U32> = None\n    y = Some(3)\n    match (y, x) {\n        (Some(n), Some(r)) => r.id + n,\n        _ => 0,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // Payload constructor leaves are refutable — without a catch-all
+    // the match stays non-exhaustive.
+    let output = run_check(
+        "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(a), Some(b)) => a + b,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // A plain element binding copies the whole multi-instantiated value
+    // onto a binding the flow verifier cannot see. That must keep gating:
+    // constructor leaves verify their payloads per tuple position, but a
+    // whole-element copy does not.
+    let output = run_check(
+        "pub type Rule {\n    pub id: U32\n}\n\npub fn f(x: Option<Rule>) -> U32 {\n    var y: Option<U32> = None\n    y = Some(3)\n    match (x, y) {\n        (copied, _) => 0,\n        _ => 1,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "untracked whole-element copy must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    // Constructor arity still applies inside tuple leaves: a missing
+    // payload never becomes an implicit wildcard without `..` (spec
+    // 6.21.3), so `Some()` and bare `Some` are arity errors rather
+    // than match-all `Some` patterns. `None()` is the unit-variant
+    // spelling of the same error.
+    for (label, pattern) in [
+        ("empty-payload-parens", "Some()"),
+        ("bare-payload-constructor", "Some"),
+        ("unit-with-parens", "None()"),
+    ] {
+        let output = run_check(
+            &format!(
+                "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {{\n    match (x, y) {{\n        ({pattern}, Some(b)) => b,\n        _ => 0,\n    }}\n}}\n"
+            ),
+            "",
+            &[],
+            &[],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("PATTERN_ARITY_MISMATCH")
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} must diagnose PATTERN_ARITY_MISMATCH: {stdout}"
+        );
+    }
+    // With `..`, though, the missing trailing payload positions are
+    // explicit wildcards, so the leaf is well-formed and the arm still
+    // narrows to `Some`.
+    let output = run_check(
+        "pub fn f(x: Option<U32>, y: Option<U32>) -> U32 {\n    match (x, y) {\n        (Some(..), Some(b)) => b,\n        _ => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "rest payload wildcard should check: {stdout}"
+    );
+}
+
+#[test]
+fn enum_field_assignment_place_checks() {
+    // `updated.room = Room.Archive` — assigning an enum value into a
+    // record field projection — resolves the place through the nominal
+    // projection map exactly like reads do, so the right side checks
+    // through the shared nominal walk. State machines mutate enum state
+    // fields constantly; the shape is their core idiom.
+    for (label, source) in [
+        (
+            "constructor-right-side",
+            "enum R {\n    A\n    B\n}\n\ntype S {\n    room: R\n}\n\npub fn f(state: S) -> U32 {\n    var updated = state\n    updated.room = R.B\n    0\n}\n",
+        ),
+        (
+            "copy-right-side",
+            "enum R {\n    A\n    B\n}\n\ntype S {\n    room: R\n}\n\npub fn f(state: S) -> U32 {\n    var updated = state\n    let r = R.B\n    updated.room = r\n    0\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn tuple_match_constructor_leaf_patterns_check() {
+    // `(Color.Red, x)` — a unit constructor leaf inside a tuple pattern —
+    // narrows the arm to one variant of the element's enum: the leaf
+    // resolves through the same scan-registered site a top-level
+    // constructor arm uses, keys against the element's nominal identity,
+    // and stays refutable exactly like a literal leaf.
+    for (label, source) in [
+        (
+            "constructor-first-leaf",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(pair: (D, U32)) -> U32 {\n    match pair {\n        (D.Up, b) => b,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "constructor-both-leaves",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(pair: (D, D)) -> U32 {\n    match pair {\n        (D.Up, D.Down) => 1,\n        _ => 0,\n    }\n}\n",
+        ),
+        (
+            "inline-scrutinee",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(d: D, n: U32) -> U32 {\n    match (d, n) {\n        (D.Up, 0) => 0,\n        (x, y) => y,\n    }\n}\n",
+        ),
+        (
+            "mixed-constructor-literal",
+            "enum D {\n    Up\n    Down\n}\n\npub fn f(d: D, n: U32) -> U32 {\n    match (d, n) {\n        (D.Up, 0) => 1,\n        (x, y) => 0,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A constructor-leaf arm is refutable — without a catch-all the match
+    // is non-exhaustive.
+    let output = run_check(
+        "enum D {\n    Up\n    Down\n}\n\npub fn f(d: D, n: U32) -> U32 {\n    match (d, n) {\n        (D.Up, 0) => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn tuple_match_inline_scrutinee_checks() {
+    // `match (a, b)` — an inline tuple construction as the scrutinee —
+    // synthesizes the composite type element-wise exactly like an
+    // unannotated `let` initializer, so destructuring arms check
+    // against the same shapes a bound copy drives.
+    for (label, source) in [
+        (
+            "binding-leaves",
+            "pub fn f(a: U32, b: U32) -> U32 {\n    match (a, b) {\n        (x, y) => x + y,\n    }\n}\n",
+        ),
+        (
+            "literal-leaves",
+            "pub fn f(a: U32, b: U32) -> U32 {\n    match (a, b) {\n        (0, 0) => 0,\n        (x, y) => x + y,\n    }\n}\n",
+        ),
+        (
+            "let-bound-elements",
+            "pub fn f() -> U32 {\n    let a = 1\n    let b = 2\n    match (a, b) {\n        (x, y) => x + y,\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A literal-leaf-only match is non-exhaustive without a catch-all,
+    // inline scrutinee or not.
+    let output = run_check(
+        "pub fn f(a: U32, b: U32) -> U32 {\n    match (a, b) {\n        (0, 0) => 0,\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "missing catch-all must not pass: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
