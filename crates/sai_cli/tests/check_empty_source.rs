@@ -37809,6 +37809,62 @@ fn foreign_duplicate_record_projections_use_exact_leaf_identity() {
 }
 
 #[test]
+fn foreign_duplicate_generic_leaf_projections_use_producer_identity() {
+    // Payload bindings project without naming their record type in the
+    // consuming body, so the flat leaf stored for `Option<Site>` must be
+    // the producer-resolved `Site`, never a same-named sibling selected
+    // by consumer-scope or hash-order lookup.
+    let site = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let shadow_site = "pub type Site {\n    pub wrong: I32\n}\n";
+    let model =
+        "use acme:empty/site.{Site}\n\npub type Holder {\n    pub outcome: Option<Site>\n}\n";
+    let source = "use acme:empty/model.{Holder}\n\npub fn first_id(holder: Holder) -> U32 {\n    match holder.outcome {\n        Some(site) => site.id,\n        None => 0\n    }\n}\n";
+    let files = [
+        ("src/site.sai", site),
+        ("src/shadow.sai", shadow_site),
+        ("src/model.sai", model),
+    ];
+    for iteration in 0..6 {
+        let output = run_check(source, "", &files, &[]);
+        assert!(
+            output.status.success(),
+            "duplicate foreign generic leaves must not capture payload projections (iteration {iteration}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn foreign_duplicate_array_element_projections_use_producer_identity() {
+    // Bare array elements project without ever naming their record type
+    // in the consuming body. The producer scan already resolves that
+    // element leaf in the declaring module; re-resolving the declared
+    // text by name here would let an incompatible same-named sibling
+    // capture the projection. Repeat the subprocess check because the
+    // capture is hash-order dependent.
+    let site = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let shadow_site = "pub type Site {\n    pub wrong: I32\n}\n";
+    let model =
+        "use acme:empty/site.{Site}\n\npub type Holder {\n    pub sites: Array<Site, 2>\n}\n";
+    let fixture_sites = "use acme:empty/site.{Site}\n\npub fn sites() -> Array<Site, 2> {\n    [Site(id: 7, name: \"a\"), Site(id: 8, name: \"b\")]\n}\n";
+    let source = "use acme:empty/fixture_sites\nuse acme:empty/model.{Holder}\n\npub fn first_id() -> U32 {\n    let holder = Holder(sites: fixture_sites.sites())\n    holder.sites[0].id\n}\n";
+    let files = [
+        ("src/site.sai", site),
+        ("src/shadow.sai", shadow_site),
+        ("src/model.sai", model),
+        ("src/fixture_sites.sai", fixture_sites),
+    ];
+    for iteration in 0..6 {
+        let output = run_check(source, "", &files, &[]);
+        assert!(
+            output.status.success(),
+            "duplicate foreign array element names must not capture exact projections (iteration {iteration}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn foreign_record_nominal_field_projections_check() {
     // A foreign record's composite field type text means what the
     // declaring module means by the name: `w: Color` inside

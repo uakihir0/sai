@@ -16433,6 +16433,49 @@ fn check_function_body_primitive_local_block(
             HashSet<String>,
         ),
     > = HashMap::new();
+    // Producer-resolved identity and instantiation leaves for one
+    // composite foreign record field. `record_name` is the key already
+    // chosen for the body-local projection tables: exact DefId keys win,
+    // scope-visible names resolve through the scope's own DefId, and a
+    // declared-name fallback applies only while that name is unique and
+    // no scope binding owns the key. Returning `Some` means the field
+    // came from foreign source text, so callers must not fall back to
+    // consumer-scope re-resolution when the producer left the identity
+    // or leaves unresolved.
+    let foreign_composite_field_identity = |record_name: &str, field: &str| {
+        let foreign = inputs.foreign_record_scans.borrow();
+        let scans = foreign.as_ref()?;
+        let identity = |scan: &ForeignRecordScan| {
+            scan.composite_type_texts.contains_key(field).then(|| {
+                (
+                    scan.composite_type_defs.get(field).copied(),
+                    scan.composite_type_instantiations.get(field).cloned(),
+                )
+            })
+        };
+        if let Some(scan) = scans
+            .values()
+            .find(|scan| scan.projection_key.as_str() == record_name)
+        {
+            return identity(scan);
+        }
+        if let Some(def) = inputs
+            .record_type_defs
+            .borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(record_name).copied())
+        {
+            return scans.get(&def).and_then(|scan| identity(scan));
+        }
+        let mut declared = scans
+            .values()
+            .filter(|scan| scan.declared_name.as_str() == record_name);
+        let scan = declared.next()?;
+        if declared.next().is_some() {
+            return None;
+        }
+        identity(scan)
+    };
     if let ExprKind::Block(body_block) = body.value.kind {
         use sai_syntax::ast::AstNode as _;
         // Let annotations pin the body's generic instantiations too:
@@ -18685,10 +18728,21 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
-                    let leaves: Option<Vec<InstantiationLeaf>> = argument_texts
-                        .iter()
-                        .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                        .collect();
+                    let producer =
+                        foreign_composite_field_identity(record_name, normalized_field.as_str());
+                    let producer_leaves = producer
+                        .as_ref()
+                        .and_then(|(_, leaves)| leaves.as_ref().cloned());
+                    let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves.or_else(|| {
+                        if producer.is_some() {
+                            None
+                        } else {
+                            argument_texts
+                                .iter()
+                                .map(|text| resolve_text_instantiation_leaf(text, inputs))
+                                .collect()
+                        }
+                    });
                     let Some(leaves) = leaves else {
                         return;
                     };
@@ -20470,35 +20524,56 @@ fn check_function_body_primitive_local_block(
                                 } else if normalized_elem.as_str() == "Str" {
                                     sai_ty::typeck::body::ConstructorArrayElem::Str
                                 } else {
-                                    let elem_def = inputs
-                                        .record_type_defs
-                                        .borrow()
+                                    let producer = foreign_composite_field_identity(
+                                        record_name,
+                                        normalized.as_str(),
+                                    );
+                                    let producer_def = producer
                                         .as_ref()
-                                        .and_then(|defs| {
-                                            defs.get(normalized_elem.as_str()).copied()
-                                        })
-                                        .or_else(|| {
-                                            inputs.foreign_record_scans.borrow().as_ref().and_then(
-                                                |foreign| {
-                                                    foreign.iter().find_map(|(def, scan)| {
-                                                        (scan.declared_name.as_str()
-                                                            == normalized_elem.as_str())
-                                                        .then_some(*def)
-                                                    })
-                                                },
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            inputs.foreign_enum_scans.borrow().as_ref().and_then(
-                                                |foreign| {
-                                                    foreign.iter().find_map(|(def, scan)| {
-                                                        (scan.declared_name.as_str()
-                                                            == normalized_elem.as_str())
-                                                        .then_some(*def)
-                                                    })
-                                                },
-                                            )
-                                        })?;
+                                        .and_then(|(def, _)| def.as_ref().copied());
+                                    let elem_def = producer_def.or_else(|| {
+                                        if producer.is_some() {
+                                            None
+                                        } else {
+                                            inputs
+                                                .record_type_defs
+                                                .borrow()
+                                                .as_ref()
+                                                .and_then(|defs| {
+                                                    defs.get(normalized_elem.as_str()).copied()
+                                                })
+                                                .or_else(|| {
+                                                    inputs
+                                                        .foreign_record_scans
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .and_then(|foreign| {
+                                                            foreign.iter().find_map(
+                                                                |(def, scan)| {
+                                                                    (scan.declared_name.as_str()
+                                                                        == normalized_elem.as_str())
+                                                                    .then_some(*def)
+                                                                },
+                                                            )
+                                                        })
+                                                })
+                                                .or_else(|| {
+                                                    inputs
+                                                        .foreign_enum_scans
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .and_then(|foreign| {
+                                                            foreign.iter().find_map(
+                                                                |(def, scan)| {
+                                                                    (scan.declared_name.as_str()
+                                                                        == normalized_elem.as_str())
+                                                                    .then_some(*def)
+                                                                },
+                                                            )
+                                                        })
+                                                })
+                                        }
+                                    })?;
                                     sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
                                 };
                                 Some((elem, array_len))
@@ -20553,42 +20628,75 @@ fn check_function_body_primitive_local_block(
                                             },
                                         )
                                 };
-                                if !records.contains_key(base.as_str())
+                                let producer = foreign_composite_field_identity(
+                                    record_name,
+                                    normalized.as_str(),
+                                );
+                                let producer_def =
+                                    producer.as_ref().and_then(|(def, _)| def.as_ref().copied());
+                                let producer_leaves = producer
+                                    .as_ref()
+                                    .and_then(|(_, leaves)| leaves.as_ref().cloned());
+                                if producer.is_none()
+                                    && !records.contains_key(base.as_str())
                                     && !enum_variant_order.contains_key(base.as_str())
                                     && !foreign_declared(inputs)
                                 {
                                     return None;
                                 }
-                                let def = inputs
-                                    .record_type_defs
-                                    .borrow()
-                                    .as_ref()
-                                    .and_then(|defs| defs.get(base.as_str()).copied())
-                                    .or_else(|| {
-                                        inputs.foreign_record_scans.borrow().as_ref().and_then(
-                                            |foreign| {
-                                                foreign.iter().find_map(|(def, scan)| {
-                                                    (scan.declared_name.as_str() == base.as_str())
-                                                        .then_some(*def)
-                                                })
-                                            },
-                                        )
-                                    })
-                                    .or_else(|| {
-                                        inputs.foreign_enum_scans.borrow().as_ref().and_then(
-                                            |foreign| {
-                                                foreign.iter().find_map(|(def, scan)| {
-                                                    (scan.declared_name.as_str() == base.as_str())
-                                                        .then_some(*def)
-                                                })
-                                            },
-                                        )
-                                    })?;
+                                let def = producer_def.or_else(|| {
+                                    if producer.is_some() {
+                                        None
+                                    } else {
+                                        inputs
+                                            .record_type_defs
+                                            .borrow()
+                                            .as_ref()
+                                            .and_then(|defs| defs.get(base.as_str()).copied())
+                                            .or_else(|| {
+                                                inputs
+                                                    .foreign_record_scans
+                                                    .borrow()
+                                                    .as_ref()
+                                                    .and_then(|foreign| {
+                                                        foreign.iter().find_map(|(def, scan)| {
+                                                            (scan.declared_name.as_str()
+                                                                == base.as_str())
+                                                            .then_some(*def)
+                                                        })
+                                                    })
+                                            })
+                                            .or_else(|| {
+                                                inputs
+                                                    .foreign_enum_scans
+                                                    .borrow()
+                                                    .as_ref()
+                                                    .and_then(|foreign| {
+                                                        foreign.iter().find_map(|(def, scan)| {
+                                                            (scan.declared_name.as_str()
+                                                                == base.as_str())
+                                                            .then_some(*def)
+                                                        })
+                                                    })
+                                            })
+                                    }
+                                })?;
                                 if let Some(leaf_texts) = leaf_texts {
-                                    let leaves: Option<Vec<InstantiationLeaf>> = leaf_texts
-                                        .iter()
-                                        .map(|text| resolve_text_instantiation_leaf(text, inputs))
-                                        .collect();
+                                    let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves
+                                        .or_else(|| {
+                                            if producer.is_some() {
+                                                None
+                                            } else {
+                                                leaf_texts
+                                                    .iter()
+                                                    .map(|text| {
+                                                        resolve_text_instantiation_leaf(
+                                                            text, inputs,
+                                                        )
+                                                    })
+                                                    .collect()
+                                            }
+                                        });
                                     match (leaves, generic_instantiations.get(&def)) {
                                         (Some(leaves), Some(seeded)) if *seeded != leaves => {
                                             return None;
