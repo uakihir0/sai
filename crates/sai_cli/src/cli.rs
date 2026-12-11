@@ -2131,6 +2131,7 @@ fn check_source_is_single_unattributed_public_function(source: &[u8]) -> bool {
                 &type_names,
                 &public_type_names,
                 &use_item_bound_names(&source_file, source),
+                None,
             )
         }
         sai_syntax::ast::Item::Enum(enumeration) => check_enum_decl_variants_supported(
@@ -2693,12 +2694,20 @@ fn field_type_leaf_is_verifiable(
             .any(|name| normalize_type_name(name) == normalized)
 }
 
+#[derive(Clone, Copy)]
+struct ScannerImportVisibility<'a> {
+    item_imports: &'a HashMap<String, (String, String)>,
+    module_bindings: &'a HashMap<String, String>,
+    inventory: &'a PackageModuleTypeInventory,
+}
+
 fn check_type_decl_primitive_fields(
     type_decl: &sai_syntax::ast::TypeDecl,
     source: &[u8],
     type_names: &HashSet<String>,
     public_type_names: &HashSet<String>,
     imported_names: &HashSet<String>,
+    import_visibility: Option<ScannerImportVisibility<'_>>,
 ) -> bool {
     use sai_syntax::ast::AstNode as _;
 
@@ -2802,18 +2811,36 @@ fn check_type_decl_primitive_fields(
                         // package-private type is
                         // PRIVATE_TYPE_IN_PUBLIC_API upstream — the
                         // coverage gate cannot emit it, so the source
-                        // stays gated. Imported visibility is not
-                        // representable in this file-local gate, so an
-                        // imported field type in that position stays
-                        // gated whether or not its declaration is pub.
-                        (declared || imported)
+                        // stays gated. Multi-file candidates thread the
+                        // package type inventory and verify an imported
+                        // type's exact visibility; file-local callers
+                        // keep the conservative imported-name fallback.
+                        // Name resolution itself stays syntactic here,
+                        // exactly like the instantiated-field arms below:
+                        // an unresolved import still reaches the driver
+                        // for its own diagnostic. The inventory is only
+                        // for visibility of a name this file can bind.
+                        let known = declared || imported;
+                        let public_surface_visible = if let Some(visibility) = import_visibility {
+                            type_public_surface_is_visible(
+                                &ty,
+                                type_names,
+                                public_type_names,
+                                visibility.item_imports,
+                                visibility.module_bindings,
+                                visibility.inventory,
+                            )
+                        } else {
+                            !(imported
+                                || (declared
+                                    && !public_type_names
+                                        .iter()
+                                        .any(|name| normalize_type_name(name) == normalized)))
+                        };
+                        known
                             && !(decl_is_public
                                 && field.pub_token().is_some()
-                                && (imported
-                                    || (declared
-                                        && !public_type_names
-                                            .iter()
-                                            .any(|name| normalize_type_name(name) == normalized))))
+                                && !public_surface_visible)
                     }
                     || {
                         // Instantiated generic field types
@@ -3855,6 +3882,11 @@ fn check_source_is_mixed_public_items_fragment(
                         &type_names,
                         &public_type_names,
                         &use_item_bound_names(&source_file, source),
+                        Some(ScannerImportVisibility {
+                            item_imports: &item_imports,
+                            module_bindings: &module_bindings,
+                            inventory: module_type_inventory,
+                        }),
                     )
                 };
                 if !admitted {
@@ -4076,6 +4108,7 @@ fn check_source_is_single_unattributed_public_inherent_method(source: &[u8]) -> 
             &HashSet::from([type_name.clone()]),
             &public_type_names,
             &use_item_bound_names(&source_file, source),
+            None,
         )
         || impl_decl.attrs().next().is_some()
         || impl_decl
