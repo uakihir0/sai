@@ -8896,9 +8896,9 @@ fn check_function_body_shape_dispatch(
             pairs.push((parameter, body_parameter));
         }
         if valid {
-            // Record parameters admit without a family like the
-            // single-parameter walk: the per-pair `Option` keeps the
-            // seeding zip aligned while records seed nothing.
+            // Record parameters — bare or generically instantiated — admit
+            // without a family like the single-parameter walk: the per-pair
+            // `Option` keeps the seeding zip aligned while records seed nothing.
             let mut families = Vec::with_capacity(pairs.len());
             let mut all_resolve = true;
             for (parameter, _) in &pairs {
@@ -8908,6 +8908,13 @@ fn check_function_body_shape_dispatch(
                 if let Some(family) = family {
                     families.push(Some(family));
                 } else if resolve_record_type_def(*parameter.ty, type_paths).is_some()
+                    || resolve_generic_record_instantiation(
+                        *parameter.ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                    )
+                    .is_some()
                     || str_array_parameter_type_is_str_array(
                         *parameter.ty,
                         type_paths,
@@ -9026,13 +9033,16 @@ fn check_function_body_shape_dispatch(
         let parameter_direct =
             resolve_function_direct_type(*parameter.ty, type_paths, symbols, inputs);
         let parameter_family = parameter_direct.and_then(str_parameter_family);
-        // A record parameter carries no `Str` family — it never seeds the
-        // local group — but it must not fail admission either: its field
-        // projections (`n.first` for a `first: Str` field) resolve through
-        // the scan-seeded projection tables the tail walk already
-        // consults, so `-> Str` bodies can return them.
+        // A record parameter — bare or generically instantiated — carries no
+        // `Str` family: it never seeds the local group, but it must not fail
+        // admission either. Its field projections (`n.first` for a
+        // `first: Str` field) resolve through the scan-seeded projection
+        // tables the tail walk already consults, so `-> Str` bodies can
+        // return them.
         let nominal_parameter = matches!(parameter_direct, Some(FunctionDirectType::Record(_)))
-            || resolve_record_type_def(*parameter.ty, type_paths).is_some();
+            || resolve_record_type_def(*parameter.ty, type_paths).is_some()
+            || resolve_generic_record_instantiation(*parameter.ty, type_paths, symbols, inputs)
+                .is_some();
         let str_array_parameter = str_array_parameter_type_is_str_array(
             *parameter.ty,
             type_paths,
@@ -9295,9 +9305,9 @@ fn check_function_body_shape_dispatch(
             .and_then(str_parameter_family);
         let second_family = resolve_function_direct_type(*second.ty, type_paths, symbols, inputs)
             .and_then(str_parameter_family);
-        // Record parameters admit without a family exactly like the
-        // single-parameter walk — they seed nothing and their field
-        // projections resolve through the scan tables.
+        // Record parameters — bare or generically instantiated — admit
+        // without a family exactly like the single-parameter walk: they seed
+        // nothing and their field projections resolve through the scan tables.
         let first_str_array = str_array_parameter_type_is_str_array(
             *first.ty, type_paths, symbols, inputs, target_cfg,
         );
@@ -9306,9 +9316,13 @@ fn check_function_body_shape_dispatch(
         );
         let first_admits = first_family.is_some()
             || resolve_record_type_def(*first.ty, type_paths).is_some()
+            || resolve_generic_record_instantiation(*first.ty, type_paths, symbols, inputs)
+                .is_some()
             || first_str_array;
         let second_admits = second_family.is_some()
             || resolve_record_type_def(*second.ty, type_paths).is_some()
+            || resolve_generic_record_instantiation(*second.ty, type_paths, symbols, inputs)
+                .is_some()
             || second_str_array;
         if first_admits
             && second_admits
@@ -14526,6 +14540,7 @@ fn scan_foreign_record_fields(
                 String,
                 sai_ty::typeck::body::ConstructorArrayElem,
             > = HashMap::new();
+            let mut composite_array_elem_params: HashMap<String, usize> = HashMap::new();
             let mut param_fields: HashMap<String, usize> = HashMap::new();
             let mut admissible = true;
             if let Some(field_list) = struct_def.fields() {
@@ -14631,7 +14646,7 @@ fn scan_foreign_record_fields(
                         {
                             let elem_base =
                                 elem_text.split('<').next().unwrap_or(elem_text.as_str());
-                            let array_elem = foreign_payload_leaf(
+                            let leaf = foreign_payload_leaf(
                                 elem_base,
                                 &declared_records,
                                 &declared_enums,
@@ -14642,8 +14657,12 @@ fn scan_foreign_record_fields(
                                 symbols,
                                 core_package,
                                 &type_param_names,
-                            )
-                            .and_then(|leaf| match leaf {
+                            );
+                            if let Some(ForeignPayloadLeaf::Param(index)) = &leaf {
+                                composite_array_elem_params
+                                    .insert(normalized_field.clone(), *index);
+                            }
+                            let array_elem = leaf.and_then(|leaf| match leaf {
                                 ForeignPayloadLeaf::Resolved(
                                     sai_ty::typeck::body::ConstructorFieldType::Primitive(
                                         primitive,
@@ -14686,6 +14705,7 @@ fn scan_foreign_record_fields(
                         composite_type_defs,
                         composite_type_instantiations,
                         composite_array_elems,
+                        composite_array_elem_params,
                         type_param_names,
                         param_fields,
                         derives_partial_eq: foreign_attrs_derive_partial_eq(
@@ -16980,42 +17000,64 @@ fn check_function_body_primitive_local_block(
     // and no scope binding owns the key. Returning `Some` means the field
     // came from foreign source text, so callers must not fall back to
     // consumer-scope re-resolution when the producer left the identity
-    // or leaves unresolved.
-    let foreign_composite_field_identity = |record_name: &str, field: &str| {
-        let foreign = inputs.foreign_record_scans.borrow();
-        let scans = foreign.as_ref()?;
-        let identity = |scan: &ForeignRecordScan| {
-            scan.composite_type_texts.contains_key(field).then(|| {
-                (
-                    scan.composite_type_defs.get(field).copied(),
-                    scan.composite_type_instantiations.get(field).cloned(),
-                    scan.composite_array_elems.get(field).copied(),
-                )
-            })
+    // or leaves unresolved. Type-parameter array elements substitute the
+    // projection base position's exact instantiation when the scan tracks
+    // one; the body-wide table remains the fallback for positions whose
+    // mono-erasure invariant the flow verifier must guard before admission.
+    let foreign_composite_field_identity =
+        |record_name: &str,
+         field: &str,
+         generic_instantiations: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+         base_instantiation: Option<(sai_hir::DefId, &Vec<InstantiationLeaf>)>| {
+            let foreign = inputs.foreign_record_scans.borrow();
+            let scans = foreign.as_ref()?;
+            let identity = |scan_def: sai_hir::DefId, scan: &ForeignRecordScan| {
+                let instantiation = match base_instantiation {
+                    Some((instantiated_def, instantiation)) if instantiated_def == scan_def => {
+                        Some(instantiation)
+                    }
+                    // A tracked base of another instantiation-bearing record must
+                    // never borrow this scan's body-wide seed: the key resolution
+                    // failed to identify the value, so no substitution is sound.
+                    Some(_) => None,
+                    None => generic_instantiations.get(&scan_def),
+                };
+                scan.composite_type_texts.contains_key(field).then(|| {
+                    let array_elem = scan.composite_array_elems.get(field).copied().or_else(|| {
+                        scan.composite_array_elem_params
+                            .get(field)
+                            .and_then(|index| substitute_array_elem_param(*index, instantiation))
+                    });
+                    (
+                        scan.composite_type_defs.get(field).copied(),
+                        scan.composite_type_instantiations.get(field).cloned(),
+                        array_elem,
+                    )
+                })
+            };
+            if let Some((scan_def, scan)) = scans
+                .iter()
+                .find(|(_, scan)| scan.projection_key.as_str() == record_name)
+            {
+                return identity(*scan_def, scan);
+            }
+            if let Some(def) = inputs
+                .record_type_defs
+                .borrow()
+                .as_ref()
+                .and_then(|defs| defs.get(record_name).copied())
+            {
+                return scans.get(&def).and_then(|scan| identity(def, scan));
+            }
+            let mut declared = scans
+                .iter()
+                .filter(|(_, scan)| scan.declared_name.as_str() == record_name);
+            let (scan_def, scan) = declared.next()?;
+            if declared.next().is_some() {
+                return None;
+            }
+            identity(*scan_def, scan)
         };
-        if let Some(scan) = scans
-            .values()
-            .find(|scan| scan.projection_key.as_str() == record_name)
-        {
-            return identity(scan);
-        }
-        if let Some(def) = inputs
-            .record_type_defs
-            .borrow()
-            .as_ref()
-            .and_then(|defs| defs.get(record_name).copied())
-        {
-            return scans.get(&def).and_then(|scan| identity(scan));
-        }
-        let mut declared = scans
-            .values()
-            .filter(|scan| scan.declared_name.as_str() == record_name);
-        let scan = declared.next()?;
-        if declared.next().is_some() {
-            return None;
-        }
-        identity(scan)
-    };
     if let ExprKind::Block(body_block) = body.value.kind {
         use sai_syntax::ast::AstNode as _;
         // Let annotations pin the body's generic instantiations too:
@@ -17162,9 +17204,11 @@ fn check_function_body_primitive_local_block(
             // through bare nominal field types and nominal
             // instantiation leaves, so chains like `Holder { v: Inner
             // }`, `Inner { w: MyOpt<I32> }` seed from the one
-            // signature mention. Generic record bases do not traverse:
-            // their fields are parameter-typed, which needs
-            // substitution-aware traversal outside this slice.
+            // signature mention. Generic records traverse with their
+            // own instantiation: an array element that is exactly a type
+            // parameter contributes no transitive nominal leaf when the
+            // substitution is scalar, while nested or nominal parameter
+            // uses remain outside the flat representation and gate.
             {
                 let mut transitive_pending: Vec<sai_hir::DefId> = Vec::new();
                 // The record receiver is the most direct mention
@@ -17574,7 +17618,20 @@ fn check_function_body_primitive_local_block(
                                         &foreign_type_param_names,
                                     )
                                 {
-                                    return Ok(None);
+                                    let exact_scalar = type_text_exact_type_parameter(
+                                        &type_text,
+                                        &foreign_type_param_names,
+                                    )
+                                    .and_then(|index| {
+                                        substitute_array_elem_param(
+                                            index,
+                                            generic_instantiations.get(&def),
+                                        )
+                                    });
+                                    if exact_scalar.is_none() {
+                                        return Ok(None);
+                                    }
+                                    continue;
                                 }
                                 let field_def = producer_def;
                                 if let Some(field_def) = field_def {
@@ -17656,7 +17713,20 @@ fn check_function_body_primitive_local_block(
                                         &parsed.type_param_names,
                                     )
                                 {
-                                    return Ok(None);
+                                    let exact_scalar = type_text_exact_type_parameter(
+                                        &type_text,
+                                        &parsed.type_param_names,
+                                    )
+                                    .and_then(|index| {
+                                        substitute_array_elem_param(
+                                            index,
+                                            generic_instantiations.get(&def),
+                                        )
+                                    });
+                                    if exact_scalar.is_none() {
+                                        return Ok(None);
+                                    }
+                                    continue;
                                 }
                                 let normalized = sai_syntax::normalize_identifier(
                                     type_text.strip_prefix("r#").unwrap_or(type_text.as_str()),
@@ -18884,7 +18954,18 @@ fn check_function_body_primitive_local_block(
                             .borrow()
                             .as_ref()
                             .and_then(|foreign| foreign.get(&def))
-                            .and_then(|scan| scan.composite_array_elems.get(field).copied())
+                            .and_then(|scan| {
+                                scan.composite_array_elems.get(field).copied().or_else(|| {
+                                    scan.composite_array_elem_params
+                                        .get(field)
+                                        .and_then(|index| {
+                                            substitute_array_elem_param(
+                                                *index,
+                                                generic_instantiations.get(&def),
+                                            )
+                                        })
+                                })
+                            })
                     };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
@@ -19320,8 +19401,14 @@ fn check_function_body_primitive_local_block(
                     else {
                         return;
                     };
-                    let producer =
-                        foreign_composite_field_identity(record_name, normalized_field.as_str());
+                    let producer = foreign_composite_field_identity(
+                        record_name,
+                        normalized_field.as_str(),
+                        &generic_instantiations,
+                        binding_instantiations
+                            .get(&base_binding)
+                            .map(|(def, instantiation)| (*def, instantiation)),
+                    );
                     let producer_leaves = producer
                         .as_ref()
                         .and_then(|(_, leaves, _)| leaves.as_ref().cloned());
@@ -20985,18 +21072,25 @@ fn check_function_body_primitive_local_block(
                         if call_callee_ids.contains(&expression.hir_id) {
                             return;
                         }
+                        let mut base_instantiation = None;
                         let record_name = if let ExprKind::Path(path) = base.kind {
                             let Some(binding) =
                                 resolved_plain_local_path_binding(path, locals, inputs)
                             else {
                                 return;
                             };
+                            base_instantiation = binding_instantiations
+                                .get(&binding)
+                                .map(|(def, instantiation)| (*def, instantiation));
                             let Some(record_name) = nominal_binding_record_names.get(&binding)
                             else {
                                 return;
                             };
                             record_name.clone()
                         } else if let ExprKind::Call { .. } = base.kind {
+                            base_instantiation = callsite_output_instantiations
+                                .get(&base.hir_id)
+                                .map(|(def, instantiation)| (*def, instantiation));
                             // `Point(x: 1, y: 2).x` — a direct construction
                             // projection reads through the constructed
                             // record's fields (spec 6.7.1). A record-output
@@ -21112,6 +21206,8 @@ fn check_function_body_primitive_local_block(
                                 let producer = foreign_composite_field_identity(
                                     record_name,
                                     normalized.as_str(),
+                                    &generic_instantiations,
+                                    base_instantiation,
                                 );
                                 let elem = if let Some(array_elem) =
                                     producer.as_ref().and_then(|(_, _, array_elem)| *array_elem)
@@ -21187,6 +21283,8 @@ fn check_function_body_primitive_local_block(
                                 let producer = foreign_composite_field_identity(
                                     record_name,
                                     normalized.as_str(),
+                                    &generic_instantiations,
+                                    None,
                                 );
                                 let producer_def = producer
                                     .as_ref()
@@ -23135,6 +23233,57 @@ fn check_function_body_primitive_local_block(
             }
         }
     }
+    // Array elements typed by a record parameter erase part of their
+    // instantiation identity at constructor and indexed positions. Exact
+    // base tracks resolve many projections, but constructor positions and
+    // untracked bases still use the body-wide substitution. Until every
+    // array position carries an exact track, require every instantiation
+    // mention visible to this body to agree; divergent mentions stay gated
+    // rather than borrowing the scalar multi-instantiation slice unsoundly.
+    let type_param_array_defs = inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .map(|scans| {
+            scans
+                .iter()
+                .filter_map(|(def, scan)| {
+                    (!scan.composite_array_elem_params.is_empty()).then_some(*def)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for def in type_param_array_defs {
+        let mut mentions: Vec<&Vec<InstantiationLeaf>> = Vec::new();
+        if let Some(instantiation) = generic_instantiations.get(&def) {
+            mentions.push(instantiation);
+        }
+        mentions.extend(binding_instantiations.values().filter_map(
+            |(instantiated_def, instantiation)| (*instantiated_def == def).then_some(instantiation),
+        ));
+        for (hir_id, site) in &constructor_sites {
+            if site.def == def
+                && let Some(instantiation) = constructor_instantiations.get(hir_id)
+            {
+                mentions.push(instantiation);
+            }
+        }
+        mentions.extend(
+            callsite_signature_instantiations
+                .values()
+                .filter_map(|table| table.get(&def)),
+        );
+        mentions.extend(callsite_output_instantiations.values().filter_map(
+            |(output_def, instantiation)| (*output_def == def).then_some(instantiation),
+        ));
+        mentions.extend(record_field_value_instantiations.values().filter_map(
+            |(field_def, instantiation, _)| (*field_def == def).then_some(instantiation),
+        ));
+        if !instantiation_mentions_are_unique(mentions) {
+            return Ok(None);
+        }
+    }
+
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
         None
     } else {
@@ -26867,6 +27016,36 @@ fn resolve_nominal_instantiation_argument(
     }
 }
 
+/// A generic record instantiation extracted from an annotation. This is
+/// the struct-only form of `resolve_generic_nominal_instantiation` for
+/// walkers that admit record parameters opaquely but do not yet admit
+/// generic enum parameters.
+fn resolve_generic_record_instantiation(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+) -> Option<(sai_hir::DefId, Vec<InstantiationLeaf>)> {
+    let TyKind::Path(path) = ty.kind else {
+        return None;
+    };
+    let type_paths = type_paths?;
+    let fully_resolved = |res: &PathRes| {
+        res.resolved_segments == res.segment_count
+            && res.segment_count as usize == path.segments.len()
+    };
+    if !matches!(
+        type_paths.paths().get(&path.hir_id),
+        Some(res @ PathRes {
+            base: Res::Def(DefKind::Struct, _),
+            ..
+        }) if fully_resolved(res)
+    ) {
+        return None;
+    }
+    resolve_generic_nominal_instantiation(ty, Some(type_paths), symbols, inputs)
+}
+
 fn resolve_generic_nominal_instantiation(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
@@ -27037,10 +27216,12 @@ fn resolve_text_instantiation_leaf(
 }
 
 /// Whether a scan-level type text mentions one of the declaring
-/// record's type parameters. The transitive instantiation walk cannot
-/// substitute those parameters inside composite fields yet; treating
-/// the mention as an ordinary unresolved leaf would silently erase the
-/// instantiation, so callers gate the body instead.
+/// record's type parameters. In transitive composite traversal, nested
+/// parameter mentions remain outside the flat instantiation
+/// representation; exact array-element parameters can substitute scalar
+/// leaves, while other transitive mentions gate rather than silently
+/// erase the instantiation. Direct parameter-typed scalar fields are
+/// tracked separately in `param_fields`.
 fn type_text_mentions_type_parameter(text: &str, type_param_names: &[String]) -> bool {
     !type_param_names.is_empty()
         && text
@@ -27050,6 +27231,15 @@ fn type_text_mentions_type_parameter(text: &str, type_param_names: &[String]) ->
                 sai_syntax::normalize_identifier(token.strip_prefix("r#").unwrap_or(token))
             })
             .any(|token| type_param_names.iter().any(|param| *param == token))
+}
+
+/// Whether a scan-level type text is exactly one of the declaring
+/// record's type parameters, returning that parameter's index.
+fn type_text_exact_type_parameter(text: &str, type_param_names: &[String]) -> Option<usize> {
+    let normalized = sai_syntax::normalize_identifier(text.strip_prefix("r#").unwrap_or(text));
+    type_param_names
+        .iter()
+        .position(|param| *param == normalized)
 }
 
 fn collect_generic_instantiations_recursively(
@@ -50795,6 +50985,14 @@ struct ForeignRecordScan {
     // account for producer declarations, imports, and transparent aliases
     // that shadow prelude spellings.
     composite_array_elems: HashMap<String, sai_ty::typeck::body::ConstructorArrayElem>,
+    // Array fields whose element is exactly one of the record's type
+    // parameters (field name → parameter index). The scan is
+    // body-independent, so consumers substitute the element through the
+    // exact base instantiation when one is tracked, or the body-wide
+    // instantiation the mono-erasure verifier guards. Only scalar leaves
+    // can substitute soundly: a nominal leaf would still need
+    // instantiation tracks the array-element representation cannot carry.
+    composite_array_elem_params: HashMap<String, usize>,
     // Generic records: ordered type parameter names plus the fields
     // typed by one of them (field name → parameter index). The scan is
     // body-independent, so substitution happens in the per-body
@@ -50870,6 +51068,44 @@ fn substitute_foreign_payload_leaf(
             _ => None,
         },
     }
+}
+
+/// Substitute one array element that is exactly a record type parameter.
+/// Primitive and `Str` instantiations are exact scalar leaves. Nominal
+/// instantiations deliberately stay unsupported here: the array-element
+/// representation carries only the nominal `DefId`, so substituting one
+/// would erase that leaf's own instantiation track.
+fn substitute_array_elem_param(
+    index: usize,
+    instantiation: Option<&Vec<InstantiationLeaf>>,
+) -> Option<sai_ty::typeck::body::ConstructorArrayElem> {
+    match instantiation.and_then(|inst| inst.get(index)) {
+        Some(InstantiationLeaf::Primitive(primitive)) => Some(
+            sai_ty::typeck::body::ConstructorArrayElem::Primitive(*primitive),
+        ),
+        Some(InstantiationLeaf::Str) => Some(sai_ty::typeck::body::ConstructorArrayElem::Str),
+        _ => None,
+    }
+}
+
+/// Whether every observed instantiation of one generic nominal agrees.
+/// Type-parameter array elements erase to the body-wide substitution, so
+/// records carrying them cannot borrow the scalar multi-instantiation
+/// slice until indexed positions gain per-binding instantiation tracks.
+fn instantiation_mentions_are_unique<'a>(
+    mentions: impl IntoIterator<Item = &'a Vec<InstantiationLeaf>>,
+) -> bool {
+    let mut expected = None;
+    for mention in mentions {
+        if let Some(expected) = expected {
+            if expected != mention {
+                return false;
+            }
+        } else {
+            expected = Some(mention);
+        }
+    }
+    true
 }
 
 /// A qualified enum pattern site before per-body substitution — the

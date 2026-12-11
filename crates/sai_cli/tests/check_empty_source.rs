@@ -37427,6 +37427,116 @@ fn core_option_result_resolve_and_check() {
 }
 
 #[test]
+fn generic_record_array_type_parameter_elements_check() {
+    // A generic record's `Array<T, N>` element substitutes through the
+    // body's unique `Holder` instantiation. Primitive and `Str` leaves
+    // are exact scalar element types, unlike nested generic elements
+    // whose instantiation tracks the array representation cannot carry.
+    for (label, source) in [
+        (
+            "direct indexed projection",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nh.arr[i]\n}\n",
+        ),
+        (
+            "copy-mediated indexed projection",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nlet copy = h\ncopy.arr[i]\n}\n",
+        ),
+        (
+            "second type parameter",
+            "pub type Holder<A, B> {\npub arr: Array<B, 2>\n}\npub fn f(h: Holder<Str, USize>, i: USize) -> USize {\nh.arr[i]\n}\n",
+        ),
+        (
+            "type parameter shadows prelude name",
+            "pub type Holder<Str> {\npub arr: Array<Str, 2>\n}\npub fn f(h: Holder<U32>, i: USize) -> U32 {\nh.arr[i]\n}\n",
+        ),
+        (
+            "record constructor",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn make() -> Holder<U32> {\nHolder(arr: [1, 2])\n}\n",
+        ),
+        (
+            "str array copy",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<Str>, i: USize) -> USize {\nlet copy: Array<Str, 2> = h.arr\ni\n}\n",
+        ),
+        (
+            "str indexed projection",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<Str>, i: USize) -> Str {\nh.arr[i]\n}\n",
+        ),
+        (
+            "repeated call instantiation",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn make() -> Holder<U32> {\nHolder(arr: [1, 2])\n}\npub fn read() -> U32 {\nlet a = make()\nlet b = make()\nb.arr[0]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    // The same substitution applies when the declaring module differs
+    // from the consuming module: the consumer's exact instantiation
+    // supplies the scalar element leaf.
+    let util = "pub type Holder<T> {\npub arr: Array<T, 2>\n}\n";
+    let source = "use acme:empty/util.{Holder}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nh.arr[i]\n}\npub fn s(h: Holder<Str>, i: USize) -> Str {\nh.arr[i]\n}\n";
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert!(
+        output.status.success(),
+        "foreign generic array elements should check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // Substitution is exact rather than a bare-array admission: both
+    // projections and constructor initializers diagnose element type
+    // mismatches in place.
+    for (label, source) in [
+        (
+            "projection mismatch",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> U32 {\nh.arr[i]\n}\n",
+        ),
+        (
+            "constructor mismatch",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn make(x: I32) -> Holder<U32> {\nHolder(arr: [x, x])\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH"),
+            "{label} must diagnose the exact element type: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} must not gate: {stdout}"
+        );
+    }
+
+    // Nominal instantiations would erase that leaf's own instantiation
+    // track, and conflicting `Holder` instantiations cannot share the
+    // erased array-element representation. Both stay conservative gates.
+    for (label, source) in [
+        (
+            "nominal element instantiation",
+            "pub type Leaf {\npub value: U32\n}\npub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<Leaf>, i: USize) -> U32 {\nh.arr[i].value\n}\n",
+        ),
+        (
+            "conflicting holder instantiations",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f() -> U32 {\nlet a: Holder<U32> = Holder(arr: [1, 2])\nlet b: Holder<I32> = Holder(arr: [1, 2])\nb.arr[0]\n}\n",
+        ),
+        (
+            "conflicting call instantiations",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn make_u() -> Holder<U32> {\nHolder(arr: [1, 2])\n}\npub fn make_i() -> Holder<I32> {\nHolder(arr: [1, 2])\n}\npub fn read() -> U32 {\nlet a = make_u()\nlet b = make_i()\nb.arr[0]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must gate rather than erase an instantiation track"
+        );
+    }
+}
+
+#[test]
 fn nested_composite_generic_instantiations_gate() {
     // Nested composite type constructors expose the same bare-def
     // erasure boundary as arrays: a mono-instantiated tuple element
@@ -37467,6 +37577,10 @@ fn nested_composite_generic_instantiations_gate() {
             "matching transitive field and array return",
             "pub type Holder {\npub v: Option<USize>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[None, None]\n}\n",
         ),
+        (
+            "generic-record primitive array element type parameter",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nh.arr[i]\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         assert!(
@@ -37487,10 +37601,6 @@ fn nested_composite_generic_instantiations_gate() {
         (
             "nested-array call conflict",
             "fn take(arr: Array<(Option<USize>, U32), 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([(x, 0), (None, 0)])\n}\n",
-        ),
-        (
-            "generic-record array element type parameter",
-            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nh.arr[i]\n}\n",
         ),
         (
             "generic-record nested option type parameter",
