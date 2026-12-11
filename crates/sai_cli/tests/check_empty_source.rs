@@ -39827,6 +39827,130 @@ fn record_constructor_array_fields_check() {
 }
 
 #[test]
+fn str_array_elements_construct_index_and_call_methods() {
+    // `Str` array elements participate in the same composite machinery as
+    // primitive elements: constructor literals, `.filled`, direct and
+    // let-bound indexing, copied arrays, and string-method receivers.
+    for (label, source) in [
+        (
+            "constructor-literal-field-index",
+            concat!(
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n\n",
+                "pub fn read() -> Bool {\n",
+                "    let rec = Rec(items: [\"a\", \"b\"])\n",
+                "    rec.items[0].is_empty()\n",
+                "}\n",
+            ),
+        ),
+        (
+            "filled-index-method",
+            "pub fn read() -> Bool {\n    let xs = Array<Str, 2>.filled(\"a\")\n    xs[0].is_empty()\n}\n",
+        ),
+        (
+            "parameter-index-method",
+            "pub fn read(items: Array<Str, 2>) -> Bool {\n    items[0].is_empty()\n}\n",
+        ),
+        (
+            "constructor-indexed-element",
+            concat!(
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n\n",
+                "pub fn read(items: Array<Str, 2>) -> Bool {\n",
+                "    let rec = Rec(items: [items[0], \"b\"])\n",
+                "    rec.items[0].is_empty()\n",
+                "}\n",
+            ),
+        ),
+        (
+            "annotated-indexed-element",
+            "pub fn read(items: Array<Str, 2>) -> Bool {\n    let item: Str = items[0]\n    item.is_empty()\n}\n",
+        ),
+        (
+            "let-bound-element-method",
+            "pub fn read(items: Array<Str, 2>) -> Bool {\n    let item = items[0]\n    item.is_empty()\n}\n",
+        ),
+        (
+            "copied-array-index-method",
+            "pub fn read(items: Array<Str, 2>) -> Bool {\n    let copy = items\n    copy[0].is_empty()\n}\n",
+        ),
+        (
+            "inferred-array-index-method",
+            "pub fn read() -> Bool {\n    let items = [\"a\", \"b\"]\n    items[0].is_empty()\n}\n",
+        ),
+        (
+            "inferred-copied-array-index-method",
+            "pub fn read() -> Bool {\n    let items = [\"a\", \"b\"]\n    let copy = items\n    copy[0].is_empty()\n}\n",
+        ),
+        (
+            "array-pass-through-return",
+            "pub fn read(items: Array<Str, 2>) -> Array<Str, 2> {\n    items\n}\n",
+        ),
+        (
+            "indexed-string-equality",
+            "pub fn read(items: Array<Str, 2>) -> Bool {\n    items[0] == \"a\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn str_array_element_mismatches_report_type_errors() {
+    // String array leaves diagnose scalar mismatches instead of erasing the
+    // leaf identity or falling back to the stage gate.
+    for (label, source, expected) in [
+        (
+            "constructor-literal",
+            concat!(
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n\n",
+                "pub fn read() -> Bool {\n",
+                "    let rec = Rec(items: [\"a\", 1])\n",
+                "    true\n",
+                "}\n",
+            ),
+            "expected `Str`, found an integer literal",
+        ),
+        (
+            "filled-element",
+            "pub fn read() -> Bool {\n    let xs = Array<Str, 2>.filled(1)\n    true\n}\n",
+            "expected `Str`, found an integer literal",
+        ),
+        (
+            "annotated-copy",
+            "pub fn read(items: Array<I32, 2>) -> Bool {\n    let copy: Array<Str, 2> = items\n    true\n}\n",
+            "expected `Str`, found `I32`",
+        ),
+        (
+            "constructor-indexed-element",
+            concat!(
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n\n",
+                "pub fn read(items: Array<I32, 2>) -> Bool {\n",
+                "    let rec = Rec(items: [items[0], \"b\"])\n",
+                "    true\n",
+                "}\n",
+            ),
+            "expected `Str`, found `I32`",
+        ),
+        (
+            "return-copy",
+            "pub fn read(items: Array<I32, 2>) -> Array<Str, 2> {\n    items\n}\n",
+            "expected `Str`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the scalar mismatch without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn bare_none_match_arm_bodies_check() {
     // Bare `None` as a match-arm or if-branch body admits through the
     // keyed unit-variant site exactly like the qualified `Option.None`
