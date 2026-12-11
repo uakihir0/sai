@@ -37741,6 +37741,86 @@ fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn foreign_constructor_prelude_named_types_shadow_builtin_fields() {
+    // A producer enum named `Str` shadows the prelude in its own
+    // module. Foreign scans must not keep the builtin leaf type merely
+    // because the spelling matches the prelude string.
+    let util = concat!(
+        "pub enum Str {\n    A\n}\n\n",
+        "pub type Rec {\n    pub text: Str\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/util.{Rec}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n    rec.text.is_empty()\n}\n",
+    );
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(&output, "producer prelude shadow captured as a builtin");
+}
+
+#[test]
+fn foreign_constructor_imported_prelude_named_records_shadow_builtin_fields() {
+    // Imports participate in the producer's shadowing namespace as well:
+    // `Label as Str` makes a `Str` field nominal in the declaration
+    // module even though the leaf record has another declared name.
+    let labels = "pub type Label {\n    pub value: Bool\n}\n";
+    let util = concat!(
+        "use acme:empty/labels.{Label as Str}\n\n",
+        "pub type Rec {\n    pub text: Str\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/util.{Rec}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n    rec.text.is_empty()\n}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/labels.sai", labels), ("src/util.sai", util)],
+        &[],
+    );
+    assert_check_stays_gated(&output, "imported producer prelude shadow");
+}
+
+#[test]
+fn foreign_enum_prelude_named_payloads_shadow_builtin_types() {
+    // Enum payload leaves use the same declaration-scope shadowing rule:
+    // a producer record named `Str` must not make the payload a string.
+    let util = concat!(
+        "pub type Str {\n    pub value: Bool\n}\n\n",
+        "pub enum Wrap {\n    V(Str)\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/util.{Wrap}\n\n",
+        "pub fn read(value: Wrap) -> Bool {\n",
+        "    match value {\n",
+        "        Wrap.V(text) => text == \"\"\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert_check_stays_gated(&output, "enum payload prelude shadow");
+}
+
+#[test]
+fn foreign_constructor_prelude_named_aliases_expand_transparently() {
+    // A transparent alias can itself shadow a prelude spelling. The alias
+    // expansion wins over the builtin meaning in the declaring module.
+    let util = concat!(
+        "pub type Str = U32\n\n",
+        "pub type Rec {\n    pub value: Str\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/util.{Rec}\n\n",
+        "pub fn read(rec: Rec) -> U32 {\n    rec.value\n}\n",
+    );
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert!(
+        output.status.success(),
+        "prelude-shadowing transparent alias must expand: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn foreign_constructor_alias_fields_do_not_capture_consumer_names() {
     // Transparent aliases expand in the producer's scope. A consumer record
     // with the same spelling must not become the field type: construction
