@@ -13423,24 +13423,13 @@ fn scan_qualified_constructor_sites(
                 // same-named type in the consuming body. Instantiated
                 // generics additionally require every flat leaf to have
                 // resolved in that producer scope.
-                if let Some((elem_text, array_len)) = parse_array_constructor_field_text(type_text)
-                {
-                    let elem_base = elem_text.split('<').next().unwrap_or(elem_text.as_str());
-                    let normalized_elem = sai_syntax::normalize_identifier(
-                        elem_base.strip_prefix("r#").unwrap_or(elem_base),
-                    );
-                    let elem = if let Some(primitive) =
-                        primitive_method_field_type(normalized_elem.as_str())
+                if let Some((_, array_len)) = parse_array_constructor_field_text(type_text) {
+                    // Array element leaves are producer-scope facts. In
+                    // particular, a producer type named `Str` must win over
+                    // the builtin string spelling here just like it does in
+                    // the declaration module.
+                    if let Some(elem) = scan.composite_array_elems.get(normalized.as_str()).copied()
                     {
-                        Some(sai_ty::typeck::body::ConstructorArrayElem::Primitive(
-                            primitive,
-                        ))
-                    } else if normalized_elem.as_str() == "Str" {
-                        Some(sai_ty::typeck::body::ConstructorArrayElem::Str)
-                    } else {
-                        producer_def.map(sai_ty::typeck::body::ConstructorArrayElem::Record)
-                    };
-                    if let Some(elem) = elem {
                         site_fields.push((
                             field_sym,
                             sai_ty::typeck::body::ConstructorFieldType::Array {
@@ -13450,6 +13439,8 @@ fn scan_qualified_constructor_sites(
                         ));
                         continue;
                     }
+                    valid = false;
+                    break;
                 }
                 if split_generic_type_text(type_text).is_some() {
                     // Scalar instantiated-generic fields (`Option<U32>`)
@@ -14384,6 +14375,10 @@ fn scan_foreign_record_fields(
             let mut composite_type_defs: HashMap<String, DefId> = HashMap::new();
             let mut composite_type_instantiations: HashMap<String, Vec<InstantiationLeaf>> =
                 HashMap::new();
+            let mut composite_array_elems: HashMap<
+                String,
+                sai_ty::typeck::body::ConstructorArrayElem,
+            > = HashMap::new();
             let mut param_fields: HashMap<String, usize> = HashMap::new();
             let mut admissible = true;
             if let Some(field_list) = struct_def.fields() {
@@ -14484,6 +14479,47 @@ fn scan_foreign_record_fields(
                         ) {
                             composite_type_instantiations.insert(normalized_field.clone(), leaves);
                         }
+                        if let Some((elem_text, _)) =
+                            parse_array_constructor_field_text(normalized_ty.as_str())
+                        {
+                            let elem_base =
+                                elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                            let array_elem = foreign_payload_leaf(
+                                elem_base,
+                                &declared_records,
+                                &declared_enums,
+                                module_scope,
+                                module_members,
+                                collection.module_tree.package,
+                                const_type_aliases,
+                                symbols,
+                                core_package,
+                                &type_param_names,
+                            )
+                            .and_then(|leaf| match leaf {
+                                ForeignPayloadLeaf::Resolved(
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                        primitive,
+                                    ),
+                                ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Primitive(
+                                    primitive,
+                                )),
+                                ForeignPayloadLeaf::Resolved(
+                                    sai_ty::typeck::body::ConstructorFieldType::Str,
+                                ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Str),
+                                ForeignPayloadLeaf::Resolved(
+                                    sai_ty::typeck::body::ConstructorFieldType::Record(def),
+                                ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Record(def)),
+                                ForeignPayloadLeaf::Resolved(
+                                    sai_ty::typeck::body::ConstructorFieldType::Unit
+                                    | sai_ty::typeck::body::ConstructorFieldType::Array { .. },
+                                )
+                                | ForeignPayloadLeaf::Param(_) => None,
+                            });
+                            if let Some(array_elem) = array_elem {
+                                composite_array_elems.insert(normalized_field.clone(), array_elem);
+                            }
+                        }
                         composite_type_texts.insert(normalized_field, normalized_ty);
                     }
                 }
@@ -14502,6 +14538,7 @@ fn scan_foreign_record_fields(
                         composite_type_texts,
                         composite_type_defs,
                         composite_type_instantiations,
+                        composite_array_elems,
                         type_param_names,
                         param_fields,
                         derives_partial_eq: foreign_attrs_derive_partial_eq(
@@ -16746,12 +16783,12 @@ fn check_function_body_primitive_local_block(
             HashSet<String>,
         ),
     > = HashMap::new();
-    // Producer-resolved identity and instantiation leaves for one
-    // composite foreign record field. `record_name` is the key already
-    // chosen for the body-local projection tables: exact DefId keys win,
-    // scope-visible names resolve through the scope's own DefId, and a
-    // declared-name fallback applies only while that name is unique and
-    // no scope binding owns the key. Returning `Some` means the field
+    // Producer-resolved identity, instantiation leaves, and array element
+    // leaves for one composite foreign record field. `record_name` is the
+    // key already chosen for the body-local projection tables: exact DefId
+    // keys win, scope-visible names resolve through the scope's own DefId,
+    // and a declared-name fallback applies only while that name is unique
+    // and no scope binding owns the key. Returning `Some` means the field
     // came from foreign source text, so callers must not fall back to
     // consumer-scope re-resolution when the producer left the identity
     // or leaves unresolved.
@@ -16763,6 +16800,7 @@ fn check_function_body_primitive_local_block(
                 (
                     scan.composite_type_defs.get(field).copied(),
                     scan.composite_type_instantiations.get(field).cloned(),
+                    scan.composite_array_elems.get(field).copied(),
                 )
             })
         };
@@ -18604,6 +18642,14 @@ fn check_function_body_primitive_local_block(
                             .and_then(|foreign| foreign.get(&def))
                             .and_then(|scan| scan.composite_type_instantiations.get(field).cloned())
                     };
+                    let producer_array_elem = |field: &str| {
+                        inputs
+                            .foreign_record_scans
+                            .borrow()
+                            .as_ref()
+                            .and_then(|foreign| foreign.get(&def))
+                            .and_then(|scan| scan.composite_array_elems.get(field).copied())
+                    };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
                     // this slice. An instantiation-spelled field type
@@ -18697,22 +18743,25 @@ fn check_function_body_primitive_local_block(
                         let normalized_elem = sai_syntax::normalize_identifier(
                             elem_base.strip_prefix("r#").unwrap_or(elem_base),
                         );
-                        let elem = if let Some(primitive) =
+                        let elem = if producer_composite_text_present(field) {
+                            // The scan already resolved the element in the
+                            // declaring module. Textual fast paths cannot
+                            // represent that scope: a producer record named
+                            // `Str` is nominal, while an unshadowed `Str`
+                            // remains the builtin string.
+                            producer_array_elem(field)?
+                        } else if let Some(primitive) =
                             primitive_method_field_type(normalized_elem.as_str())
                         {
                             sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
-                        } else if normalized_elem.as_str() == "Str" {
+                        } else if normalized_elem.as_str() == "Str" && !str_type_shadowed {
                             sai_ty::typeck::body::ConstructorArrayElem::Str
                         } else {
-                            let elem_def = producer_composite_def(field).or_else(|| {
-                                if producer_composite_text_present(field) {
-                                    None
-                                } else {
-                                    inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
-                                        defs.get(normalized_elem.as_str()).copied()
-                                    })
-                                }
-                            })?;
+                            let elem_def = inputs
+                                .record_type_defs
+                                .borrow()
+                                .as_ref()
+                                .and_then(|defs| defs.get(normalized_elem.as_str()).copied())?;
                             sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
                         };
                         Some((elem, array_len))
@@ -19039,7 +19088,7 @@ fn check_function_body_primitive_local_block(
                         foreign_composite_field_identity(record_name, normalized_field.as_str());
                     let producer_leaves = producer
                         .as_ref()
-                        .and_then(|(_, leaves)| leaves.as_ref().cloned());
+                        .and_then(|(_, leaves, _)| leaves.as_ref().cloned());
                     let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves.or_else(|| {
                         if producer.is_some() {
                             None
@@ -20824,30 +20873,27 @@ fn check_function_body_primitive_local_block(
                                 let normalized_elem = sai_syntax::normalize_identifier(
                                     elem_base.strip_prefix("r#").unwrap_or(elem_base),
                                 );
-                                let elem = if let Some(primitive) =
+                                let producer = foreign_composite_field_identity(
+                                    record_name,
+                                    normalized.as_str(),
+                                );
+                                let elem = if let Some(array_elem) =
+                                    producer.as_ref().and_then(|(_, _, array_elem)| *array_elem)
+                                {
+                                    array_elem
+                                } else if producer.is_some() {
+                                    return None;
+                                } else if let Some(primitive) =
                                     primitive_method_field_type(normalized_elem.as_str())
                                 {
                                     sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
-                                } else if normalized_elem.as_str() == "Str" {
+                                } else if normalized_elem.as_str() == "Str" && !str_type_shadowed {
                                     sai_ty::typeck::body::ConstructorArrayElem::Str
                                 } else {
-                                    let producer = foreign_composite_field_identity(
-                                        record_name,
-                                        normalized.as_str(),
-                                    );
-                                    let producer_def = producer
-                                        .as_ref()
-                                        .and_then(|(def, _)| def.as_ref().copied());
-                                    let elem_def = producer_def.or_else(|| {
-                                        if producer.is_some() {
-                                            None
-                                        } else {
-                                            resolve_consumer_or_foreign_nominal_def(
-                                                inputs,
-                                                normalized_elem.as_str(),
-                                            )
-                                        }
-                                    })?;
+                                    let elem_def = resolve_consumer_or_foreign_nominal_def(
+                                        inputs,
+                                        normalized_elem.as_str(),
+                                    )?;
                                     sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
                                 };
                                 Some((elem, array_len))
@@ -20906,11 +20952,12 @@ fn check_function_body_primitive_local_block(
                                     record_name,
                                     normalized.as_str(),
                                 );
-                                let producer_def =
-                                    producer.as_ref().and_then(|(def, _)| def.as_ref().copied());
+                                let producer_def = producer
+                                    .as_ref()
+                                    .and_then(|(def, _, _)| def.as_ref().copied());
                                 let producer_leaves = producer
                                     .as_ref()
-                                    .and_then(|(_, leaves)| leaves.as_ref().cloned());
+                                    .and_then(|(_, leaves, _)| leaves.as_ref().cloned());
                                 if producer.is_none()
                                     && !records.contains_key(base.as_str())
                                     && !enum_variant_order.contains_key(base.as_str())
@@ -50090,6 +50137,11 @@ struct ForeignRecordScan {
     // array length. Nested generic arguments remain absent: the
     // scan-level instantiation representation is deliberately flat.
     composite_type_instantiations: HashMap<String, Vec<InstantiationLeaf>>,
+    // Flat array element leaves resolved in the declaring module's scope.
+    // Unlike the textual primitive/`Str` fast paths, these facts already
+    // account for producer declarations, imports, and transparent aliases
+    // that shadow prelude spellings.
+    composite_array_elems: HashMap<String, sai_ty::typeck::body::ConstructorArrayElem>,
     // Generic records: ordered type parameter names plus the fields
     // typed by one of them (field name → parameter index). The scan is
     // body-independent, so substitution happens in the per-body

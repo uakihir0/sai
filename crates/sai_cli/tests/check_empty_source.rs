@@ -37741,6 +37741,121 @@ fn foreign_constructor_array_elements_resolve_in_declaring_scope() {
 }
 
 #[test]
+fn local_constructor_array_elements_respect_prelude_named_type_shadows() {
+    // Array element leaves use the same module-scope precedence as scalar
+    // constructor fields: a local nominal `Str` is the element type, not
+    // the prelude string.
+    let source = concat!(
+        "@derive(Copy, Clone, PartialEq, Eq)\n",
+        "pub type Str {\n    pub value: Bool\n}\n\n",
+        "pub type Rec {\n    pub items: Array<Str, 2>\n}\n\n",
+        "pub fn read(rec: Rec) -> Bool {\n    rec.items[0].value\n}\n\n",
+        "pub fn make() -> Bool {\n",
+        "    let xs = Array<Str, 2>.filled(Str(value: true))\n",
+        "    let rec = Rec(items: xs)\n",
+        "    rec.items[0].value\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "array elements must keep the shadowing nominal type: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn foreign_constructor_array_elements_respect_prelude_named_type_shadows() {
+    // Producer declarations and producer imports both shadow the prelude in
+    // the declaring module. Array elements must use that exact nominal leaf
+    // rather than the consumer-independent builtin string spelling.
+    for (label, util, extra_files) in [
+        (
+            "declared",
+            concat!(
+                "pub type Str {\n    pub value: Bool\n}\n\n",
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n",
+            ),
+            Vec::new(),
+        ),
+        (
+            "imported",
+            concat!(
+                "use acme:empty/labels.{Label as Str}\n\n",
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n",
+            ),
+            vec![(
+                "src/labels.sai",
+                "pub type Label {\n    pub value: Bool\n}\n",
+            )],
+        ),
+    ] {
+        let source = concat!(
+            "use acme:empty/util.{Rec}\n\n",
+            "pub fn read(rec: Rec) -> Bool {\n    rec.items[0].value\n}\n",
+        );
+        let mut files = vec![("src/util.sai", util)];
+        files.extend(extra_files);
+        let output = run_check(source, "", &files, &[]);
+        assert!(
+            output.status.success(),
+            "{label} array element shadow must keep nominal identity: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn foreign_constructor_qualified_array_elements_respect_prelude_named_type_shadows() {
+    // Qualified construction has its own scan path. It must consume the
+    // producer-resolved array element leaf rather than re-reading `Str`
+    // as the builtin string in the consuming module.
+    let util = concat!(
+        "@derive(Copy, Clone, PartialEq, Eq)\n",
+        "pub type Str {\n    pub value: Bool\n}\n\n",
+        "pub type Rec {\n    pub items: Array<Str, 2>\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/util\n\n",
+        "pub fn make() -> Bool {\n",
+        "    let xs = Array<util.Str, 2>.filled(util.Str(value: true))\n",
+        "    let rec = util.Rec(items: xs)\n",
+        "    rec.items[0].value\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[("src/util.sai", util)], &[]);
+    assert!(
+        output.status.success(),
+        "qualified array construction must keep producer element identity: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn local_constructor_array_elements_expand_transparent_scalar_aliases() {
+    // Array element resolution uses the same transparent scalar aliases as
+    // other constructor leaves, including chained aliases, at projection,
+    // array-construction, and record-construction sites.
+    let source = concat!(
+        "pub type Meters = U32\n",
+        "pub type Chain = Meters\n\n",
+        "pub type Rec {\n    pub items: Array<Chain, 2>\n}\n\n",
+        "pub fn read(rec: Rec) -> U32 {\n    rec.items[0]\n}\n\n",
+        "pub fn make() -> U32 {\n",
+        "    let xs = Array<Chain, 2>.filled(1)\n",
+        "    let rec = Rec(items: xs)\n",
+        "    rec.items[0]\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    assert!(
+        output.status.success(),
+        "array elements must expand transparent scalar aliases: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn local_constructor_prelude_named_types_shadow_builtin_fields() {
     // A local record or enum named `Str` shadows the prelude in its own
     // module. Field scans must not treat a field of that nominal type as
