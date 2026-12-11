@@ -2770,6 +2770,22 @@ fn check_type_decl_primitive_fields(
                 else {
                     return false;
                 };
+                let exact_public_surface_visible = import_visibility.map(|visibility| {
+                    type_public_surface_is_visible(
+                        &ty,
+                        type_names,
+                        public_type_names,
+                        visibility.item_imports,
+                        visibility.module_bindings,
+                        visibility.inventory,
+                    )
+                });
+                if decl_is_public
+                    && field.pub_token().is_some()
+                    && exact_public_surface_visible == Some(false)
+                {
+                    return false;
+                }
                 matches!(
                     type_text,
                     b"Bool"
@@ -2821,22 +2837,14 @@ fn check_type_decl_primitive_fields(
                         // for its own diagnostic. The inventory is only
                         // for visibility of a name this file can bind.
                         let known = declared || imported;
-                        let public_surface_visible = if let Some(visibility) = import_visibility {
-                            type_public_surface_is_visible(
-                                &ty,
-                                type_names,
-                                public_type_names,
-                                visibility.item_imports,
-                                visibility.module_bindings,
-                                visibility.inventory,
-                            )
-                        } else {
-                            !(imported
-                                || (declared
-                                    && !public_type_names
-                                        .iter()
-                                        .any(|name| normalize_type_name(name) == normalized)))
-                        };
+                        let public_surface_visible =
+                            exact_public_surface_visible.unwrap_or_else(|| {
+                                !(imported
+                                    || (declared
+                                        && !public_type_names
+                                            .iter()
+                                            .any(|name| normalize_type_name(name) == normalized)))
+                            });
                         known
                             && !(decl_is_public
                                 && field.pub_token().is_some()
@@ -2919,6 +2927,7 @@ fn check_type_decl_primitive_fields(
                         (base_declared || base_imported || base_prelude)
                             && !(decl_is_public
                                 && field.pub_token().is_some()
+                                && exact_public_surface_visible.is_none()
                                 && (base_imported
                                     || (base_declared
                                         && !public_type_names.iter().any(|name| {

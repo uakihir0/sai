@@ -4314,6 +4314,31 @@ fn public_field_naming_private_imported_type_stays_gated() {
 }
 
 #[test]
+fn public_fields_naming_private_imported_leaves_stay_gated() {
+    // Exact imported visibility applies to the whole public field type,
+    // not only a bare nominal spelling: private leaves nested inside the
+    // supported flat `Option` and `Array` instantiations are still the
+    // PRIVATE_TYPE_IN_PUBLIC_API shape the coverage gate cannot diagnose.
+    let inner = "type Inner {\n    value: I32\n}\n";
+    for (label, field_type) in [
+        ("option leaf", "Option<Inner>"),
+        ("array element", "Array<Inner, 2>"),
+    ] {
+        let model = format!(
+            "use acme:empty/inner.{{Inner}}\n\npub type Outer {{\n    pub inner: {field_type}\n}}\n"
+        );
+        let source = "use acme:empty/model.{Outer}\n\npub fn f(outer: Outer) -> I32 {\n    0\n}\n";
+        let output = run_check(
+            source,
+            "",
+            &[("src/inner.sai", inner), ("src/model.sai", model.as_str())],
+            &[],
+        );
+        assert_check_stays_gated(&output, label);
+    }
+}
+
+#[test]
 fn self_keyword_field_type_stays_gated() {
     // `Self` is invalid outside `impl`/`trait` headers — a `type r#Self`
     // decl must not let `s: Self` pass as a record name (IR-1135
