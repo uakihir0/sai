@@ -13541,6 +13541,25 @@ fn foreign_record_projection_key(
         .map(|scan| scan.projection_key.clone())
 }
 
+/// User-facing record name for an internal projection-table key. Exact
+/// duplicate keys are implementation details; diagnostics name the
+/// declaration whose fields are being described instead.
+fn foreign_record_projection_display_name(
+    inputs: &CurrentOwnerInputs,
+    projection_key: &str,
+) -> Option<String> {
+    inputs
+        .foreign_record_scans
+        .borrow()
+        .as_ref()
+        .and_then(|foreign| {
+            foreign
+                .values()
+                .find(|scan| scan.projection_key.as_str() == projection_key)
+        })
+        .map(|scan| scan.declared_name.clone())
+}
+
 /// Inject the synthesized `sai:core` availability types into a
 /// scope-keyed nominal def table — `Option` and `Result` resolve in
 /// type and constructor positions exactly like the prelude design
@@ -20723,9 +20742,12 @@ fn check_function_body_primitive_local_block(
                                 // projection recovering as an error type.
                                 merged_unknown_fields.insert(expression.hir_id);
                                 if diagnosed_unknown_projection_fields.insert(expression.hir_id) {
+                                    let display_record_name =
+                                        foreign_record_projection_display_name(inputs, record_name)
+                                            .unwrap_or_else(|| record_name.to_string());
                                     match unknown_self_field_diagnostic(
                                         owner.id,
-                                        record_name,
+                                        display_record_name.as_str(),
                                         *type_name_span,
                                         candidates,
                                         name,

@@ -37862,6 +37862,22 @@ fn foreign_duplicate_array_element_projections_use_producer_identity() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+
+    // Exact keys are internal table identities, not user-facing type
+    // names: an unknown field on the leaf still names `Site` in its
+    // diagnostic.
+    let missing_source = "use acme:empty/fixture_sites\nuse acme:empty/model.{Holder}\n\npub fn missing() -> U32 {\n    let holder = Holder(sites: fixture_sites.sites())\n    holder.sites[0].missing\n}\n";
+    let output = run_check(missing_source, "", &files, &[]);
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("`Site` has no field `missing`"),
+        "the diagnostic must use the declared record name: {stdout}"
+    );
+    assert!(
+        !stdout.contains("<foreign-record:"),
+        "internal projection keys must not leak into diagnostics: {stdout}"
+    );
 }
 
 #[test]
