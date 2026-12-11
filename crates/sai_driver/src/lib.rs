@@ -13848,6 +13848,24 @@ fn foreign_direct_payload_leaf(direct: FunctionDirectType) -> ForeignPayloadLeaf
     })
 }
 
+/// Whether the foreign declaration's module scope binds this bare type
+/// spelling. User declarations and imports shadow prelude type names in type
+/// positions, so primitive-looking spellings must keep their user meaning.
+fn foreign_scope_shadows_type_name(
+    type_text: &str,
+    module_scope: &Phase1ModuleScopes,
+    symbols: &Interner,
+) -> bool {
+    let normalized =
+        sai_syntax::normalize_identifier(type_text.strip_prefix("r#").unwrap_or(type_text));
+    module_scope.scope.iter().any(|(symbol, _)| {
+        symbols.resolve(*symbol).ok().is_some_and(|name| {
+            sai_syntax::normalize_identifier(name.strip_prefix("r#").unwrap_or(name.as_ref()))
+                == normalized
+        })
+    })
+}
+
 /// Resolve one foreign enum payload leaf in the declaring module. Generic
 /// parameters are declaration-local bindings, so they win over same-named
 /// module items, imports, aliases, and prelude primitive spellings.
@@ -13869,12 +13887,13 @@ fn foreign_payload_leaf(
     if let Some(index) = type_param_names.iter().position(|name| *name == normalized) {
         return Some(ForeignPayloadLeaf::Param(index));
     }
-    if let Some(primitive) = primitive_method_field_type(trimmed) {
+    let prelude_shadowed = foreign_scope_shadows_type_name(trimmed, module_scope, symbols);
+    if !prelude_shadowed && let Some(primitive) = primitive_method_field_type(trimmed) {
         return Some(ForeignPayloadLeaf::Resolved(
             sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive),
         ));
     }
-    if trimmed == "Str" {
+    if !prelude_shadowed && trimmed == "Str" {
         return Some(ForeignPayloadLeaf::Resolved(
             sai_ty::typeck::body::ConstructorFieldType::Str,
         ));
@@ -13970,10 +13989,11 @@ fn foreign_instantiation_leaf(
     if normalized.contains('<') || type_param_names.iter().any(|param| *param == normalized) {
         return None;
     }
-    if let Some(primitive) = primitive_method_field_type(&normalized) {
+    let prelude_shadowed = foreign_scope_shadows_type_name(text, module_scope, symbols);
+    if !prelude_shadowed && let Some(primitive) = primitive_method_field_type(&normalized) {
         return Some(InstantiationLeaf::Primitive(primitive));
     }
-    if normalized == "Str" {
+    if !prelude_shadowed && normalized == "Str" {
         return Some(InstantiationLeaf::Str);
     }
     if normalized == "()" {
@@ -14401,6 +14421,8 @@ fn scan_foreign_record_fields(
                         const_type_aliases,
                         symbols,
                     );
+                    let prelude_shadowed =
+                        foreign_scope_shadows_type_name(ty_text.as_str(), module_scope, symbols);
                     all_fields.insert(normalized_field.clone());
                     candidates.push(spelling.strip_prefix("r#").unwrap_or(&spelling).to_owned());
                     if let Some(index) = type_param_names.iter().position(|name| {
@@ -14414,9 +14436,11 @@ fn scan_foreign_record_fields(
                         // composite texts, so a same-named record cannot
                         // capture it.
                         param_fields.insert(normalized_field, index);
-                    } else if let Some(primitive) = primitive_method_field_type(&ty_text) {
+                    } else if !prelude_shadowed
+                        && let Some(primitive) = primitive_method_field_type(&ty_text)
+                    {
                         fields.insert(normalized_field, primitive);
-                    } else if ty_text == "Str" {
+                    } else if !prelude_shadowed && ty_text == "Str" {
                         str_fields.insert(normalized_field);
                     } else if let Some(FunctionDirectType::Primitive(primitive)) = alias_direct {
                         fields.insert(normalized_field, primitive);
