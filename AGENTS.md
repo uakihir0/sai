@@ -5,6 +5,10 @@
 - `cargo`/`rustc` on PATH are mise shims with no configured version and fail.
   Build/test with the rustup toolchain bin first on PATH:
   `PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH" cargo check ...`
+- Building or executing large test binaries directly from `target/` on this
+  external volume can stall in macOS policy/dyld checks. For local validation,
+  use an internal-disk target dir such as `CARGO_TARGET_DIR=/tmp/sai-target`;
+  test binaries then run without the copy-to-`/tmp` workaround.
 
 ## Verification
 

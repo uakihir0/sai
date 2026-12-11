@@ -7568,20 +7568,39 @@ fn generic_let_annotations_check() {
 }
 
 #[test]
-fn indexed_match_scrutinee_patterns_check_in_multi_instantiation_bodies() {
-    // `match p.rules[0]` over a record-field array of `Option<Rule>`
-    // types the arm payloads at the field-declared instantiation even
-    // when the body-wide table seeds `Option` at a different leaf —
-    // the projection `r.id` must admit through the per-site keying.
-    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nmatch p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+fn indexed_match_scrutinee_conflicting_instantiations_gate() {
+    // A mono-instantiated record-field array keys indexed constructor
+    // patterns at the field-declared element instantiation.
+    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { match p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n";
     let out = run_check(src, "", &[], &[]);
     assert!(
         out.status.success(),
-        "indexed scrutinee should check: {}",
+        "mono-instantiated indexed scrutinee should check: {}",
         String::from_utf8_lossy(&out.stdout)
     );
-    // Soundness: a payload use inconsistent with the declared element
-    // type still surfaces as a type error rather than passing.
+    // Soundness: composite array elements do not carry per-binding
+    // instantiation tracks. Once another direct binding instantiates
+    // `Option` differently, the bare-def kernel cannot represent both
+    // the array element and that binding. The conflict must gate even
+    // when the matched payload would otherwise verify per-site.
+    for (label, source) in [
+        (
+            "conflicting direct indexed scrutinee",
+            "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nmatch p.rules[0] {\nSome(r) => r.id\nNone => 0\n}\n}\n",
+        ),
+        (
+            "conflicting copied array element",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nlet arr = h.arr\nlet e = arr[i]\nmatch e {\nSome(v) => v\nNone => 1\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must gate rather than erase one instantiation"
+        );
+    }
+    // A payload use inconsistent with the declared element type still
+    // surfaces as a type error rather than passing in the mono case.
     let wrong = run_check(
         "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { match p.rules[0] {\nSome(r) => r\nNone => 0\n}\n}\n",
         "",
@@ -7592,17 +7611,25 @@ fn indexed_match_scrutinee_patterns_check_in_multi_instantiation_bodies() {
 }
 
 #[test]
-fn let_bound_indexed_projection_scrutinee_checks() {
-    // `let e = p.rules[0]` seeds the binding with the field-declared
-    // element instantiation, so `match e` keys payloads per-binding even
-    // when the body instantiates the same generic nominal at another
-    // leaf — exactly like a parameter-typed scrutinee.
-    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nlet e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+fn let_bound_indexed_projection_instantiation_conflicts_gate() {
+    // In a mono-instantiated body, `let e = p.rules[0]` seeds the
+    // binding with the field-declared element instantiation and the
+    // scrutinee checks exactly like a parameter-typed one.
+    let src = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { let e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
     let out = run_check(src, "", &[], &[]);
     assert!(
         out.status.success(),
-        "let-bound indexed scrutinee should check: {}",
+        "mono-instantiated let-bound indexed scrutinee should check: {}",
         String::from_utf8_lossy(&out.stdout)
+    );
+    // The same shape must not erase a second explicit instantiation:
+    // array positions are composite values rather than tracked
+    // bindings, so the conservative boundary is rejection.
+    let conflict = "pub type Rule {\npub id: U32\n}\npub type P {\npub rules: Array<Option<Rule>, 4>\n}\npub fn f(p: P) -> U32 { var y: Option<U32> = None\ny = Some(3)\nlet e = p.rules[0]\nmatch e {\nSome(r) => r.id\nNone => 0\n}\n}\n";
+    let output = run_check(conflict, "", &[], &[]);
+    assert!(
+        !output.status.success(),
+        "conflicting indexed-element instantiation must gate"
     );
 }
 
@@ -37254,6 +37281,113 @@ fn core_option_result_resolve_and_check() {
 }
 
 #[test]
+fn nested_composite_generic_instantiations_gate() {
+    // Nested composite type constructors expose the same bare-def
+    // erasure boundary as arrays: a mono-instantiated tuple element
+    // signs and checks leaf-wise, but a second `Option` instantiation
+    // hidden inside the tuple must not pass invisibly.
+    let mono = run_check(
+        "fn take(arr: Array<(Option<U32>, U32), 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([(x, 0), (None, 0)])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        mono.status.success(),
+        "mono nested tuple array call should check: {}",
+        String::from_utf8_lossy(&mono.stdout)
+    );
+    let concrete_generic_record = run_check(
+        "pub type Holder<T> {\npub x: T,\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder<U32>, i: USize) -> USize {\nh.arr[i].unwrap()\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        concrete_generic_record.status.success(),
+        "concrete array fields in generic records should check: {}",
+        String::from_utf8_lossy(&concrete_generic_record.stdout)
+    );
+    for (label, source) in [
+        (
+            "matching array return",
+            "pub fn f() -> Array<Option<U32>, 2> {\nvar x: Option<U32> = None\n[x, None]\n}\n",
+        ),
+        (
+            "matching tuple return",
+            "pub fn f() -> (Option<U32>, U32) {\nvar x: Option<U32> = None\n(x, 0)\n}\n",
+        ),
+        (
+            "matching transitive field and array return",
+            "pub type Holder {\npub v: Option<USize>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[None, None]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            output.status.success(),
+            "{label} should check: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    for (label, source) in [
+        (
+            "tuple-annotation conflict",
+            "pub fn f() -> U32 {\nvar x: Option<U32> = None\nvar pair: (Option<USize>, U32) = (None, 0)\n0\n}\n",
+        ),
+        (
+            "tuple-parameter conflict",
+            "pub fn f(x: Option<U32>, pair: (Option<USize>, U32)) -> U32 {\n0\n}\n",
+        ),
+        (
+            "nested-array call conflict",
+            "fn take(arr: Array<(Option<USize>, U32), 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([(x, 0), (None, 0)])\n}\n",
+        ),
+        (
+            "generic-record array element type parameter",
+            "pub type Holder<T> {\npub arr: Array<T, 2>\n}\npub fn f(h: Holder<USize>, i: USize) -> USize {\nh.arr[i]\n}\n",
+        ),
+        (
+            "generic-record nested option type parameter",
+            "pub type Holder<T> {\npub arr: Array<Option<T>, 2>\n}\npub fn f(x: Option<U32>, h: Holder<USize>, i: USize) -> U32 {\nh.arr[i].unwrap()\n}\n",
+        ),
+        (
+            "array-return tracked-payload embed",
+            "pub fn f() -> Array<Option<USize>, 2> {\nvar x: Option<U32> = None\n[x, None]\n}\n",
+        ),
+        (
+            "tuple-return tracked-payload embed",
+            "pub fn f() -> (Option<USize>, U32) {\nvar x: Option<U32> = None\n(x, 0)\n}\n",
+        ),
+        (
+            "array-return transitive-field conflict",
+            "pub type Holder {\npub v: Option<U32>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[None, None]\n}\n",
+        ),
+        (
+            "array-return transitive-field embed",
+            "pub type Holder {\npub v: Option<U32>\n}\npub fn f(h: Holder) -> Array<Option<USize>, 2> {\n[h.v, None]\n}\n",
+        ),
+        (
+            "array then scalar transitive conflict",
+            "pub type ARec {\npub arr: Array<Option<USize>, 2>\n}\npub type BRec {\npub v: Option<U32>\n}\npub fn f(a: ARec, b: BRec) -> U32 {\n0\n}\n",
+        ),
+        (
+            "scalar then array transitive conflict",
+            "pub type BRec {\npub v: Option<U32>\n}\npub type ARec {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(b: BRec, a: ARec) -> U32 {\n0\n}\n",
+        ),
+        (
+            "tuple-return transitive-field conflict",
+            "pub type Holder {\npub v: Option<U32>\n}\npub fn f(h: Holder) -> (Option<USize>, U32) {\n(None, 0)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} must gate rather than erase one instantiation"
+        );
+    }
+}
+
+#[test]
 fn option_unwrap_checks() {
     // `x.unwrap()` on a core `Option` receiver yields the payload type
     // (spec 16.7.1): the body-wide unique instantiation carries the
@@ -37297,6 +37431,32 @@ fn option_unwrap_checks() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+    // Foreign record array fields obey the same boundary: the mono
+    // projection types the element at its declared instantiation,
+    // while a second direct instantiation in the consuming body must
+    // not erase the foreign array element's track.
+    let foreign_array_util = "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\n";
+    let mono_foreign = run_check(
+        "use acme:empty/util\npub fn f(h: util.Holder, i: USize) -> USize {\nh.arr[i].unwrap()\n}\n",
+        "",
+        &[("src/util.sai", foreign_array_util)],
+        &[],
+    );
+    assert!(
+        mono_foreign.status.success(),
+        "mono foreign indexed unwrap should check: {}",
+        String::from_utf8_lossy(&mono_foreign.stdout)
+    );
+    let conflicting_foreign = run_check(
+        "use acme:empty/util\npub fn f(h: util.Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nh.arr[i].unwrap()\n}\n",
+        "",
+        &[("src/util.sai", foreign_array_util)],
+        &[],
+    );
+    assert!(
+        !conflicting_foreign.status.success(),
+        "conflicting foreign indexed unwrap must gate"
+    );
     // Soundness: a non-Option receiver has no `unwrap`, a payload used
     // at the wrong type mismatches, and a body mentioning two different
     // instantiations gates conservatively with the multi-instantiation
@@ -37317,6 +37477,30 @@ fn option_unwrap_checks() {
         (
             "nested-array-instantiation body",
             "pub fn f(x: Option<U32>, arr: Array<Option<USize>, 2>, i: USize) -> U32 {\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "local-array-instantiation body",
+            "pub fn f(i: USize) -> U32 {\nvar x: Option<U32> = None\nvar arr: Array<Option<USize>, 2> = [None, None]\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "local-array-instantiation reverse-order body",
+            "pub fn f(i: USize) -> U32 {\nvar arr: Array<Option<USize>, 2> = [None, None]\nvar x: Option<U32> = None\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "transitive-array-field-instantiation body",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nh.arr[i].unwrap()\n}\n",
+        ),
+        (
+            "copied-transitive-array-instantiation body",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(h: Holder, i: USize) -> U32 {\nvar x: Option<U32> = None\nlet arr = h.arr\narr[i].unwrap()\n}\n",
+        ),
+        (
+            "constructed-record-array-instantiation body",
+            "pub type Holder {\npub arr: Array<Option<USize>, 2>\n}\npub fn f(i: USize) -> U32 {\nvar x: Option<U32> = None\nlet h = Holder(arr: [None, None])\nh.arr[i].unwrap()\n}\n",
+        ),
+        (
+            "composite-call-array-instantiation body",
+            "fn take(arr: Array<Option<USize>, 2>) -> U32 {\n0\n}\npub fn f(x: Option<U32>) -> U32 {\ntake([x, None])\n}\n",
         ),
         (
             "shadowing user Option",
@@ -37515,10 +37699,11 @@ fn signature_transitive_instantiation_seeding_checks() {
     // `type Holder { v: MyOpt<I32> }` seeds the body table with
     // `MyOpt<I32>` exactly like an explicit mention, so projecting
     // `h.v` and matching it types the payload binding without any
-    // other mention of the enum. Explicit mentions always win —
-    // transitive seeds insert into vacant slots only — so a body
-    // annotating `MyOpt<Str>` keeps checking, with projections of the
-    // transitively conflicting field gating conservatively.
+    // other mention of the enum. Scalar generic field positions have
+    // per-site flow verification, so an explicit mention may coexist
+    // with a conflicting field while that field is never projected;
+    // array element positions do not carry those tracks and gate the
+    // body when their transitive instantiation conflicts.
     let prelude = "pub enum MyOpt<T> {\nSome(T),\nNone,\n}\n";
     let holder = "pub type Holder {\nv: MyOpt<I32>,\n}\n";
     // Opened shapes: the direct projection match, a copy-mediated
@@ -37584,13 +37769,16 @@ fn signature_transitive_instantiation_seeding_checks() {
         "non-exhaustive projection match must diagnose: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    let src = format!(
-        "{prelude}{holder}pub fn f(h: Holder) -> I32 {{\nvar x: MyOpt<Str> = MyOpt.None\nmatch h.v {{\nMyOpt.Some(y) => y,\nMyOpt.None => 0,\n}}\n}}\n"
-    );
-    assert!(
-        !run_check(&src, "", &[], &[]).status.success(),
-        "a projection conflicting with the explicit mention must gate"
-    );
+    for (label, body) in [(
+        "conflicting projection",
+        "pub fn f(h: Holder) -> I32 {\nvar x: MyOpt<Str> = MyOpt.None\nmatch h.v {\nMyOpt.Some(y) => y,\nMyOpt.None => 0,\n}\n}\n",
+    )] {
+        let src = format!("{prelude}{holder}{body}");
+        assert!(
+            !run_check(&src, "", &[], &[]).status.success(),
+            "{label} must gate rather than erase one instantiation"
+        );
+    }
     // The receiver scrutinee types the payload exactly like the
     // parameter shape, and mistyped uses diagnose TYPE_MISMATCH
     // through it.
