@@ -8458,7 +8458,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(lhs.hir_id, place_type);
                 Ok(())
             }
-            _ => Err(()),
         }
     }
 
@@ -11131,12 +11130,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ));
                 }
                 PatKind::Or(alternatives) => {
-                    // `E.A(_) | E.B(_)` — payload-carrying constructor
-                    // alternatives admit when every payload position is a
-                    // wildcard: nothing binds, so the alternatives only
-                    // merge their coverage. Binding-carrying alternatives
-                    // stay gated — consistency across alternatives is the
-                    // deeper follow-up.
+                    // `Color.Red | Color.Green` and `E.A(_) | E.B(_)` —
+                    // constructor alternatives merge their coverage. Payload
+                    // bindings must agree across every alternative; literal
+                    // constraints narrow the coverage their alternative can
+                    // contribute.
                     if alternatives.is_empty() {
                         return Err(());
                     }
@@ -11631,65 +11629,6 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         covered.insert(site.variant);
                     }
                 }
-                PatKind::Or(alternatives) => {
-                    // `Color.Red | Color.Green` — every alternative must
-                    // be a unit constructor of the same enum. Coverage
-                    // unions across alternatives, and an alternative
-                    // naming an already-covered variant is unreachable
-                    // (spec 6.22.3/6.22.4).
-                    if alternatives.is_empty() {
-                        return Err(());
-                    }
-                    for alternative in alternatives {
-                        let PatKind::Ctor { args: None, .. } = alternative.kind else {
-                            return Err(());
-                        };
-                        let Some(site) = self
-                            .input
-                            .enum_pattern_sites
-                            .and_then(|sites| sites.get(&alternative.hir_id))
-                        else {
-                            return Err(());
-                        };
-                        if site.def != enum_def {
-                            return Err(());
-                        }
-                        if site.variant == usize::MAX {
-                            continue;
-                        }
-                        if covered.contains(&site.variant) {
-                            // Diagnosing at the arm pattern's node keeps
-                            // the taint walk keyed on `arm.pat.hir_id`
-                            // correct.
-                            self.errors.push(PrimitiveBodyError {
-                                node: arm.pat.hir_id,
-                                kind: PrimitiveBodyErrorKind::UnreachablePattern,
-                            });
-                        }
-                        if !site.payload.is_empty() {
-                            // A bare `E.V` in an or-pattern still names
-                            // the constructor: without parentheses a
-                            // payload-carrying variant is an arity error
-                            // (spec 6.21.3) — matching it as a unit
-                            // variant would both accept invalid programs
-                            // and miscount coverage.
-                            self.errors.push(PrimitiveBodyError {
-                                node: arm.pat.hir_id,
-                                kind: PrimitiveBodyErrorKind::PatternArityMismatch {
-                                    expected: site.payload.len(),
-                                    found: 0,
-                                },
-                            });
-                        }
-                        // The variant itself exists and the pattern
-                        // intends to cover it — counting coverage avoids
-                        // a cascading `NON_EXHAUSTIVE_MATCH` on top of
-                        // the arity error.
-                        if arm.guard.is_none() {
-                            covered.insert(site.variant);
-                        }
-                    }
-                }
                 _ => return Err(()),
             }
             let body_result = arm
@@ -12010,7 +11949,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // exhaustiveness tracking.
                 let mut scratch_catch_all = false;
                 let mut scratch_bool_cover = (false, false);
-                self.check_match_arm_pattern(
+                let _ = self.check_match_arm_pattern(
                     arm,
                     scrutinee_type,
                     &mut scratch_catch_all,
