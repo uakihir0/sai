@@ -39951,6 +39951,125 @@ fn str_array_element_mismatches_report_type_errors() {
 }
 
 #[test]
+fn str_array_elements_return_from_str_bodies() {
+    // `-> Str` bodies use the string control-flow walker rather than the
+    // primitive body kernel. Indexed string-array reads still carry the
+    // exact `Str` element type there — for parameters, copies, record
+    // fields, inferred literals, and branch tails.
+    for (label, source) in [
+        (
+            "array-parameter-tail",
+            "pub fn read(items: Array<Str, 2>) -> Str {\n    items[0]\n}\n",
+        ),
+        (
+            "copied-array-parameter-tail",
+            "pub fn read(items: Array<Str, 2>) -> Str {\n    let copy = items\n    copy[0]\n}\n",
+        ),
+        (
+            "record-field-tail",
+            concat!(
+                "pub type Rec {\n    pub items: Array<Str, 2>\n}\n\n",
+                "pub fn read(rec: Rec) -> Str {\n    rec.items[0]\n}\n",
+            ),
+        ),
+        (
+            "inferred-array-tail",
+            "pub fn read() -> Str {\n    let items = [\"a\", \"b\"]\n    items[0]\n}\n",
+        ),
+        (
+            "inferred-copied-array-tail",
+            "pub fn read() -> Str {\n    let items = [\"a\", \"b\"]\n    let copy = items\n    copy[0]\n}\n",
+        ),
+        (
+            "multi-parameter-branch-tails",
+            concat!(
+                "pub fn read(items: Array<Str, 2>, flag: Bool) -> Str {\n",
+                "    if flag { items[0] } else { items[1] }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "indexed-method-condition",
+            concat!(
+                "pub fn read(items: Array<Str, 2>, flag: Bool) -> Str {\n",
+                "    if items[0].is_empty() { \"empty\" } else { \"full\" }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "indexed-equality-condition",
+            concat!(
+                "pub fn read(items: Array<Str, 2>) -> Str {\n",
+                "    if items[0] == \"a\" { items[0] } else { \"b\" }\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn str_array_element_return_positions_report_index_mismatches() {
+    // Indexed string reads validate their index like builtin array indexing,
+    // while a bare array still mismatches the scalar `Str` return.
+    for (label, source, expected) in [
+        (
+            "bool-index",
+            "pub fn read(items: Array<Str, 2>) -> Str {\n    items[true]\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "bare-array-return",
+            "pub fn read(items: Array<Str, 2>) -> Str {\n    items\n}\n",
+            "expected `Str`, found `Array<Str>`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the type mismatch without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn whole_str_arrays_stay_shape_gated_in_str_bodies() {
+    // The array marker carried by the `-> Str` walker proves only the
+    // element type. Whole-array equality and reassignment need exact
+    // composite identity (including length), so those operations remain
+    // conservatively gated instead of equating every `Array<Str, N>`.
+    for (label, source) in [
+        (
+            "whole-array-equality",
+            concat!(
+                "pub fn read(a: Array<Str, 2>, b: Array<Str, 2>) -> Str {\n",
+                "    if a == b { \"same\" } else { \"different\" }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "array-reassignment",
+            concat!(
+                "pub fn read(a: Array<Str, 2>, b: Array<Str, 2>) -> Str {\n",
+                "    var copy = a\n",
+                "    copy = b\n",
+                "    copy[0]\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        assert_check_stays_gated(&run_check(source, "", &[], &[]), label);
+    }
+}
+
+#[test]
 fn bare_none_match_arm_bodies_check() {
     // Bare `None` as a match-arm or if-branch body admits through the
     // keyed unit-variant site exactly like the qualified `Option.None`
