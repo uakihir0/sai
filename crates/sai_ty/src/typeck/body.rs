@@ -5917,9 +5917,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 // Unresolved literal variables fall back to their family
                 // default like the initializer-position operands — the
                 // operand-type check then reports the `Bool` mismatch.
-                ExprKind::Path(_) | ExprKind::Field { .. } => {
-                    self.check_logical_operand_probe(operand)?
-                }
+                // Indexed and tuple-projection operands type through the
+                // same probe: the element type comes out of the operand
+                // walk exactly like a tail-position logical operand.
+                ExprKind::Path(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index(..)
+                | ExprKind::TupleField { .. } => self.check_logical_operand_probe(operand)?,
                 _ => return Err(()),
             };
             self.check_logical_operand_type(operand, operand_type)?;
@@ -18650,6 +18654,11 @@ fn is_supported_direct_call_arithmetic_operands(
 ) -> bool {
     let is_numeric_literal_or_path = |expression: &Expr<'_>| match expression.kind {
         ExprKind::Lit(Lit::Int { .. } | Lit::Float { .. }) | ExprKind::Path(_) => true,
+        // Indexed and tuple-projection leaves type through the shared
+        // operand probe exactly like they do in tail positions, so the
+        // shape admission here is shape-only — what the probe cannot
+        // type gates the body either way.
+        ExprKind::Index(..) | ExprKind::TupleField { .. } => true,
         ExprKind::Field { .. } => is_direct_call_known_self_field(expression, fields),
         ExprKind::Call { base: None, .. } => {
             call_signatures.is_some_and(|signatures| signatures.contains_key(&expression.hir_id))
@@ -18700,9 +18709,14 @@ fn is_supported_direct_call_comparison_operands(
     right: &Expr<'_>,
     fields: Option<&HashMap<HirId, PrimTy>>,
 ) -> bool {
+    // A projection leaf is path-like here: its element type is fixed
+    // by the container, so it both constrains literal siblings and
+    // types through the shared operand probe.
     let is_path_like = |expression: &Expr<'_>| {
-        matches!(expression.kind, ExprKind::Path(_))
-            || is_direct_call_known_self_field(expression, fields)
+        matches!(
+            expression.kind,
+            ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) || is_direct_call_known_self_field(expression, fields)
     };
     let is_primitive_literal_or_path = |expression: &Expr<'_>| match expression.kind {
         ExprKind::Lit(literal) => primitive_literal_kind(literal).is_some(),
@@ -18725,7 +18739,10 @@ fn is_supported_direct_call_logical_operands(
     let is_path_or_bool_literal = |operand: &Expr<'_>| {
         matches!(
             operand.kind,
-            ExprKind::Path(_) | ExprKind::Lit(Lit::Bool(_))
+            ExprKind::Path(_)
+                | ExprKind::Lit(Lit::Bool(_))
+                | ExprKind::Index(..)
+                | ExprKind::TupleField { .. }
         ) || is_direct_call_known_self_field(operand, fields)
     };
     is_path_or_bool_literal(left) && is_path_or_bool_literal(right)

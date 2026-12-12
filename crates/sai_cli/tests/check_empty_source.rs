@@ -41945,3 +41945,104 @@ fn tuple_match_inline_scrutinee_checks() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn projection_operands_in_call_arguments_check() {
+    // Operand trees with indexed or tuple-projection leaves pass as
+    // direct-call arguments exactly like their path-leaf spellings:
+    // `take(xs[0] + 1)` admits the arithmetic the same way `take(x + 1)`
+    // does, the kernel types the element through the shared operand
+    // probe, and the comparison and logical families follow the same
+    // leaf admission.
+    for (label, source) in [
+        (
+            "indexed-arithmetic",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(xs: Array<I32, 4>) -> Bool {\n    consume(xs[0] + 1)\n}\n",
+        ),
+        (
+            "tuple-arithmetic",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0 + 1)\n}\n",
+        ),
+        (
+            "indexed-comparison",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(xs: Array<I32, 4>) -> Bool {\n    consume(xs[0] > 1)\n}\n",
+        ),
+        (
+            "tuple-comparison",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0 > 1)\n}\n",
+        ),
+        (
+            "indexed-logical",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(xs: Array<Bool, 4>, b: Bool) -> Bool {\n    consume(xs[0] and b)\n}\n",
+        ),
+        (
+            "tuple-logical",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(t: (I32, Bool), b: Bool) -> Bool {\n    consume(t.1 or b)\n}\n",
+        ),
+        (
+            "two-projection-operands",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(xs: Array<I32, 4>) -> Bool {\n    consume(xs[0] + xs[1])\n}\n",
+        ),
+        (
+            "nested-index-base",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(xs: Array<Array<I32, 2>, 2>) -> Bool {\n    consume(xs[0][1] + 1)\n}\n",
+        ),
+        (
+            "nested-tuple-base",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: ((I32, Bool), Bool)) -> Bool {\n    consume(t.0.0 + 1)\n}\n",
+        ),
+        (
+            "copied-container",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    let u = t\n    consume(u.0 + 1)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A projection operand whose element type does not fit the
+    // operator is a certain mismatch — never a gate: the operand probe
+    // types the element exactly and the operator check reports what it
+    // found, whether the operator rejects the element type itself or
+    // the logical operand is not `Bool`.
+    for (label, source, expected, found) in [
+        (
+            "bool-in-arithmetic",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(xs: Array<Bool, 4>) -> Bool {\n    consume(xs[0] + 1)\n}\n",
+            "I32",
+            "Bool",
+        ),
+        (
+            "int-in-logical",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(xs: Array<I32, 4>, b: Bool) -> Bool {\n    consume(xs[0] and b)\n}\n",
+            "Bool",
+            "I32",
+        ),
+        (
+            "bool-tuple-in-arithmetic",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (Bool, I32)) -> Bool {\n    consume(t.0 + 1)\n}\n",
+            "I32",
+            "Bool",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should reject the mismatched operand"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+            "{label} should report a type mismatch: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("`{expected}`")) && stdout.contains(&format!("`{found}`")),
+            "{label} should name {expected} and {found}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should not gate: {stdout}"
+        );
+    }
+}
