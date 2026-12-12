@@ -39937,6 +39937,72 @@ fn record_constructor_array_fields_check() {
 }
 
 #[test]
+fn projection_branches_join_in_inferred_if_and_match_inits() {
+    // Unannotated `let v = if c { .. } else { .. }` and `match`
+    // initializers join their branch types through the shared literal
+    // variable machinery: a projection branch contributes its element
+    // or leaf type exactly like a concrete path does, fixing the join
+    // so literal branches range-check against it.
+    for (label, source) in [
+        (
+            "indexed-if-branch",
+            "pub fn read(xs: Array<I32, 2>, c: Bool) -> I32 {\n    let v = if c { xs[0] } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "tuple-if-branch",
+            "pub fn read(t: (I32, Bool), c: Bool) -> I32 {\n    let v = if c { t.0 } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "record-field-if-branch",
+            "pub type Point { x: I32 }\npub fn read(a: Point, c: Bool) -> I32 {\n    let v = if c { a.x } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "both-branches-projections",
+            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let v = if a.x > b.x { a.x } else { b.x }\n    v\n}\n",
+        ),
+        (
+            "indexed-match-arm",
+            "pub fn read(xs: Array<I32, 2>, c: Bool) -> I32 {\n    let v = match c {\n        true => xs[0],\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "tuple-match-arm",
+            "pub fn read(t: (I32, Bool), c: Bool) -> I32 {\n    let v = match c {\n        true => t.0,\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "record-field-match-arm",
+            "pub type Point { x: I32 }\npub fn read(a: Point, c: Bool) -> I32 {\n    let v = match c {\n        true => a.x,\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "nested-if-chain",
+            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let dx = if a.x > b.x { a.x } else { b.x }\n    let dy = if a.y > b.y { a.y } else { b.y }\n    dx + dy\n}\n",
+        ),
+        (
+            "downstream-comparison",
+            "pub fn read(t: (I32, Bool), c: Bool) -> Bool {\n    let v = if c { t.0 } else { 0 }\n    v == 1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The join fixes the literal branches' type: `300` in a `U8` join
+    // is the exact range error, never a gate.
+    let out_of_range = run_check(
+        "pub fn read(xs: Array<U8, 2>, c: Bool) -> U8 {\n    let v = if c { xs[0] } else { 300 }\n    v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
+    assert!(!out_of_range.status.success());
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range literal must diagnose against the join type: {stdout}"
+    );
+}
+
+#[test]
 fn str_array_elements_construct_index_and_call_methods() {
     // `Str` array elements participate in the same composite machinery as
     // primitive elements: constructor literals, `.filled`, direct and
