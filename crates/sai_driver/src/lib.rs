@@ -13011,7 +13011,7 @@ fn scan_qualified_tuple_variant_sites(
                     enum_def,
                     payload
                         .iter()
-                        .map(|leaf| ForeignPayloadLeaf::Resolved(*leaf))
+                        .map(|leaf| ForeignPayloadLeaf::Resolved(leaf.clone()))
                         .collect(),
                 ),
             );
@@ -13092,7 +13092,7 @@ fn scan_qualified_record_variant_sites(
         {
             fields
                 .iter()
-                .map(|(name, leaf)| (name.clone(), ForeignPayloadLeaf::Resolved(*leaf)))
+                .map(|(name, leaf)| (name.clone(), ForeignPayloadLeaf::Resolved(leaf.clone())))
                 .collect()
         } else if let Some(fields) = scan.param_record_variants.get(normalized_variant.as_str()) {
             fields.clone()
@@ -13261,7 +13261,7 @@ fn scan_qualified_enum_pattern_sites(
                     .map(|payload| {
                         payload
                             .iter()
-                            .map(|leaf| ForeignPayloadLeaf::Resolved(*leaf))
+                            .map(|leaf| ForeignPayloadLeaf::Resolved(leaf.clone()))
                             .collect::<Vec<_>>()
                     })
                     .or_else(|| {
@@ -13285,7 +13285,9 @@ fn scan_qualified_enum_pattern_sites(
                     .map(|fields| {
                         fields
                             .iter()
-                            .map(|(name, leaf)| (name.clone(), ForeignPayloadLeaf::Resolved(*leaf)))
+                            .map(|(name, leaf)| {
+                                (name.clone(), ForeignPayloadLeaf::Resolved(leaf.clone()))
+                            })
                             .collect::<Vec<_>>()
                     })
                     .or_else(|| {
@@ -13437,6 +13439,51 @@ fn scan_qualified_unit_variant_sites(
 /// Parse a whitespace-tolerant `Array<Inner, N>` field type text into
 /// the inner type text and length, splitting at the top-level comma so
 /// nested generic arguments in the element type stay intact.
+/// Parse a tuple constructor field type text `(I32, Bool)` into its
+/// element texts. The scan normalizes whitespace away before storage,
+/// so the text arrives compact. `(T)` is parenthesized type syntax,
+/// not a tuple (spec 5.4.1); `(T,)` is a one-element tuple. Elements
+/// are split at top-level commas only — nested composites keep their
+/// own brackets.
+fn parse_tuple_constructor_field_text(text: &str) -> Option<Vec<String>> {
+    let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = stripped.strip_prefix('(')?.strip_suffix(')')?;
+    let mut elements = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    let mut saw_comma = false;
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' | '[' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' | ')' | ']' => {
+                depth = depth.checked_sub(1)?;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                saw_comma = true;
+                elements.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if !current.is_empty() {
+        elements.push(current);
+    }
+    // `(T)` without a comma is a parenthesized type, not a tuple; the
+    // empty tuple `()` is unit, which record fields do not admit in
+    // this slice either.
+    if !saw_comma || elements.iter().any(|element| element.is_empty()) {
+        return None;
+    }
+    Some(elements)
+}
+
 fn parse_array_constructor_field_text(text: &str) -> Option<(String, usize)> {
     let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let inner = stripped.strip_prefix("Array<")?.strip_suffix('>')?;
@@ -13570,6 +13617,23 @@ fn scan_qualified_constructor_sites(
                                 elem,
                                 len: array_len,
                             },
+                        ));
+                        continue;
+                    }
+                    valid = false;
+                    break;
+                }
+                if parse_tuple_constructor_field_text(type_text).is_some() {
+                    // Tuple element leaves are producer-scope facts for
+                    // the same reason: the scan resolved them in the
+                    // declaring module, and consumer spellings cannot
+                    // reproduce that scope.
+                    if let Some(element_leaves) =
+                        scan.composite_tuple_elems.get(normalized.as_str()).cloned()
+                    {
+                        site_fields.push((
+                            field_sym,
+                            sai_ty::typeck::body::ConstructorFieldType::Tuple(element_leaves),
                         ));
                         continue;
                     }
@@ -14540,6 +14604,10 @@ fn scan_foreign_record_fields(
                 String,
                 sai_ty::typeck::body::ConstructorArrayElem,
             > = HashMap::new();
+            let mut composite_tuple_elems: HashMap<
+                String,
+                Vec<sai_ty::typeck::body::ConstructorFieldType>,
+            > = HashMap::new();
             let mut composite_array_elem_params: HashMap<String, usize> = HashMap::new();
             let mut param_fields: HashMap<String, usize> = HashMap::new();
             let mut admissible = true;
@@ -14678,12 +14746,64 @@ fn scan_foreign_record_fields(
                                 ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Record(def)),
                                 ForeignPayloadLeaf::Resolved(
                                     sai_ty::typeck::body::ConstructorFieldType::Unit
-                                    | sai_ty::typeck::body::ConstructorFieldType::Array { .. },
+                                    | sai_ty::typeck::body::ConstructorFieldType::Array { .. }
+                                    | sai_ty::typeck::body::ConstructorFieldType::Tuple(_),
                                 )
                                 | ForeignPayloadLeaf::Param(_) => None,
                             });
                             if let Some(array_elem) = array_elem {
                                 composite_array_elems.insert(normalized_field.clone(), array_elem);
+                            }
+                        }
+                        if let Some(element_texts) =
+                            parse_tuple_constructor_field_text(normalized_ty.as_str())
+                        {
+                            // Tuple field elements resolve leaf-wise in
+                            // the declaring module's scope exactly like
+                            // array elements. Every element must be a
+                            // flat scalar or nominal leaf spelling —
+                            // type-parameter, unit, instantiated-generic,
+                            // and nested-composite elements keep the
+                            // field unscanned in this slice. Unlike
+                            // arrays there is no instantiation track for
+                            // the arguments here, so a spelled `Option<..>`
+                            // element must not scan as the bare nominal:
+                            // that leaf would drop its instantiation.
+                            let leaves: Option<Vec<_>> = element_texts
+                                .iter()
+                                .map(|element_text| {
+                                    if element_text.chars().any(|ch| {
+                                        matches!(ch, '<' | '>' | '(' | ')' | '[' | ']')
+                                    }) {
+                                        return None;
+                                    }
+                                    match foreign_payload_leaf(
+                                        element_text.as_str(),
+                                        &declared_records,
+                                        &declared_enums,
+                                        module_scope,
+                                        module_members,
+                                        collection.module_tree.package,
+                                        const_type_aliases,
+                                        symbols,
+                                        core_package,
+                                        &type_param_names,
+                                    ) {
+                                        Some(ForeignPayloadLeaf::Resolved(
+                                            leaf @ (sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                                _,
+                                            )
+                                            | sai_ty::typeck::body::ConstructorFieldType::Str
+                                            | sai_ty::typeck::body::ConstructorFieldType::Record(
+                                                _,
+                                            )),
+                                        )) => Some(leaf),
+                                        _ => None,
+                                    }
+                                })
+                                .collect();
+                            if let Some(leaves) = leaves {
+                                composite_tuple_elems.insert(normalized_field.clone(), leaves);
                             }
                         }
                         composite_type_texts.insert(normalized_field, normalized_ty);
@@ -14705,6 +14825,7 @@ fn scan_foreign_record_fields(
                         composite_type_defs,
                         composite_type_instantiations,
                         composite_array_elems,
+                        composite_tuple_elems,
                         composite_array_elem_params,
                         type_param_names,
                         param_fields,
@@ -16483,6 +16604,10 @@ fn check_function_body_primitive_local_block(
     let mut merged_fields = self_field_projections.cloned().unwrap_or_default();
     let mut merged_str_fields = str_self_field_projections.cloned().unwrap_or_default();
     let mut merged_nominal_fields: HashMap<HirId, sai_hir::DefId> = HashMap::new();
+    let mut merged_tuple_field_projections: HashMap<
+        HirId,
+        Vec<sai_ty::typeck::body::ConstructorFieldType>,
+    > = HashMap::new();
     let mut merged_array_field_projections: HashMap<
         HirId,
         (sai_ty::typeck::body::ConstructorArrayElem, usize),
@@ -17032,6 +17157,7 @@ fn check_function_body_primitive_local_block(
                         scan.composite_type_defs.get(field).copied(),
                         scan.composite_type_instantiations.get(field).cloned(),
                         array_elem,
+                        scan.composite_tuple_elems.get(field).cloned(),
                     )
                 })
             };
@@ -18967,6 +19093,14 @@ fn check_function_body_primitive_local_block(
                                 })
                             })
                     };
+                    let producer_tuple_elems = |field: &str| {
+                        inputs
+                            .foreign_record_scans
+                            .borrow()
+                            .as_ref()
+                            .and_then(|foreign| foreign.get(&def))
+                            .and_then(|scan| scan.composite_tuple_elems.get(field).cloned())
+                    };
                     // Non-primitive fields (`Str`, records) gate the
                     // site: every field must carry a primitive type in
                     // this slice. An instantiation-spelled field type
@@ -19083,6 +19217,56 @@ fn check_function_body_primitive_local_block(
                         };
                         Some((elem, array_len))
                     };
+                    let tuple_constructor_field_leaves = |ty: &String, field: &str| {
+                        // Tuple field elements are producer-scope facts
+                        // exactly like array elements: when the scan
+                        // resolved them in the declaring module, textual
+                        // fallback cannot reproduce that scope, so the
+                        // field is only constructible through the
+                        // producer leaves.
+                        if producer_composite_text_present(field) {
+                            return producer_tuple_elems(field);
+                        }
+                        let element_texts = parse_tuple_constructor_field_text(ty.as_str())?;
+                        element_texts
+                            .iter()
+                            .map(|element_text| {
+                                // Flat leaf spellings only in this
+                                // slice — an instantiated generic would
+                                // otherwise scan as its bare nominal
+                                // and drop its instantiation.
+                                if element_text
+                                    .chars()
+                                    .any(|ch| matches!(ch, '<' | '>' | '(' | ')' | '[' | ']'))
+                                {
+                                    return None;
+                                }
+                                let normalized_elem = sai_syntax::normalize_identifier(
+                                    element_text
+                                        .strip_prefix("r#")
+                                        .unwrap_or(element_text.as_str()),
+                                );
+                                if let Some(primitive) =
+                                    primitive_method_field_type(normalized_elem.as_str())
+                                {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                        primitive,
+                                    ))
+                                } else if normalized_elem.as_str() == "Str" && !str_type_shadowed {
+                                    Some(sai_ty::typeck::body::ConstructorFieldType::Str)
+                                } else {
+                                    inputs
+                                        .record_type_defs
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|defs| {
+                                            defs.get(normalized_elem.as_str()).copied()
+                                        })
+                                        .map(sai_ty::typeck::body::ConstructorFieldType::Record)
+                                }
+                            })
+                            .collect()
+                    };
                     let composite_fields = record_composite_fields.get(normalized_type);
                     if !all_fields.iter().all(|field| {
                         fields.contains_key(field.as_str())
@@ -19091,6 +19275,8 @@ fn check_function_body_primitive_local_block(
                                 composite.get(field.as_str()).is_some_and(|ty| {
                                     composite_field_def(ty, field.as_str()).is_some()
                                         || array_constructor_field_leaf(ty, field.as_str())
+                                            .is_some()
+                                        || tuple_constructor_field_leaves(ty, field.as_str())
                                             .is_some()
                                 })
                             })
@@ -19155,6 +19341,13 @@ fn check_function_body_primitive_local_block(
                                     elem,
                                     len: array_len,
                                 }
+                            } else if let Some(element_leaves) = composite_fields
+                                .and_then(|composite| composite.get(normalized_field.as_str()))
+                                .and_then(|ty| {
+                                    tuple_constructor_field_leaves(ty, normalized_field.as_str())
+                                })
+                            {
+                                sai_ty::typeck::body::ConstructorFieldType::Tuple(element_leaves)
                             } else if let Some(field_def) = composite_fields
                                 .and_then(|composite| composite.get(normalized_field.as_str()))
                                 .and_then(|ty| composite_field_def(ty, normalized_field.as_str()))
@@ -19411,7 +19604,7 @@ fn check_function_body_primitive_local_block(
                     );
                     let producer_leaves = producer
                         .as_ref()
-                        .and_then(|(_, leaves, _)| leaves.as_ref().cloned());
+                        .and_then(|(_, leaves, _, _)| leaves.as_ref().cloned());
                     let leaves: Option<Vec<InstantiationLeaf>> = producer_leaves.or_else(|| {
                         if producer.is_some() {
                             None
@@ -19831,7 +20024,7 @@ fn check_function_body_primitive_local_block(
                                 .find(|(field_name, _)| *field_name == normalized_field)
                             {
                                 initialized.insert(normalized_field);
-                                site_fields.push((field_sym, *leaf));
+                                site_fields.push((field_sym, leaf.clone()));
                             } else {
                                 unknown_spans.push(field_span);
                             }
@@ -20240,7 +20433,7 @@ fn check_function_body_primitive_local_block(
                                         .find(|(field_name, _)| *field_name == normalized_field)
                                     {
                                         initialized.insert(normalized_field);
-                                        site_fields.push((field_sym, *leaf));
+                                        site_fields.push((field_sym, leaf.clone()));
                                     } else {
                                         unknown_spans.push(field_span);
                                     }
@@ -20349,7 +20542,7 @@ fn check_function_body_primitive_local_block(
                                             record
                                                 .iter()
                                                 .find(|(field, _)| *field == sym)
-                                                .map(|(_, leaf)| *leaf)
+                                                .map(|(_, leaf)| leaf.clone())
                                         })
                                     } else {
                                         // Per-site pattern instantiations
@@ -20377,7 +20570,7 @@ fn check_function_body_primitive_local_block(
                                                     sai_ty::typeck::body::ConstructorFieldType::Unit
                                                 }
                                             })
-                                            .or_else(|| site.payload.get(index).copied())
+                                            .or_else(|| site.payload.get(index).cloned())
                                     };
                                     let Some(sai_ty::typeck::body::ConstructorFieldType::Record(
                                         leaf_def,
@@ -20592,7 +20785,7 @@ fn check_function_body_primitive_local_block(
                                 .find(|(field_name, _)| *field_name == normalized_field)
                             {
                                 initialized.insert(normalized_field);
-                                site_fields.push((field_sym, *leaf));
+                                site_fields.push((field_sym, leaf.clone()));
                             } else {
                                 unknown_spans.push(field_span);
                             }
@@ -20689,10 +20882,10 @@ fn check_function_body_primitive_local_block(
                                     record
                                         .iter()
                                         .find(|(field, _)| *field == sym)
-                                        .map(|(_, leaf)| *leaf)
+                                        .map(|(_, leaf)| leaf.clone())
                                 })
                             } else {
-                                site.payload.get(index).copied()
+                                site.payload.get(index).cloned()
                             };
                             let Some(sai_ty::typeck::body::ConstructorFieldType::Record(leaf_def)) =
                                 leaf
@@ -20973,10 +21166,10 @@ fn check_function_body_primitive_local_block(
                                 record
                                     .iter()
                                     .find(|(field, _)| *field == sym)
-                                    .map(|(_, leaf)| *leaf)
+                                    .map(|(_, leaf)| leaf.clone())
                             })
                         } else {
-                            site.payload.get(index).copied()
+                            site.payload.get(index).cloned()
                         };
                         let Some(sai_ty::typeck::body::ConstructorFieldType::Record(leaf_def)) =
                             leaf
@@ -21210,7 +21403,7 @@ fn check_function_body_primitive_local_block(
                                     base_instantiation,
                                 );
                                 let elem = if let Some(array_elem) =
-                                    producer.as_ref().and_then(|(_, _, array_elem)| *array_elem)
+                                    producer.as_ref().and_then(|(_, _, array_elem, _)| *array_elem)
                                 {
                                     array_elem
                                 } else if producer.is_some() {
@@ -21233,6 +21426,60 @@ fn check_function_body_primitive_local_block(
                         {
                             merged_array_field_projections
                                 .insert(expression.hir_id, (array_elem, array_len));
+                        } else if let Some(element_leaves) = record_composite_fields
+                            .get(record_name)
+                            .and_then(|composite| composite.get(normalized.as_str()))
+                            .and_then(|ty| {
+                                // Tuple-typed record fields (`pair:
+                                // (I32, Bool)`): the element leaves are
+                                // producer-scope facts exactly like array
+                                // elements — the scan resolved them in
+                                // the declaring module, so a producer
+                                // identity without tuple leaves gates
+                                // rather than resolving consumer-side,
+                                // where imports cannot reconstruct the
+                                // producer's scope. Nominal, nested-
+                                // composite, and type-parameter elements
+                                // stay gated in this slice.
+                                let producer = foreign_composite_field_identity(
+                                    record_name,
+                                    normalized.as_str(),
+                                    &generic_instantiations,
+                                    None,
+                                );
+                                if let Some(leaves) = producer
+                                    .as_ref()
+                                    .and_then(|(_, _, _, tuple_elems)| tuple_elems.clone())
+                                {
+                                    return Some(leaves);
+                                }
+                                if producer.is_some() {
+                                    return None;
+                                }
+                                let element_texts =
+                                    parse_tuple_constructor_field_text(ty.as_str())?;
+                                element_texts
+                                    .iter()
+                                    .map(|element| {
+                                        if let Some(primitive) =
+                                            primitive_method_field_type(element.as_str())
+                                        {
+                                            Some(
+                                                sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                                    primitive,
+                                                ),
+                                            )
+                                        } else if element.as_str() == "Str" && !str_type_shadowed
+                                        {
+                                            Some(sai_ty::typeck::body::ConstructorFieldType::Str)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                        {
+                            merged_tuple_field_projections.insert(expression.hir_id, element_leaves);
                         } else if let Some(nominal_def) = record_composite_fields
                             .get(record_name)
                             .and_then(|composite| composite.get(normalized.as_str()))
@@ -21288,10 +21535,10 @@ fn check_function_body_primitive_local_block(
                                 );
                                 let producer_def = producer
                                     .as_ref()
-                                    .and_then(|(def, _, _)| def.as_ref().copied());
+                                    .and_then(|(def, _, _, _)| def.as_ref().copied());
                                 let producer_leaves = producer
                                     .as_ref()
-                                    .and_then(|(_, leaves, _)| leaves.as_ref().cloned());
+                                    .and_then(|(_, leaves, _, _)| leaves.as_ref().cloned());
                                 if producer.is_none()
                                     && !records.contains_key(base.as_str())
                                     && !enum_variant_order.contains_key(base.as_str())
@@ -21377,6 +21624,43 @@ fn check_function_body_primitive_local_block(
                     // projection itself.
                     for (init_id, binding) in &projection_copy_inits {
                         if composite_initial_bindings.contains_key(binding) {
+                            continue;
+                        }
+                        if let Some(element_leaves) = merged_tuple_field_projections.get(init_id) {
+                            // `let pair = r.pair` — a copy of a
+                            // tuple-typed field projection seeds the
+                            // tuple shape element-wise, so `.0` indexes
+                            // the bound copy exactly like the projection
+                            // itself.
+                            let element_shapes: Option<Vec<_>> = element_leaves
+                                .iter()
+                                .map(|leaf| match leaf {
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                        primitive,
+                                    ) => Some(
+                                        sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                                            *primitive,
+                                        ),
+                                    ),
+                                    sai_ty::typeck::body::ConstructorFieldType::Str => {
+                                        Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+                                    }
+                                    sai_ty::typeck::body::ConstructorFieldType::Record(def) => {
+                                        Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                            *def,
+                                        ))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(element_shapes) = element_shapes {
+                                composite_initial_bindings.insert(
+                                    *binding,
+                                    sai_ty::typeck::body::CompositeBindingShape::Tuple(
+                                        element_shapes,
+                                    ),
+                                );
+                            }
                             continue;
                         }
                         let Some((elem, len)) =
@@ -23289,6 +23573,11 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(merged_array_field_projections.clone())
     };
+    *inputs.tuple_field_projections.borrow_mut() = if merged_tuple_field_projections.is_empty() {
+        None
+    } else {
+        Some(merged_tuple_field_projections.clone())
+    };
     *inputs.array_filled_sites.borrow_mut() = if array_filled_sites.is_empty() {
         None
     } else {
@@ -24131,6 +24420,7 @@ fn check_function_body_primitive_local_block(
             enum_variant_counts: Some(&enum_variant_counts),
             nominal_field_projections: Some(&merged_nominal_fields),
             array_field_projections: Some(&merged_array_field_projections),
+            tuple_field_projections: Some(&merged_tuple_field_projections),
             array_filled_sites: Some(&array_filled_sites),
             str_bindings: Some(&str_admissions.locals),
             str_annotations: Some(&str_admissions.annotations),
@@ -24499,6 +24789,11 @@ fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
         // it does for a path. The corpus's dominant `unwrap` receiver
         // shape is this chain.
         ExprKind::Index(base, _) => primitive_method_receiver_is_chain(base),
+        // A tuple-projection receiver — `pair.0.abs()` — chains exactly
+        // like the indexed walk: the kernel types the projection
+        // through the composite tuple's element type, so the receiver
+        // leaf is as known as it is for a path.
+        ExprKind::TupleField { base, .. } => primitive_method_receiver_is_chain(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {
@@ -24527,6 +24822,7 @@ fn primitive_method_receiver_root_path<'hir>(expression: &HirExpr<'hir>) -> Opti
         // leaf through the projection tables either way.
         ExprKind::Field { base, .. } => primitive_method_receiver_root_path(base),
         ExprKind::Index(base, _) => primitive_method_receiver_root_path(base),
+        ExprKind::TupleField { base, .. } => primitive_method_receiver_root_path(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {
@@ -24736,6 +25032,12 @@ fn primitive_match_scrutinee_shape_is_supported(
     primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
 ) -> bool {
     match scrutinee.kind {
+        // Direct scalar literals type through their family defaults in
+        // the kernel: `match 0 { .. }` checks patterns at `I64`, while
+        // bool/byte/char literals already carry fixed types. Float and
+        // no-head-pattern numeric scrutinees need literal-variable
+        // inference the primitive match slice cannot represent yet.
+        ExprKind::Lit(Lit::Bool(_) | Lit::Char(_) | Lit::Byte(_) | Lit::Int { .. }) => true,
         // Operator expressions admit like any value expression — the
         // kernel's operand funnel types them, so over-admission falls
         // back to the gate rather than misdiagnosing.
@@ -25387,6 +25689,38 @@ fn primitive_logical_init_operand_shape_is_supported(
     };
     match operand.kind {
         ExprKind::Path(_) | ExprKind::Field { .. } => is_preceding_or_field(operand),
+        // Indexed and tuple-projection operands — `xs[0] and ready`,
+        // `pair.1 or fallback` — admit like the condition positions do:
+        // the base chain roots in a preceding binding and the kernel
+        // types the element through the same operand probe, applying
+        // the `Bool` requirement there.
+        ExprKind::Index(base, index) => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_nested_operand_shape_is_supported(
+                index,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            )
+        }
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         ExprKind::Lit(Lit::Bool(_)) => true,
         // Non-`Bool` literals can never hold in a logical operand — the
         // shape is admitted only so the checker diagnoses it.
@@ -26161,11 +26495,18 @@ fn primitive_projection_base_shape_is_supported(
         ExprKind::Call { base: None, .. } => {
             direct_call_signatures.is_some_and(|signatures| signatures.contains_key(&base.hir_id))
         }
-        ExprKind::Field { .. } => inputs
-            .array_field_projections
-            .borrow()
-            .as_ref()
-            .is_some_and(|fields| fields.contains_key(&base.hir_id)),
+        ExprKind::Field { .. } => {
+            inputs
+                .array_field_projections
+                .borrow()
+                .as_ref()
+                .is_some_and(|fields| fields.contains_key(&base.hir_id))
+                || inputs
+                    .tuple_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&base.hir_id))
+        }
         _ => false,
     }
 }
@@ -26329,6 +26670,11 @@ fn primitive_value_expression_shape_is_supported(
                     .is_some_and(|fields| fields.contains_key(&init.hir_id))
                 || inputs
                     .array_field_projections
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(&init.hir_id))
+                || inputs
+                    .tuple_field_projections
                     .borrow()
                     .as_ref()
                     .is_some_and(|fields| fields.contains_key(&init.hir_id))
@@ -29456,6 +29802,18 @@ fn primitive_if_condition_shape_is_supported(
                 primitive_types,
             )
         }
+        // `if pair.1` — a tuple-projection condition admits exactly like
+        // the indexed case: the base chain roots in a preceding binding
+        // and the kernel types the element, applying the `Bool`
+        // requirement there. The projection carries no index operand to
+        // validate.
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         // A `Bool` call — `if is_ready()` or `if s.is_empty()` — checks as an
         // operand leaf the same way the checker's condition evaluation types it.
         ExprKind::Call { .. } => primitive_direct_call_operand_shape_is_supported(
@@ -29489,6 +29847,33 @@ fn primitive_if_condition_shape_is_supported(
                 unknown_self_fields,
                 direct_call_signatures,
                 primitive_types,
+            ),
+            ExprKind::Index(base, index) => {
+                primitive_projection_base_shape_is_supported(
+                    base,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    direct_call_signatures,
+                ) && primitive_nested_operand_shape_is_supported(
+                    index,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                    self_field_projections,
+                    unknown_self_fields,
+                    direct_call_signatures,
+                    primitive_types,
+                )
+            }
+            ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
             ),
             // `not` operands recurse shallowly — the checker runs the shared
             // logical-operand machinery, so `not not`, `not true`, and nested
@@ -50894,6 +51279,8 @@ struct CurrentOwnerInputs {
     array_field_projections: std::cell::RefCell<
         Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
     >,
+    tuple_field_projections:
+        std::cell::RefCell<Option<HashMap<HirId, Vec<sai_ty::typeck::body::ConstructorFieldType>>>>,
     array_filled_sites: std::cell::RefCell<
         Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
     >,
@@ -50996,6 +51383,13 @@ struct ForeignRecordScan {
     // account for producer declarations, imports, and transparent aliases
     // that shadow prelude spellings.
     composite_array_elems: HashMap<String, sai_ty::typeck::body::ConstructorArrayElem>,
+    // Flat tuple element leaves resolved in the declaring module's scope,
+    // in tuple order. The same producer discipline as array elements:
+    // primitive, `Str`, and nominal leaves already account for producer
+    // declarations, imports, and shadowing, so consumers never re-resolve
+    // the spellings. Type-parameter, unit, and nested-composite elements
+    // stay absent in this slice — their fields simply do not scan.
+    composite_tuple_elems: HashMap<String, Vec<sai_ty::typeck::body::ConstructorFieldType>>,
     // Array fields whose element is exactly one of the record's type
     // parameters (field name → parameter index). The scan is
     // body-independent, so consumers substitute the element through the
@@ -51066,7 +51460,7 @@ fn substitute_foreign_payload_leaf(
     instantiation: Option<&Vec<InstantiationLeaf>>,
 ) -> Option<sai_ty::typeck::body::ConstructorFieldType> {
     match leaf {
-        ForeignPayloadLeaf::Resolved(leaf) => Some(*leaf),
+        ForeignPayloadLeaf::Resolved(leaf) => Some(leaf.clone()),
         ForeignPayloadLeaf::Param(index) => match instantiation.and_then(|inst| inst.get(*index)) {
             Some(InstantiationLeaf::Primitive(primitive)) => Some(
                 sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive),
@@ -58568,6 +58962,7 @@ impl RootDatabase {
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
             array_field_projections: std::cell::RefCell::new(None),
+            tuple_field_projections: std::cell::RefCell::new(None),
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
             str_type_shadowed: std::cell::RefCell::new(false),
@@ -92508,6 +92903,7 @@ property "shared"() {}
                 enum_variant_counts: None,
                 nominal_field_projections: None,
                 array_field_projections: None,
+                tuple_field_projections: None,
                 array_filled_sites: None,
                 str_bindings: None,
                 str_annotations: None,
@@ -120678,7 +121074,8 @@ property "shared"() {}
         assert_eq!(owners.len(), 42);
 
         for index in [
-            0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 16, 17, 19, 20, 23, 26, 29, 31, 32, 33, 34, 35, 39, 40,
+            0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 15, 16, 17, 19, 20, 23, 26, 29, 31, 32, 33, 34, 35,
+            39, 40,
         ] {
             let check = owners[index]
                 .body_type_check()
@@ -120732,11 +121129,12 @@ property "shared"() {}
                         .iter()
                         .all(|diagnostic| diagnostic.code == sai_diagnostics::Code::TypeMismatch)
         ));
-        // Tail-position matches outside the slice stay gated; the
-        // statement-position matches (owners 19 and 35) are unit-expected
-        // positions (spec 6.25.1), so their bare arm bodies check against
-        // `()` and discard per 6.25.2 — they moved to the supported set.
-        for index in [15, 18, 21, 41] {
+        // Tail-position matches outside the slice stay gated; the literal
+        // scrutinee (owner 15) and the statement-position matches (owners
+        // 19 and 35) moved to the supported set — statement matches are
+        // unit-expected positions (spec 6.25.1), so their bare arm bodies
+        // check against `()` and discard per 6.25.2.
+        for index in [18, 21, 41] {
             let check = owners[index]
                 .body_type_check()
                 .expect("match shapes outside the slice are gated");
