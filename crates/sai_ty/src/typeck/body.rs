@@ -112,6 +112,11 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
     pub array_field_projections: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
+    /// Tuple-typed record-field projections keyed by the field
+    /// expression — `r.pair` interns its element leaves into the
+    /// composite arena exactly like an array-typed field projection
+    /// does, so `.0` indexes through the usual tuple machinery.
+    pub tuple_field_projections: Option<&'a HashMap<HirId, Vec<ConstructorFieldType>>>,
     pub array_filled_sites: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
@@ -213,8 +218,10 @@ pub struct RecordConstructorSite {
 
 /// A record constructor field's type: primitive fields check against
 /// their coercion type, `Str` fields against the string initializer
-/// rules.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// rules. Tuple fields carry their element leaves recursively — the
+/// scan restricts admission to flat scalar elements, so the recursion
+/// only nests where later slices deliberately admit it.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConstructorFieldType {
     Primitive(PrimTy),
     Str,
@@ -224,6 +231,7 @@ pub enum ConstructorFieldType {
         elem: ConstructorArrayElem,
         len: usize,
     },
+    Tuple(Vec<ConstructorFieldType>),
 }
 
 /// Flat element leaf of an array-typed constructor field: nested
@@ -239,20 +247,22 @@ pub enum ConstructorArrayElem {
 /// The `LocalType` a constructor leaf type installs for a binding:
 /// primitives are concrete literal families, `Str` and nominal leaves
 /// carry their identities.
-fn local_type_of_leaf(leaf: ConstructorFieldType) -> LocalType {
+fn local_type_of_leaf(leaf: &ConstructorFieldType) -> LocalType {
     match leaf {
-        ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
+        ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(*primitive),
         ConstructorFieldType::Str => LocalType::Str,
-        ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-        ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => LocalType::Error(None),
+        ConstructorFieldType::Record(def) => LocalType::Nominal(*def),
+        ConstructorFieldType::Array { .. }
+        | ConstructorFieldType::Tuple(_)
+        | ConstructorFieldType::Unit => LocalType::Error(None),
     }
 }
 
 /// The primitive family of a leaf, when it is one — literal payload
 /// patterns only check against primitive positions; other leaves gate.
-fn primitive_of_leaf(leaf: ConstructorFieldType) -> Option<PrimTy> {
+fn primitive_of_leaf(leaf: &ConstructorFieldType) -> Option<PrimTy> {
     match leaf {
-        ConstructorFieldType::Primitive(primitive) => Some(primitive),
+        ConstructorFieldType::Primitive(primitive) => Some(*primitive),
         _ => None,
     }
 }
@@ -1262,7 +1272,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     if argument.name.is_some() {
                         return Err(());
                     }
-                    self.check_constructor_leaf(argument.expr, *primitive)?;
+                    self.check_constructor_leaf(argument.expr, primitive)?;
                 }
                 self.record_expression_type(tail.hir_id, LocalType::Nominal(expected));
                 return Ok(());
@@ -3264,7 +3274,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-                    ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                    ConstructorFieldType::Array { .. }
+                    | ConstructorFieldType::Tuple(_)
+                    | ConstructorFieldType::Unit => {
                         return Err(());
                     }
                 };
@@ -3648,7 +3660,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             }
                             ConstructorFieldType::Str => LocalType::Str,
                             ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-                            ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                            ConstructorFieldType::Array { .. }
+                            | ConstructorFieldType::Tuple(_)
+                            | ConstructorFieldType::Unit => {
                                 return Err(());
                             }
                         };
@@ -10479,7 +10493,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(primitive),
                     ConstructorFieldType::Str => LocalType::Str,
                     ConstructorFieldType::Record(def) => LocalType::Nominal(def),
-                    ConstructorFieldType::Array { .. } | ConstructorFieldType::Unit => {
+                    ConstructorFieldType::Array { .. }
+                    | ConstructorFieldType::Tuple(_)
+                    | ConstructorFieldType::Unit => {
                         return Err(());
                     }
                 };
@@ -10921,6 +10937,25 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         let array_type = LocalType::Composite(index);
                         self.record_expression_type(init.hir_id, array_type);
                         array_type
+                    } else if let Some(elements) = self
+                        .input
+                        .tuple_field_projections
+                        .and_then(|fields| fields.get(&init.hir_id))
+                    {
+                        // `r.pair` reads a tuple-typed record field as
+                        // the composite tuple its element leaves spell —
+                        // `r.pair.0` then indexes it through the usual
+                        // tuple projection machinery.
+                        let element_types = elements
+                            .iter()
+                            .map(|element| self.intern_constructor_leaf(element))
+                            .collect::<Vec<_>>();
+                        let index = self.composite_types.len();
+                        self.composite_types
+                            .push(CompositeType::Tuple(element_types));
+                        let tuple_type = LocalType::Composite(index);
+                        self.record_expression_type(init.hir_id, tuple_type);
+                        tuple_type
                     } else {
                         match self
                             .input
@@ -11284,7 +11319,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                 let alt_map: std::collections::HashMap<
                                     sai_hir::BindingId,
                                     ConstructorFieldType,
-                                > = bindings.iter().copied().collect();
+                                > = bindings.iter().cloned().collect();
                                 match &binding_map {
                                     None => binding_map = Some(alt_map),
                                     Some(expected_map) if *expected_map == alt_map => {}
@@ -11464,7 +11499,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 PatKind::Lit(literal) => {
                                                     alternative_constrains = true;
                                                     let Some(primitive) =
-                                                        primitive_of_leaf(payload_type)
+                                                        primitive_of_leaf(&payload_type)
                                                     else {
                                                         return Err(());
                                                     };
@@ -11484,7 +11519,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                             return Err(());
                                                         };
                                                         let Some(primitive) =
-                                                            primitive_of_leaf(payload_type)
+                                                            primitive_of_leaf(&payload_type)
                                                         else {
                                                             return Err(());
                                                         };
@@ -11508,7 +11543,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             let alt_map: std::collections::HashMap<
                                 sai_hir::BindingId,
                                 ConstructorFieldType,
-                            > = alternative_bindings.iter().copied().collect();
+                            > = alternative_bindings.iter().cloned().collect();
                             if !bindings_inconsistent {
                                 match &or_binding_map {
                                     None => {
@@ -11517,7 +11552,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                                 *binding,
                                                 self.known_bindings.insert(
                                                     *binding,
-                                                    local_type_of_leaf(*payload_type),
+                                                    local_type_of_leaf(&payload_type),
                                                 ),
                                             ));
                                         }
@@ -11738,7 +11773,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                     return Err(());
                                 }
                                 arm_covers = false;
-                                let Some(primitive) = primitive_of_leaf(payload_type) else {
+                                let Some(primitive) = primitive_of_leaf(&payload_type) else {
                                     return Err(());
                                 };
                                 self.check_match_literal_pattern(
@@ -11777,7 +11812,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                             return Err(());
                                         }
                                         arm_covers = false;
-                                        let Some(primitive) = primitive_of_leaf(payload_type)
+                                        let Some(primitive) = primitive_of_leaf(&payload_type)
                                         else {
                                             return Err(());
                                         };
@@ -11804,7 +11839,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                                             let PatKind::Lit(literal) = s.kind else {
                                                 return Err(());
                                             };
-                                            let Some(primitive) = primitive_of_leaf(payload_type)
+                                            let Some(primitive) = primitive_of_leaf(&payload_type)
                                             else {
                                                 return Err(());
                                             };
@@ -11819,7 +11854,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                             installed.push((
                                 binding,
                                 self.known_bindings
-                                    .insert(binding, local_type_of_leaf(payload_type)),
+                                    .insert(binding, local_type_of_leaf(&payload_type)),
                             ));
                         }
                         if arm.guard.is_none() && lit_checks.len() == 1 {
@@ -12002,7 +12037,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // from validating. Literal positions are primitive
                         // only — a literal at a nominal position gates
                         // with the nominal-display slice.
-                        if let Some(primitive) = primitive_of_leaf(payload_type) {
+                        if let Some(primitive) = primitive_of_leaf(&payload_type) {
                             let _ = self.check_match_literal_pattern(
                                 literal,
                                 arg.pat.hir_id,
@@ -12023,7 +12058,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         // literals; deeper sub-patterns skip soft.
                         if let Some(sub) = sub {
                             if let PatKind::Lit(literal) = sub.kind {
-                                if let Some(primitive) = primitive_of_leaf(payload_type) {
+                                if let Some(primitive) = primitive_of_leaf(&payload_type) {
                                     let _ = self.check_match_literal_pattern(
                                         literal, sub.hir_id, primitive,
                                     );
@@ -12035,7 +12070,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         installed.push((
                             binding,
                             self.known_bindings
-                                .insert(binding, local_type_of_leaf(payload_type)),
+                                .insert(binding, local_type_of_leaf(&payload_type)),
                         ));
                         bindings.push((binding, payload_type));
                     }
@@ -13370,26 +13405,60 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     /// checks its fields recursively. Mismatches gate rather than
     /// misdiagnose: their diagnostic needs nominal type display, a
     /// later slice.
-    fn check_constructor_leaf(
-        &mut self,
-        expr: &'hir Expr<'hir>,
-        expected: ConstructorFieldType,
-    ) -> Result<(), ()> {
-        match expected {
+    /// Intern a constructor leaf into the kernel's inference
+    /// representation: scalars carry their direct local types, composite
+    /// leaves intern into the composite arena element-wise. Tuple leaves
+    /// recurse, so a nested shape admitted by a later slice keeps its
+    /// structure; the scan currently admits flat scalar elements only.
+    fn intern_constructor_leaf(&mut self, leaf: &ConstructorFieldType) -> LocalType {
+        match leaf {
+            ConstructorFieldType::Primitive(primitive) => LocalType::Concrete(*primitive),
+            ConstructorFieldType::Str => LocalType::Str,
+            ConstructorFieldType::Record(def) => LocalType::Nominal(*def),
+            ConstructorFieldType::Unit => {
+                let index = self.composite_types.len();
+                self.composite_types.push(CompositeType::Tuple(Vec::new()));
+                LocalType::Composite(index)
+            }
             ConstructorFieldType::Array { elem, len } => {
                 let elem_type = match elem {
-                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
+                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(*primitive),
                     ConstructorArrayElem::Str => LocalType::Str,
-                    ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
+                    ConstructorArrayElem::Record(def) => LocalType::Nominal(*def),
                 };
                 let index = self.composite_types.len();
                 self.composite_types.push(CompositeType::Array {
                     elem: elem_type,
-                    len,
+                    len: *len,
                 });
-                self.check_value_against_local_type(expr, LocalType::Composite(index))
+                LocalType::Composite(index)
             }
-            ConstructorFieldType::Primitive(primitive) => self.check_expr_expected(expr, primitive),
+            ConstructorFieldType::Tuple(elements) => {
+                let element_types = elements
+                    .iter()
+                    .map(|element| self.intern_constructor_leaf(element))
+                    .collect::<Vec<_>>();
+                let index = self.composite_types.len();
+                self.composite_types
+                    .push(CompositeType::Tuple(element_types));
+                LocalType::Composite(index)
+            }
+        }
+    }
+
+    fn check_constructor_leaf(
+        &mut self,
+        expr: &'hir Expr<'hir>,
+        expected: &ConstructorFieldType,
+    ) -> Result<(), ()> {
+        match expected {
+            ConstructorFieldType::Array { .. } | ConstructorFieldType::Tuple(_) => {
+                let local_type = self.intern_constructor_leaf(expected);
+                self.check_value_against_local_type(expr, local_type)
+            }
+            ConstructorFieldType::Primitive(primitive) => {
+                self.check_expr_expected(expr, *primitive)
+            }
             // The unit literal is the only unit value — it trivially
             // satisfies the leaf. Anything else either is a certain
             // mismatch whose diagnostic needs unit display (a later
@@ -13412,7 +13481,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     this.errors.push(PrimitiveBodyError {
                         node: expr.hir_id,
                         kind: PrimitiveBodyErrorKind::NominalTypeMismatch {
-                            expected: def,
+                            expected: *def,
                             found: operand,
                         },
                     });
@@ -13480,7 +13549,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     },
                     _ => return Err(()),
                 };
-                if found == LocalType::Nominal(def) {
+                if found == LocalType::Nominal(*def) {
                     return Ok(());
                 }
                 // The leaf typed exactly as something else — a certain
@@ -13540,11 +13609,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             let Some(field_sym) = field_sym else {
                 continue;
             };
-            let Some((_, expected)) = site
-                .fields
-                .iter()
-                .find(|(name, _)| *name == field_sym)
-                .map(|(name, ty)| (*name, *ty))
+            let Some((_, expected)) = site.fields.iter().find(|(name, _)| *name == field_sym)
             else {
                 continue;
             };
@@ -14262,7 +14327,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 if argument.name.is_some() {
                     return Err(());
                 }
-                self.check_constructor_leaf(argument.expr, *expected)?;
+                self.check_constructor_leaf(argument.expr, expected)?;
             }
             return Ok(LocalType::Nominal(def));
         }
@@ -14464,9 +14529,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return record
                 .iter()
                 .find(|(field, _)| *field == sym)
-                .map(|(_, leaf)| *leaf);
+                .map(|(_, leaf)| leaf.clone());
         }
-        site.payload.get(index).copied()
+        site.payload.get(index).cloned()
     }
 
     /// Checks the arguments of a record-shaped variant construction:
@@ -14503,7 +14568,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             let Some((_, expected)) = fields.iter().find(|(sym, _)| *sym == field_sym) else {
                 continue;
             };
-            self.check_constructor_leaf(argument.expr, *expected)?;
+            self.check_constructor_leaf(argument.expr, expected)?;
         }
         Ok(())
     }
