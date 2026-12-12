@@ -43012,3 +43012,98 @@ fn structural_tuple_and_array_equality_checks() {
         );
     }
 }
+
+#[test]
+fn unary_projection_operands_check_across_positions() {
+    // Unary `-`/`~` with indexed and tuple-projection operands —
+    // `-xs[0]`, `~t.1` — type across tail, initializer, call-argument,
+    // and nested operand positions: the scan keys the projection base
+    // chain wherever a known field counts, the kernel mirrors admit
+    // the projection leaf shape, and the unary fast path types the
+    // element through the shared operand probe exactly like the field
+    // fast path reads a declared field type.
+    for (label, source) in [
+        (
+            "negation-indexed-tail",
+            "pub fn f(arr: Array<I32, 4>) -> I32 {\n-arr[0]\n}\n",
+        ),
+        (
+            "negation-tuple-tail",
+            "pub fn f(t: (I32, I32)) -> I32 {\n-t.0\n}\n",
+        ),
+        (
+            "negation-initializer",
+            "pub fn f(arr: Array<I32, 4>) -> I32 {\nlet x = -arr[0]\nx\n}\n",
+        ),
+        (
+            "negation-call-argument",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(-arr[0])\n}\n",
+        ),
+        (
+            "bitnot-indexed-tail",
+            "pub fn f(arr: Array<I32, 4>) -> I32 {\n~arr[0]\n}\n",
+        ),
+        (
+            "bitnot-tuple-initializer",
+            "pub fn f(t: (I32, I32)) -> I32 {\nlet x = ~t.1\nx\n}\n",
+        ),
+        (
+            "bitnot-call-argument",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(~arr[0])\n}\n",
+        ),
+        (
+            "negation-float-element",
+            "pub fn f(arr: Array<F64, 4>) -> F64 {\n-arr[0]\n}\n",
+        ),
+        (
+            "bitnot-byte-element",
+            "pub fn f(arr: Array<Byte, 4>) -> Byte {\n~arr[0]\n}\n",
+        ),
+        (
+            "negation-deeply-nested",
+            "pub fn f(m: Array<Array<Array<I32, 2>, 2>, 2>) -> I32 {\n-m[0][0][1]\n}\n",
+        ),
+        (
+            "negation-in-comparison",
+            "pub fn f(arr: Array<I32, 4>) -> Bool {\n-arr[0] < 0\n}\n",
+        ),
+        (
+            "negation-in-arithmetic",
+            "pub fn f(arr: Array<I32, 4>) -> I32 {\n-arr[0] + 10\n}\n",
+        ),
+        (
+            "negation-in-condition",
+            "pub fn f(arr: Array<I32, 4>) -> I32 {\nif -arr[0] < 0 { 1 } else { 2 }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Operator-trait exactness carries over from the operand probe: a
+    // `Bool` element supports neither `Neg` nor `BitNot`, and an
+    // unsigned element has no `Neg` impl — both report
+    // OPERATOR_NOT_SUPPORTED exactly like the path operands do.
+    for (label, source) in [
+        (
+            "negation-bool-element",
+            "pub fn f(arr: Array<Bool, 4>) -> I32 {\n-arr[0]\n}\n",
+        ),
+        (
+            "bitnot-bool-element",
+            "pub fn f(arr: Array<Bool, 4>) -> I32 {\n~arr[0]\n}\n",
+        ),
+        (
+            "negation-unsigned-element",
+            "pub fn f(arr: Array<U32, 4>) -> U32 {\n-arr[0]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("OPERATOR_NOT_SUPPORTED"),
+            "{label} should diagnose exactly: {stdout}"
+        );
+    }
+}

@@ -8146,6 +8146,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match (operator, operand.kind) {
             (_, ExprKind::Path(_)) => true,
             (_, ExprKind::Field { .. }) => self.self_field_leaf_is_admissible(operand),
+            // `-xs[0]`/`~t.0` — a projection operand of the arithmetic
+            // unary operators types its element through the shared
+            // operand probe in the unary fast path, so the shape
+            // admission is shape-only here exactly like the logical
+            // mirror's projection leaves.
+            (UnOp::Neg | UnOp::BitNot, ExprKind::Index(..) | ExprKind::TupleField { .. }) => true,
             (UnOp::BitNot, ExprKind::Lit(literal)) => matches!(
                 primitive_literal_kind(literal),
                 Some(PrimitiveLiteralKind::Integer | PrimitiveLiteralKind::Byte)
@@ -8352,13 +8358,21 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 }
                 ExprKind::Unary(operator, operand)
                     if matches!(operator, UnOp::Neg | UnOp::BitNot)
-                        && matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. }) =>
+                        && matches!(
+                            operand.kind,
+                            ExprKind::Path(_)
+                                | ExprKind::Field { .. }
+                                | ExprKind::Index(..)
+                                | ExprKind::TupleField { .. }
+                        ) =>
                 {
                     match (operator, operand.kind) {
-                        (UnOp::Neg, ExprKind::Path(_)) => {
+                        (UnOp::Neg, ExprKind::Path(_))
+                        | (UnOp::Neg, ExprKind::Index(..) | ExprKind::TupleField { .. }) => {
                             self.check_direct_call_neg_path(operand, expression.hir_id)?
                         }
-                        (_, ExprKind::Path(_)) => {
+                        (_, ExprKind::Path(_))
+                        | (_, ExprKind::Index(..) | ExprKind::TupleField { .. }) => {
                             self.check_bitwise_not_path(operand, expression.hir_id)?
                         }
                         // `-self.f`/`~self.f` in tail position evaluate the
@@ -15271,6 +15285,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         operand: &'hir Expr<'hir>,
         expression: HirId,
     ) -> Result<LocalType, ()> {
+        // `-xs[0]`/`~t.0` — a projection operand reads its concrete
+        // element type through the shared operand probe exactly like
+        // the field fast path reads the declared field type: a
+        // container element carries no literal variable and no binding
+        // cycle, so the deferral machinery below does not apply.
+        if matches!(
+            operand.kind,
+            ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) {
+            let local_type = self.check_operand_local_type(operand)?;
+            let operand_type = self
+                .concrete_local_type(local_type)
+                .filter(|primitive| supports_primitive_literal(*primitive))
+                .ok_or(())?;
+            if !is_bitwise_primitive(operand_type) {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression,
+                    kind: PrimitiveBodyErrorKind::UnaryOperatorNotSupported {
+                        operator: UnOp::BitNot,
+                        operand: operand_type,
+                    },
+                });
+            }
+            return Ok(LocalType::Concrete(operand_type));
+        }
         let source_type = self.check_local_path(operand)?;
         if self.const_path_local_type(operand).is_none() {
             let source_binding = self.plain_local_path_binding(operand).ok_or(())?;
@@ -15344,6 +15383,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         operand: &'hir Expr<'hir>,
         expression: HirId,
     ) -> Result<LocalType, ()> {
+        // `-xs[0]`/`~t.0` — a projection operand reads its concrete
+        // element type through the shared operand probe exactly like
+        // the field fast path reads the declared field type: a
+        // container element carries no literal variable and no binding
+        // cycle, so the deferral machinery below does not apply.
+        if matches!(
+            operand.kind,
+            ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) {
+            let local_type = self.check_operand_local_type(operand)?;
+            let operand_type = self
+                .concrete_local_type(local_type)
+                .filter(|primitive| supports_primitive_literal(*primitive))
+                .ok_or(())?;
+            if !is_neg_primitive(operand_type) {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression,
+                    kind: PrimitiveBodyErrorKind::UnaryOperatorNotSupported {
+                        operator: UnOp::Neg,
+                        operand: operand_type,
+                    },
+                });
+            }
+            return Ok(LocalType::Concrete(operand_type));
+        }
         let source_type = self.check_local_path(operand)?;
         if self.const_path_local_type(operand).is_none() {
             let source_binding = self.plain_local_path_binding(operand).ok_or(())?;
@@ -15401,6 +15465,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         operand: &'hir Expr<'hir>,
         expression: HirId,
     ) -> Result<(LocalType, bool), ()> {
+        // `-xs[0]`/`~t.0` — a projection operand reads its concrete
+        // element type through the shared operand probe exactly like
+        // the field fast path reads the declared field type: a
+        // container element carries no literal variable and no binding
+        // cycle, so the deferral machinery below does not apply.
+        if matches!(
+            operand.kind,
+            ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) {
+            let local_type = self.check_operand_local_type(operand)?;
+            let operand_type = self
+                .concrete_local_type(local_type)
+                .filter(|primitive| supports_primitive_literal(*primitive))
+                .ok_or(())?;
+            if !is_neg_primitive(operand_type) {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression,
+                    kind: PrimitiveBodyErrorKind::UnaryOperatorNotSupported {
+                        operator: UnOp::Neg,
+                        operand: operand_type,
+                    },
+                });
+            }
+            return Ok((LocalType::Concrete(operand_type), false));
+        }
         // `-self.f` reads the field's declared type — a concrete type, so
         // the literal-variable deferral and binding cycle guard below do
         // not apply.
@@ -15475,6 +15564,31 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         operand: &'hir Expr<'hir>,
         expression: HirId,
     ) -> Result<(LocalType, bool), ()> {
+        // `-xs[0]`/`~t.0` — a projection operand reads its concrete
+        // element type through the shared operand probe exactly like
+        // the field fast path reads the declared field type: a
+        // container element carries no literal variable and no binding
+        // cycle, so the deferral machinery below does not apply.
+        if matches!(
+            operand.kind,
+            ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) {
+            let local_type = self.check_operand_local_type(operand)?;
+            let operand_type = self
+                .concrete_local_type(local_type)
+                .filter(|primitive| supports_primitive_literal(*primitive))
+                .ok_or(())?;
+            if !is_bitwise_primitive(operand_type) {
+                self.errors.push(PrimitiveBodyError {
+                    node: expression,
+                    kind: PrimitiveBodyErrorKind::UnaryOperatorNotSupported {
+                        operator: UnOp::BitNot,
+                        operand: operand_type,
+                    },
+                });
+            }
+            return Ok((LocalType::Concrete(operand_type), false));
+        }
         // `~self.f` reads the field's declared type — see the `Neg` arm.
         if let ExprKind::Field { .. } = operand.kind {
             let operand_type = self
@@ -19232,7 +19346,10 @@ fn is_supported_direct_call_bitwise_not_operand(
 ) -> bool {
     matches!(
         operand.kind,
-        ExprKind::Path(_) | ExprKind::Lit(Lit::Int { .. } | Lit::Byte(_))
+        ExprKind::Path(_)
+            | ExprKind::Lit(Lit::Int { .. } | Lit::Byte(_))
+            | ExprKind::Index(..)
+            | ExprKind::TupleField { .. }
     ) || is_direct_call_known_self_field(operand, fields)
 }
 
@@ -19240,7 +19357,13 @@ fn is_supported_direct_call_neg_operand(
     operand: &Expr<'_>,
     fields: Option<&HashMap<HirId, PrimTy>>,
 ) -> bool {
-    matches!(operand.kind, ExprKind::Path(_)) || is_direct_call_known_self_field(operand, fields)
+    // Projection operands mirror the scan admission: the element type
+    // is fixed by the container, so the unary fast path types it
+    // through the operand probe.
+    matches!(
+        operand.kind,
+        ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::TupleField { .. }
+    ) || is_direct_call_known_self_field(operand, fields)
 }
 
 fn primitive_shift_left_literal_supported(kind: PrimitiveLiteralKind) -> bool {
