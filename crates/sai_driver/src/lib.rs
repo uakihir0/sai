@@ -29445,6 +29445,18 @@ fn primitive_if_condition_shape_is_supported(
                 primitive_types,
             )
         }
+        // `if pair.1` — a tuple-projection condition admits exactly like
+        // the indexed case: the base chain roots in a preceding binding
+        // and the kernel types the element, applying the `Bool`
+        // requirement there. The projection carries no index operand to
+        // validate.
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         // A `Bool` call — `if is_ready()` or `if s.is_empty()` — checks as an
         // operand leaf the same way the checker's condition evaluation types it.
         ExprKind::Call { .. } => primitive_direct_call_operand_shape_is_supported(

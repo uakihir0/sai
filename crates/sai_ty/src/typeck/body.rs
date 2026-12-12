@@ -13247,6 +13247,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // index; the shared tail applies the `Bool` requirement, so
             // non-`Bool` elements mismatch there.
             ExprKind::Index(base, index) => self.check_builtin_index(base, index)?,
+            // A tuple-projection condition — `if pair.1` — types
+            // through the same projection walk value positions use;
+            // the shared tail applies the `Bool` requirement exactly
+            // like the indexed case above.
+            ExprKind::TupleField { base, index } => {
+                self.check_tuple_field_projection(base, index, condition.hir_id)?
+            }
             ExprKind::Lit(Lit::Bool(_)) => LocalType::Concrete(PrimTy::Bool),
             // A non-`Bool` literal in condition position can never hold —
             // sai has no truthiness coercion — so `if 1`/`while 'a'` is a

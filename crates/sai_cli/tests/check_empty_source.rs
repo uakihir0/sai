@@ -39937,6 +39937,54 @@ fn record_constructor_array_fields_check() {
 }
 
 #[test]
+fn tuple_projection_conditions_check() {
+    // `if pair.1` — a tuple projection in condition position — admits
+    // exactly like the indexed walk `if xs[0]`: the base chain roots in
+    // a preceding binding, the kernel types the element through the
+    // usual projection machinery, and the shared tail applies the
+    // `Bool` requirement.
+    for (label, source) in [
+        (
+            "if-projection",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    if t.1 { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "if-copied-tuple",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    let copy = t\n    if copy.1 { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "if-nested-projection",
+            "pub fn read(t: ((Bool, I32), U8)) -> I32 {\n    if t.0.0 { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "while-projection",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    while t.1 {\n        break\n    }\n    1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A non-`Bool` element in condition position is a type error, never
+    // a gate: sai has no truthiness coercion, so the mismatch is
+    // certain and reports exactly.
+    let output = run_check(
+        "pub fn read(t: (I32, Bool)) -> I32 {\n    if t.0 { 1 } else { 2 }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "non-Bool condition must fail");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "non-Bool tuple element condition must diagnose exactly: {stdout}"
+    );
+}
+
+#[test]
 fn str_array_elements_construct_index_and_call_methods() {
     // `Str` array elements participate in the same composite machinery as
     // primitive elements: constructor literals, `.filled`, direct and
