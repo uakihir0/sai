@@ -2608,11 +2608,11 @@ fn split_field_type_instantiation(text: &str) -> Option<(String, Vec<String>)> {
     let mut current = String::new();
     for ch in inner.chars() {
         match ch {
-            '<' => {
+            '<' | '(' | '[' => {
                 depth += 1;
                 current.push(ch);
             }
-            '>' => {
+            '>' | ')' | ']' => {
                 depth = depth.checked_sub(1)?;
                 current.push(ch);
             }
@@ -2764,6 +2764,67 @@ fn field_type_leaf_is_verifiable(
             .iter()
             .any(|name| normalize_type_name(name) == normalized)
         || qualified_field_type_text_is_verifiable(text, import_visibility)
+}
+
+/// Whether an array-typed record field's element text is a verifiable
+/// composite shape: nested `Array<X, N>` spellings recurse with their
+/// own length validation, tuple spellings validate element-wise, and
+/// flat positions fall back to the scalar/`Str`/nominal leaf rule.
+/// Type parameters are verifiable only at the top-level element — the
+/// scan tracks their substitution there — so nested composites of
+/// concrete leaves are the slice boundary. Instantiated generics
+/// likewise keep their existing top-level-only admission.
+fn composite_array_elem_is_verifiable(
+    text: &str,
+    type_param_names: &HashSet<String>,
+    type_names: &HashSet<String>,
+    imported_names: &HashSet<String>,
+    str_shadowed: bool,
+    import_visibility: Option<ScannerImportVisibility<'_>>,
+    nested: bool,
+) -> bool {
+    if let Some((base, args)) = split_field_type_instantiation(text) {
+        if normalize_type_name(&base) == "Array" {
+            if args.len() != 2 {
+                return false;
+            }
+            let length_ok = !args[1].is_empty() && args[1].chars().all(|ch| ch.is_ascii_digit());
+            return length_ok
+                && composite_array_elem_is_verifiable(
+                    &args[0],
+                    type_param_names,
+                    type_names,
+                    imported_names,
+                    str_shadowed,
+                    import_visibility,
+                    true,
+                );
+        }
+    }
+    if let Some(elements) = split_field_type_tuple(text) {
+        return elements.iter().all(|element| {
+            composite_array_elem_is_verifiable(
+                element,
+                type_param_names,
+                type_names,
+                imported_names,
+                str_shadowed,
+                import_visibility,
+                true,
+            )
+        });
+    }
+    if nested && type_param_names.contains(&normalize_type_name(text)) {
+        return false;
+    }
+    field_type_leaf_is_verifiable(
+        text,
+        type_param_names,
+        type_names,
+        imported_names,
+        str_shadowed,
+        import_visibility,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -3010,22 +3071,22 @@ fn check_type_decl_primitive_fields(
                                 return false;
                             }
                             let elem = &args[0];
-                            let elem_ok = if let Some((elem_base, elem_args)) =
+                            let one_level = if let Some((elem_base, elem_args)) =
                                 split_field_type_instantiation(elem)
                             {
                                 let normalized_elem_base = normalize_type_name(&elem_base);
-                                let elem_base_known = type_names
-                                    .iter()
-                                    .any(|name| normalize_type_name(name) == normalized_elem_base)
-                                    || imported_names.iter().any(|name| {
+                                !matches!(normalized_elem_base.as_str(), "Array")
+                                    && (type_names.iter().any(|name| {
                                         normalize_type_name(name) == normalized_elem_base
-                                    })
-                                    || matches!(normalized_elem_base.as_str(), "Option" | "Result")
-                                    || qualified_field_type_text_is_verifiable(
+                                    }) || imported_names.iter().any(|name| {
+                                        normalize_type_name(name) == normalized_elem_base
+                                    }) || matches!(
+                                        normalized_elem_base.as_str(),
+                                        "Option" | "Result"
+                                    ) || qualified_field_type_text_is_verifiable(
                                         &elem_base,
                                         import_visibility,
-                                    );
-                                elem_base_known
+                                    ))
                                     && elem_args.iter().all(|arg| {
                                         field_type_leaf_is_verifiable(
                                             arg,
@@ -3046,7 +3107,21 @@ fn check_type_decl_primitive_fields(
                                     import_visibility,
                                 )
                             };
-                            return elem_ok;
+                            // Nested composites (`Array<Array<I32, 3>,
+                            // 3>`, `Array<(I32, I32), 2>`) verify
+                            // element-wise through the recursive rule;
+                            // the scan resolves the same shapes in the
+                            // declaring module's scope.
+                            return one_level
+                                || composite_array_elem_is_verifiable(
+                                    elem,
+                                    &type_param_names,
+                                    type_names,
+                                    imported_names,
+                                    str_shadowed,
+                                    import_visibility,
+                                    false,
+                                );
                         }
                         let base_declared = type_names
                             .iter()

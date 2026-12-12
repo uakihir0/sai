@@ -111,13 +111,13 @@ pub struct PrimitiveBodyInput<'a, 'hir> {
     pub enum_pattern_sites: Option<&'a HashMap<HirId, EnumPatternSite>>,
     pub enum_variant_counts: Option<&'a HashMap<sai_hir::DefId, usize>>,
     pub nominal_field_projections: Option<&'a HashMap<HirId, sai_hir::DefId>>,
-    pub array_field_projections: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
+    pub array_field_projections: Option<&'a HashMap<HirId, (ConstructorFieldType, usize)>>,
     /// Tuple-typed record-field projections keyed by the field
     /// expression — `r.pair` interns its element leaves into the
     /// composite arena exactly like an array-typed field projection
     /// does, so `.0` indexes through the usual tuple machinery.
     pub tuple_field_projections: Option<&'a HashMap<HirId, Vec<ConstructorFieldType>>>,
-    pub array_filled_sites: Option<&'a HashMap<HirId, (ConstructorArrayElem, usize)>>,
+    pub array_filled_sites: Option<&'a HashMap<HirId, (ConstructorFieldType, usize)>>,
     /// Direct `self.field` projections whose names were diagnosed as
     /// unknown by the owner-aware driver. These act as error types so later
     /// local uses do not produce cascading primitive-type errors.
@@ -228,20 +228,10 @@ pub enum ConstructorFieldType {
     Record(sai_hir::DefId),
     Unit,
     Array {
-        elem: ConstructorArrayElem,
+        elem: Box<ConstructorFieldType>,
         len: usize,
     },
     Tuple(Vec<ConstructorFieldType>),
-}
-
-/// Flat element leaf of an array-typed constructor field: nested
-/// composites stay gated, but the flat shapes cover the fixture
-/// idioms (`Array<Option<Rule>, N>`, `Array<I32, N>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConstructorArrayElem {
-    Primitive(PrimTy),
-    Str,
-    Record(sai_hir::DefId),
 }
 
 /// The `LocalType` a constructor leaf type installs for a binding:
@@ -11110,15 +11100,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                         .input
                         .array_field_projections
                         .and_then(|fields| fields.get(&init.hir_id))
-                        .copied()
+                        .cloned()
                     {
-                        let elem_type = match elem {
-                            ConstructorArrayElem::Primitive(primitive) => {
-                                LocalType::Concrete(primitive)
-                            }
-                            ConstructorArrayElem::Str => LocalType::Str,
-                            ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
-                        };
+                        let elem_type = self.intern_constructor_leaf(&elem);
                         let index = self.composite_types.len();
                         self.composite_types.push(CompositeType::Array {
                             elem: elem_type,
@@ -13730,11 +13714,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 LocalType::Composite(index)
             }
             ConstructorFieldType::Array { elem, len } => {
-                let elem_type = match elem {
-                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(*primitive),
-                    ConstructorArrayElem::Str => LocalType::Str,
-                    ConstructorArrayElem::Record(def) => LocalType::Nominal(*def),
-                };
+                let elem_type = self.intern_constructor_leaf(elem);
                 let index = self.composite_types.len();
                 self.composite_types.push(CompositeType::Array {
                     elem: elem_type,
@@ -14350,15 +14330,11 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     .input
                     .array_field_projections
                     .and_then(|fields| fields.get(&receiver.hir_id))
-                    .copied()
+                    .cloned()
                 else {
                     return Err(());
                 };
-                let elem_type = match elem {
-                    ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
-                    ConstructorArrayElem::Str => LocalType::Str,
-                    ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
-                };
+                let elem_type = self.intern_constructor_leaf(&elem);
                 let index = self.composite_types.len();
                 self.composite_types.push(CompositeType::Array {
                     elem: elem_type,
@@ -14585,16 +14561,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             .input
             .array_filled_sites
             .and_then(|sites| sites.get(&expression.hir_id))
-            .copied()
+            .cloned()
         {
             if base.is_some() || args.len() != 1 || args[0].name.is_some() {
                 return Err(());
             }
-            let elem_type = match elem {
-                ConstructorArrayElem::Primitive(primitive) => LocalType::Concrete(primitive),
-                ConstructorArrayElem::Str => LocalType::Str,
-                ConstructorArrayElem::Record(def) => LocalType::Nominal(def),
-            };
+            let elem_type = self.intern_constructor_leaf(&elem);
             self.check_value_against_local_type(args[0].expr, elem_type)?;
             let index = self.composite_types.len();
             self.composite_types.push(CompositeType::Array {
