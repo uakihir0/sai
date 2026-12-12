@@ -43280,3 +43280,63 @@ fn composite_array_field_elements_check() {
         );
     }
 }
+
+#[test]
+fn nested_array_nominal_chained_indexing_checks() {
+    // Nominal elements nested inside arrays key through chained
+    // indexing exactly like flat array elements do: the scan resolves
+    // each intermediate index expression's composite array shape
+    // recursively, so `g.cells[0][0].x` projects the element record's
+    // fields, enum elements match as their nominal type, and derived
+    // equality composes element-wise. Direct nested-array parameters
+    // key identically, and copy propagation carries the element type.
+    for (label, source) in [
+        (
+            "nested-field-projection",
+            "pub type Point { x: I32, y: I32 }\npub type Grid { cells: Array<Array<Point, 2>, 2> }\npub fn f(g: Grid) -> I32 {\ng.cells[0][0].x\n}\n",
+        ),
+        (
+            "triple-nested-projection",
+            "pub type Point { x: I32, y: I32 }\npub type Deep { cubes: Array<Array<Array<Point, 2>, 2>, 2> }\npub fn f(d: Deep) -> I32 {\nd.cubes[0][1][0].x\n}\n",
+        ),
+        (
+            "direct-parameter-chain",
+            "pub type Point { x: I32, y: I32 }\npub fn f(arr: Array<Array<Point, 2>, 2>) -> I32 {\narr[0][0].x\n}\n",
+        ),
+        (
+            "variable-index-chain",
+            "pub type Point { x: I32, y: I32 }\npub type Grid { cells: Array<Array<Point, 2>, 2> }\npub fn f(g: Grid, i: USize) -> I32 {\ng.cells[i][i].x\n}\n",
+        ),
+        (
+            "copy-propagated-element",
+            "pub type Point { x: I32, y: I32 }\npub type Grid { cells: Array<Array<Point, 2>, 2> }\npub fn f(g: Grid) -> I32 {\nlet p = g.cells[0][0]\np.x + p.y\n}\n",
+        ),
+        (
+            "enum-element-match",
+            "enum Color { Red, Green, Blue }\npub type Grid { cells: Array<Array<Color, 2>, 2> }\npub fn f(g: Grid) -> I32 {\nmatch g.cells[0][0] {\nColor.Red => 1,\n_ => 0,\n}\n}\n",
+        ),
+        (
+            "derived-equality-nested-elements",
+            "@derive(PartialEq)\npub type EPoint { x: I32, y: I32 }\npub type Grid { cells: Array<Array<EPoint, 2>, 2> }\npub fn f(g: Grid) -> Bool {\ng.cells[0][0] == g.cells[0][1]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Exactness: an unknown field on the chained element reports
+    // UNKNOWN_FIELD at the projection exactly like the flat positions
+    // do.
+    let unknown = run_check(
+        "pub type Point { x: I32, y: I32 }\npub type Grid { cells: Array<Array<Point, 2>, 2> }\npub fn f(g: Grid) -> I32 {\ng.cells[0][0].z\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&unknown.stdout);
+    assert!(
+        !unknown.status.success() && stdout.contains("UNKNOWN_FIELD"),
+        "an unknown nested element field should diagnose exactly: {stdout}"
+    );
+}
