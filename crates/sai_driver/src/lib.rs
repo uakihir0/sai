@@ -24499,6 +24499,11 @@ fn primitive_method_receiver_is_chain(expression: &HirExpr<'_>) -> bool {
         // it does for a path. The corpus's dominant `unwrap` receiver
         // shape is this chain.
         ExprKind::Index(base, _) => primitive_method_receiver_is_chain(base),
+        // A tuple-projection receiver — `pair.0.abs()` — chains exactly
+        // like the indexed walk: the kernel types the projection
+        // through the composite tuple's element type, so the receiver
+        // leaf is as known as it is for a path.
+        ExprKind::TupleField { base, .. } => primitive_method_receiver_is_chain(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {
@@ -24527,6 +24532,7 @@ fn primitive_method_receiver_root_path<'hir>(expression: &HirExpr<'hir>) -> Opti
         // leaf through the projection tables either way.
         ExprKind::Field { base, .. } => primitive_method_receiver_root_path(base),
         ExprKind::Index(base, _) => primitive_method_receiver_root_path(base),
+        ExprKind::TupleField { base, .. } => primitive_method_receiver_root_path(base),
         ExprKind::Call {
             callee, base: None, ..
         } => {

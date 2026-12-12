@@ -13961,6 +13961,12 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             // index walk value positions use: the corpus's dominant
             // `unwrap` receiver shape is exactly this.
             ExprKind::Index(base, index) => self.check_builtin_index(base, index),
+            // A tuple-projection receiver — `pair.0.abs()` — types as
+            // the tuple's element through the same projection walk
+            // value positions use.
+            ExprKind::TupleField { base, index } => {
+                self.check_tuple_field_projection(base, index, receiver.hir_id)
+            }
             // `policy.rules.len()` — an array-typed field projection
             // receiver interns its composite type exactly like the
             // initializer-position synthesis, so the builtin `len`
