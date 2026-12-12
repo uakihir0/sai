@@ -42316,3 +42316,93 @@ fn tuple_projection_conditions_check() {
         "non-Bool tuple element condition must diagnose exactly: {stdout}"
     );
 }
+
+#[test]
+fn projection_logical_operands_check() {
+    // Indexed and tuple-projection operands participate in logical
+    // expressions exactly like bound copies of the element: `xs[0] and
+    // true`, `not pair.1`, and nested combinations type the projection
+    // through the shared operand probe and apply the `Bool`
+    // requirement there.
+    for (label, source) in [
+        (
+            "indexed-and-tail",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    xs[0] and true\n}\n",
+        ),
+        (
+            "tuple-and-tail",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    t.1 and true\n}\n",
+        ),
+        (
+            "or-with-path",
+            "pub fn read(xs: Array<Bool, 2>, flag: Bool) -> Bool {\n    flag or xs[0]\n}\n",
+        ),
+        (
+            "not-indexed-tail",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    not xs[0]\n}\n",
+        ),
+        (
+            "not-tuple-tail",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    not t.1\n}\n",
+        ),
+        (
+            "not-not-tuple",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    not not t.1\n}\n",
+        ),
+        (
+            "comparison-in-and",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    t.0 == 1 and t.1\n}\n",
+        ),
+        (
+            "not-comparison",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    not (t.0 == 1)\n}\n",
+        ),
+        (
+            "nested-logical",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    xs[0] and (xs[1] or false)\n}\n",
+        ),
+        (
+            "copied-container",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    let ys = xs\n    ys[0] and true\n}\n",
+        ),
+        (
+            "let-initializer",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    let x = t.1 and true\n    x\n}\n",
+        ),
+        (
+            "if-condition-mixed",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    if t.1 and true { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "while-not-projection",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    while not t.1 {\n        break\n    }\n    1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Non-`Bool` operands in logical positions are certain mismatches,
+    // never gates: the probe types the element and the operand-type
+    // check reports exactly what it found.
+    for (label, source) in [
+        (
+            "integer-tuple-element",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    t.0 and true\n}\n",
+        ),
+        (
+            "str-tuple-element",
+            "pub fn read(t: (Str, Bool)) -> Bool {\n    t.0 and true\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the exact mismatch without a gate: {stdout}"
+        );
+    }
+}

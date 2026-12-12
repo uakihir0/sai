@@ -8043,7 +8043,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // Unsupported, so admitting a superset here is consistent.
     fn logical_operand_shape_is_admissible(&self, operand: &Expr<'hir>) -> bool {
         match operand.kind {
-            ExprKind::Lit(_)
+            // Indexed and tuple-projection operands type through the
+            // shared operand probe exactly like paths do — the probe
+            // either types the element or the body gates, so the shape
+            // admission is shape-only here just like the driver's.
+            ExprKind::Index(..)
+            | ExprKind::TupleField { .. }
+            | ExprKind::Lit(_)
             | ExprKind::Path(_)
             | ExprKind::Block(_)
             | ExprKind::If { .. }
@@ -8075,7 +8081,13 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     // initializer unary shapes, nested binary trees, and blocks.
     fn operand_shape_is_admissible(&self, operand: &Expr<'hir>) -> bool {
         match operand.kind {
-            ExprKind::Lit(_)
+            // Indexed and tuple-projection operands type through the
+            // same probe the tail positions already use — `xs[0] + 1`
+            // and `t.0 == 1` check as tails — so their nested shapes
+            // admit here exactly like paths.
+            ExprKind::Index(..)
+            | ExprKind::TupleField { .. }
+            | ExprKind::Lit(_)
             | ExprKind::Path(_)
             | ExprKind::Block(_)
             | ExprKind::If { .. }
