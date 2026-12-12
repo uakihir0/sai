@@ -25439,6 +25439,7 @@ fn is_supported_direct_call_argument_shape(
             locals,
             inputs,
             self_field_projections,
+            direct_call_signatures,
         ),
         ExprKind::Unary(UnOp::Neg, _) => is_supported_direct_call_neg_argument_shape(
             expression,
@@ -25446,6 +25447,7 @@ fn is_supported_direct_call_argument_shape(
             locals,
             inputs,
             self_field_projections,
+            direct_call_signatures,
         ),
         ExprKind::Binary(BinOp::Rem, left, right) => {
             is_supported_direct_call_remainder_argument_shape(
@@ -25653,6 +25655,20 @@ fn unary_tail_operand_shape_is_supported(
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
                 || unknown_self_fields.is_some_and(|fields| fields.contains(&operand.hir_id))
         }
+        // `-xs[0]`/`~t.0` in tail position — a projection operand of
+        // the arithmetic unary operators admits on its base chain
+        // exactly like the nested-operand positions do; the kernel
+        // types the element through the operand probe.
+        (
+            UnOp::Neg | UnOp::BitNot,
+            ExprKind::Index(base, _) | ExprKind::TupleField { base, .. },
+        ) => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         (UnOp::BitNot, _) => {
             is_direct_function_integer_literal(operand)
                 || matches!(operand.kind, ExprKind::Lit(Lit::Byte(_)))
@@ -26214,6 +26230,15 @@ fn primitive_tainted_operand_shape_is_supported(
                 self_field_projections.is_some_and(|fields| fields.contains_key(&inner.hir_id))
                     || unknown_self_fields.is_some_and(|fields| fields.contains(&inner.hir_id))
             }
+            ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+                primitive_projection_base_shape_is_supported(
+                    base,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    None,
+                )
+            }
             _ => false,
         },
         ExprKind::Unary(UnOp::BitNot, inner) => {
@@ -26230,6 +26255,15 @@ fn primitive_tainted_operand_shape_is_supported(
                             .is_some_and(|fields| fields.contains_key(&inner.hir_id))
                             || unknown_self_fields
                                 .is_some_and(|fields| fields.contains(&inner.hir_id))
+                    }
+                    ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+                        primitive_projection_base_shape_is_supported(
+                            base,
+                            preceding_bindings,
+                            locals,
+                            inputs,
+                            None,
+                        )
                     }
                     _ => false,
                 }
@@ -26842,6 +26876,20 @@ fn primitive_value_expression_shape_is_supported(
                     return false;
                 }
             }
+            // `-xs[0]`/`-t.0` — a projection operand admits on its base
+            // chain exactly like the binary operand trees do; the
+            // kernel types the element through the operand probe.
+            ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+                if !primitive_projection_base_shape_is_supported(
+                    base,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    direct_call_signatures,
+                ) {
+                    return false;
+                }
+            }
             _ => return false,
         },
         ExprKind::Unary(UnOp::BitNot, operand) => {
@@ -26865,6 +26913,17 @@ fn primitive_value_expression_shape_is_supported(
                             && !unknown_self_fields
                                 .is_some_and(|fields| fields.contains(&operand.hir_id))
                         {
+                            return false;
+                        }
+                    }
+                    ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+                        if !primitive_projection_base_shape_is_supported(
+                            base,
+                            preceding_bindings,
+                            locals,
+                            inputs,
+                            direct_call_signatures,
+                        ) {
                             return false;
                         }
                     }
@@ -31644,6 +31703,7 @@ fn is_supported_direct_call_bitwise_not_argument_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     let ExprKind::Unary(UnOp::BitNot, operand) = expression.kind else {
         return false;
@@ -31655,6 +31715,18 @@ fn is_supported_direct_call_bitwise_not_argument_shape(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
         }
+        // `~xs[0]`/`~t.0` — a projection operand admits on its base
+        // chain; the kernel types the element through the operand
+        // probe.
+        ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            )
+        }
         _ => false,
     }
 }
@@ -31665,12 +31737,24 @@ fn is_supported_direct_call_neg_argument_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     let ExprKind::Unary(UnOp::Neg, operand) = expression.kind else {
         return false;
     };
     if matches!(operand.kind, ExprKind::Field { .. }) {
         return self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id));
+    }
+    // `-xs[0]`/`-t.0` — a projection operand admits on its base chain;
+    // the kernel types the element through the operand probe.
+    if let ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } = operand.kind {
+        return primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        );
     }
     let ExprKind::Path(path) = operand.kind else {
         return false;
