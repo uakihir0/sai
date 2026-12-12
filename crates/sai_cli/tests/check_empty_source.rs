@@ -42802,3 +42802,90 @@ fn break_and_continue_inside_for_loops_check() {
         "valued break in for is not an outside-loop error: {stdout}"
     );
 }
+
+#[test]
+fn comparison_and_logical_branches_join_in_inferred_inits() {
+    // Comparison and logical branches type `Bool` through the shared
+    // operand checkers — the result is fixed by the operators, no
+    // inference guidance needed — so `let v = if c { x > 0 } else {
+    // false }` joins `Bool` exactly like a `Bool` path branch does:
+    // literal sibling branches check against the joined type in either
+    // branch order, and `not` branches complete the family through the
+    // same operand walk the condition positions use.
+    for (label, source) in [
+        (
+            "comparison-first",
+            "pub fn f(x: I32, c: Bool) -> Bool {\nlet v = if c { x > 0 } else { false }\nv\n}\n",
+        ),
+        (
+            "comparison-second",
+            "pub fn f(x: I32, c: Bool) -> Bool {\nlet v = if c { true } else { x > 0 }\nv\n}\n",
+        ),
+        (
+            "two-comparisons",
+            "pub fn f(x: I32, y: I32, c: Bool) -> Bool {\nlet v = if c { x > 0 } else { y > 1 }\nv\n}\n",
+        ),
+        (
+            "logical-branch",
+            "pub fn f(x: Bool, y: Bool, c: Bool) -> Bool {\nlet v = if c { x and y } else { false }\nv\n}\n",
+        ),
+        (
+            "not-branch",
+            "pub fn f(x: Bool, c: Bool) -> Bool {\nlet v = if c { not x } else { false }\nv\n}\n",
+        ),
+        (
+            "not-projection-branch",
+            "pub fn f(t: (I32, Bool), c: Bool) -> Bool {\nlet v = if c { not t.1 } else { true }\nv\n}\n",
+        ),
+        (
+            "nested-logical-in-not",
+            "pub fn f(x: Bool, y: Bool, c: Bool) -> Bool {\nlet v = if c { not (x and y) } else { true }\nv\n}\n",
+        ),
+        (
+            "match-arm-comparison",
+            "pub fn f(x: I32, c: Bool) -> Bool {\nlet v = match c {\ntrue => x > 0,\nfalse => false,\n}\nv\n}\n",
+        ),
+        (
+            "projection-comparison-operand",
+            "pub fn f(xs: Array<I32, 4>, c: Bool) -> Bool {\nlet v = if c { xs[0] > 1 } else { true }\nv\n}\n",
+        ),
+        (
+            "joined-bool-uses-in-condition",
+            "pub fn f(x: I32, c: Bool) -> I32 {\nlet v = if c { x > 0 } else { false }\nif v { 1 } else { 2 }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // An operand whose type the operator rejects is a certain
+    // mismatch — never a gate: the shared operand checkers report
+    // exactly what they found, in a comparison branch and in a `not`
+    // branch alike.
+    for (label, source) in [
+        (
+            "bool-in-comparison",
+            "pub fn f(x: Bool, c: Bool) -> Bool {\nlet v = if c { x > 0 } else { false }\nv\n}\n",
+        ),
+        (
+            "int-in-not",
+            "pub fn f(x: I32, c: Bool) -> Bool {\nlet v = if c { not x } else { false }\nv\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should reject the mismatched operand"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\""),
+            "{label} should report a type mismatch: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should not gate: {stdout}"
+        );
+    }
+}

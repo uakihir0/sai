@@ -13209,6 +13209,41 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(expression.hir_id, local_type);
                 self.join_concrete_site(prim, joined)
             }
+            // A comparison or logical branch types `Bool` through the
+            // shared operand checkers — the result is fixed by the
+            // operators themselves, no inference guidance needed — so
+            // `let v = if c { x > 0 } else { false }` joins `Bool` and
+            // the literal branches check against it exactly like they
+            // do against a `Bool` path branch.
+            ExprKind::Binary(
+                operator @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                left,
+                right,
+            ) => {
+                let local_type = self.check_comparison(operator, left, right)?;
+                let LocalType::Concrete(prim) = local_type else {
+                    return Err(());
+                };
+                self.record_expression_type(expression.hir_id, local_type);
+                self.join_concrete_site(prim, joined)
+            }
+            ExprKind::Binary(operator @ (BinOp::And | BinOp::Or), left, right) => {
+                let local_type = self.check_logical(operator, left, right)?;
+                let LocalType::Concrete(prim) = local_type else {
+                    return Err(());
+                };
+                self.record_expression_type(expression.hir_id, local_type);
+                self.join_concrete_site(prim, joined)
+            }
+            // A `not` branch types `Bool` through the same operand
+            // walk the condition positions use — `let v = if c { not x
+            // } else { false }` joins like the binary logical spellings.
+            ExprKind::Unary(UnOp::Not, operand) => {
+                let operand_type = self.check_logical_operand(operand)?;
+                self.check_logical_operand_type(operand, operand_type)?;
+                self.record_expression_type(expression.hir_id, LocalType::Concrete(PrimTy::Bool));
+                self.join_concrete_site(PrimTy::Bool, joined)
+            }
             // An indexed or tuple-projection branch contributes its
             // element type like a concrete path: the projection's type
             // is fixed by the container, so `let v = if c { xs[0] }
