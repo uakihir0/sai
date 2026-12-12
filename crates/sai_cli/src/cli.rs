@@ -2638,6 +2638,51 @@ fn split_field_type_instantiation(text: &str) -> Option<(String, Vec<String>)> {
     Some((base.to_owned(), args))
 }
 
+// Split a tuple field type text `(I32, Bool)` into its element texts at
+// top-level commas. `(T)` is a parenthesized type, not a tuple (spec
+// 5.4.1); `(T,)` is a one-element tuple. Nested composite elements keep
+// their brackets — admission decides leaf-wise what is verifiable.
+fn split_field_type_tuple(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut elements = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    let mut saw_comma = false;
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' | '[' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' | ')' | ']' => {
+                depth = depth.checked_sub(1)?;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                saw_comma = true;
+                elements.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        elements.push(tail.to_owned());
+    }
+    if !saw_comma || elements.iter().any(|element| element.is_empty()) {
+        return None;
+    }
+    Some(elements)
+}
+
 // Resolve one module-qualified nominal spelling in the scanner's package
 // inventory. The inventory currently exposes two-segment type paths; deeper
 // module trees stay conservative here even though the driver's member index
@@ -2896,6 +2941,39 @@ fn check_type_decl_primitive_fields(
                             && !(decl_is_public
                                 && field.pub_token().is_some()
                                 && !public_surface_visible)
+                    }
+                    || {
+                        // Tuple field types (`pair: (I32, Bool)`): flat
+                        // primitive or `Str` elements are verifiable in
+                        // this slice. Nominal, nested-composite, and
+                        // type-parameter elements stay gated — their
+                        // construction, projection, and copy chains are
+                        // not yet scanned end to end.
+                        std::str::from_utf8(type_text)
+                            .ok()
+                            .and_then(split_field_type_tuple)
+                            .is_some_and(|elements| {
+                                elements.iter().all(|element| {
+                                    matches!(
+                                        element.as_str(),
+                                        "Bool"
+                                            | "Byte"
+                                            | "Char"
+                                            | "I8"
+                                            | "I16"
+                                            | "I32"
+                                            | "I64"
+                                            | "ISize"
+                                            | "U8"
+                                            | "U16"
+                                            | "U32"
+                                            | "U64"
+                                            | "USize"
+                                            | "F32"
+                                            | "F64"
+                                    ) || (element.as_str() == "Str" && !str_shadowed)
+                                })
+                            })
                     }
                     || {
                         // Instantiated generic field types

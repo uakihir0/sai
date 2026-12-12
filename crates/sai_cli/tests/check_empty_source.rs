@@ -40002,6 +40002,175 @@ fn record_constructor_array_fields_check() {
 }
 
 #[test]
+fn record_tuple_fields_construct_and_project_check() {
+    // Tuple-typed record fields (`pair: (I32, Bool)`) participate in the
+    // same composite machinery as array fields: the scan keys the
+    // projection to its flat element leaves — producer-resolved in the
+    // declaring module — the constructor checks the tuple literal
+    // element-wise, and `.0` / `.1` reads type through the shared
+    // tuple-projection kernel either directly or through a copy.
+    for (label, source) in [
+        (
+            "declaration-beside-unrelated-body",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn unrelated() -> I32 {\n    1\n}\n",
+        ),
+        (
+            "constructor-tuple-literal",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make() -> R {\n    R(pair: (1, true))\n}\n",
+        ),
+        (
+            "constructor-binding-element",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make(x: I32) -> R {\n    R(pair: (x, true))\n}\n",
+        ),
+        (
+            "direct-projection-tail",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n",
+        ),
+        (
+            "second-element-projection-tail",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> Bool {\n    r.pair.1\n}\n",
+        ),
+        (
+            "copied-field-projection",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    let pair = r.pair\n    pair.0\n}\n",
+        ),
+        (
+            "copied-field-in-arithmetic",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    let pair = r.pair\n    pair.0 + 1\n}\n",
+        ),
+        (
+            "annotated-let-initializer",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    let x: I32 = r.pair.0\n    x\n}\n",
+        ),
+        (
+            "str-element-field",
+            "pub type R {\n    pub pair: (Str, I32)\n}\n\npub fn make() -> R {\n    R(pair: (\"a\", 1))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+        ),
+        (
+            "one-element-tuple",
+            "pub type R {\n    pub pair: (I32,)\n}\n\npub fn make() -> R {\n    R(pair: (1,))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn record_tuple_field_mismatches_report_type_errors() {
+    // Tuple field errors diagnose element-wise through the composite
+    // constructor and projection machinery instead of falling back to the
+    // stage gate: wrong element types, arity mismatches, out-of-range
+    // indices, and ill-typed projection uses all keep their leaf types.
+    for (label, source, expected_code, expected_text) in [
+        (
+            "constructor-element-mismatch",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make() -> R {\n    R(pair: (true, 1))\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "constructor-arity-mismatch",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make() -> R {\n    R(pair: (1, true, 3))\n}\n",
+            "TYPE_MISMATCH",
+            "expected a tuple of arity 2, found arity 3",
+        ),
+        (
+            "projection-type-mismatch",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "projection-index-out-of-range",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.2\n}\n",
+            "TUPLE_INDEX_OUT_OF_RANGE",
+            "tuple index out of range",
+        ),
+        (
+            "missing-sibling-field",
+            "pub type R {\n    pub pair: (I32, Bool)\n    pub other: I32\n}\n\npub fn make() -> R {\n    R(pair: (1, true))\n}\n",
+            "MISSING_FIELD",
+            "missing fields `other`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains(format!("\"code\":\"{expected_code}\"").as_str())
+                && stdout.contains(expected_text)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the exact diagnostic without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn foreign_record_tuple_fields_resolve_in_declaring_scope() {
+    // Tuple element leaves of a foreign record mean what the declaring
+    // module means by the spelling: construction and projection in the
+    // consuming module share the producer scan exactly like array
+    // elements, so cross-module tuple fields check end to end.
+    let model = "pub type R {\n    pub pair: (I32, Bool)\n}\n";
+    let source = "use acme:empty/model.{R}\n\npub fn make() -> R {\n    R(pair: (1, true))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n";
+    let output = run_check(source, "", &[("src/model.sai", model)], &[]);
+    assert!(
+        output.status.success(),
+        "foreign tuple fields should check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // Element mismatches in the consuming module diagnose against the
+    // producer's leaves, not a consumer-side re-resolution.
+    let wrong = "use acme:empty/model.{R}\n\npub fn make() -> R {\n    R(pair: (true, 1))\n}\n";
+    let wrong_output = run_check(wrong, "", &[("src/model.sai", model)], &[]);
+    let stdout = String::from_utf8_lossy(&wrong_output.stdout);
+    assert!(!wrong_output.status.success(), "element mismatch must fail");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `I32`, found `Bool`")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "foreign constructor mismatch must diagnose exactly: {stdout}"
+    );
+}
+
+#[test]
+fn unsupported_tuple_field_shapes_stay_gated() {
+    // Tuple elements outside the flat primitive/`Str` slice — record
+    // elements, type parameters, nested tuples — keep the conservative
+    // gate: scan-side resolution cannot produce them yet, so their uses
+    // must not type silently or misdiagnose.
+    for (label, source) in [
+        (
+            "type-parameter-element",
+            "pub type R<T> {\n    pub pair: (T, I32)\n}\n\npub fn read(r: R<I32>) -> I32 {\n    r.pair.0\n}\n",
+        ),
+        (
+            "nested-tuple-element",
+            "pub type R {\n    pub pair: (I32, (Bool, I32))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n",
+        ),
+        (
+            "record-element",
+            "pub type Inner {\n    pub value: I32\n}\n\npub type R {\n    pub pair: (Inner, I32)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0.value\n}\n",
+        ),
+        (
+            "instantiated-generic-element",
+            "pub type R {\n    pub pair: (Option<I32>, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must stay gated");
+        assert!(
+            stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must fail through the stage gate, not a diagnostic: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn str_array_elements_construct_index_and_call_methods() {
     // `Str` array elements participate in the same composite machinery as
     // primitive elements: constructor literals, `.filled`, direct and
