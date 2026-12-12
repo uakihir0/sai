@@ -42742,6 +42742,68 @@ fn projection_operands_in_call_arguments_check() {
 }
 
 #[test]
+fn break_and_continue_inside_for_loops_check() {
+    // `break`/`continue` inside a `for` body target the loop exactly
+    // like they do inside `while`: the desugared loop never reaches
+    // `check_loop_core` — the for recognizer validates the desugar
+    // shape piecemeal — so the user body runs with the loop frame
+    // explicitly on the stack. Before the frame was pushed, both
+    // statements misreported `BREAK_OUTSIDE_LOOP`/`CONTINUE_OUTSIDE_LOOP`
+    // from inside the loop.
+    for (label, source) in [
+        (
+            "break-in-array-for",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nif x < 0 {\nbreak\n}\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "continue-in-array-for",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nif x < 0 {\ncontinue\n}\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "break-in-range-for",
+            "pub fn f(n: I32) -> I32 {\nvar total = 0\nfor i in 0..n {\nif i > 3 {\nbreak\n}\ntotal += i\n}\ntotal\n}\n",
+        ),
+        (
+            "break-tail-position-in-for",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nif x < 0 {\nbreak\n} else {\ntotal += x\n}\n}\ntotal\n}\n",
+        ),
+        (
+            "nested-while-break-inside-for",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nvar i = 0\nwhile i < 2 {\nif x < 0 {\nbreak\n}\ni += 1\n}\nif x > 10 {\nbreak\n}\ntotal += x\n}\ntotal\n}\n",
+        ),
+        (
+            "labeled-nested-for-breaks",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\n'outer: for x in items {\n'inner: for y in items {\nif y < 0 {\nbreak 'inner\n}\nif x < 0 {\nbreak 'outer\n}\ntotal += y\n}\ntotal += x\n}\ntotal\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A valued `break` inside a `for` loop is still invalid exactly
+    // like it is inside `while` — only `loop` carries a break value —
+    // and the diagnostic must not collapse into the outside-loop
+    // misreport the missing frame used to produce.
+    let output = run_check(
+        "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor x in items {\nif x < 0 {\nbreak 5\n}\ntotal += x\n}\ntotal\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"code\":\"INVALID_BREAK_VALUE\""),
+        "valued break in for reports INVALID_BREAK_VALUE: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BREAK_OUTSIDE_LOOP"),
+        "valued break in for is not an outside-loop error: {stdout}"
+    );
+}
+
+#[test]
 fn comparison_and_logical_branches_join_in_inferred_inits() {
     // Comparison and logical branches type `Bool` through the shared
     // operand checkers — the result is fixed by the operators, no
