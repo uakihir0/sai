@@ -42557,3 +42557,85 @@ fn projection_branches_join_in_inferred_if_and_match_inits() {
         "out-of-range literal must diagnose against the join type: {stdout}"
     );
 }
+
+#[test]
+fn arithmetic_branches_join_in_inferred_if_and_match_inits() {
+    // Arithmetic and bitwise branch tails join their result type into
+    // the shared literal variable exactly like concrete paths do: the
+    // operands fix the result type, so `let v = if c { x - y } else {
+    // 0 }` types the join `I32` and range-checks the literal branches
+    // against it.
+    for (label, source) in [
+        (
+            "path-subtraction",
+            "pub fn read(x: I32, y: I32) -> I32 {\n    let v = if x > y { x - y } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "field-subtraction",
+            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let v = if a.x > b.x { a.x - b.x } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "indexed-subtraction",
+            "pub fn read(xs: Array<I32, 2>) -> I32 {\n    let v = if true { xs[0] - 1 } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "nested-arithmetic",
+            "pub fn read(x: I32, y: I32, z: I32) -> I32 {\n    let v = if x > y { x - y + z } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "mixed-literal-operand",
+            "pub fn read(x: I32) -> I32 {\n    let v = if x > 0 { x - 1 } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "bitwise-branch",
+            "pub fn read(x: I32, y: I32) -> I32 {\n    let v = if x > 0 { x & y } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "float-subtraction",
+            "pub fn read(x: F64, y: F64) -> F64 {\n    let v = if x > y { x - y } else { 0.0 }\n    v\n}\n",
+        ),
+        (
+            "match-arm-subtraction",
+            "pub fn read(x: I32, y: I32, c: Bool) -> I32 {\n    let v = match c {\n        true => x - y,\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "manhattan-shape",
+            "pub type Point { x: I32, y: I32 }\npub fn manhattan(a: Point, b: Point) -> I32 {\n    let dx = if a.x > b.x { a.x - b.x } else { b.x - a.x }\n    let dy = if a.y > b.y { a.y - b.y } else { b.y - a.y }\n    dx + dy\n}\npub fn read(a: Point, b: Point) -> I32 {\n    manhattan(a, b)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The join fixes the arithmetic result's type across the branches:
+    // `300` in a `U8` join is the exact range error, never a gate.
+    let out_of_range = run_check(
+        "pub fn read(x: U8) -> U8 {\n    let v = if x > 0 { x - 1 } else { 300 }\n    v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
+    assert!(!out_of_range.status.success());
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range literal must diagnose against the join type: {stdout}"
+    );
+
+    // A literal-only arithmetic branch (`1 + 2`) leaves the result's
+    // inference variable unresolved — without a concrete anchor it
+    // stays gated exactly like wider literal-only join shapes do.
+    let literal_only = run_check(
+        "pub fn read(c: Bool) -> I32 {\n    let v = if c { 1 + 2 } else { 0 }\n    v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&literal_only.stdout);
+    assert!(!literal_only.status.success());
+    assert!(
+        stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "literal-only arithmetic joins stay conservatively gated: {stdout}"
+    );
+}

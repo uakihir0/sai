@@ -13139,6 +13139,44 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 };
                 self.join_concrete_site(prim, joined)
             }
+            // An arithmetic or bitwise branch whose operands fix its
+            // type contributes that type like a concrete path: `let v
+            // = if c { a.x - b.x } else { 0 }` types the subtraction
+            // `I32` through the shared operand checker — the type is
+            // fixed by the operands, no inference guidance needed — so
+            // the join fixes and literal branches range-check against
+            // it. Operand trees that leave the result's literal
+            // variable unresolved (`1 + 2` without a concrete anchor)
+            // stay gated exactly like literal-only joins of wider
+            // shapes do today.
+            ExprKind::Binary(operator, left, right)
+                if matches!(
+                    operator,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Rem
+                        | BinOp::WrapAdd
+                        | BinOp::WrapSub
+                        | BinOp::WrapMul
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                ) =>
+            {
+                let local_type = if matches!(operator, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                {
+                    self.check_bitwise(operator, left, right, expression.hir_id)?
+                } else {
+                    self.check_arithmetic(operator, left, right, expression.hir_id)?
+                };
+                let LocalType::Concrete(prim) = local_type else {
+                    return Err(());
+                };
+                self.record_expression_type(expression.hir_id, local_type);
+                self.join_concrete_site(prim, joined)
+            }
             // An indexed or tuple-projection branch contributes its
             // element type like a concrete path: the projection's type
             // is fixed by the container, so `let v = if c { xs[0] }
