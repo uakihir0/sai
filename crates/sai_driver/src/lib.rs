@@ -25472,6 +25472,7 @@ fn is_supported_direct_call_argument_shape(
             locals,
             inputs,
             self_field_projections,
+            direct_call_signatures,
         ),
         ExprKind::Binary(BinOp::And | BinOp::Or, left, right) => {
             is_supported_direct_call_logical_operands_shape(
@@ -25481,6 +25482,7 @@ fn is_supported_direct_call_argument_shape(
                 locals,
                 inputs,
                 self_field_projections,
+                direct_call_signatures,
             )
         }
         ExprKind::Binary(BinOp::Shl | BinOp::Shr, left, right) => {
@@ -31680,6 +31682,20 @@ fn is_supported_direct_call_arithmetic_operands_shape(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&expression.hir_id))
         }
+        // Indexed and tuple-projection leaves — `take(xs[0] + 1)` /
+        // `take(t.0 + 1)` — admit on their base chain exactly like the
+        // direct argument position does: the kernel types the element
+        // through the shared operand probe and gates what it cannot
+        // check, so a superset admission here is consistent.
+        ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            )
+        }
         _ => false,
     };
     if !is_arithmetic_leaf(left) || !is_arithmetic_leaf(right) {
@@ -31710,6 +31726,7 @@ fn is_supported_direct_call_comparison_operands_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     let is_comparison_leaf = |expression: &HirExpr<'_>| {
         is_supported_direct_call_leaf_argument_shape(
@@ -31718,12 +31735,27 @@ fn is_supported_direct_call_comparison_operands_shape(
             locals,
             inputs,
             self_field_projections,
+            direct_call_signatures,
         )
     };
+    // A projection leaf anchors the comparison exactly like a path —
+    // its element type is fixed by the container, so a literal sibling
+    // constrains against it.
     is_comparison_leaf(left)
         && is_comparison_leaf(right)
-        && (matches!(left.kind, ExprKind::Path(_) | ExprKind::Field { .. })
-            || matches!(right.kind, ExprKind::Path(_) | ExprKind::Field { .. }))
+        && (matches!(
+            left.kind,
+            ExprKind::Path(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index(..)
+                | ExprKind::TupleField { .. }
+        ) || matches!(
+            right.kind,
+            ExprKind::Path(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index(..)
+                | ExprKind::TupleField { .. }
+        ))
 }
 
 fn is_supported_direct_call_logical_operands_shape(
@@ -31733,6 +31765,7 @@ fn is_supported_direct_call_logical_operands_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     [left, right].into_iter().all(|operand| match operand.kind {
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
@@ -31740,6 +31773,18 @@ fn is_supported_direct_call_logical_operands_shape(
         ExprKind::Lit(Lit::Bool(_)) => true,
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&operand.hir_id))
+        }
+        // A `Bool` projection leaf — `take(xs[0] and flag)` — admits
+        // on its base chain like the arithmetic leaves: the kernel
+        // applies the operand-position `Bool` requirement itself.
+        ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            )
         }
         _ => false,
     })
@@ -31871,11 +31916,24 @@ fn is_supported_direct_call_leaf_argument_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     match expression.kind {
         ExprKind::Lit(_) => is_direct_function_scalar_literal(expression),
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
+        // Indexed and tuple-projection leaves admit on their base chain
+        // like the arithmetic operand leaves — the kernel types the
+        // element through the shared operand probe.
+        ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            )
+        }
         // Composite literal arguments — `first((1, true))` /
         // `sum([1, 2, 3])` — admit when every leaf is a scalar literal
         // or a preceding binding, the shapes the kernel's leaf-wise
