@@ -16997,6 +16997,13 @@ fn check_function_body_primitive_local_block(
                 ) {
                     return Ok(None);
                 }
+                seed_composite_shape_partial_eq_evidence(
+                    &shape,
+                    inputs,
+                    symbols,
+                    &generic_instantiations,
+                    &mut partial_eq_nominals,
+                );
                 composite_initial_bindings.insert(body_parameter.binding, shape);
             }
         }
@@ -27209,6 +27216,58 @@ fn foreign_def_has_type_params(def: sai_hir::DefId, inputs: &CurrentOwnerInputs)
 /// body actually instantiates them with must evidence the trait
 /// recursively. The depth cap keeps malformed recursive scan products
 /// conservative rather than recursive.
+/// Seed `PartialEq` evidence for every nominal leaf of a composite
+/// binding shape: `(Color, I32)` and `Array<P, 2>` parameters expose
+/// their elements to structural equality exactly like a direct record
+/// parameter does, so the evidence table must cover them wherever the
+/// shape seeds. The per-leaf validation is the same one direct
+/// parameters use — derived evidence plus instantiated-generic leaf
+/// checks — so an element that would not qualify bare does not
+/// qualify inside a composite either.
+fn seed_composite_shape_partial_eq_evidence(
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    generic_instantiations: &HashMap<sai_hir::DefId, Vec<InstantiationLeaf>>,
+    partial_eq_nominals: &mut HashSet<sai_hir::DefId>,
+) {
+    match shape {
+        sai_ty::typeck::body::CompositeBindingShape::Nominal(def) => {
+            if nominal_instantiation_partial_eq_evidence(
+                *def,
+                inputs,
+                symbols,
+                generic_instantiations,
+                0,
+            ) {
+                partial_eq_nominals.insert(*def);
+            }
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) => {
+            for element in elements {
+                seed_composite_shape_partial_eq_evidence(
+                    element,
+                    inputs,
+                    symbols,
+                    generic_instantiations,
+                    partial_eq_nominals,
+                );
+            }
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } => {
+            seed_composite_shape_partial_eq_evidence(
+                elem,
+                inputs,
+                symbols,
+                generic_instantiations,
+                partial_eq_nominals,
+            );
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
+        | sai_ty::typeck::body::CompositeBindingShape::Str => {}
+    }
+}
+
 fn nominal_instantiation_partial_eq_evidence(
     def: sai_hir::DefId,
     inputs: &CurrentOwnerInputs,
