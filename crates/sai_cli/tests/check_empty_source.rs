@@ -40090,6 +40090,10 @@ fn unsupported_tuple_field_shapes_stay_gated() {
             "record-element",
             "pub type Inner {\n    pub value: I32\n}\n\npub type R {\n    pub pair: (Inner, I32)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0.value\n}\n",
         ),
+        (
+            "instantiated-generic-element",
+            "pub type R {\n    pub pair: (Option<I32>, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);

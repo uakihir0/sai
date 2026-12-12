@@ -14761,19 +14761,24 @@ fn scan_foreign_record_fields(
                             // Tuple field elements resolve leaf-wise in
                             // the declaring module's scope exactly like
                             // array elements. Every element must be a
-                            // flat resolved scalar or nominal leaf —
-                            // type-parameter, unit, and nested-composite
-                            // elements keep the field unscanned in this
-                            // slice, so its uses gate conservatively.
+                            // flat scalar or nominal leaf spelling —
+                            // type-parameter, unit, instantiated-generic,
+                            // and nested-composite elements keep the
+                            // field unscanned in this slice. Unlike
+                            // arrays there is no instantiation track for
+                            // the arguments here, so a spelled `Option<..>`
+                            // element must not scan as the bare nominal:
+                            // that leaf would drop its instantiation.
                             let leaves: Option<Vec<_>> = element_texts
                                 .iter()
                                 .map(|element_text| {
-                                    let element_base = element_text
-                                        .split('<')
-                                        .next()
-                                        .unwrap_or(element_text.as_str());
+                                    if element_text.chars().any(|ch| {
+                                        matches!(ch, '<' | '>' | '(' | ')' | '[' | ']')
+                                    }) {
+                                        return None;
+                                    }
                                     match foreign_payload_leaf(
-                                        element_base,
+                                        element_text.as_str(),
                                         &declared_records,
                                         &declared_enums,
                                         module_scope,
@@ -19226,12 +19231,20 @@ fn check_function_body_primitive_local_block(
                         element_texts
                             .iter()
                             .map(|element_text| {
-                                let element_base = element_text
-                                    .split('<')
-                                    .next()
-                                    .unwrap_or(element_text.as_str());
+                                // Flat leaf spellings only in this
+                                // slice — an instantiated generic would
+                                // otherwise scan as its bare nominal
+                                // and drop its instantiation.
+                                if element_text
+                                    .chars()
+                                    .any(|ch| matches!(ch, '<' | '>' | '(' | ')' | '[' | ']'))
+                                {
+                                    return None;
+                                }
                                 let normalized_elem = sai_syntax::normalize_identifier(
-                                    element_base.strip_prefix("r#").unwrap_or(element_base),
+                                    element_text
+                                        .strip_prefix("r#")
+                                        .unwrap_or(element_text.as_str()),
                                 );
                                 if let Some(primitive) =
                                     primitive_method_field_type(normalized_elem.as_str())
