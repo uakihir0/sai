@@ -25376,6 +25376,38 @@ fn primitive_logical_init_operand_shape_is_supported(
     };
     match operand.kind {
         ExprKind::Path(_) | ExprKind::Field { .. } => is_preceding_or_field(operand),
+        // Indexed and tuple-projection operands — `xs[0] and ready`,
+        // `pair.1 or fallback` — admit like the condition positions do:
+        // the base chain roots in a preceding binding and the kernel
+        // types the element through the same operand probe, applying
+        // the `Bool` requirement there.
+        ExprKind::Index(base, index) => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            ) && primitive_nested_operand_shape_is_supported(
+                index,
+                preceding_bindings,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                self_field_projections,
+                unknown_self_fields,
+                direct_call_signatures,
+                primitive_types,
+            )
+        }
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         ExprKind::Lit(Lit::Bool(_)) => true,
         // Non-`Bool` literals can never hold in a logical operand — the
         // shape is admitted only so the checker diagnoses it.
@@ -29478,6 +29510,33 @@ fn primitive_if_condition_shape_is_supported(
                 unknown_self_fields,
                 direct_call_signatures,
                 primitive_types,
+            ),
+            ExprKind::Index(base, index) => {
+                primitive_projection_base_shape_is_supported(
+                    base,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    direct_call_signatures,
+                ) && primitive_nested_operand_shape_is_supported(
+                    index,
+                    preceding_bindings,
+                    locals,
+                    inputs,
+                    symbols,
+                    type_paths,
+                    self_field_projections,
+                    unknown_self_fields,
+                    direct_call_signatures,
+                    primitive_types,
+                )
+            }
+            ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
             ),
             // `not` operands recurse shallowly — the checker runs the shared
             // logical-operand machinery, so `not not`, `not true`, and nested
