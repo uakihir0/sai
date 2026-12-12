@@ -2337,7 +2337,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 _ => return Err(()),
             }
         } else {
-            self.check_primitive_match_scrutinee(scrutinee)?
+            self.check_primitive_match_scrutinee(scrutinee, arms)?
         };
         let mut catch_all = false;
         let mut bool_cover = (false, false);
@@ -7318,13 +7318,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
     }
 
-    // Primitive `match` scrutinees are plain local/const paths, member
-    // consts, or record-field leaves whose primitive type the driver
-    // projected. Other receiver projections stay outside this slice.
+    // Primitive `match` scrutinees are direct scalar literals, plain
+    // local/const paths, member consts, or record-field leaves whose
+    // primitive type the driver projected. Other receiver projections stay
+    // outside this slice.
     fn check_primitive_match_scrutinee(
         &mut self,
         scrutinee: &'hir Expr<'hir>,
+        arms: &'hir [Arm<'hir>],
     ) -> Result<PrimTy, ()> {
+        // `match 1 { 0 => .., _ => .. }` — once a non-binding pattern
+        // needs the scrutinee head, an integer literal defaults to `I64`
+        // immediately (spec 5.16.4). Bool/byte/char literals already know
+        // their type. When every pattern is a binding or wildcard, no
+        // pattern forces that default point; numeric scrutinees then need
+        // end-of-body literal inference this flat representation cannot
+        // carry, so they stay gated rather than misdiagnosing a downstream
+        // constraint as `I64`. Float literal scrutinees are outside the
+        // slice for the same reason — and float patterns are not valid
+        // patterns at all.
+        if let ExprKind::Lit(literal) = scrutinee.kind {
+            let Some(kind) = primitive_literal_kind(literal) else {
+                return Err(());
+            };
+            let head_required = arms.iter().any(|arm| {
+                !matches!(
+                    arm.pat.kind,
+                    PatKind::Wild | PatKind::Binding { sub: None, .. }
+                )
+            });
+            let scrutinee_type = match kind {
+                PrimitiveLiteralKind::Integer if head_required => PrimTy::I64,
+                PrimitiveLiteralKind::Bool => PrimTy::Bool,
+                PrimitiveLiteralKind::Byte => PrimTy::Byte,
+                PrimitiveLiteralKind::Character => PrimTy::Char,
+                _ => return Err(()),
+            };
+            self.check_annotated_literal(scrutinee_type, literal, kind, scrutinee.hir_id);
+            return Ok(scrutinee_type);
+        }
         // Operator expressions synthesize through the operand funnel like
         // `if` conditions (spec 6.27): `match x > 5 { .. }` types the
         // comparison and drives pattern checking with `Bool`. Tuple
@@ -7613,7 +7645,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 _ => return Err(()),
             }
         } else {
-            self.check_primitive_match_scrutinee(scrutinee)?
+            self.check_primitive_match_scrutinee(scrutinee, arms)?
         };
         let mut catch_all = false;
         let mut bool_cover = (false, false);
@@ -12177,7 +12209,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 _ => return Err(()),
             }
         } else {
-            self.check_primitive_match_scrutinee(scrutinee)?
+            self.check_primitive_match_scrutinee(scrutinee, arms)?
         };
         let mut catch_all = false;
         // Bool literal coverage: `match flag { true => …, false => … }` is
@@ -12939,7 +12971,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 _ => return Err(()),
             }
         } else {
-            self.check_primitive_match_scrutinee(scrutinee)?
+            self.check_primitive_match_scrutinee(scrutinee, arms)?
         };
         let mut catch_all = false;
         let mut bool_cover = (false, false);
