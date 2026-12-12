@@ -25448,6 +25448,7 @@ fn is_supported_direct_call_argument_shape(
                 locals,
                 inputs,
                 self_field_projections,
+                direct_call_signatures,
             )
         }
         ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, left, right) => {
@@ -25493,6 +25494,7 @@ fn is_supported_direct_call_argument_shape(
                 locals,
                 inputs,
                 self_field_projections,
+                direct_call_signatures,
             )
         }
         ExprKind::Binary(BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, left, right) => {
@@ -25503,6 +25505,7 @@ fn is_supported_direct_call_argument_shape(
                 locals,
                 inputs,
                 self_field_projections,
+                direct_call_signatures,
             )
         }
         // A constructor call argument admits through its site — the
@@ -31624,6 +31627,7 @@ fn is_supported_direct_call_remainder_argument_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     match (left.kind, right.kind) {
         (ExprKind::Path(left_path), ExprKind::Lit(Lit::Int { .. })) => {
@@ -31646,10 +31650,26 @@ fn is_supported_direct_call_remainder_argument_shape(
             // A `self.f` leaf desugars to `let t = self.f`, so a known
             // field counts wherever a path leaf does; the other operand
             // must stay a path leaf or an integer literal.
+            // Indexed and tuple-projection leaves count wherever a
+            // known field does — the kernel types the element through
+            // the shared operand probe and gates what it cannot check,
+            // exactly like the arithmetic-operands admission.
             let is_known_field = |expression: &HirExpr<'_>| {
-                matches!(expression.kind, ExprKind::Field { .. })
+                (matches!(expression.kind, ExprKind::Field { .. })
                     && self_field_projections
-                        .is_some_and(|fields| fields.contains_key(&expression.hir_id))
+                        .is_some_and(|fields| fields.contains_key(&expression.hir_id)))
+                    || (match expression.kind {
+                        ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+                            primitive_projection_base_shape_is_supported(
+                                base,
+                                preceding_bindings,
+                                locals,
+                                inputs,
+                                direct_call_signatures,
+                            )
+                        }
+                        _ => false,
+                    })
             };
             let is_int_literal = |expression: &HirExpr<'_>| {
                 matches!(expression.kind, ExprKind::Lit(Lit::Int { .. }))
@@ -31797,7 +31817,23 @@ fn is_supported_direct_call_shift_operands_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
+    // Indexed and tuple-projection leaves count wherever a known
+    // field does — the kernel types the element through the shared
+    // operand probe and gates what it cannot check.
+    let projection_leaf = |expression: &HirExpr<'_>| match expression.kind {
+        ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+            primitive_projection_base_shape_is_supported(
+                base,
+                preceding_bindings,
+                locals,
+                inputs,
+                direct_call_signatures,
+            )
+        }
+        _ => false,
+    };
     let left_shape_is_supported = match left.kind {
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
             .is_some_and(|binding| preceding_bindings.contains(&binding)),
@@ -31806,6 +31842,7 @@ fn is_supported_direct_call_shift_operands_shape(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&left.hir_id))
         }
+        ExprKind::Index(..) | ExprKind::TupleField { .. } => projection_leaf(left),
         _ => false,
     };
     if !left_shape_is_supported {
@@ -31827,6 +31864,7 @@ fn is_supported_direct_call_shift_operands_shape(
         ExprKind::Field { .. } => {
             self_field_projections.is_some_and(|fields| fields.contains_key(&right.hir_id))
         }
+        ExprKind::Index(..) | ExprKind::TupleField { .. } => projection_leaf(right),
         _ => false,
     }
 }
@@ -31838,12 +31876,28 @@ fn is_supported_direct_call_bitwise_operands_shape(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     self_field_projections: Option<&HashMap<HirId, sai_resolve::prelude::PrimTy>>,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
     let is_path_like_leaf = |expression: &HirExpr<'_>| {
         matches!(expression.kind, ExprKind::Path(_))
             || (matches!(expression.kind, ExprKind::Field { .. })
                 && self_field_projections
                     .is_some_and(|fields| fields.contains_key(&expression.hir_id)))
+            // Indexed and tuple-projection leaves count wherever a
+            // path does — the kernel types the element through the
+            // shared operand probe and gates what it cannot check.
+            || (match expression.kind {
+                ExprKind::Index(base, _) | ExprKind::TupleField { base, .. } => {
+                    primitive_projection_base_shape_is_supported(
+                        base,
+                        preceding_bindings,
+                        locals,
+                        inputs,
+                        direct_call_signatures,
+                    )
+                }
+                _ => false,
+            })
     };
     if matches!(left.kind, ExprKind::Lit(Lit::Int { .. })) {
         if matches!(right.kind, ExprKind::Lit(Lit::Int { .. })) {
@@ -31876,7 +31930,13 @@ fn is_supported_direct_call_bitwise_operands_shape(
         }
     }
 
-    if matches!(left.kind, ExprKind::Field { .. }) {
+    // Projection-left operands route through the same right-operand
+    // validation a known field does — the left leaf check itself
+    // already covers the projection base chain.
+    if matches!(
+        left.kind,
+        ExprKind::Field { .. } | ExprKind::Index(..) | ExprKind::TupleField { .. }
+    ) {
         if !is_path_like_leaf(left) {
             return false;
         }
