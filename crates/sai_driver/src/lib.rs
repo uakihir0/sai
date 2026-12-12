@@ -21808,35 +21808,26 @@ fn check_function_body_primitive_local_block(
                         // like the `Some`-pattern element scan does — the
                         // projection's hir-id table entry IS the array type
                         // either way.
-                        let element_def = match base.kind {
-                            ExprKind::Path(path) => {
-                                resolved_plain_local_path_binding(path, locals, inputs)
-                                    .and_then(|binding| composite_initial_bindings.get(&binding))
-                                    .and_then(|shape| {
-                                        match shape {
-                                        sai_ty::typeck::body::CompositeBindingShape::Array {
-                                            elem,
-                                            ..
-                                        } => match elem.as_ref() {
-                                            sai_ty::typeck::body::CompositeBindingShape::Nominal(
-                                                def,
-                                            ) => Some(*def),
-                                            _ => None,
-                                        },
-                                        _ => None,
-                                    }
-                                    })
+                        let element_def = composite_shape_of_array_expression(
+                            base,
+                            locals,
+                            inputs,
+                            &composite_initial_bindings,
+                            &merged_array_field_projections,
+                        )
+                        .and_then(|shape| {
+                            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
+                                shape
+                            else {
+                                return None;
+                            };
+                            match elem.as_ref() {
+                                sai_ty::typeck::body::CompositeBindingShape::Nominal(def) => {
+                                    Some(*def)
+                                }
+                                _ => None,
                             }
-                            ExprKind::Field { .. } => merged_array_field_projections
-                                .get(&base.hir_id)
-                                .and_then(|(elem, _)| match elem {
-                                    sai_ty::typeck::body::ConstructorFieldType::Record(def) => {
-                                        Some(*def)
-                                    }
-                                    _ => None,
-                                }),
-                            _ => None,
-                        };
+                        });
                         let Some(element_def) = element_def else {
                             return;
                         };
@@ -21909,32 +21900,30 @@ fn check_function_body_primitive_local_block(
                             return;
                         }
                         let element_def = match args[0].expr.kind {
-                            ExprKind::Path(path) => {
-                                resolved_plain_local_path_binding(path, locals, inputs)
-                                    .and_then(|binding| composite_initial_bindings.get(&binding))
-                                    .and_then(|shape| {
-                                        match shape {
-                                        sai_ty::typeck::body::CompositeBindingShape::Array {
-                                            elem,
-                                            ..
-                                        } => match elem.as_ref() {
-                                            sai_ty::typeck::body::CompositeBindingShape::Nominal(
-                                                def,
-                                            ) => Some(*def),
-                                            _ => None,
-                                        },
+                            ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Index(..) => {
+                                composite_shape_of_array_expression(
+                                    args[0].expr,
+                                    locals,
+                                    inputs,
+                                    &composite_initial_bindings,
+                                    &merged_array_field_projections,
+                                )
+                                .and_then(|shape| {
+                                    let sai_ty::typeck::body::CompositeBindingShape::Array {
+                                        elem,
+                                        ..
+                                    } = shape
+                                    else {
+                                        return None;
+                                    };
+                                    match elem.as_ref() {
+                                        sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                            def,
+                                        ) => Some(*def),
                                         _ => None,
                                     }
-                                    })
+                                })
                             }
-                            ExprKind::Field { .. } => merged_array_field_projections
-                                .get(&args[0].expr.hir_id)
-                                .and_then(|(elem, _)| match elem {
-                                    sai_ty::typeck::body::ConstructorFieldType::Record(def) => {
-                                        Some(*def)
-                                    }
-                                    _ => None,
-                                }),
                             // `for document in data.documents()` — the
                             // iterable call's signature signs the array
                             // output with the same element identity the
@@ -51841,6 +51830,67 @@ fn constructor_leaf_composite_shape(
             Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes))
         }
         sai_ty::typeck::body::ConstructorFieldType::Unit => None,
+    }
+}
+
+/// The composite array shape an expression reads as when it is
+/// array-typed at all: paths resolve through their binding's seeded
+/// shape, field projections through the keyed array-field tables, and
+/// indexing recurses — `g.cells[0]` over `cells: Array<Array<Point,
+/// 2>, 2>` reads as the inner `Array<Point, 2>` shape, so chained
+/// indexing keys nominal elements exactly like flat arrays do.
+fn composite_shape_of_array_expression(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    composite_initial_bindings: &HashMap<
+        sai_hir::BindingId,
+        sai_ty::typeck::body::CompositeBindingShape,
+    >,
+    merged_array_field_projections: &HashMap<
+        HirId,
+        (sai_ty::typeck::body::ConstructorFieldType, usize),
+    >,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match expression.kind {
+        ExprKind::Path(path) => {
+            match resolved_plain_local_path_binding(path, locals, inputs)
+                .and_then(|binding| composite_initial_bindings.get(&binding))?
+            {
+                shape @ sai_ty::typeck::body::CompositeBindingShape::Array { .. } => {
+                    Some(shape.clone())
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Field { .. } => merged_array_field_projections
+            .get(&expression.hir_id)
+            .and_then(|(elem, len)| {
+                Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                    elem: Box::new(constructor_leaf_composite_shape(elem)?),
+                    len: *len,
+                })
+            }),
+        ExprKind::Index(base, _) => {
+            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
+                composite_shape_of_array_expression(
+                    base,
+                    locals,
+                    inputs,
+                    composite_initial_bindings,
+                    merged_array_field_projections,
+                )?
+            else {
+                return None;
+            };
+            match elem.as_ref() {
+                shape @ sai_ty::typeck::body::CompositeBindingShape::Array { .. } => {
+                    Some(shape.clone())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
