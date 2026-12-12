@@ -42891,6 +42891,129 @@ fn comparison_and_logical_branches_join_in_inferred_inits() {
 }
 
 #[test]
+fn structural_tuple_and_array_equality_checks() {
+    // Tuples and arrays implement `PartialEq` through the
+    // compiler-provided structural impls of spec 5.11.4 whenever every
+    // element type does: two composite operands of the same shape
+    // compare element-wise for `==`/`!=`. Primitive, `Str`, nested
+    // composite, and evidence-carrying nominal elements all qualify —
+    // the nominal evidence seeds from the composite parameter shape
+    // exactly like it does for a direct record parameter.
+    for (label, source) in [
+        (
+            "primitive-tuple-equality",
+            "pub fn f(a: (I32, I32), b: (I32, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "primitive-tuple-inequality",
+            "pub fn f(a: (I32, I32), b: (I32, I32)) -> Bool {\na != b\n}\n",
+        ),
+        (
+            "mixed-element-tuple",
+            "pub fn f(a: (I32, Bool), b: (I32, Bool)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "nested-tuple",
+            "pub fn f(a: ((I32, Bool), I32), b: ((I32, Bool), I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "str-element",
+            "pub fn f(a: (Str, I32), b: (Str, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "float-element",
+            "pub fn f(a: (F64, I32), b: (F64, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "primitive-array-equality",
+            "pub fn f(a: Array<I32, 3>, b: Array<I32, 3>) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "nested-array",
+            "pub fn f(a: Array<Array<I32, 2>, 2>, b: Array<Array<I32, 2>, 2>) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "tuple-with-array-element",
+            "pub fn f(a: (Array<I32, 2>, Bool), b: (Array<I32, 2>, Bool)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "copied-operands",
+            "pub fn f(a: (I32, I32), b: (I32, I32)) -> Bool {\nlet c = a\nlet d = b\nc == d\n}\n",
+        ),
+        (
+            "condition-position",
+            "pub fn f(a: (I32, I32), b: (I32, I32)) -> I32 {\nif a == b { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "derived-enum-element",
+            "@derive(PartialEq)\nenum Color {\nRed,\nBlue,\n}\npub fn f(a: (Color, I32), b: (Color, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "derived-record-element",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "deeply-nested-derived-element",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: ((P, I32), Bool), b: ((P, I32), Bool)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "array-of-derived-records",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: Array<P, 2>, b: Array<P, 2>) -> Bool {\na == b\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The structural rule's premises stay gated exactly like the wider
+    // unsupported comparison forms: ordering operators on composites
+    // (`PartialOrd` is a separate impl family), mismatched shapes,
+    // differing element types, evidence-free nominal elements, and
+    // composite literals against composite paths.
+    for (label, source) in [
+        (
+            "ordering-operator",
+            "pub fn f(a: (I32, I32), b: (I32, I32)) -> Bool {\na < b\n}\n",
+        ),
+        (
+            "arity-mismatch",
+            "pub fn f(a: (I32, I32), b: (I32, I32, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "element-type-mismatch",
+            "pub fn f(a: (I32, Bool), b: (I32, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "array-length-mismatch",
+            "pub fn f(a: Array<I32, 3>, b: Array<I32, 4>) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "evidence-free-record-element",
+            "type P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "evidence-free-array-element",
+            "type P { x: I32 }\npub fn f(a: Array<P, 2>, b: Array<P, 2>) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "distinct-nominal-elements",
+            "@derive(PartialEq)\ntype P { x: I32 }\ntype Q { x: I32 }\npub fn f(a: (P, I32), b: (Q, I32)) -> Bool {\na == b\n}\n",
+        ),
+        (
+            "composite-literal-operand",
+            "pub fn f(a: (I32, I32)) -> Bool {\na == (1, 2)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should stay outside the equality slice"
+        );
+    }
+}
+
+#[test]
 fn projection_leaves_in_remainder_bitwise_and_shift_call_arguments_check() {
     // Remainder, bitwise, and shift operand trees in direct-call
     // argument position admit indexed and tuple-projection leaves

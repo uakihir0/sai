@@ -5375,6 +5375,85 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         });
     }
 
+    /// Structural identity of two interned composite shapes (spec 5.4,
+    /// D-TYPE-02): separate internings of the same tuple or array type
+    /// compare equal element-wise — tuples by arity and element types,
+    /// arrays by element type and length. Element identity recurses
+    /// through composite leaves and compares nominal leaves by `DefId`.
+    fn composite_shapes_equal(&self, left: usize, right: usize) -> bool {
+        let (Some(left_type), Some(right_type)) = (
+            self.composite_types.get(left),
+            self.composite_types.get(right),
+        ) else {
+            return false;
+        };
+        match (left_type, right_type) {
+            (CompositeType::Tuple(left_elems), CompositeType::Tuple(right_elems)) => {
+                left_elems.len() == right_elems.len()
+                    && left_elems
+                        .iter()
+                        .zip(right_elems.iter())
+                        .all(|(left_elem, right_elem)| {
+                            self.local_types_structurally_equal(*left_elem, *right_elem)
+                        })
+            }
+            (
+                CompositeType::Array {
+                    elem: left_elem,
+                    len: left_len,
+                },
+                CompositeType::Array {
+                    elem: right_elem,
+                    len: right_len,
+                },
+            ) => {
+                left_len == right_len
+                    && self.local_types_structurally_equal(*left_elem, *right_elem)
+            }
+            _ => false,
+        }
+    }
+
+    /// Elementwise structural identity of two local types: concrete
+    /// primitives compare by type, composites recurse through their
+    /// interned shapes, `Str` and nominals compare by identity.
+    /// Literal variables never carry a composite shape identity.
+    fn local_types_structurally_equal(&self, left: LocalType, right: LocalType) -> bool {
+        match (left, right) {
+            (LocalType::Concrete(left_prim), LocalType::Concrete(right_prim)) => {
+                left_prim == right_prim
+            }
+            (LocalType::Str, LocalType::Str) => true,
+            (LocalType::Nominal(left_def), LocalType::Nominal(right_def)) => left_def == right_def,
+            (LocalType::Composite(left_comp), LocalType::Composite(right_comp)) => {
+                self.composite_shapes_equal(left_comp, right_comp)
+            }
+            _ => false,
+        }
+    }
+
+    /// The compiler-provided `PartialEq` elementwise premise (spec
+    /// 5.11.4): every element type must itself implement equality —
+    /// primitives and `Str` through their core impls, nested composites
+    /// by recursion, nominals only with derived evidence. Literal
+    /// variable elements cannot yet witness an impl in this checker.
+    fn composite_shape_is_equality_comparable(&self, composite: usize) -> bool {
+        let elements: Vec<LocalType> = match self.composite_types.get(composite) {
+            Some(CompositeType::Tuple(elements)) => elements.clone(),
+            Some(CompositeType::Array { elem, .. }) => vec![*elem],
+            None => return false,
+        };
+        elements.iter().all(|element| match element {
+            LocalType::Concrete(_) | LocalType::Str => true,
+            LocalType::Nominal(def) => self
+                .input
+                .partial_eq_nominals
+                .is_some_and(|evidence| evidence.contains(def)),
+            LocalType::Composite(inner) => self.composite_shape_is_equality_comparable(*inner),
+            _ => false,
+        })
+    }
+
     fn check_comparison(
         &mut self,
         operator: BinOp,
@@ -5420,6 +5499,27 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 .input
                 .partial_eq_nominals
                 .is_some_and(|evidence| evidence.contains(&left_def))
+        {
+            return Ok(LocalType::Concrete(PrimTy::Bool));
+        }
+
+        // Structural equality on tuples and arrays is a compiler-provided
+        // impl (spec 5.11.4): two composite operands of the same shape
+        // compare element-wise when every element type itself implements
+        // `PartialEq` — primitives and `Str` by their core impls, nested
+        // composites by recursion, nominals with derived evidence. The
+        // element types are fixed by the containers, so no inference
+        // guidance is needed; shapes outside the structural rule —
+        // mismatched shapes, evidence-free nominal elements, unresolved
+        // literal-composite elements — keep gating exactly like the
+        // wider unsupported comparison forms do today.
+        if matches!(operator, BinOp::Eq | BinOp::Ne)
+            && let (Ok(LocalType::Composite(left_comp)), Ok(LocalType::Composite(right_comp))) = (
+                self.check_operand_local_type(left),
+                self.check_operand_local_type(right),
+            )
+            && self.composite_shapes_equal(left_comp, right_comp)
+            && self.composite_shape_is_equality_comparable(left_comp)
         {
             return Ok(LocalType::Concrete(PrimTy::Bool));
         }
