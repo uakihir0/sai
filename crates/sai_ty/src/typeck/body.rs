@@ -7535,6 +7535,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let [outer_arm] = arms else { return Err(()) };
         let ExprKind::Loop {
             body: loop_body,
+            label: loop_label,
             source: LoopSource::ForLoop,
             ..
         } = outer_arm.body.kind
@@ -7591,7 +7592,34 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let ExprKind::Block(user_body) = some_arm.body.kind else {
             return Err(());
         };
-        self.check_block_unit(user_body)
+        // The desugared `loop` never reaches `check_loop_core` — this
+        // checker validates the desugar shape piecemeal — so the user
+        // body must run with the loop frame explicitly on the stack:
+        // `break`/`continue` inside a `for` body target it exactly like
+        // they target a `while` desugar's frame (§6.16.4), a valued
+        // `break` reports `INVALID_BREAK_VALUE` through the same
+        // `ForLoop` source check, and a repeated label shadows like any
+        // other loop's.
+        if let Some(label) = loop_label {
+            if self
+                .loop_stack
+                .iter()
+                .any(|frame| frame.label == Some(label.name))
+            {
+                self.errors.push(PrimitiveBodyError {
+                    node: some_arm.body.hir_id,
+                    kind: PrimitiveBodyErrorKind::LabelShadowed,
+                });
+            }
+        }
+        self.loop_stack.push(LoopFrame {
+            label: loop_label.map(|label| label.name),
+            source: LoopSource::ForLoop,
+            break_state: LoopBreakState::Unfixed,
+        });
+        let result = self.check_block_unit(user_body);
+        self.loop_stack.pop();
+        result
     }
 
     fn check_match_stmt(
