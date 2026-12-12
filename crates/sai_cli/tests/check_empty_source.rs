@@ -43196,3 +43196,87 @@ fn unary_projection_operands_check_across_positions() {
         );
     }
 }
+
+#[test]
+fn composite_array_field_elements_check() {
+    // Array-typed record fields admit composite elements end to end:
+    // nested arrays (`Array<Array<I32, 3>, 3>` matrix rows) and tuple
+    // elements (`Array<(I32, I32), 2>`) scan recursively in the
+    // declaring module's scope, intern element-wise in the kernel, and
+    // project through chained indexing exactly like the flat elements
+    // do. Construction checks array literals against the full nested
+    // shape, and iteration over row elements types through the inner
+    // composite.
+    for (label, source) in [
+        (
+            "declaration-only",
+            "pub type Matrix { rows: Array<Array<I32, 3>, 3> }\npub fn f() -> I32 {\n1\n}\n",
+        ),
+        (
+            "nested-literal-construction",
+            "pub type Matrix { rows: Array<Array<I32, 3>, 3> }\npub fn make() -> Matrix {\nMatrix(rows: [[1, 2, 3], [4, 5, 6], [7, 8, 9]])\n}\n",
+        ),
+        (
+            "chained-index-read",
+            "pub type Matrix { rows: Array<Array<I32, 3>, 3> }\npub fn trace(m: Matrix) -> I32 {\nm.rows[0][0]\n}\n",
+        ),
+        (
+            "row-binding-index",
+            "pub type Matrix { rows: Array<Array<I32, 3>, 3> }\npub fn f(m: Matrix) -> I32 {\nlet row = m.rows[0]\nrow[1]\n}\n",
+        ),
+        (
+            "deep-triple-nesting",
+            "pub type Deep { cubes: Array<Array<Array<I32, 2>, 2>, 2> }\npub fn f(d: Deep) -> I32 {\nd.cubes[0][1][0]\n}\n",
+        ),
+        (
+            "tuple-element-projection",
+            "pub type P { items: Array<(I32, I32), 2> }\npub fn f(p: P) -> I32 {\np.items[0].0\n}\n",
+        ),
+        (
+            "nested-array-in-tuple-element",
+            "pub type P { items: Array<(I32, Array<I32, 2>), 2> }\npub fn f(p: P) -> I32 {\np.items[0].1[0]\n}\n",
+        ),
+        (
+            "row-iteration",
+            "pub type Matrix { rows: Array<Array<I32, 3>, 3> }\npub fn trace(m: Matrix) -> I32 {\nvar sum = 0\nfor row in m.rows {\nsum = sum + row[0]\n}\nsum\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Exactness and boundaries: a wrong inner length reports
+    // ARRAY_LENGTH_MISMATCH against the nested shape, while type
+    // parameters and instantiated generics nested inside composite
+    // elements stay gated — their substitution tracks have no
+    // representation at nested positions in this slice.
+    let wrong_length = run_check(
+        "pub type Matrix { rows: Array<Array<I32, 3>, 3> }\npub fn make() -> Matrix {\nMatrix(rows: [[1, 2], [4, 5, 6], [7, 8, 9]])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&wrong_length.stdout);
+    assert!(
+        !wrong_length.status.success() && stdout.contains("ARRAY_LENGTH_MISMATCH"),
+        "a wrong inner length should diagnose exactly: {stdout}"
+    );
+    for (label, source) in [
+        (
+            "nested-type-parameter",
+            "pub type Box<T> { items: Array<Array<T, 2>, 2> }\npub fn f(b: Box<I32>) -> I32 {\nb.items[0][0]\n}\n",
+        ),
+        (
+            "nested-instantiated-generic",
+            "pub type W { items: Array<Array<Option<I32>, 2>, 2> }\npub fn f() -> I32 {\n1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should stay gated: {stdout}"
+        );
+    }
+}

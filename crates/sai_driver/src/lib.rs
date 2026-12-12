@@ -13491,8 +13491,8 @@ fn parse_array_constructor_field_text(text: &str) -> Option<(String, usize)> {
     let mut comma = None;
     for (index, ch) in inner.char_indices() {
         match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.checked_sub(1)?,
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.checked_sub(1)?,
             ',' if depth == 0 => {
                 comma = Some(index);
                 break;
@@ -13609,12 +13609,12 @@ fn scan_qualified_constructor_sites(
                     // particular, a producer type named `Str` must win over
                     // the builtin string spelling here just like it does in
                     // the declaration module.
-                    if let Some(elem) = scan.composite_array_elems.get(normalized.as_str()).copied()
+                    if let Some(elem) = scan.composite_array_elems.get(normalized.as_str()).cloned()
                     {
                         site_fields.push((
                             field_sym,
                             sai_ty::typeck::body::ConstructorFieldType::Array {
-                                elem,
+                                elem: Box::new(elem),
                                 len: array_len,
                             },
                         ));
@@ -14086,6 +14086,89 @@ fn module_scope_transparent_scalar_aliases(
 /// parameters are declaration-local bindings, so they win over same-named
 /// module items, imports, aliases, and prelude primitive spellings.
 #[allow(clippy::too_many_arguments)]
+/// Resolve a composite element type text recursively: nested
+/// `Array<X, N>` and `(A, B)` spellings resolve element-wise in the
+/// declaring module's scope, and flat leaves delegate to
+/// `foreign_payload_leaf`. Type parameters and instantiated generics
+/// nested inside composites stay unresolved in this slice — their
+/// instantiation track has no representation at nested positions.
+fn foreign_composite_leaf_recursive(
+    text: &str,
+    declared_records: &HashMap<String, DefId>,
+    declared_enums: &HashMap<String, DefId>,
+    module_scope: &Phase1ModuleScopes,
+    module_members: &ModuleMemberIndex<'_>,
+    requesting_package: PackageId,
+    const_type_aliases: &HashMap<DefId, ConstConstructorType>,
+    symbols: &Interner,
+    core_package: Option<PackageId>,
+    type_param_names: &[String],
+) -> Option<sai_ty::typeck::body::ConstructorFieldType> {
+    if let Some((elem_text, len)) = parse_array_constructor_field_text(text) {
+        let elem = foreign_composite_leaf_recursive(
+            elem_text.as_str(),
+            declared_records,
+            declared_enums,
+            module_scope,
+            module_members,
+            requesting_package,
+            const_type_aliases,
+            symbols,
+            core_package,
+            type_param_names,
+        )?;
+        return Some(sai_ty::typeck::body::ConstructorFieldType::Array {
+            elem: Box::new(elem),
+            len,
+        });
+    }
+    if let Some(element_texts) = parse_tuple_constructor_field_text(text) {
+        let elements = element_texts
+            .iter()
+            .map(|element_text| {
+                foreign_composite_leaf_recursive(
+                    element_text.as_str(),
+                    declared_records,
+                    declared_enums,
+                    module_scope,
+                    module_members,
+                    requesting_package,
+                    const_type_aliases,
+                    symbols,
+                    core_package,
+                    type_param_names,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(sai_ty::typeck::body::ConstructorFieldType::Tuple(elements));
+    }
+    if text
+        .chars()
+        .any(|ch| matches!(ch, '<' | '>' | '(' | ')' | '[' | ']'))
+    {
+        return None;
+    }
+    match foreign_payload_leaf(
+        text,
+        declared_records,
+        declared_enums,
+        module_scope,
+        module_members,
+        requesting_package,
+        const_type_aliases,
+        symbols,
+        core_package,
+        type_param_names,
+    )? {
+        ForeignPayloadLeaf::Resolved(
+            leaf @ (sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+            | sai_ty::typeck::body::ConstructorFieldType::Str
+            | sai_ty::typeck::body::ConstructorFieldType::Record(_)),
+        ) => Some(leaf),
+        _ => None,
+    }
+}
+
 fn foreign_payload_leaf(
     trimmed: &str,
     declared_records: &HashMap<String, DefId>,
@@ -14602,7 +14685,7 @@ fn scan_foreign_record_fields(
                 HashMap::new();
             let mut composite_array_elems: HashMap<
                 String,
-                sai_ty::typeck::body::ConstructorArrayElem,
+                sai_ty::typeck::body::ConstructorFieldType,
             > = HashMap::new();
             let mut composite_tuple_elems: HashMap<
                 String,
@@ -14712,45 +14795,59 @@ fn scan_foreign_record_fields(
                         if let Some((elem_text, _)) =
                             parse_array_constructor_field_text(normalized_ty.as_str())
                         {
-                            let elem_base =
-                                elem_text.split('<').next().unwrap_or(elem_text.as_str());
-                            let leaf = foreign_payload_leaf(
-                                elem_base,
-                                &declared_records,
-                                &declared_enums,
-                                module_scope,
-                                module_members,
-                                collection.module_tree.package,
-                                const_type_aliases,
-                                symbols,
-                                core_package,
-                                &type_param_names,
-                            );
-                            if let Some(ForeignPayloadLeaf::Param(index)) = &leaf {
-                                composite_array_elem_params
-                                    .insert(normalized_field.clone(), *index);
-                            }
-                            let array_elem = leaf.and_then(|leaf| match leaf {
-                                ForeignPayloadLeaf::Resolved(
-                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(
-                                        primitive,
-                                    ),
-                                ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Primitive(
-                                    primitive,
-                                )),
-                                ForeignPayloadLeaf::Resolved(
-                                    sai_ty::typeck::body::ConstructorFieldType::Str,
-                                ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Str),
-                                ForeignPayloadLeaf::Resolved(
-                                    sai_ty::typeck::body::ConstructorFieldType::Record(def),
-                                ) => Some(sai_ty::typeck::body::ConstructorArrayElem::Record(def)),
-                                ForeignPayloadLeaf::Resolved(
-                                    sai_ty::typeck::body::ConstructorFieldType::Unit
-                                    | sai_ty::typeck::body::ConstructorFieldType::Array { .. }
-                                    | sai_ty::typeck::body::ConstructorFieldType::Tuple(_),
+                            // Flat elements include one-level
+                            // instantiations (`Option<U32>`): their base
+                            // resolves as the nominal leaf and the
+                            // field's instantiation track carries the
+                            // arguments. Only nested composite spellings
+                            // — arrays and tuples — recurse.
+                            let elem_is_flat =
+                                parse_array_constructor_field_text(elem_text.as_str()).is_none()
+                                    && parse_tuple_constructor_field_text(elem_text.as_str())
+                                        .is_none();
+                            let array_elem = if elem_is_flat {
+                                let elem_base =
+                                    elem_text.split('<').next().unwrap_or(elem_text.as_str());
+                                let leaf = foreign_payload_leaf(
+                                    elem_base,
+                                    &declared_records,
+                                    &declared_enums,
+                                    module_scope,
+                                    module_members,
+                                    collection.module_tree.package,
+                                    const_type_aliases,
+                                    symbols,
+                                    core_package,
+                                    &type_param_names,
+                                );
+                                if let Some(ForeignPayloadLeaf::Param(index)) = &leaf {
+                                    composite_array_elem_params
+                                        .insert(normalized_field.clone(), *index);
+                                }
+                                leaf.and_then(|leaf| match leaf {
+                                    ForeignPayloadLeaf::Resolved(
+                                        leaf @ (sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                                            _,
+                                        )
+                                        | sai_ty::typeck::body::ConstructorFieldType::Str
+                                        | sai_ty::typeck::body::ConstructorFieldType::Record(_)),
+                                    ) => Some(leaf),
+                                    _ => None,
+                                })
+                            } else {
+                                foreign_composite_leaf_recursive(
+                                    elem_text.as_str(),
+                                    &declared_records,
+                                    &declared_enums,
+                                    module_scope,
+                                    module_members,
+                                    collection.module_tree.package,
+                                    const_type_aliases,
+                                    symbols,
+                                    core_package,
+                                    &type_param_names,
                                 )
-                                | ForeignPayloadLeaf::Param(_) => None,
-                            });
+                            };
                             if let Some(array_elem) = array_elem {
                                 composite_array_elems.insert(normalized_field.clone(), array_elem);
                             }
@@ -16610,11 +16707,11 @@ fn check_function_body_primitive_local_block(
     > = HashMap::new();
     let mut merged_array_field_projections: HashMap<
         HirId,
-        (sai_ty::typeck::body::ConstructorArrayElem, usize),
+        (sai_ty::typeck::body::ConstructorFieldType, usize),
     > = HashMap::new();
     let mut array_filled_sites: HashMap<
         HirId,
-        (sai_ty::typeck::body::ConstructorArrayElem, usize),
+        (sai_ty::typeck::body::ConstructorFieldType, usize),
     > = HashMap::new();
     if let Some(types) = const_path_types {
         for (hir_id, ty) in types {
@@ -17155,7 +17252,7 @@ fn check_function_body_primitive_local_block(
                     None => generic_instantiations.get(&scan_def),
                 };
                 scan.composite_type_texts.contains_key(field).then(|| {
-                    let array_elem = scan.composite_array_elems.get(field).copied().or_else(|| {
+                    let array_elem = scan.composite_array_elems.get(field).cloned().or_else(|| {
                         scan.composite_array_elem_params
                             .get(field)
                             .and_then(|index| substitute_array_elem_param(*index, instantiation))
@@ -17579,7 +17676,7 @@ fn check_function_body_primitive_local_block(
                         array_filled_sites.insert(
                             expression.hir_id,
                             (
-                                sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def),
+                                sai_ty::typeck::body::ConstructorFieldType::Record(elem_def),
                                 array_len,
                             ),
                         );
@@ -17594,17 +17691,17 @@ fn check_function_body_primitive_local_block(
                     let elem = if let Some(def) =
                         record_annotation_type_def(&elem_ty, type_paths, symbols, inputs)
                     {
-                        sai_ty::typeck::body::ConstructorArrayElem::Record(def)
+                        sai_ty::typeck::body::ConstructorFieldType::Record(def)
                     } else {
                         match resolve_function_direct_type(elem_ty, type_paths, symbols, inputs) {
                             Some(FunctionDirectType::Primitive(primitive)) => {
-                                sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                                sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive)
                             }
                             Some(FunctionDirectType::Str) => {
-                                sai_ty::typeck::body::ConstructorArrayElem::Str
+                                sai_ty::typeck::body::ConstructorFieldType::Str
                             }
                             Some(FunctionDirectType::Record(def)) => {
-                                sai_ty::typeck::body::ConstructorArrayElem::Record(def)
+                                sai_ty::typeck::body::ConstructorFieldType::Record(def)
                             }
                             _ => return,
                         }
@@ -18578,20 +18675,8 @@ fn check_function_body_primitive_local_block(
                         }
                     }
                     if let ExprKind::Call { .. } = init.kind {
-                        if let Some((elem, len)) = array_filled_sites.get(&init.hir_id).copied() {
-                            let elem_shape = match elem {
-                                sai_ty::typeck::body::ConstructorArrayElem::Primitive(
-                                    primitive,
-                                ) => Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
-                                    primitive,
-                                )),
-                                sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
-                                    Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
-                                }
-                                sai_ty::typeck::body::ConstructorArrayElem::Str => {
-                                    Some(sai_ty::typeck::body::CompositeBindingShape::Str)
-                                }
-                            };
+                        if let Some((elem, len)) = array_filled_sites.get(&init.hir_id).cloned() {
+                            let elem_shape = constructor_leaf_composite_shape(&elem);
                             if let Some(elem_shape) = elem_shape {
                                 composite_initial_bindings.insert(
                                     binding,
@@ -19088,7 +19173,7 @@ fn check_function_body_primitive_local_block(
                             .as_ref()
                             .and_then(|foreign| foreign.get(&def))
                             .and_then(|scan| {
-                                scan.composite_array_elems.get(field).copied().or_else(|| {
+                                scan.composite_array_elems.get(field).cloned().or_else(|| {
                                     scan.composite_array_elem_params
                                         .get(field)
                                         .and_then(|index| {
@@ -19211,16 +19296,16 @@ fn check_function_body_primitive_local_block(
                         } else if let Some(primitive) =
                             primitive_method_field_type(normalized_elem.as_str())
                         {
-                            sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive)
                         } else if normalized_elem.as_str() == "Str" && !str_type_shadowed {
-                            sai_ty::typeck::body::ConstructorArrayElem::Str
+                            sai_ty::typeck::body::ConstructorFieldType::Str
                         } else {
                             let elem_def = inputs
                                 .record_type_defs
                                 .borrow()
                                 .as_ref()
                                 .and_then(|defs| defs.get(normalized_elem.as_str()).copied())?;
-                            sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
+                            sai_ty::typeck::body::ConstructorFieldType::Record(elem_def)
                         };
                         Some((elem, array_len))
                     };
@@ -19345,7 +19430,7 @@ fn check_function_body_primitive_local_block(
                                 })
                             {
                                 sai_ty::typeck::body::ConstructorFieldType::Array {
-                                    elem,
+                                    elem: Box::new(elem),
                                     len: array_len,
                                 }
                             } else if let Some(element_leaves) = composite_fields
@@ -21410,7 +21495,7 @@ fn check_function_body_primitive_local_block(
                                     base_instantiation,
                                 );
                                 let elem = if let Some(array_elem) =
-                                    producer.as_ref().and_then(|(_, _, array_elem, _)| *array_elem)
+                                    producer.as_ref().and_then(|(_, _, array_elem, _)| array_elem.clone())
                                 {
                                     array_elem
                                 } else if producer.is_some() {
@@ -21418,15 +21503,15 @@ fn check_function_body_primitive_local_block(
                                 } else if let Some(primitive) =
                                     primitive_method_field_type(normalized_elem.as_str())
                                 {
-                                    sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive)
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive)
                                 } else if normalized_elem.as_str() == "Str" && !str_type_shadowed {
-                                    sai_ty::typeck::body::ConstructorArrayElem::Str
+                                    sai_ty::typeck::body::ConstructorFieldType::Str
                                 } else {
                                     let elem_def = resolve_consumer_or_foreign_nominal_def(
                                         inputs,
                                         normalized_elem.as_str(),
                                     )?;
-                                    sai_ty::typeck::body::ConstructorArrayElem::Record(elem_def)
+                                    sai_ty::typeck::body::ConstructorFieldType::Record(elem_def)
                                 };
                                 Some((elem, array_len))
                             })
@@ -21671,23 +21756,11 @@ fn check_function_body_primitive_local_block(
                             continue;
                         }
                         let Some((elem, len)) =
-                            merged_array_field_projections.get(init_id).copied()
+                            merged_array_field_projections.get(init_id).cloned()
                         else {
                             continue;
                         };
-                        let elem_shape = match elem {
-                            sai_ty::typeck::body::ConstructorArrayElem::Primitive(primitive) => {
-                                Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
-                                    primitive,
-                                ))
-                            }
-                            sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
-                                Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
-                            }
-                            sai_ty::typeck::body::ConstructorArrayElem::Str => {
-                                Some(sai_ty::typeck::body::CompositeBindingShape::Str)
-                            }
-                        };
+                        let elem_shape = constructor_leaf_composite_shape(&elem);
                         if let Some(elem_shape) = elem_shape {
                             composite_initial_bindings.insert(
                                 *binding,
@@ -21757,7 +21830,7 @@ fn check_function_body_primitive_local_block(
                             ExprKind::Field { .. } => merged_array_field_projections
                                 .get(&base.hir_id)
                                 .and_then(|(elem, _)| match elem {
-                                    sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
+                                    sai_ty::typeck::body::ConstructorFieldType::Record(def) => {
                                         Some(*def)
                                     }
                                     _ => None,
@@ -21857,7 +21930,7 @@ fn check_function_body_primitive_local_block(
                             ExprKind::Field { .. } => merged_array_field_projections
                                 .get(&args[0].expr.hir_id)
                                 .and_then(|(elem, _)| match elem {
-                                    sai_ty::typeck::body::ConstructorArrayElem::Record(def) => {
+                                    sai_ty::typeck::body::ConstructorFieldType::Record(def) => {
                                         Some(*def)
                                     }
                                     _ => None,
@@ -35545,7 +35618,7 @@ fn str_indexed_method_receiver_is_str(
             .as_ref()
             .and_then(|fields| fields.get(&base.hir_id))
             .is_some_and(|(elem, _)| {
-                matches!(elem, sai_ty::typeck::body::ConstructorArrayElem::Str)
+                matches!(elem, sai_ty::typeck::body::ConstructorFieldType::Str)
             }),
         _ => false,
     }
@@ -37640,7 +37713,7 @@ fn str_array_index_base_is_str(
             .as_ref()
             .and_then(|fields| fields.get(&base.hir_id))
             .is_some_and(|(elem, _)| {
-                matches!(elem, sai_ty::typeck::body::ConstructorArrayElem::Str)
+                matches!(elem, sai_ty::typeck::body::ConstructorFieldType::Str)
             }),
         _ => false,
     }
@@ -51538,12 +51611,12 @@ struct CurrentOwnerInputs {
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
     nominal_field_projections: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
     array_field_projections: std::cell::RefCell<
-        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
+        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorFieldType, usize)>>,
     >,
     tuple_field_projections:
         std::cell::RefCell<Option<HashMap<HirId, Vec<sai_ty::typeck::body::ConstructorFieldType>>>>,
     array_filled_sites: std::cell::RefCell<
-        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorArrayElem, usize)>>,
+        Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorFieldType, usize)>>,
     >,
     // Receiver-method signatures per record (`n.get(..)` — IR-1273),
     // indexed like the assoc-function table but for methods with a
@@ -51643,7 +51716,7 @@ struct ForeignRecordScan {
     // Unlike the textual primitive/`Str` fast paths, these facts already
     // account for producer declarations, imports, and transparent aliases
     // that shadow prelude spellings.
-    composite_array_elems: HashMap<String, sai_ty::typeck::body::ConstructorArrayElem>,
+    composite_array_elems: HashMap<String, sai_ty::typeck::body::ConstructorFieldType>,
     // Flat tuple element leaves resolved in the declaring module's scope,
     // in tuple order. The same producer discipline as array elements:
     // primitive, `Str`, and nominal leaves already account for producer
@@ -51736,6 +51809,41 @@ fn substitute_foreign_payload_leaf(
     }
 }
 
+/// Convert a constructor leaf into the composite binding shape the
+/// body scan seeds: scalar leaves map one-to-one, and composite leaves
+/// recurse so `Array<Array<I32, 3>, 3>` or `Array<(I32, I32), 2>`
+/// elements keep their structure. `Unit` has no shape representation —
+/// composite elements containing it stay unseeded.
+fn constructor_leaf_composite_shape(
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match leaf {
+        sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => Some(
+            sai_ty::typeck::body::CompositeBindingShape::Primitive(*primitive),
+        ),
+        sai_ty::typeck::body::ConstructorFieldType::Record(def) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+        }
+        sai_ty::typeck::body::ConstructorFieldType::Str => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+        }
+        sai_ty::typeck::body::ConstructorFieldType::Array { elem, len } => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: Box::new(constructor_leaf_composite_shape(elem)?),
+                len: *len,
+            })
+        }
+        sai_ty::typeck::body::ConstructorFieldType::Tuple(elements) => {
+            let shapes = elements
+                .iter()
+                .map(constructor_leaf_composite_shape)
+                .collect::<Option<Vec<_>>>()?;
+            Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes))
+        }
+        sai_ty::typeck::body::ConstructorFieldType::Unit => None,
+    }
+}
+
 /// Substitute one array element that is exactly a record type parameter.
 /// Primitive and `Str` instantiations are exact scalar leaves. Nominal
 /// instantiations deliberately stay unsupported here: the array-element
@@ -51744,12 +51852,12 @@ fn substitute_foreign_payload_leaf(
 fn substitute_array_elem_param(
     index: usize,
     instantiation: Option<&Vec<InstantiationLeaf>>,
-) -> Option<sai_ty::typeck::body::ConstructorArrayElem> {
+) -> Option<sai_ty::typeck::body::ConstructorFieldType> {
     match instantiation.and_then(|inst| inst.get(index)) {
         Some(InstantiationLeaf::Primitive(primitive)) => Some(
-            sai_ty::typeck::body::ConstructorArrayElem::Primitive(*primitive),
+            sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive),
         ),
-        Some(InstantiationLeaf::Str) => Some(sai_ty::typeck::body::ConstructorArrayElem::Str),
+        Some(InstantiationLeaf::Str) => Some(sai_ty::typeck::body::ConstructorFieldType::Str),
         _ => None,
     }
 }
