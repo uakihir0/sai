@@ -43012,3 +43012,92 @@ fn structural_tuple_and_array_equality_checks() {
         );
     }
 }
+
+#[test]
+fn projection_leaves_in_remainder_bitwise_and_shift_call_arguments_check() {
+    // Remainder, bitwise, and shift operand trees in direct-call
+    // argument position admit indexed and tuple-projection leaves
+    // exactly like the arithmetic family already does: the scan keys
+    // the projection base chain, the kernel mirror treats the
+    // projection leaf as path-like, and the shared operand probe types
+    // the element. Literal siblings constrain against the projection's
+    // fixed element type in either operand position.
+    for (label, source) in [
+        (
+            "indexed-remainder",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(arr[0] % 3)\n}\n",
+        ),
+        (
+            "tuple-projection-remainder",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(t: (I32, I32)) -> I32 {\ntakes(t.0 % 3)\n}\n",
+        ),
+        (
+            "projection-pair-remainder",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(arr[0] % arr[1])\n}\n",
+        ),
+        (
+            "literal-left-remainder",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(10 % arr[0])\n}\n",
+        ),
+        (
+            "indexed-bitand",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(arr[0] & 3)\n}\n",
+        ),
+        (
+            "tuple-bitor-pair",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(t: (I32, I32)) -> I32 {\ntakes(t.0 | t.1)\n}\n",
+        ),
+        (
+            "indexed-bitxor-pair",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(arr[0] ^ arr[1])\n}\n",
+        ),
+        (
+            "literal-left-bitand",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(255 & arr[0])\n}\n",
+        ),
+        (
+            "indexed-shift-left",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(arr[0] << 2)\n}\n",
+        ),
+        (
+            "nested-projection-remainder",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(m: Array<Array<I32, 2>, 2>) -> I32 {\ntakes(m[0][1] % 5)\n}\n",
+        ),
+        (
+            "mixed-projection-remainder",
+            "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>, t: (I32, I32)) -> I32 {\ntakes(arr[0] % t.1)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The kernel's exactness carries over from the operand probe: a
+    // shift count whose integer type does not match the operator's
+    // requirement reports TYPE_MISMATCH exactly like a path operand
+    // does, and bitwise operators on unsupported element types report
+    // OPERATOR_NOT_SUPPORTED rather than passing silently.
+    let shift_count_mismatch = run_check(
+        "fn takes(x: I32) -> I32 { x }\npub fn f(arr: Array<I32, 4>) -> I32 {\ntakes(arr[0] << arr[1])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&shift_count_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH"),
+        "shift count mismatch should diagnose exactly: {stdout}"
+    );
+    let bool_bitwise = run_check(
+        "fn takes(x: Bool) -> Bool { x }\npub fn f(arr: Array<Bool, 4>) -> Bool {\ntakes(arr[0] ^ arr[1])\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&bool_bitwise.stdout);
+    assert!(
+        stdout.contains("OPERATOR_NOT_SUPPORTED"),
+        "bool bitwise operands should diagnose exactly: {stdout}"
+    );
+}

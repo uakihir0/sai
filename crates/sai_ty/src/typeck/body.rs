@@ -19064,9 +19064,15 @@ fn is_supported_direct_call_remainder_operands(
     right: &Expr<'_>,
     fields: Option<&HashMap<HirId, PrimTy>>,
 ) -> bool {
+    // A projection leaf is path-like here exactly like the comparison
+    // mirror: its element type is fixed by the container, so it both
+    // constrains literal siblings and types through the shared operand
+    // probe.
     let is_path_like = |expression: &Expr<'_>| {
-        matches!(expression.kind, ExprKind::Path(_))
-            || is_direct_call_known_self_field(expression, fields)
+        matches!(
+            expression.kind,
+            ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) || is_direct_call_known_self_field(expression, fields)
     };
     match (left.kind, right.kind) {
         _ if is_path_like(left) && is_path_like(right) => true,
@@ -19126,9 +19132,14 @@ fn is_supported_direct_call_shift_operands(
     right: &Expr<'_>,
     fields: Option<&HashMap<HirId, PrimTy>>,
 ) -> bool {
+    // Projection leaves are path-like here exactly like the comparison
+    // mirror: the element type is fixed by the container, so the
+    // operand probe types them in either shift position.
     let is_path_like = |expression: &Expr<'_>| {
-        matches!(expression.kind, ExprKind::Path(_))
-            || is_direct_call_known_self_field(expression, fields)
+        matches!(
+            expression.kind,
+            ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) || is_direct_call_known_self_field(expression, fields)
     };
     match (left.kind, right.kind) {
         _ if is_path_like(left)
@@ -19146,20 +19157,29 @@ fn is_supported_direct_call_shift_operands(
         (
             ExprKind::Lit(Lit::Byte(_)),
             ExprKind::Path(_)
+            | ExprKind::Index(..)
+            | ExprKind::TupleField { .. }
             | ExprKind::Lit(Lit::Byte(_))
             | ExprKind::Lit(Lit::Int { .. } | Lit::Bool(_) | Lit::Char(_) | Lit::Float { .. }),
         ) => true,
         (
             ExprKind::Lit(Lit::Int { .. }),
             ExprKind::Path(_)
+            | ExprKind::Index(..)
+            | ExprKind::TupleField { .. }
             | ExprKind::Lit(
                 Lit::Int { .. } | Lit::Byte(_) | Lit::Bool(_) | Lit::Char(_) | Lit::Float { .. },
             ),
         ) => true,
-        // A literal left operand also admits a known-field right operand —
-        // the field desugars to a path leaf for the shift-count slot.
+        // A literal left operand also admits a known-field or
+        // projection right operand — both desugar to a path leaf for
+        // the shift-count slot.
         _ if matches!(left.kind, ExprKind::Lit(Lit::Byte(_) | Lit::Int { .. }))
-            && is_direct_call_known_self_field(right, fields) =>
+            && (is_direct_call_known_self_field(right, fields)
+                || matches!(
+                    right.kind,
+                    ExprKind::Index(..) | ExprKind::TupleField { .. }
+                )) =>
         {
             true
         }
@@ -19172,9 +19192,14 @@ fn is_supported_direct_call_bitwise_operands(
     right: &Expr<'_>,
     fields: Option<&HashMap<HirId, PrimTy>>,
 ) -> bool {
+    // Projection leaves are path-like here exactly like the comparison
+    // mirror: the element type is fixed by the container, so the
+    // operand probe types them in either bitwise position.
     let is_path_like = |expression: &Expr<'_>| {
-        matches!(expression.kind, ExprKind::Path(_))
-            || is_direct_call_known_self_field(expression, fields)
+        matches!(
+            expression.kind,
+            ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::TupleField { .. }
+        ) || is_direct_call_known_self_field(expression, fields)
     };
     (is_path_like(left)
         && (is_path_like(right)
