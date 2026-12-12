@@ -16826,7 +16826,6 @@ fn match_exhaustiveness_and_unreachable_arms_reach_cli_diagnostics() {
 fn unsupported_match_tail_shapes_remain_gated() {
     for source in [
         "pub fn choose(value: I32) -> I32 { match value { 0 | n => 1, _ => 0 } }\n",
-        "pub fn choose(value: I32) -> I32 { match 0 { 0 => 1, _ => 2 } }\n",
         "pub fn choose(flag: Bool) -> I32 { var x = 1\n x += flag\n x }\n",
         "pub fn choose() -> I32 { var a = 1\n    var b = 2.5\n    let sum = a + b\n    sum\n }\n",
         "pub fn choose() -> F64 { var x = 0.5\n    var y = 0.25\n    x %= y\n    x\n }\n",
@@ -34608,6 +34607,72 @@ fn primitive_match_admits_call_scrutinees() {
 }
 
 #[test]
+fn primitive_match_admits_literal_scrutinees() {
+    // A direct literal scrutinee must know its head before non-binding
+    // patterns check (spec 5.16.4): integer literals default to `I64`,
+    // while bool, byte, and char literals already have fixed types. The
+    // arms then check exactly like a path scrutinee's arms.
+    for source in [
+        "pub fn choose() -> I32 {\n    match 0 {\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match true {\n        true => 1,\n        false => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match b'x' {\n        b'x' => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match 'x' {\n        'x' => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    let x = match 0 {\n        0 => 1,\n        _ => 2,\n    }\n    x\n}\n",
+        "pub fn choose() -> I32 {\n    match 0 {\n        0 => {},\n        _ => {},\n    }\n    3\n}\n",
+        "pub fn choose() -> I32 {\n    match 2 {\n        0..=3 => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match 1 {\n        0 | 1 => 1,\n        _ => 2,\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "pub fn choose() -> I32 {\n    match 0 {\n        true => 1,\n        _ => 2,\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn choose() -> I32 {\n    match 0 {\n        0 => 1,\n    }\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "pub fn choose() -> I32 {\n    match 0 {\n        9223372036854775808 => 1,\n        _ => 2,\n    }\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pub fn choose() -> I32 {\n    match 9223372036854775808 {\n        1 => 1,\n        _ => 2,\n    }\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        // The scrutinee integer defaults to `I64` before the typed const
+        // pattern checks against it; patterns never back-constrain it.
+        (
+            "const SMALL: U8 = 1\npub fn choose() -> I32 {\n    match 1 {\n        SMALL => 1,\n        _ => 2,\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "literal-scrutinee match must diagnose {code}:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "literal-scrutinee match must not gate:\n{stdout}"
+        );
+    }
+    // Numeric matches with only binding or wildcard patterns never force
+    // the scrutinee default point, so the literal can constrain through
+    // the arm binding (`match 1 { x => x }` at `-> U8`). That inference
+    // is outside this slice, so they gate rather than defaulting to `I64`
+    // too early; float literal scrutinees likewise need that inference.
+    for source in [
+        "pub fn choose() -> U8 {\n    match 1 {\n        x => x,\n    }\n}\n",
+        "pub fn choose() -> F64 {\n    match 0.5 {\n        x => x,\n    }\n}\n",
+    ] {
+        assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
+    }
+}
+
+#[test]
 fn enum_match_initializers_join_payload_types() {
     // Unannotated `let` with an enum `match`/`if let` initializer:
     // literal arms join the literal group and concrete-typed payload
@@ -39937,85 +40002,172 @@ fn record_constructor_array_fields_check() {
 }
 
 #[test]
-fn arithmetic_branches_join_in_inferred_if_and_match_inits() {
-    // Arithmetic and bitwise branch tails join their result type into
-    // the shared literal variable exactly like concrete paths do: the
-    // operands fix the result type, so `let v = if c { x - y } else {
-    // 0 }` types the join `I32` and range-checks the literal branches
-    // against it.
+fn record_tuple_fields_construct_and_project_check() {
+    // Tuple-typed record fields (`pair: (I32, Bool)`) participate in the
+    // same composite machinery as array fields: the scan keys the
+    // projection to its flat element leaves — producer-resolved in the
+    // declaring module — the constructor checks the tuple literal
+    // element-wise, and `.0` / `.1` reads type through the shared
+    // tuple-projection kernel either directly or through a copy.
     for (label, source) in [
         (
-            "path-subtraction",
-            "pub fn read(x: I32, y: I32) -> I32 {\n    let v = if x > y { x - y } else { 0 }\n    v\n}\n",
+            "declaration-beside-unrelated-body",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn unrelated() -> I32 {\n    1\n}\n",
         ),
         (
-            "field-subtraction",
-            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let v = if a.x > b.x { a.x - b.x } else { 0 }\n    v\n}\n",
+            "constructor-tuple-literal",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make() -> R {\n    R(pair: (1, true))\n}\n",
         ),
         (
-            "indexed-subtraction",
-            "pub fn read(xs: Array<I32, 2>) -> I32 {\n    let v = if true { xs[0] - 1 } else { 0 }\n    v\n}\n",
+            "constructor-binding-element",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make(x: I32) -> R {\n    R(pair: (x, true))\n}\n",
         ),
         (
-            "nested-arithmetic",
-            "pub fn read(x: I32, y: I32, z: I32) -> I32 {\n    let v = if x > y { x - y + z } else { 0 }\n    v\n}\n",
+            "direct-projection-tail",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n",
         ),
         (
-            "mixed-literal-operand",
-            "pub fn read(x: I32) -> I32 {\n    let v = if x > 0 { x - 1 } else { 0 }\n    v\n}\n",
+            "second-element-projection-tail",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> Bool {\n    r.pair.1\n}\n",
         ),
         (
-            "bitwise-branch",
-            "pub fn read(x: I32, y: I32) -> I32 {\n    let v = if x > 0 { x & y } else { 0 }\n    v\n}\n",
+            "copied-field-projection",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    let pair = r.pair\n    pair.0\n}\n",
         ),
         (
-            "float-subtraction",
-            "pub fn read(x: F64, y: F64) -> F64 {\n    let v = if x > y { x - y } else { 0.0 }\n    v\n}\n",
+            "copied-field-in-arithmetic",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    let pair = r.pair\n    pair.0 + 1\n}\n",
         ),
         (
-            "match-arm-subtraction",
-            "pub fn read(x: I32, y: I32, c: Bool) -> I32 {\n    let v = match c {\n        true => x - y,\n        _ => 0,\n    }\n    v\n}\n",
+            "annotated-let-initializer",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    let x: I32 = r.pair.0\n    x\n}\n",
         ),
         (
-            "manhattan-shape",
-            "pub type Point { x: I32, y: I32 }\npub fn manhattan(a: Point, b: Point) -> I32 {\n    let dx = if a.x > b.x { a.x - b.x } else { b.x - a.x }\n    let dy = if a.y > b.y { a.y - b.y } else { b.y - a.y }\n    dx + dy\n}\npub fn read(a: Point, b: Point) -> I32 {\n    manhattan(a, b)\n}\n",
+            "str-element-field",
+            "pub type R {\n    pub pair: (Str, I32)\n}\n\npub fn make() -> R {\n    R(pair: (\"a\", 1))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+        ),
+        (
+            "one-element-tuple",
+            "pub type R {\n    pub pair: (I32,)\n}\n\npub fn make() -> R {\n    R(pair: (1,))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
+}
 
-    // The join fixes the arithmetic result's type across the branches:
-    // `300` in a `U8` join is the exact range error, never a gate.
-    let out_of_range = run_check(
-        "pub fn read(x: U8) -> U8 {\n    let v = if x > 0 { x - 1 } else { 300 }\n    v\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
-    assert!(!out_of_range.status.success());
+#[test]
+fn record_tuple_field_mismatches_report_type_errors() {
+    // Tuple field errors diagnose element-wise through the composite
+    // constructor and projection machinery instead of falling back to the
+    // stage gate: wrong element types, arity mismatches, out-of-range
+    // indices, and ill-typed projection uses all keep their leaf types.
+    for (label, source, expected_code, expected_text) in [
+        (
+            "constructor-element-mismatch",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make() -> R {\n    R(pair: (true, 1))\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "constructor-arity-mismatch",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn make() -> R {\n    R(pair: (1, true, 3))\n}\n",
+            "TYPE_MISMATCH",
+            "expected a tuple of arity 2, found arity 3",
+        ),
+        (
+            "projection-type-mismatch",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "projection-index-out-of-range",
+            "pub type R {\n    pub pair: (I32, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.2\n}\n",
+            "TUPLE_INDEX_OUT_OF_RANGE",
+            "tuple index out of range",
+        ),
+        (
+            "missing-sibling-field",
+            "pub type R {\n    pub pair: (I32, Bool)\n    pub other: I32\n}\n\npub fn make() -> R {\n    R(pair: (1, true))\n}\n",
+            "MISSING_FIELD",
+            "missing fields `other`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains(format!("\"code\":\"{expected_code}\"").as_str())
+                && stdout.contains(expected_text)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the exact diagnostic without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn foreign_record_tuple_fields_resolve_in_declaring_scope() {
+    // Tuple element leaves of a foreign record mean what the declaring
+    // module means by the spelling: construction and projection in the
+    // consuming module share the producer scan exactly like array
+    // elements, so cross-module tuple fields check end to end.
+    let model = "pub type R {\n    pub pair: (I32, Bool)\n}\n";
+    let source = "use acme:empty/model.{R}\n\npub fn make() -> R {\n    R(pair: (1, true))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n";
+    let output = run_check(source, "", &[("src/model.sai", model)], &[]);
     assert!(
-        stdout.contains("LITERAL_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
-        "out-of-range literal must diagnose against the join type: {stdout}"
+        output.status.success(),
+        "foreign tuple fields should check: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
-    // A literal-only arithmetic branch (`1 + 2`) leaves the result's
-    // inference variable unresolved — without a concrete anchor it
-    // stays gated exactly like wider literal-only join shapes do.
-    let literal_only = run_check(
-        "pub fn read(c: Bool) -> I32 {\n    let v = if c { 1 + 2 } else { 0 }\n    v\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    let stdout = String::from_utf8_lossy(&literal_only.stdout);
-    assert!(!literal_only.status.success());
+    // Element mismatches in the consuming module diagnose against the
+    // producer's leaves, not a consumer-side re-resolution.
+    let wrong = "use acme:empty/model.{R}\n\npub fn make() -> R {\n    R(pair: (true, 1))\n}\n";
+    let wrong_output = run_check(wrong, "", &[("src/model.sai", model)], &[]);
+    let stdout = String::from_utf8_lossy(&wrong_output.stdout);
+    assert!(!wrong_output.status.success(), "element mismatch must fail");
     assert!(
-        stdout.contains("FEATURE_NOT_IMPLEMENTED"),
-        "literal-only arithmetic joins stay conservatively gated: {stdout}"
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `I32`, found `Bool`")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "foreign constructor mismatch must diagnose exactly: {stdout}"
     );
+}
+
+#[test]
+fn unsupported_tuple_field_shapes_stay_gated() {
+    // Tuple elements outside the flat primitive/`Str` slice — record
+    // elements, type parameters, nested tuples — keep the conservative
+    // gate: scan-side resolution cannot produce them yet, so their uses
+    // must not type silently or misdiagnose.
+    for (label, source) in [
+        (
+            "type-parameter-element",
+            "pub type R<T> {\n    pub pair: (T, I32)\n}\n\npub fn read(r: R<I32>) -> I32 {\n    r.pair.0\n}\n",
+        ),
+        (
+            "nested-tuple-element",
+            "pub type R {\n    pub pair: (I32, (Bool, I32))\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0\n}\n",
+        ),
+        (
+            "record-element",
+            "pub type Inner {\n    pub value: I32\n}\n\npub type R {\n    pub pair: (Inner, I32)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.0.value\n}\n",
+        ),
+        (
+            "instantiated-generic-element",
+            "pub type R {\n    pub pair: (Option<I32>, Bool)\n}\n\npub fn read(r: R) -> I32 {\n    r.pair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must stay gated");
+        assert!(
+            stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must fail through the stage gate, not a diagnostic: {stdout}"
+        );
+    }
 }
 
 #[test]
@@ -42025,5 +42177,465 @@ fn tuple_match_inline_scrutinee_checks() {
         !output.status.success(),
         "missing catch-all must not pass: {}",
         String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn tuple_projection_method_receivers_check() {
+    // Builtin method receivers admit tuple projections exactly like
+    // indexed walks: `t.0.abs()` types the receiver through the
+    // composite tuple's element type, so signed/unsigned method tables,
+    // chaining, and arity validation behave identically to a bound
+    // copy of the element.
+    for (label, source) in [
+        (
+            "abs-tail",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs()\n}\n",
+        ),
+        (
+            "wrapping-add",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.wrapping_add(1)\n}\n",
+        ),
+        (
+            "chained-methods",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs().signum()\n}\n",
+        ),
+        (
+            "nested-tuple-projection",
+            "pub fn read(t: ((I32, Bool), U8)) -> I32 {\n    t.0.0.abs()\n}\n",
+        ),
+        (
+            "unsigned-method",
+            "pub fn read(t: (U32, Bool)) -> U32 {\n    t.0.pow(2)\n}\n",
+        ),
+        (
+            "float-method",
+            "pub fn read(t: (F64, Bool)) -> F64 {\n    t.0.abs()\n}\n",
+        ),
+        (
+            "method-in-arithmetic",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs() + 1\n}\n",
+        ),
+        (
+            "method-in-argument",
+            "pub fn consume(x: I32) -> I32 {\n    x\n}\n\npub fn read(t: (I32, Bool)) -> I32 {\n    consume(t.0.abs())\n}\n",
+        ),
+        (
+            "array-element-len",
+            "pub fn read(t: (Array<I32, 2>, Bool)) -> USize {\n    t.0.len()\n}\n",
+        ),
+        (
+            "statement-position",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs()\n    1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn tuple_projection_method_receiver_errors_are_exact() {
+    // Method-validation errors on tuple-projection receivers diagnose
+    // through the same builtin table as any other receiver: unknown
+    // methods and arity mismatches keep their exact diagnostics instead
+    // of falling back to the stage gate.
+    for (label, source, expected_code) in [
+        (
+            "unknown-method",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.nosuchmethod()\n}\n",
+            "METHOD_NOT_FOUND",
+        ),
+        (
+            "signed-only-method-on-unsigned",
+            "pub fn read(t: (U8, Bool)) -> I32 {\n    t.0.abs()\n}\n",
+            "METHOD_NOT_FOUND",
+        ),
+        (
+            "wrong-arity",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs(1)\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains(format!("\"code\":\"{expected_code}\"").as_str())
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the exact diagnostic without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn tuple_projection_conditions_check() {
+    // `if pair.1` — a tuple projection in condition position — admits
+    // exactly like the indexed walk `if xs[0]`: the base chain roots in
+    // a preceding binding, the kernel types the element through the
+    // usual projection machinery, and the shared tail applies the
+    // `Bool` requirement.
+    for (label, source) in [
+        (
+            "if-projection",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    if t.1 { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "if-copied-tuple",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    let copy = t\n    if copy.1 { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "if-nested-projection",
+            "pub fn read(t: ((Bool, I32), U8)) -> I32 {\n    if t.0.0 { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "while-projection",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    while t.1 {\n        break\n    }\n    1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A non-`Bool` element in condition position is a type error, never
+    // a gate: sai has no truthiness coercion, so the mismatch is
+    // certain and reports exactly.
+    let output = run_check(
+        "pub fn read(t: (I32, Bool)) -> I32 {\n    if t.0 { 1 } else { 2 }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "non-Bool condition must fail");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "non-Bool tuple element condition must diagnose exactly: {stdout}"
+    );
+}
+
+#[test]
+fn projection_logical_operands_check() {
+    // Indexed and tuple-projection operands participate in logical
+    // expressions exactly like bound copies of the element: `xs[0] and
+    // true`, `not pair.1`, and nested combinations type the projection
+    // through the shared operand probe and apply the `Bool`
+    // requirement there.
+    for (label, source) in [
+        (
+            "indexed-and-tail",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    xs[0] and true\n}\n",
+        ),
+        (
+            "tuple-and-tail",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    t.1 and true\n}\n",
+        ),
+        (
+            "or-with-path",
+            "pub fn read(xs: Array<Bool, 2>, flag: Bool) -> Bool {\n    flag or xs[0]\n}\n",
+        ),
+        (
+            "not-indexed-tail",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    not xs[0]\n}\n",
+        ),
+        (
+            "not-tuple-tail",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    not t.1\n}\n",
+        ),
+        (
+            "not-not-tuple",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    not not t.1\n}\n",
+        ),
+        (
+            "comparison-in-and",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    t.0 == 1 and t.1\n}\n",
+        ),
+        (
+            "not-comparison",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    not (t.0 == 1)\n}\n",
+        ),
+        (
+            "nested-logical",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    xs[0] and (xs[1] or false)\n}\n",
+        ),
+        (
+            "copied-container",
+            "pub fn read(xs: Array<Bool, 2>) -> Bool {\n    let ys = xs\n    ys[0] and true\n}\n",
+        ),
+        (
+            "let-initializer",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    let x = t.1 and true\n    x\n}\n",
+        ),
+        (
+            "if-condition-mixed",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    if t.1 and true { 1 } else { 2 }\n}\n",
+        ),
+        (
+            "while-not-projection",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    while not t.1 {\n        break\n    }\n    1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Non-`Bool` operands in logical positions are certain mismatches,
+    // never gates: the probe types the element and the operand-type
+    // check reports exactly what it found.
+    for (label, source) in [
+        (
+            "integer-tuple-element",
+            "pub fn read(t: (I32, Bool)) -> Bool {\n    t.0 and true\n}\n",
+        ),
+        (
+            "str-tuple-element",
+            "pub fn read(t: (Str, Bool)) -> Bool {\n    t.0 and true\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the exact mismatch without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn tuple_projection_call_arguments_check() {
+    // Tuple projections pass as direct-call arguments exactly like
+    // indexed elements do: the scan admits the projection when its
+    // base chain roots in a preceding local, and the kernel types the
+    // element through the shared tuple-projection walk before checking
+    // it against the parameter.
+    for (label, source) in [
+        (
+            "first-element",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0)\n}\n",
+        ),
+        (
+            "bool-element",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.1)\n}\n",
+        ),
+        (
+            "nested-projection",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: ((I32, Bool), Bool)) -> Bool {\n    consume(t.0.0)\n}\n",
+        ),
+        (
+            "two-projection-arguments",
+            "fn consume(x: I32, b: Bool) -> Bool {\n    b\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0, t.1)\n}\n",
+        ),
+        (
+            "copied-tuple",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    let u = t\n    consume(u.0)\n}\n",
+        ),
+        (
+            "str-element",
+            "fn consume(x: Str) -> Bool {\n    true\n}\npub fn read(t: (Str, Bool)) -> Bool {\n    consume(t.0)\n}\n",
+        ),
+        (
+            "nested-call",
+            "fn inner(x: I32) -> I32 {\n    x\n}\nfn outer(y: I32) -> I32 {\n    inner(y)\n}\npub fn read(t: (I32, Bool)) -> I32 {\n    outer(inner(t.0))\n}\n",
+        ),
+        (
+            "let-initialized-call",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    let b = consume(t.0)\n    b\n}\n",
+        ),
+        (
+            "statement-position-call",
+            "fn consume(x: I32) {\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0)\n    true\n}\n",
+        ),
+        (
+            "return-position-call",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    return consume(t.0)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A projection whose element does not fit the parameter is a
+    // certain mismatch — never a gate: the kernel types the element
+    // exactly and the parameter check reports what it found, and an
+    // out-of-range index diagnoses like any other position.
+    let mismatch = run_check(
+        "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(!mismatch.status.success());
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "element mismatch must diagnose exactly: {stdout}"
+    );
+
+    let out_of_range = run_check(
+        "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.5)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
+    assert!(!out_of_range.status.success());
+    assert!(
+        stdout.contains("TUPLE_INDEX_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range projection must diagnose exactly: {stdout}"
+    );
+}
+
+#[test]
+fn projection_branches_join_in_inferred_if_and_match_inits() {
+    // Unannotated `let v = if c { .. } else { .. }` and `match`
+    // initializers join their branch types through the shared literal
+    // variable machinery: a projection branch contributes its element
+    // or leaf type exactly like a concrete path does, fixing the join
+    // so literal branches range-check against it.
+    for (label, source) in [
+        (
+            "indexed-if-branch",
+            "pub fn read(xs: Array<I32, 2>, c: Bool) -> I32 {\n    let v = if c { xs[0] } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "tuple-if-branch",
+            "pub fn read(t: (I32, Bool), c: Bool) -> I32 {\n    let v = if c { t.0 } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "record-field-if-branch",
+            "pub type Point { x: I32 }\npub fn read(a: Point, c: Bool) -> I32 {\n    let v = if c { a.x } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "both-branches-projections",
+            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let v = if a.x > b.x { a.x } else { b.x }\n    v\n}\n",
+        ),
+        (
+            "indexed-match-arm",
+            "pub fn read(xs: Array<I32, 2>, c: Bool) -> I32 {\n    let v = match c {\n        true => xs[0],\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "tuple-match-arm",
+            "pub fn read(t: (I32, Bool), c: Bool) -> I32 {\n    let v = match c {\n        true => t.0,\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "record-field-match-arm",
+            "pub type Point { x: I32 }\npub fn read(a: Point, c: Bool) -> I32 {\n    let v = match c {\n        true => a.x,\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "nested-if-chain",
+            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let dx = if a.x > b.x { a.x } else { b.x }\n    let dy = if a.y > b.y { a.y } else { b.y }\n    dx + dy\n}\n",
+        ),
+        (
+            "downstream-comparison",
+            "pub fn read(t: (I32, Bool), c: Bool) -> Bool {\n    let v = if c { t.0 } else { 0 }\n    v == 1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The join fixes the literal branches' type: `300` in a `U8` join
+    // is the exact range error, never a gate.
+    let out_of_range = run_check(
+        "pub fn read(xs: Array<U8, 2>, c: Bool) -> U8 {\n    let v = if c { xs[0] } else { 300 }\n    v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
+    assert!(!out_of_range.status.success());
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range literal must diagnose against the join type: {stdout}"
+    );
+}
+
+#[test]
+fn arithmetic_branches_join_in_inferred_if_and_match_inits() {
+    // Arithmetic and bitwise branch tails join their result type into
+    // the shared literal variable exactly like concrete paths do: the
+    // operands fix the result type, so `let v = if c { x - y } else {
+    // 0 }` types the join `I32` and range-checks the literal branches
+    // against it.
+    for (label, source) in [
+        (
+            "path-subtraction",
+            "pub fn read(x: I32, y: I32) -> I32 {\n    let v = if x > y { x - y } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "field-subtraction",
+            "pub type Point { x: I32, y: I32 }\npub fn read(a: Point, b: Point) -> I32 {\n    let v = if a.x > b.x { a.x - b.x } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "indexed-subtraction",
+            "pub fn read(xs: Array<I32, 2>) -> I32 {\n    let v = if true { xs[0] - 1 } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "nested-arithmetic",
+            "pub fn read(x: I32, y: I32, z: I32) -> I32 {\n    let v = if x > y { x - y + z } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "mixed-literal-operand",
+            "pub fn read(x: I32) -> I32 {\n    let v = if x > 0 { x - 1 } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "bitwise-branch",
+            "pub fn read(x: I32, y: I32) -> I32 {\n    let v = if x > 0 { x & y } else { 0 }\n    v\n}\n",
+        ),
+        (
+            "float-subtraction",
+            "pub fn read(x: F64, y: F64) -> F64 {\n    let v = if x > y { x - y } else { 0.0 }\n    v\n}\n",
+        ),
+        (
+            "match-arm-subtraction",
+            "pub fn read(x: I32, y: I32, c: Bool) -> I32 {\n    let v = match c {\n        true => x - y,\n        _ => 0,\n    }\n    v\n}\n",
+        ),
+        (
+            "manhattan-shape",
+            "pub type Point { x: I32, y: I32 }\npub fn manhattan(a: Point, b: Point) -> I32 {\n    let dx = if a.x > b.x { a.x - b.x } else { b.x - a.x }\n    let dy = if a.y > b.y { a.y - b.y } else { b.y - a.y }\n    dx + dy\n}\npub fn read(a: Point, b: Point) -> I32 {\n    manhattan(a, b)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The join fixes the arithmetic result's type across the branches:
+    // `300` in a `U8` join is the exact range error, never a gate.
+    let out_of_range = run_check(
+        "pub fn read(x: U8) -> U8 {\n    let v = if x > 0 { x - 1 } else { 300 }\n    v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
+    assert!(!out_of_range.status.success());
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range literal must diagnose against the join type: {stdout}"
+    );
+
+    // A literal-only arithmetic branch (`1 + 2`) leaves the result's
+    // inference variable unresolved — without a concrete anchor it
+    // stays gated exactly like wider literal-only join shapes do.
+    let literal_only = run_check(
+        "pub fn read(c: Bool) -> I32 {\n    let v = if c { 1 + 2 } else { 0 }\n    v\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&literal_only.stdout);
+    assert!(!literal_only.status.success());
+    assert!(
+        stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "literal-only arithmetic joins stay conservatively gated: {stdout}"
     );
 }
