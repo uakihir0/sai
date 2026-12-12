@@ -42179,3 +42179,92 @@ fn tuple_match_inline_scrutinee_checks() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn tuple_projection_method_receivers_check() {
+    // Builtin method receivers admit tuple projections exactly like
+    // indexed walks: `t.0.abs()` types the receiver through the
+    // composite tuple's element type, so signed/unsigned method tables,
+    // chaining, and arity validation behave identically to a bound
+    // copy of the element.
+    for (label, source) in [
+        (
+            "abs-tail",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs()\n}\n",
+        ),
+        (
+            "wrapping-add",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.wrapping_add(1)\n}\n",
+        ),
+        (
+            "chained-methods",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs().signum()\n}\n",
+        ),
+        (
+            "nested-tuple-projection",
+            "pub fn read(t: ((I32, Bool), U8)) -> I32 {\n    t.0.0.abs()\n}\n",
+        ),
+        (
+            "unsigned-method",
+            "pub fn read(t: (U32, Bool)) -> U32 {\n    t.0.pow(2)\n}\n",
+        ),
+        (
+            "float-method",
+            "pub fn read(t: (F64, Bool)) -> F64 {\n    t.0.abs()\n}\n",
+        ),
+        (
+            "method-in-arithmetic",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs() + 1\n}\n",
+        ),
+        (
+            "method-in-argument",
+            "pub fn consume(x: I32) -> I32 {\n    x\n}\n\npub fn read(t: (I32, Bool)) -> I32 {\n    consume(t.0.abs())\n}\n",
+        ),
+        (
+            "array-element-len",
+            "pub fn read(t: (Array<I32, 2>, Bool)) -> USize {\n    t.0.len()\n}\n",
+        ),
+        (
+            "statement-position",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs()\n    1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn tuple_projection_method_receiver_errors_are_exact() {
+    // Method-validation errors on tuple-projection receivers diagnose
+    // through the same builtin table as any other receiver: unknown
+    // methods and arity mismatches keep their exact diagnostics instead
+    // of falling back to the stage gate.
+    for (label, source, expected_code) in [
+        (
+            "unknown-method",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.nosuchmethod()\n}\n",
+            "METHOD_NOT_FOUND",
+        ),
+        (
+            "signed-only-method-on-unsigned",
+            "pub fn read(t: (U8, Bool)) -> I32 {\n    t.0.abs()\n}\n",
+            "METHOD_NOT_FOUND",
+        ),
+        (
+            "wrong-arity",
+            "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs(1)\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains(format!("\"code\":\"{expected_code}\"").as_str())
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the exact diagnostic without a gate: {stdout}"
+        );
+    }
+}
