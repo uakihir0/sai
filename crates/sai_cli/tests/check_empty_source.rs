@@ -16826,7 +16826,6 @@ fn match_exhaustiveness_and_unreachable_arms_reach_cli_diagnostics() {
 fn unsupported_match_tail_shapes_remain_gated() {
     for source in [
         "pub fn choose(value: I32) -> I32 { match value { 0 | n => 1, _ => 0 } }\n",
-        "pub fn choose(value: I32) -> I32 { match 0 { 0 => 1, _ => 2 } }\n",
         "pub fn choose(flag: Bool) -> I32 { var x = 1\n x += flag\n x }\n",
         "pub fn choose() -> I32 { var a = 1\n    var b = 2.5\n    let sum = a + b\n    sum\n }\n",
         "pub fn choose() -> F64 { var x = 0.5\n    var y = 0.25\n    x %= y\n    x\n }\n",
@@ -34604,6 +34603,72 @@ fn primitive_match_admits_call_scrutinees() {
             stdout.contains(&format!("\"code\":\"{code}\"")),
             "call-scrutinee match must diagnose {code}:\n{stdout}"
         );
+    }
+}
+
+#[test]
+fn primitive_match_admits_literal_scrutinees() {
+    // A direct literal scrutinee must know its head before non-binding
+    // patterns check (spec 5.16.4): integer literals default to `I64`,
+    // while bool, byte, and char literals already have fixed types. The
+    // arms then check exactly like a path scrutinee's arms.
+    for source in [
+        "pub fn choose() -> I32 {\n    match 0 {\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match true {\n        true => 1,\n        false => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match b'x' {\n        b'x' => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match 'x' {\n        'x' => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    let x = match 0 {\n        0 => 1,\n        _ => 2,\n    }\n    x\n}\n",
+        "pub fn choose() -> I32 {\n    match 0 {\n        0 => {},\n        _ => {},\n    }\n    3\n}\n",
+        "pub fn choose() -> I32 {\n    match 2 {\n        0..=3 => 1,\n        _ => 2,\n    }\n}\n",
+        "pub fn choose() -> I32 {\n    match 1 {\n        0 | 1 => 1,\n        _ => 2,\n    }\n}\n",
+    ] {
+        assert_success_result(run_check(source, "", &[], &[]), "wasm32-core", "dev");
+    }
+    for (source, code) in [
+        (
+            "pub fn choose() -> I32 {\n    match 0 {\n        true => 1,\n        _ => 2,\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "pub fn choose() -> I32 {\n    match 0 {\n        0 => 1,\n    }\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "pub fn choose() -> I32 {\n    match 0 {\n        9223372036854775808 => 1,\n        _ => 2,\n    }\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pub fn choose() -> I32 {\n    match 9223372036854775808 {\n        1 => 1,\n        _ => 2,\n    }\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        // The scrutinee integer defaults to `I64` before the typed const
+        // pattern checks against it; patterns never back-constrain it.
+        (
+            "const SMALL: U8 = 1\npub fn choose() -> I32 {\n    match 1 {\n        SMALL => 1,\n        _ => 2,\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8(output.stdout).expect("CLI stdout is UTF-8");
+        assert!(
+            stdout.contains(&format!("\"code\":\"{code}\"")),
+            "literal-scrutinee match must diagnose {code}:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "literal-scrutinee match must not gate:\n{stdout}"
+        );
+    }
+    // Numeric matches with only binding or wildcard patterns never force
+    // the scrutinee default point, so the literal can constrain through
+    // the arm binding (`match 1 { x => x }` at `-> U8`). That inference
+    // is outside this slice, so they gate rather than defaulting to `I64`
+    // too early; float literal scrutinees likewise need that inference.
+    for source in [
+        "pub fn choose() -> U8 {\n    match 1 {\n        x => x,\n    }\n}\n",
+        "pub fn choose() -> F64 {\n    match 0.5 {\n        x => x,\n    }\n}\n",
+    ] {
+        assert_check_stays_gated(&run_check(source, "", &[], &[]), source);
     }
 }
 

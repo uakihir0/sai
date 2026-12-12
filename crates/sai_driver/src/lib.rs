@@ -24736,6 +24736,12 @@ fn primitive_match_scrutinee_shape_is_supported(
     primitive_types: &mut HashMap<HirId, sai_resolve::prelude::PrimTy>,
 ) -> bool {
     match scrutinee.kind {
+        // Direct scalar literals type through their family defaults in
+        // the kernel: `match 0 { .. }` checks patterns at `I64`, while
+        // bool/byte/char literals already carry fixed types. Float and
+        // no-head-pattern numeric scrutinees need literal-variable
+        // inference the primitive match slice cannot represent yet.
+        ExprKind::Lit(Lit::Bool(_) | Lit::Char(_) | Lit::Byte(_) | Lit::Int { .. }) => true,
         // Operator expressions admit like any value expression — the
         // kernel's operand funnel types them, so over-admission falls
         // back to the gate rather than misdiagnosing.
@@ -120667,7 +120673,8 @@ property "shared"() {}
         assert_eq!(owners.len(), 42);
 
         for index in [
-            0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 16, 17, 19, 20, 23, 26, 29, 31, 32, 33, 34, 35, 39, 40,
+            0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 15, 16, 17, 19, 20, 23, 26, 29, 31, 32, 33, 34, 35,
+            39, 40,
         ] {
             let check = owners[index]
                 .body_type_check()
@@ -120721,11 +120728,12 @@ property "shared"() {}
                         .iter()
                         .all(|diagnostic| diagnostic.code == sai_diagnostics::Code::TypeMismatch)
         ));
-        // Tail-position matches outside the slice stay gated; the
-        // statement-position matches (owners 19 and 35) are unit-expected
-        // positions (spec 6.25.1), so their bare arm bodies check against
-        // `()` and discard per 6.25.2 — they moved to the supported set.
-        for index in [15, 18, 21, 41] {
+        // Tail-position matches outside the slice stay gated; the literal
+        // scrutinee (owner 15) and the statement-position matches (owners
+        // 19 and 35) moved to the supported set — statement matches are
+        // unit-expected positions (spec 6.25.1), so their bare arm bodies
+        // check against `()` and discard per 6.25.2.
+        for index in [18, 21, 41] {
             let check = owners[index]
                 .body_type_check()
                 .expect("match shapes outside the slice are gated");
