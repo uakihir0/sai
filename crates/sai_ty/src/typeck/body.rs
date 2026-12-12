@@ -13139,6 +13139,45 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 };
                 self.join_concrete_site(prim, joined)
             }
+            // An indexed or tuple-projection branch contributes its
+            // element type like a concrete path: the projection's type
+            // is fixed by the container, so `let v = if c { xs[0] }
+            // else { 2 }` joins `I32` and range-checks the literal
+            // branches against it exactly like a path branch does.
+            ExprKind::Index(base, index) => {
+                let local_type = self.check_builtin_index(base, index)?;
+                self.record_expression_type(expression.hir_id, local_type);
+                let LocalType::Concrete(prim) = local_type else {
+                    return Err(());
+                };
+                self.join_concrete_site(prim, joined)
+            }
+            ExprKind::TupleField { base, index } => {
+                let local_type =
+                    self.check_tuple_field_projection(base, index, expression.hir_id)?;
+                self.record_expression_type(expression.hir_id, local_type);
+                let LocalType::Concrete(prim) = local_type else {
+                    return Err(());
+                };
+                self.join_concrete_site(prim, joined)
+            }
+            // A primitive record-field projection contributes its
+            // keyed leaf type like a concrete path: `let v = if c {
+            // a.x } else { 0 }` joins `I32` and range-checks the
+            // literal branches against it — the same contribution the
+            // projection makes in every other value position.
+            ExprKind::Field { .. } => {
+                let Some(prim) = self
+                    .input
+                    .self_field_projections
+                    .and_then(|fields| fields.get(&expression.hir_id))
+                    .copied()
+                else {
+                    return Err(());
+                };
+                self.record_expression_type(expression.hir_id, LocalType::Concrete(prim));
+                self.join_concrete_site(prim, joined)
+            }
             _ => self.join_literal_site(expression, joined),
         }
     }
