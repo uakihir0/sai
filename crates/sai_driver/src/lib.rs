@@ -25106,6 +25106,17 @@ fn is_supported_direct_call_argument_shape(
                     primitive_types,
                 ))
         }
+        // A tuple-projection argument — `takes(pair.0)` — admits like
+        // the indexed arm does: the base chain roots in a preceding
+        // local and the kernel types the element through the same
+        // projection walk the tail positions use.
+        ExprKind::TupleField { base, .. } => primitive_projection_base_shape_is_supported(
+            base,
+            preceding_bindings,
+            locals,
+            inputs,
+            direct_call_signatures,
+        ),
         ExprKind::Unary(UnOp::Not, _) => is_supported_direct_call_not_argument_shape(
             expression,
             preceding_bindings,

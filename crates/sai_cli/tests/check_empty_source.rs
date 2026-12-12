@@ -39937,6 +39937,91 @@ fn record_constructor_array_fields_check() {
 }
 
 #[test]
+fn tuple_projection_call_arguments_check() {
+    // Tuple projections pass as direct-call arguments exactly like
+    // indexed elements do: the scan admits the projection when its
+    // base chain roots in a preceding local, and the kernel types the
+    // element through the shared tuple-projection walk before checking
+    // it against the parameter.
+    for (label, source) in [
+        (
+            "first-element",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0)\n}\n",
+        ),
+        (
+            "bool-element",
+            "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.1)\n}\n",
+        ),
+        (
+            "nested-projection",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: ((I32, Bool), Bool)) -> Bool {\n    consume(t.0.0)\n}\n",
+        ),
+        (
+            "two-projection-arguments",
+            "fn consume(x: I32, b: Bool) -> Bool {\n    b\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0, t.1)\n}\n",
+        ),
+        (
+            "copied-tuple",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    let u = t\n    consume(u.0)\n}\n",
+        ),
+        (
+            "str-element",
+            "fn consume(x: Str) -> Bool {\n    true\n}\npub fn read(t: (Str, Bool)) -> Bool {\n    consume(t.0)\n}\n",
+        ),
+        (
+            "nested-call",
+            "fn inner(x: I32) -> I32 {\n    x\n}\nfn outer(y: I32) -> I32 {\n    inner(y)\n}\npub fn read(t: (I32, Bool)) -> I32 {\n    outer(inner(t.0))\n}\n",
+        ),
+        (
+            "let-initialized-call",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    let b = consume(t.0)\n    b\n}\n",
+        ),
+        (
+            "statement-position-call",
+            "fn consume(x: I32) {\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0)\n    true\n}\n",
+        ),
+        (
+            "return-position-call",
+            "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    return consume(t.0)\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A projection whose element does not fit the parameter is a
+    // certain mismatch — never a gate: the kernel types the element
+    // exactly and the parameter check reports what it found, and an
+    // out-of-range index diagnoses like any other position.
+    let mismatch = run_check(
+        "fn consume(x: Bool) -> Bool {\n    x\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.0)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(!mismatch.status.success());
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "element mismatch must diagnose exactly: {stdout}"
+    );
+
+    let out_of_range = run_check(
+        "fn consume(x: I32) -> Bool {\n    true\n}\npub fn read(t: (I32, Bool)) -> Bool {\n    consume(t.5)\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out_of_range.stdout);
+    assert!(!out_of_range.status.success());
+    assert!(
+        stdout.contains("TUPLE_INDEX_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range projection must diagnose exactly: {stdout}"
+    );
+}
+
+#[test]
 fn str_array_elements_construct_index_and_call_methods() {
     // `Str` array elements participate in the same composite machinery as
     // primitive elements: constructor literals, `.filled`, direct and

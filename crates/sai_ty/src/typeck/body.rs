@@ -14668,6 +14668,17 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     self.record_expression_type(argument.expr.hir_id, local_type);
                     self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
                 }
+                // `takes(pair.0)` — a tuple-projection argument types
+                // through the same projection walk the tail positions
+                // use: the interned composite carries the element type,
+                // and the parameter check reports the exact mismatch a
+                // wrong element produces.
+                ExprKind::TupleField { base, index } => {
+                    let local_type =
+                        self.check_tuple_field_projection(base, index, argument.expr.hir_id)?;
+                    self.record_expression_type(argument.expr.hir_id, local_type);
+                    self.check_call_parameter(local_type, expected, argument.expr.hir_id)?;
+                }
                 ExprKind::Call { .. } => {
                     let local_type = self.check_direct_call(argument.expr)?;
                     self.record_expression_type(argument.expr.hir_id, local_type);
