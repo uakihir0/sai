@@ -38016,6 +38016,76 @@ fn str_array_expression_shape(
     })
 }
 
+// Equality is implemented for arrays whose leaf the primitive walker
+// already compares without nominal `PartialEq` resolution. Nominal and
+// nested composite elements stay outside this small exact-type slice.
+fn str_array_shape_has_scalar_equality_element(
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+) -> bool {
+    let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
+        return false;
+    };
+    matches!(
+        elem.as_ref(),
+        sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Str
+    )
+}
+
+// Exact-array equality evidence shared by value and condition positions.
+// Only identical shapes admit: unequal lengths/elements and absent exact
+// evidence both stay gated, matching the primitive walker's conservative
+// stage rather than manufacturing a partial type diagnostic.
+#[allow(clippy::too_many_arguments)]
+fn str_exact_array_equality_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let (Some(left_shape), Some(right_shape)) = (
+        str_array_expression_shape(lhs, locals, inputs),
+        str_array_expression_shape(rhs, locals, inputs),
+    ) else {
+        return Ok(None);
+    };
+    if left_shape != right_shape
+        || !str_array_shape_has_scalar_equality_element(&left_shape)
+        || !str_array_shape_has_scalar_equality_element(&right_shape)
+    {
+        return Ok(None);
+    }
+    let mut diagnostics = Vec::new();
+    for operand in [lhs, rhs] {
+        let Some(mut operand_index_diagnostics) = str_indexed_place_index_diagnostics(
+            owner,
+            return_ty,
+            operand,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut operand_index_diagnostics);
+    }
+    Ok(Some(diagnostics))
+}
+
 // Whether an initializer is an index expression whose element the scan
 // keyed as a nominal type. The key is the scan's type evidence; the `-> Str`
 // walker still validates the index operand at the initializer's source
@@ -39144,6 +39214,27 @@ fn str_expr_family(
             }
         }
         ExprKind::Binary(operator, lhs, rhs) => {
+            // Exact array equality works in value position too: the scan's
+            // composite identity proves both length and element type, while
+            // the length-erasing family marker must never do so.
+            if matches!(operator, BinOp::Eq | BinOp::Ne)
+                && let Some(diagnostics) = str_exact_array_equality_diagnostics(
+                    owner,
+                    return_ty,
+                    lhs,
+                    rhs,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+            {
+                return Ok(Some(("`Bool`", diagnostics)));
+            }
             // A numeric annotation pin reaches a literal operand (`let
             // n: I8 = 1 + 2`); a `Bool` pin never does — `1 + 2` stays
             // `I64` so the caller can report `expected Bool, found I64`
@@ -41670,11 +41761,34 @@ fn str_condition(
         return Ok(Some(projection_diagnostics));
     }
     if let ExprKind::Binary(
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+        operator @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
         lhs,
         rhs,
     ) = cond.kind
     {
+        // Exact composite evidence admits array equality when both sides
+        // have the same array type. The family marker intentionally lacks
+        // the length, so differing or unknown shapes remain gated rather
+        // than unifying by element family alone.
+        if matches!(operator, BinOp::Eq | BinOp::Ne)
+            && let Some(mut equality_diagnostics) = str_exact_array_equality_diagnostics(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            projection_diagnostics.append(&mut equality_diagnostics);
+            return Ok(Some(projection_diagnostics));
+        }
         // Operands carry literal families — `Str` for `Str` literals and
         // bindings, the default scalar family otherwise; a call operand
         // resolves through its signature (argument diagnostics carry
@@ -42266,6 +42380,23 @@ fn check_function_str_local_block(
                     .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
                 let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
                 let expected_family = place_resolved.unwrap_or(entry.family);
+                if let Some(mut array_diagnostics) = str_exact_array_assignment_diagnostics(
+                    owner,
+                    return_ty,
+                    lhs,
+                    rhs,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    diagnostics.append(&mut array_diagnostics);
+                    continue;
+                }
                 let rhs_entry = if let ExprKind::Path(_) = rhs.kind {
                     str_binding_entry(rhs, locals, str_bindings, inputs)
                 } else {
@@ -47099,6 +47230,89 @@ fn str_block_diverges(block: &sai_hir::expressions::Block<'_>) -> bool {
         || block.tail.is_some_and(|tail| str_expr_diverges(tail))
 }
 
+// Exact-array assignment validation shared by the top-level and nested
+// `-> Str` walkers. Unlike the length-erasing family marker, the scan's
+// composite shape proves the full array type; mismatches mirror the
+// primitive walker's independent length and element diagnostics.
+#[allow(clippy::too_many_arguments)]
+fn str_exact_array_assignment_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let (Some(expected_shape), Some(rhs_shape)) = (
+        str_array_expression_shape(lhs, locals, inputs),
+        str_array_expression_shape(rhs, locals, inputs),
+    ) else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        rhs,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let (
+        sai_ty::typeck::body::CompositeBindingShape::Array {
+            elem: expected_elem,
+            len: expected_len,
+        },
+        sai_ty::typeck::body::CompositeBindingShape::Array {
+            elem: rhs_elem,
+            len: rhs_len,
+        },
+    ) = (&expected_shape, &rhs_shape)
+    else {
+        return Ok(None);
+    };
+    if expected_len != rhs_len {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            rhs.span,
+            sai_diagnostics::Code::ArrayLengthMismatch,
+            format!("expected array length {expected_len}, found {rhs_len}"),
+            "array length mismatch",
+        )?);
+    }
+    if expected_elem != rhs_elem {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            rhs.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!(
+                "expected `{}`, found `{}`",
+                composite_binding_shape_display(expected_elem),
+                composite_binding_shape_display(rhs_elem)
+            ),
+            "type mismatch",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 // `place = e` inside a nested statement block mirrors the concrete
 // parts of the top-level walk. Literal right sides still join unresolved
 // literal-variable places as constraint sites; their numeric merges and
@@ -47204,6 +47418,23 @@ fn str_nested_local_assignment(
         // reassignment as a `!` mismatch.
         if entry.family == "`!`" {
             return Ok(None);
+        }
+        if let Some(mut array_diagnostics) = str_exact_array_assignment_diagnostics(
+            owner,
+            return_ty,
+            lhs,
+            rhs,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )? {
+            diagnostics.append(&mut array_diagnostics);
+            return Ok(Some(diagnostics));
         }
         let expected_prim = str_family_prim(entry.family);
         let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(

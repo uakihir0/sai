@@ -40835,11 +40835,10 @@ fn str_indexed_record_projections_validate_indices() {
 }
 
 #[test]
-fn whole_str_arrays_stay_shape_gated_in_str_bodies() {
-    // The array marker carried by the `-> Str` walker proves only the
-    // element type. Whole-array equality and reassignment need exact
-    // composite identity (including length), so those operations remain
-    // conservatively gated instead of equating every `Array<Str, N>`.
+fn whole_str_array_assignments_and_equality_check_in_str_bodies() {
+    // Exact composite evidence now carries the array length as well as the
+    // element type, so same-shaped whole-array equality and reassignment
+    // admit instead of collapsing every `Array<Str, N>` into one family.
     for (label, source) in [
         (
             "whole-array-equality",
@@ -40860,7 +40859,9 @@ fn whole_str_arrays_stay_shape_gated_in_str_bodies() {
             ),
         ),
     ] {
-        assert_check_stays_gated(&run_check(source, "", &[], &[]), label);
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
 
@@ -45139,9 +45140,9 @@ fn array_values_stay_opaque_in_str_bodies() {
     }
 
     // The family marker records the element type but deliberately not the
-    // array length. Until exact composite identities are tracked, array
-    // values must not flow through scalar joins, comparisons, or
-    // assignments where marker equality would erase length differences.
+    // array length. Control-flow joins and comparisons whose exact composite
+    // identity cannot be proven must not flow through scalar family equality,
+    // where marker equality would erase length differences.
     for (output, context) in [
         (
             run_check(
@@ -45160,33 +45161,6 @@ fn array_values_stay_opaque_in_str_bodies() {
                 &[],
             ),
             "array equality must not erase length differences",
-        ),
-        (
-            run_check(
-                "pub fn f(var a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\na = b\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "array assignment must not erase length differences",
-        ),
-        (
-            run_check(
-                "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nif a == b {\nreturn \"same\"\n}\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "even same-shaped array equality waits for exact composite identities",
-        ),
-        (
-            run_check(
-                "pub fn f(var a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\na = b\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "even same-shaped array assignment waits for exact composite identities",
         ),
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
@@ -45354,4 +45328,146 @@ fn nominal_array_copies_and_len_check_in_str_bodies() {
         &output,
         "nominal array iteration still needs the record-element loop slice",
     );
+}
+
+#[test]
+fn exact_array_assignments_and_equality_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "parameter-equality",
+            "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nif a == b {\nreturn \"same\"\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copy-equality",
+            "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nlet ca = a\nlet cb = b\nif ca != cb {\nreturn \"different\"\n}\n\"done\"\n}\n",
+        ),
+        (
+            "parameter-assignment",
+            "pub fn f(var a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\na = b\n\"done\"\n}\n",
+        ),
+        (
+            "copy-assignment",
+            "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nvar target = a\nlet source = b\ntarget = source\n\"done\"\n}\n",
+        ),
+        (
+            "str-array-equality",
+            "pub fn f(a: Array<Str, 2>, b: Array<Str, 2>) -> Str {\nif a == b {\nreturn \"same\"\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-assignment",
+            "pub fn f(flag: Bool, var a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nif flag {\na = b\n}\n\"done\"\n}\n",
+        ),
+        (
+            "field-array-equality",
+            "type P { items: Array<I32, 2> }\npub fn f(a: Array<I32, 2>, p: P) -> Str {\nif a == p.items {\nreturn \"same\"\n}\n\"done\"\n}\n",
+        ),
+        (
+            "field-array-assignment",
+            "type P { items: Array<I32, 2> }\npub fn f(var a: Array<I32, 2>, p: P) -> Str {\na = p.items\n\"done\"\n}\n",
+        ),
+        (
+            "value-position-equality",
+            "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nvar same: Bool = a == b\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "length-mismatch-assignment",
+            "pub fn f(var a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\na = b\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH|expected array length 2, found 4",
+        ),
+        (
+            "element-mismatch-assignment",
+            "pub fn f(var a: Array<I32, 2>, b: Array<U32, 2>) -> Str {\na = b\n\"done\"\n}\n",
+            "TYPE_MISMATCH|expected `I32`, found `U32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let [code, message] = expected.split('|').collect::<Vec<_>>()[..] else {
+            panic!("test expectation must split into code and message")
+        };
+        assert!(
+            stdout.contains(code) && stdout.contains(message),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+
+    let output = run_check(
+        "pub fn f(var a: Array<I32, 2>, b: Array<U32, 4>) -> Str {\na = b\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ARRAY_LENGTH_MISMATCH")
+            && stdout.contains("expected array length 2, found 4")
+            && stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I32`, found `U32`"),
+        "length and element mismatches both surface: {stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f(flag: Bool, var a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\nif flag {\na = b\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ARRAY_LENGTH_MISMATCH")
+            && stdout.contains("expected array length 2, found 4"),
+        "nested array assignment keeps the exact length diagnostic: {stdout}"
+    );
+
+    let output = run_check(
+        "type Inner { items: Array<I32, 2> }\npub fn f(a: Array<I32, 2>, inners: Array<Inner, 1>) -> Str {\nif a == inners[true].items {\nreturn \"same\"\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal"),
+        "array equality still validates indexed projection bases: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f(a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\nif a == b {\nreturn \"same\"\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "different-length array equality stays gated with the primitive walker",
+        ),
+        (
+            run_check(
+                "pub fn f(a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\nvar same: Bool = a == b\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "different-length value-position equality stays gated with the primitive walker",
+        ),
+        (
+            run_check(
+                "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nif a < b {\nreturn \"less\"\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "array ordering remains outside the equality slice",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
 }
