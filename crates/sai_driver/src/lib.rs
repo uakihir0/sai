@@ -37866,28 +37866,32 @@ fn str_array_parameter_type_is_nominal_array(
     )
 }
 
-// Whether an index base is known to be an array of `Str`: either a local
-// carrying the array family marker, or an array-typed record-field
-// projection whose element leaf the scan resolved in the declaring module.
-fn str_array_index_base_is_str(
+// The scalar element family of an array base: either a local carrying
+// an element-aware array family marker, or an array-typed record-field
+// projection whose primitive/`Str` leaf the scan resolved in the
+// declaring module.
+fn str_array_base_element_family(
     base: &HirExpr<'_>,
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
-) -> bool {
+) -> Option<&'static str> {
     match base.kind {
-        ExprKind::Path(_) => {
-            str_binding_family(base, locals, str_bindings, inputs) == Some(STR_ARRAY_FAMILY)
-        }
+        ExprKind::Path(_) => str_binding_entry(base, locals, str_bindings, inputs)
+            .and_then(|entry| str_array_family_element(entry.family)),
         ExprKind::Field { .. } => inputs
             .array_field_projections
             .borrow()
             .as_ref()
             .and_then(|fields| fields.get(&base.hir_id))
-            .is_some_and(|(elem, _)| {
-                matches!(elem, sai_ty::typeck::body::ConstructorFieldType::Str)
+            .and_then(|(elem, _)| match elem {
+                sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
+                    str_prim_family_name(*primitive)
+                }
+                sai_ty::typeck::body::ConstructorFieldType::Str => Some("`Str`"),
+                _ => None,
             }),
-        _ => false,
+        _ => None,
     }
 }
 
@@ -38236,10 +38240,9 @@ fn str_projection_place_root_binding(
 }
 
 // The scalar leaf type of a directly indexed array place when the scan
-// already knows the array's element type. Local arrays tracked by the
-// `Str` walker are arrays of `Str`; record-field arrays use the keyed
-// constructor leaf. Primitive arrays bound directly in the body do not
-// publish their composite shape to this walker yet, so they stay gated.
+// already knows the array's element type. Local arrays use their
+// element-aware binding marker; record-field arrays use the keyed
+// constructor leaf.
 fn str_array_element_leaf_family(
     place: &HirExpr<'_>,
     locals: &LocalResolution,
@@ -38249,24 +38252,7 @@ fn str_array_element_leaf_family(
     let ExprKind::Index(base, _) = place.kind else {
         return None;
     };
-    if str_array_index_base_is_str(base, locals, str_bindings, inputs) {
-        return Some("`Str`");
-    }
-    if !matches!(base.kind, ExprKind::Field { .. }) {
-        return None;
-    }
-    inputs
-        .array_field_projections
-        .borrow()
-        .as_ref()
-        .and_then(|fields| fields.get(&base.hir_id))
-        .and_then(|(elem, _)| match elem {
-            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
-                str_prim_family_name(*primitive)
-            }
-            sai_ty::typeck::body::ConstructorFieldType::Str => Some("`Str`"),
-            _ => None,
-        })
+    str_array_base_element_family(base, locals, str_bindings, inputs)
 }
 
 // A scalar projection place (`snapshot.count` or `snapshot.values[0]`)
@@ -38810,9 +38796,26 @@ fn str_expr_family(
         // checker's unit type).
         ExprKind::Tuple(elements) if elements.is_empty() => Ok(Some(("`()`", Vec::new()))),
         ExprKind::Index(base, index)
-            if str_array_index_base_is_str(base, locals, str_bindings, inputs) =>
+            if let Some(element_family) =
+                str_array_base_element_family(base, locals, str_bindings, inputs) =>
         {
-            let Some((index_family, mut diagnostics)) = str_expr_family(
+            let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                base,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((index_family, mut index_diagnostics)) = str_expr_family(
                 owner,
                 return_ty,
                 index,
@@ -38829,6 +38832,7 @@ fn str_expr_family(
             else {
                 return Ok(None);
             };
+            diagnostics.append(&mut index_diagnostics);
             if index_family != "`USize`" && index_family != "`!`" {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
@@ -38840,7 +38844,7 @@ fn str_expr_family(
                     "type mismatch",
                 )?);
             }
-            Ok(Some(("`Str`", diagnostics)))
+            Ok(Some((element_family, diagnostics)))
         }
         ExprKind::Unary(operator, operand) => {
             // `-`/`~` on a literal operand takes the numeric expectation
@@ -43680,7 +43684,10 @@ fn check_function_str_local_block(
         // carries the operand diagnostic.
         if matches!(
             init.kind,
-            ExprKind::Unary(_, _) | ExprKind::Binary(_, _, _) | ExprKind::Call { base: None, .. }
+            ExprKind::Unary(_, _)
+                | ExprKind::Binary(_, _, _)
+                | ExprKind::Index(..)
+                | ExprKind::Call { base: None, .. }
         ) && let Some((family, mut init_diagnostics)) = str_expr_family(
             owner,
             return_ty,
@@ -44618,23 +44625,7 @@ fn str_array_iterable_element_family(
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
 ) -> Option<&'static str> {
-    match iterable.kind {
-        ExprKind::Path(_) => str_binding_entry(iterable, locals, str_bindings, inputs)
-            .and_then(|entry| str_array_family_element(entry.family)),
-        ExprKind::Field { .. } => inputs
-            .array_field_projections
-            .borrow()
-            .as_ref()
-            .and_then(|fields| fields.get(&iterable.hir_id))
-            .and_then(|(elem, _)| match elem {
-                sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
-                    str_prim_family_name(*primitive)
-                }
-                sai_ty::typeck::body::ConstructorFieldType::Str => Some("`Str`"),
-                _ => None,
-            }),
-        _ => None,
-    }
+    str_array_base_element_family(iterable, locals, str_bindings, inputs)
 }
 
 // A statement-position array `for` loop in a `-> Str` body. Like the
@@ -47521,6 +47512,7 @@ fn str_stmt_block_unit(
                             | ExprKind::Match { .. }
                             | ExprKind::Unary(_, _)
                             | ExprKind::Binary(_, _, _)
+                            | ExprKind::Index(..)
                             | ExprKind::Call { base: None, .. }
                     ) =>
                     {
@@ -47892,6 +47884,7 @@ fn str_loop_level_block(
                             | ExprKind::Match { .. }
                             | ExprKind::Unary(_, _)
                             | ExprKind::Binary(_, _, _)
+                            | ExprKind::Index(..)
                             | ExprKind::Call { base: None, .. }
                     ) =>
                     {
@@ -49655,7 +49648,7 @@ fn check_function_str_tail(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     if let ExprKind::Index(base, _) = tail.kind
-        && str_array_index_base_is_str(base, locals, str_bindings, inputs)
+        && str_array_base_element_family(base, locals, str_bindings, inputs).is_some()
     {
         let Some((family, mut diagnostics)) = str_expr_family(
             owner,
