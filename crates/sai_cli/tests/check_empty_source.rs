@@ -40384,6 +40384,429 @@ fn str_array_element_return_positions_report_index_mismatches() {
 }
 
 #[test]
+fn str_record_array_elements_bind_and_project_check() {
+    // Nominal array elements in `-> Str` bodies key their record type
+    // scan-side. Binding an indexed element must preserve that type well
+    // enough for `Str` and primitive field projections, including the
+    // corpus's loop lookup shape.
+    for (label, source) in [
+        (
+            "field-array-element-let",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    let site = snapshot.sites[0]\n",
+                "    site.name\n",
+                "}\n",
+            ),
+        ),
+        (
+            "parameter-array-element-let",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub fn read(sites: Array<Site, 2>) -> Str {\n",
+                "    let site = sites[0]\n",
+                "    site.name\n",
+                "}\n",
+            ),
+        ),
+        (
+            "inferred-integer-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    let index = 0\n",
+                "    snapshot.sites[index].name\n",
+                "}\n",
+            ),
+        ),
+        (
+            "mutable-inferred-counter",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn find(snapshot: Snapshot, site_id: U32) -> Str {\n",
+                "    var index = 0\n",
+                "    while index < snapshot.sites.len() {\n",
+                "        let site = snapshot.sites[index]\n",
+                "        if site.id == site_id {\n",
+                "            return site.name\n",
+                "        }\n",
+                "        index += 1\n",
+                "    }\n",
+                "    \"unknown\"\n",
+                "}\n",
+            ),
+        ),
+        (
+            "match-projection-scrutinee",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    match snapshot.sites[0].name {\n",
+                "        \"a\" => \"x\",\n",
+                "        _ => \"y\",\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "method-receiver-projection",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    if snapshot.sites[0].name.is_empty() {\n",
+                "        \"empty\"\n",
+                "    } else {\n",
+                "        \"full\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "break-projection-value",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    loop {\n",
+                "        break snapshot.sites[0].name\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "outer-break-match-scrutinee",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    'outer: loop {\n",
+                "        loop {\n",
+                "            match snapshot.sites[0].name {\n",
+                "                \"a\" => break 'outer \"x\",\n",
+                "                _ => break 'outer \"y\",\n",
+                "            }\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "primitive-projection-condition",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn find(snapshot: Snapshot, site_id: U32) -> Str {\n",
+                "    if snapshot.sites[0].id == site_id {\n",
+                "        \"match\"\n",
+                "    } else {\n",
+                "        \"unknown\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "loop-element-lookup",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn find(snapshot: Snapshot, site_id: U32) -> Str {\n",
+                "    var index: USize = 0\n",
+                "    while index < snapshot.sites.len() {\n",
+                "        let site = snapshot.sites[index]\n",
+                "        if site.id == site_id {\n",
+                "            return site.name\n",
+                "        }\n",
+                "        index += 1\n",
+                "    }\n",
+                "    \"unknown\"\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The same identities survive module boundaries: the producer scan
+    // resolves the array element and primitive leaf in its own scope,
+    // while the consuming `-> Str` body only consumes the `DefId`-keyed
+    // evidence.
+    let inner = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let model = concat!(
+        "use acme:empty/inner.{Site}\n\n",
+        "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/inner.{Site}\n",
+        "use acme:empty/model.{Snapshot}\n\n",
+        "pub fn read(snapshot: Snapshot) -> Str {\n",
+        "    let site = snapshot.sites[0]\n",
+        "    site.name\n",
+        "}\n",
+        "pub fn read_param(sites: Array<Site, 2>) -> Str {\n",
+        "    sites[0].name\n",
+        "}\n",
+        "pub fn find(snapshot: Snapshot) -> Str {\n",
+        "    if snapshot.sites[0].id == 1 {\n",
+        "        \"match\"\n",
+        "    } else {\n",
+        "        \"unknown\"\n",
+        "    }\n",
+        "}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "cross-module nominal array elements should check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn str_indexed_record_projections_validate_indices() {
+    // Scan-keyed `Str`/primitive projection leaves must not erase index
+    // operands in their base chains: built-in indexing still checks the
+    // operand against `USize` (spec 6.7.1), whether the element is used
+    // directly or first bound to a local.
+    for (label, source) in [
+        (
+            "element-let-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    let site = snapshot.sites[true]\n",
+                "    site.name\n",
+                "}\n",
+            ),
+        ),
+        (
+            "direct-str-projection-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    snapshot.sites[true].name\n",
+                "}\n",
+            ),
+        ),
+        (
+            "str-projection-condition-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    if snapshot.sites[true].name == \"a\" {\n",
+                "        \"match\"\n",
+                "    } else {\n",
+                "        \"unknown\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "primitive-projection-condition-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    if snapshot.sites[true].id == 1 {\n",
+                "        \"match\"\n",
+                "    } else {\n",
+                "        \"unknown\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "parameter-array-element-let-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub fn read(sites: Array<Site, 2>) -> Str {\n",
+                "    let site = sites[true]\n",
+                "    site.name\n",
+                "}\n",
+            ),
+        ),
+        (
+            "str-match-scrutinee-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    match snapshot.sites[true].name {\n",
+                "        \"a\" => \"x\",\n",
+                "        _ => \"y\",\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "primitive-match-scrutinee-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    match snapshot.sites[true].id {\n",
+                "        1 => \"one\",\n",
+                "        _ => \"other\",\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "statement-match-scrutinee-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    match snapshot.sites[true].name {\n",
+                "        \"a\" => {},\n",
+                "        _ => {},\n",
+                "    }\n",
+                "    \"done\"\n",
+                "}\n",
+            ),
+        ),
+        (
+            "break-value-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    loop {\n",
+                "        break snapshot.sites[true].name\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "method-receiver-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    if snapshot.sites[true].name.is_empty() {\n",
+                "        \"empty\"\n",
+                "    } else {\n",
+                "        \"full\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "outer-break-match-scrutinee-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    'outer: loop {\n",
+                "        loop {\n",
+                "            match snapshot.sites[true].name {\n",
+                "                \"a\" => break 'outer \"x\",\n",
+                "                _ => break 'outer \"y\",\n",
+                "            }\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "loop-interior-element-let-bool-index",
+            concat!(
+                "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+                "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+                "pub fn read(snapshot: Snapshot) -> Str {\n",
+                "    var index: USize = 0\n",
+                "    while index < snapshot.sites.len() {\n",
+                "        let site = snapshot.sites[true]\n",
+                "        index += 1\n",
+                "    }\n",
+                "    \"done\"\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail: {stdout}");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains("expected `USize`, found a Bool literal")
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the index type mismatch without a gate: {stdout}"
+        );
+    }
+
+    // Index validation observes earlier uses in source order: once
+    // `take_u32(index)` locks the literal variable at `U32`, the later
+    // built-in index use reports that concrete type rather than silently
+    // re-pinning it to `USize`.
+    let source = concat!(
+        "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n",
+        "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+        "fn take_u32(value: U32) -> U32 {\n    value\n}\n",
+        "pub fn read(snapshot: Snapshot) -> Str {\n",
+        "    let index = 0\n",
+        "    take_u32(index)\n",
+        "    snapshot.sites[index].name\n",
+        "}\n",
+    );
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "locked index must fail: {stdout}");
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `USize`, found `U32`")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "locked index must report its earlier concrete type: {stdout}"
+    );
+
+    // Foreign record scans carry the same index obligation: importing
+    // the array type must not erase the operand at the projection leaf.
+    let inner = "pub type Site {\n    pub id: U32,\n    pub name: Str\n}\n";
+    let model = concat!(
+        "use acme:empty/inner.{Site}\n\n",
+        "pub type Snapshot {\n    pub sites: Array<Site, 2>\n}\n",
+    );
+    let source = concat!(
+        "use acme:empty/model.{Snapshot}\n\n",
+        "pub fn read(snapshot: Snapshot) -> Str {\n",
+        "    snapshot.sites[true].name\n",
+        "}\n",
+    );
+    let output = run_check(
+        source,
+        "",
+        &[("src/inner.sai", inner), ("src/model.sai", model)],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "cross-module bool index must fail: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+            && stdout.contains("expected `USize`, found a Bool literal")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "cross-module bool index must report the index mismatch: {stdout}"
+    );
+}
+
+#[test]
 fn whole_str_arrays_stay_shape_gated_in_str_bodies() {
     // The array marker carried by the `-> Str` walker proves only the
     // element type. Whole-array equality and reassignment need exact

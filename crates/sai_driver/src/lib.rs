@@ -8922,6 +8922,13 @@ fn check_function_body_shape_dispatch(
                         inputs,
                         target_cfg,
                     )
+                    || str_array_parameter_type_is_nominal_array(
+                        *parameter.ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        target_cfg,
+                    )
                 {
                     families.push(None);
                 } else {
@@ -9050,7 +9057,17 @@ fn check_function_body_shape_dispatch(
             inputs,
             target_cfg,
         );
-        if (parameter_family.is_some() || nominal_parameter || str_array_parameter)
+        let nominal_array_parameter = str_array_parameter_type_is_nominal_array(
+            *parameter.ty,
+            type_paths,
+            symbols,
+            inputs,
+            target_cfg,
+        );
+        if (parameter_family.is_some()
+            || nominal_parameter
+            || str_array_parameter
+            || nominal_array_parameter)
             && matches!(
                 sig.ret.and_then(|ty| {
                     resolve_function_direct_type(*ty, type_paths, symbols, inputs)
@@ -9314,16 +9331,24 @@ fn check_function_body_shape_dispatch(
         let second_str_array = str_array_parameter_type_is_str_array(
             *second.ty, type_paths, symbols, inputs, target_cfg,
         );
+        let first_nominal_array = str_array_parameter_type_is_nominal_array(
+            *first.ty, type_paths, symbols, inputs, target_cfg,
+        );
+        let second_nominal_array = str_array_parameter_type_is_nominal_array(
+            *second.ty, type_paths, symbols, inputs, target_cfg,
+        );
         let first_admits = first_family.is_some()
             || resolve_record_type_def(*first.ty, type_paths).is_some()
             || resolve_generic_record_instantiation(*first.ty, type_paths, symbols, inputs)
                 .is_some()
-            || first_str_array;
+            || first_str_array
+            || first_nominal_array;
         let second_admits = second_family.is_some()
             || resolve_record_type_def(*second.ty, type_paths).is_some()
             || resolve_generic_record_instantiation(*second.ty, type_paths, symbols, inputs)
                 .is_some()
-            || second_str_array;
+            || second_str_array
+            || second_nominal_array;
         if first_admits
             && second_admits
             && matches!(
@@ -16323,6 +16348,15 @@ fn str_self_field_projected_family(
         .borrow()
         .as_ref()
         .and_then(|projections| projections.get(&expression.hir_id).copied())
+    {
+        return Some(family);
+    }
+    if let Some(family) = inputs
+        .primitive_field_projections
+        .borrow()
+        .as_ref()
+        .and_then(|projections| projections.get(&expression.hir_id).copied())
+        .and_then(str_prim_family_name)
     {
         return Some(family);
     }
@@ -23677,6 +23711,11 @@ fn check_function_body_primitive_local_block(
         }
     }
 
+    *inputs.primitive_field_projections.borrow_mut() = if merged_fields.is_empty() {
+        None
+    } else {
+        Some(merged_fields.clone())
+    };
     *inputs.array_field_projections.borrow_mut() = if merged_array_field_projections.is_empty() {
         None
     } else {
@@ -37749,6 +37788,31 @@ fn str_array_parameter_type_is_str_array(
         .is_some_and(|shape| str_array_composite_shape_is_str_array(&shape))
 }
 
+// Whether a parameter is a flat array whose element type is nominal.
+// Such a parameter admits into the `-> Str` walk as an opaque value —
+// unlike `Array<Str>` it seeds no family — while the body scan keys
+// indexed elements and their record projections by `DefId`.
+fn str_array_parameter_type_is_nominal_array(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    target_cfg: &TargetCfg,
+) -> bool {
+    resolve_composite_binding_shape(ty, type_paths, symbols, inputs, target_cfg).is_some_and(
+        |shape| {
+            matches!(
+                shape,
+                sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. }
+                    if matches!(
+                        elem.as_ref(),
+                        sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                    )
+            )
+        },
+    )
+}
+
 // Whether an index base is known to be an array of `Str`: either a local
 // carrying the array family marker, or an array-typed record-field
 // projection whose element leaf the scan resolved in the declaring module.
@@ -37772,6 +37836,19 @@ fn str_array_index_base_is_str(
             }),
         _ => false,
     }
+}
+
+// Whether an initializer is an index expression whose element the scan
+// keyed as a nominal type. The key is the scan's type evidence; the `-> Str`
+// walker still validates the index operand at the initializer's source
+// position before admitting the binding.
+fn str_nominal_indexed_element_init(init: &HirExpr<'_>, inputs: &CurrentOwnerInputs) -> bool {
+    matches!(init.kind, ExprKind::Index(..))
+        && inputs
+            .nominal_field_projections
+            .borrow()
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(&init.hir_id))
 }
 
 // The `Str` local entry a same-package/cross-module const reference
@@ -38003,6 +38080,130 @@ fn str_scalar_family_name(literal: Lit<'_>) -> Option<&'static str> {
     }
 }
 
+// Index operands inside a projection's base chain, checked in place
+// evaluation order. The scan keys `snapshot.sites[i].name` as one leaf
+// projection, but that keying must not erase `i`: built-in indexing still
+// checks it against `USize` (spec 6.7.1). Unsupported index shapes gate
+// rather than borrowing the projection shortcut.
+#[allow(clippy::too_many_arguments)]
+fn str_indexed_place_index_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expr: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    match expr.kind {
+        ExprKind::Field { base, .. } => str_indexed_place_index_diagnostics(
+            owner,
+            return_ty,
+            base,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        ),
+        ExprKind::Index(base, index) => {
+            let mut diagnostics = match str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                base,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                Some(diagnostics) => diagnostics,
+                None => return Ok(None),
+            };
+            let Some((index_family, mut index_diagnostics)) = str_expr_family(
+                owner,
+                return_ty,
+                index,
+                locals,
+                str_bindings,
+                Some(sai_resolve::prelude::PrimTy::USize),
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut index_diagnostics);
+            if index_family != "`USize`" && index_family != "`!`" {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    index.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!("expected `USize`, found {index_family}"),
+                    "type mismatch",
+                )?);
+            }
+            Ok(Some(diagnostics))
+        }
+        _ => Ok(Some(Vec::new())),
+    }
+}
+
+// A scan-keyed field projection together with validation of every index
+// operand in its base chain. The projection leaf family is scan evidence;
+// this wrapper is the point at which the expression is actually evaluated.
+#[allow(clippy::too_many_arguments)]
+fn str_checked_projected_family(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expr: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
+    let Some(family) = str_self_field_projected_family(expr, inputs) else {
+        return Ok(None);
+    };
+    let Some(diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        expr,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((family, diagnostics)))
+}
+
 // The family a literal or local-path `let` initializer binds under:
 // `Str` literals `"`Str`"`, scalar literals their default family (with
 // the literal's own range check), and bindings their recorded family.
@@ -38011,14 +38212,17 @@ fn str_scalar_family_name(literal: Lit<'_>) -> Option<&'static str> {
 #[allow(clippy::too_many_arguments)]
 fn str_literal_family_init(
     owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
     init: &HirExpr<'_>,
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     expected: Option<sai_resolve::prelude::PrimTy>,
+    type_paths: Option<&TypeOwnerPathResolution>,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
     target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
     match init.kind {
         ExprKind::Lit(Lit::Str(_)) => return Ok(Some(("`Str`", Vec::new()))),
@@ -38070,8 +38274,20 @@ fn str_literal_family_init(
         }
         _ => {}
     }
-    if let Some(family) = str_self_field_projected_family(init, inputs) {
-        return Ok(Some((family, Vec::new())));
+    if let Some(found) = str_checked_projected_family(
+        owner,
+        return_ty,
+        init,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        return Ok(Some(found));
     }
     let Some(entry) = str_binding_entry(init, locals, str_bindings, inputs) else {
         return Ok(None);
@@ -38195,19 +38411,19 @@ fn str_expr_family(
 ) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
     if let Some(found) = str_literal_family_init(
         owner,
+        return_ty,
         expr,
         locals,
         str_bindings,
         expected,
+        type_paths,
         symbols,
         inputs,
         snapshot,
         target_cfg,
+        call_signatures,
     )? {
         return Ok(Some(found));
-    }
-    if let Some(family) = str_self_field_projected_family(expr, inputs) {
-        return Ok(Some((family, Vec::new())));
     }
     match expr.kind {
         // `()` — the unit expression — carries the unit family (a
@@ -39247,7 +39463,10 @@ fn str_expr_family(
         // body. Arguments check against the parameter families and the
         // call yields the callee's output family.
         ExprKind::Call {
-            args, base: None, ..
+            callee,
+            args,
+            base: None,
+            ..
         } => {
             // (parameter family, expected primitive) pairs unify the
             // two signature kinds; a `Str` parameter has no primitive
@@ -39318,7 +39537,22 @@ fn str_expr_family(
             }) else {
                 return Ok(None);
             };
-            let mut diagnostics = Vec::new();
+            let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                callee,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
             // Mirrors `check_direct_call`: an arity mismatch reports
             // WRONG_ARGUMENT_COUNT and still checks the shared
             // positional prefix; named arguments report on every
@@ -39922,9 +40156,22 @@ fn str_match_family(
     // then the general expression walk so calls and operand trees resolve.
     let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
         Some("`Str`")
-    } else if let Some(family) = str_self_field_projected_family(scrutinee, inputs)
-        .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
-    {
+    } else if let Some((family, mut projection_diagnostics)) = str_checked_projected_family(
+        owner,
+        return_ty,
+        scrutinee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        diagnostics.append(&mut projection_diagnostics);
+        Some(family)
+    } else if let Some(family) = str_binding_family(scrutinee, locals, str_bindings, inputs) {
         Some(family)
     } else {
         let Some((family, mut scrutinee_diagnostics)) = str_expr_family(
@@ -40884,10 +41131,40 @@ fn str_condition(
 
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let mut projection_diagnostics = Vec::new();
+    if let ExprKind::Binary(
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+        lhs,
+        rhs,
+    ) = cond.kind
+    {
+        for operand in [lhs, rhs] {
+            if str_self_field_projected_family(operand, inputs).is_none() {
+                continue;
+            }
+            let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                operand,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            projection_diagnostics.append(&mut diagnostics);
+        }
+    }
     if matches!(cond.kind, ExprKind::Lit(Lit::Bool(_)))
         || str_comparison_condition(cond, locals, str_bindings, inputs)
     {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(projection_diagnostics));
     }
     if let ExprKind::Binary(
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
@@ -40902,7 +41179,7 @@ fn str_condition(
         // still carry their default range check); differing families
         // report the checker's `expected <left>, found <right>` on the
         // right operand.
-        let mut operand_diagnostics = Vec::new();
+        let mut operand_diagnostics = projection_diagnostics;
         // Call and indexed operands evaluate first — their interior
         // checking can resolve a literal variable the other operand reads
         // (`n == self.echo(n)` pins `n` through `echo`'s parameter), and an
@@ -41122,9 +41399,33 @@ fn str_condition(
             "type mismatch",
         )?]));
     }
-    if let Some(family) = str_self_field_projected_family(cond, inputs)
-        .or_else(|| str_binding_family(cond, locals, str_bindings, inputs))
-    {
+    if let Some((family, mut diagnostics)) = str_checked_projected_family(
+        owner,
+        return_ty,
+        cond,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        if family != "`Bool`" && family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                cond.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected `Bool`, found {family}"),
+                "type mismatch",
+            )?);
+        }
+        return Ok(Some(diagnostics));
+    }
+    if let Some(family) = str_binding_family(cond, locals, str_bindings, inputs) {
         if family == "`Bool`" || family == "`!`" {
             return Ok(Some(Vec::new()));
         }
@@ -42789,6 +43090,41 @@ fn check_function_str_local_block(
             },
             None => (None, None),
         };
+        // `let site = snapshot.sites[index]` — the scan keys the indexed
+        // element's nominal type and uses it to key later field projections.
+        // The scalar `Str` walker cannot represent the record value itself,
+        // so it deliberately binds no family; admitting the statement here
+        // is sound because the initializer is fully validated and every
+        // direct whole-record use still gates. Field reads type through
+        // their own scan keys.
+        if ty.is_none() && str_nominal_indexed_element_init(init, inputs) {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            let Some(mut element_diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut element_diagnostics);
+            continue;
+        }
         // Copying an array binding is exact even though the marker omits
         // the length: the copy simply carries the source value's type.
         // This dedicated case keeps array paths out of the scalar family
@@ -42876,14 +43212,17 @@ fn check_function_str_local_block(
         // reports `expected `Str`` while the binding stays `Str`).
         if let Some((family, mut init_diagnostics)) = str_literal_family_init(
             owner,
+            return_ty,
             init,
             locals,
             str_bindings,
             expected,
+            type_paths,
             symbols,
             inputs,
             snapshot,
             target_cfg,
+            call_signatures,
         )? {
             let PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -43875,8 +44214,22 @@ fn str_stmt_expr_unit(
             // the same path and yields the output family.
             let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
                 Some("`Str`")
-            } else if let Some(family) = str_self_field_projected_family(scrutinee, inputs)
-                .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
+            } else if let Some((family, mut projection_diagnostics)) = str_checked_projected_family(
+                owner,
+                return_ty,
+                scrutinee,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                scrutinee_diagnostics.append(&mut projection_diagnostics);
+                Some(family)
+            } else if let Some(family) = str_binding_family(scrutinee, locals, str_bindings, inputs)
             {
                 Some(family)
             } else {
@@ -45657,16 +46010,51 @@ fn str_stmt_block_unit(
                     }
                     None => (None, None),
                 };
+                // `let site = snapshot.sites[index]` in a nested
+                // statement context binds no scalar family, but the scan
+                // keys later field projections from the nominal element.
+                if ty.is_none() && str_nominal_indexed_element_init(init, inputs) {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(mut element_diagnostics) = str_indexed_place_index_diagnostics(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        &inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut element_diagnostics);
+                    continue;
+                }
                 let (family, mut init_diagnostics) = match str_literal_family_init(
                     owner,
+                    return_ty,
                     init,
                     locals,
                     &inner_bindings,
                     expected,
+                    type_paths,
                     symbols,
                     inputs,
                     snapshot,
                     target_cfg,
+                    call_signatures,
                 )? {
                     Some(found) => found,
                     // `let n = if`/`loop`/`block`/`match` and operand
@@ -46131,16 +46519,51 @@ fn str_loop_level_block(
                     }
                     None => (None, None),
                 };
+                // `let site = snapshot.sites[index]` in a nested
+                // statement context binds no scalar family, but the scan
+                // keys later field projections from the nominal element.
+                if ty.is_none() && str_nominal_indexed_element_init(init, inputs) {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(mut element_diagnostics) = str_indexed_place_index_diagnostics(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut element_diagnostics);
+                    continue;
+                }
                 let (family, mut init_diagnostics) = match str_literal_family_init(
                     owner,
+                    return_ty,
                     init,
                     locals,
                     str_bindings,
                     expected,
+                    type_paths,
                     symbols,
                     inputs,
                     snapshot,
                     target_cfg,
+                    call_signatures,
                 )? {
                     Some(found) => found,
                     // `let n = if`/`loop`/`block`/`match` and operand
@@ -46527,11 +46950,26 @@ fn str_loop_level_expr(
             ) {
                 return Ok(None);
             }
+            let mut scrutinee_diagnostics = Vec::new();
             let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
                 Some("`Str`")
+            } else if let Some((family, mut projection_diagnostics)) = str_checked_projected_family(
+                owner,
+                return_ty,
+                scrutinee,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                scrutinee_diagnostics.append(&mut projection_diagnostics);
+                Some(family)
             } else {
-                str_self_field_projected_family(scrutinee, inputs)
-                    .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
+                str_binding_family(scrutinee, locals, str_bindings, inputs)
             };
             let Some(scrutinee_family) = scrutinee_family else {
                 return Ok(None);
@@ -46550,7 +46988,7 @@ fn str_loop_level_expr(
             let scrutinee_seed = str_binding_entry(scrutinee, locals, str_bindings, inputs)
                 .and_then(|entry| entry.literal)
                 .map(|seed| str_seed_root(&seed));
-            let mut diagnostics = Vec::new();
+            let mut diagnostics = scrutinee_diagnostics;
             let mut catch_all = false;
             let mut bool_cover = (false, false);
             let mut clean = false;
@@ -46977,17 +47415,38 @@ fn str_outer_breaks_in_expr(
         ExprKind::Match {
             scrutinee, arms, ..
         } => {
+            let mut diagnostics = Vec::new();
             let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
                 Some("`Str`")
+            } else if str_self_field_projected_family(scrutinee, inputs).is_some() {
+                // A keyed projection whose index chain is outside the
+                // supported scalar walk must gate here: unlike the value
+                // match walkers, this scan otherwise treats the scrutinee
+                // family as optional pattern-binding evidence and would
+                // continue without ever evaluating the index.
+                let Some((family, mut projection_diagnostics)) = str_checked_projected_family(
+                    owner,
+                    return_ty,
+                    scrutinee,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut projection_diagnostics);
+                Some(family)
             } else {
-                str_self_field_projected_family(scrutinee, inputs).or_else(|| {
-                    str_binding_entry(scrutinee, locals, str_bindings, inputs)
-                        .map(|entry| entry.family)
-                })
+                str_binding_entry(scrutinee, locals, str_bindings, inputs).map(|entry| entry.family)
             };
             let mut clean = false;
             let mut found = false;
-            let mut diagnostics = Vec::new();
             for arm in arms {
                 // A binding pattern types its variable as the
                 // scrutinee — `match s { other => break 'l other }`.
@@ -47437,9 +47896,34 @@ fn str_break_value(
     if matches!(value.kind, ExprKind::Lit(Lit::Str(_))) {
         return Ok(Some((true, Vec::new())));
     }
-    if let Some(family) = str_self_field_projected_family(value, inputs)
-        .or_else(|| str_binding_family(value, locals, str_bindings, inputs))
-    {
+    if let Some((family, mut diagnostics)) = str_checked_projected_family(
+        owner,
+        return_ty,
+        value,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        if family == "`Str`" || family == "`!`" {
+            return Ok(Some((true, diagnostics)));
+        }
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            value.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected `Str`, found {family}"),
+            "type mismatch",
+        )?);
+        return Ok(Some((false, diagnostics)));
+    }
+    if let Some(family) = str_binding_family(value, locals, str_bindings, inputs) {
         if family == "`Str`" || family == "`!`" {
             return Ok(Some((true, Vec::new())));
         }
@@ -47600,9 +48084,22 @@ fn check_function_str_match(
     // then the general expression walk so calls and operand trees resolve.
     let scrutinee_family = if str_binding_path(scrutinee, locals, str_bindings, inputs) {
         Some("`Str`")
-    } else if let Some(family) = str_self_field_projected_family(scrutinee, inputs)
-        .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
-    {
+    } else if let Some((family, mut projection_diagnostics)) = str_checked_projected_family(
+        owner,
+        return_ty,
+        scrutinee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        diagnostics.append(&mut projection_diagnostics);
+        Some(family)
+    } else if let Some(family) = str_binding_family(scrutinee, locals, str_bindings, inputs) {
         Some(family)
     } else {
         let Some((family, mut scrutinee_diagnostics)) = str_expr_family(
@@ -47876,9 +48373,33 @@ fn check_function_str_tail(
         }
         return Ok(Some(diagnostics));
     }
-    if let Some(family) = str_self_field_projected_family(tail, inputs)
-        .or_else(|| str_binding_family(tail, locals, str_bindings, inputs))
-    {
+    if let Some((family, mut diagnostics)) = str_checked_projected_family(
+        owner,
+        return_ty,
+        tail,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        if family != "`Str`" && family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                tail.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected `Str`, found {family}"),
+                "type mismatch",
+            )?);
+        }
+        return Ok(Some(diagnostics));
+    }
+    if let Some(family) = str_binding_family(tail, locals, str_bindings, inputs) {
         if family == "`Str`" || family == "`!`" {
             return Ok(Some(Vec::new()));
         }
@@ -48147,13 +48668,28 @@ fn check_function_str_tail(
                     }
                     (StrStmtLoopFrame::Loop, Some(value)) => match value.kind {
                         ExprKind::Lit(_) => Ok(Some(Vec::new())),
-                        _ if str_self_field_projected_family(value, inputs).is_some()
-                            || str_binding_family(value, locals, str_bindings, inputs)
-                                .is_some() =>
-                        {
-                            Ok(Some(Vec::new()))
+                        _ => {
+                            if let Some((_, diagnostics)) = str_checked_projected_family(
+                                owner,
+                                return_ty,
+                                value,
+                                locals,
+                                str_bindings,
+                                type_paths,
+                                symbols,
+                                inputs,
+                                snapshot,
+                                target_cfg,
+                                call_signatures,
+                            )? {
+                                return Ok(Some(diagnostics));
+                            }
+                            if str_binding_family(value, locals, str_bindings, inputs).is_some() {
+                                Ok(Some(Vec::new()))
+                            } else {
+                                Ok(None)
+                            }
                         }
-                        _ => Ok(None),
                     },
                     (StrStmtLoopFrame::While, Some(value)) => {
                         Ok(Some(vec![str_invalid_break_value(
@@ -51723,6 +52259,13 @@ struct CurrentOwnerInputs {
     // `-> Str` inherent method checks, `None` elsewhere. A `RefCell`
     // keeps the shared `&CurrentOwnerInputs` threading unchanged.
     str_self_field_projections: std::cell::RefCell<Option<HashMap<HirId, &'static str>>>,
+    // Primitive record-field projections scanned for the body currently
+    // walking either body checker. The primitive kernel receives the map
+    // directly as an argument; the `-> Str` walker reads the published
+    // side-channel so indexed record elements and record parameters can
+    // use their primitive fields in comparisons and scalar lets.
+    primitive_field_projections:
+        std::cell::RefCell<Option<HashMap<HirId, sai_resolve::prelude::PrimTy>>>,
     // `self.<method>(..)` call signatures for the same window — keyed
     // by the call's `HirId`, holding parameter and output families.
     str_self_method_calls: std::cell::RefCell<Option<HashMap<HirId, StrSelfMethodCallSignature>>>,
@@ -59578,6 +60121,7 @@ impl RootDatabase {
             accepted_flags_attributes,
             source_ref,
             str_self_field_projections: std::cell::RefCell::new(None),
+            primitive_field_projections: std::cell::RefCell::new(None),
             str_self_method_calls: std::cell::RefCell::new(None),
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
