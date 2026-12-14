@@ -44127,6 +44127,10 @@ fn nested_scalar_mutations_check_in_str_bodies() {
             "array-length-loop",
             "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nvar index: USize = 0\nwhile index < snapshot.names.len() {\nindex += 1\n}\n\"unknown\"\n}\n",
         ),
+        (
+            "unresolved-literal-compound-in-while",
+            "pub fn f() -> Str {\nvar index = 0\nwhile index < 4 {\nindex += 1\n}\n\"unknown\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -44179,17 +44183,6 @@ fn nested_scalar_mutations_check_in_str_bodies() {
     assert_check_stays_gated(
         &byte_arithmetic,
         "Byte bitwise operators do not make arithmetic valid",
-    );
-
-    let unresolved_numeric_variable = run_check(
-        "pub fn f() -> Str {\nvar index = 0\nwhile index < 4 {\nindex += 1\n}\n\"unknown\"\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    assert_check_stays_gated(
-        &unresolved_numeric_variable,
-        "unresolved literal-variable places keep their inference slice gated",
     );
 }
 
@@ -44564,6 +44557,10 @@ fn loop_body_assignments_check_in_str_bodies() {
             "unresolved-literal-simple-assignment",
             "pub fn f() -> Str {\nvar n = 0\nloop {\nn = 1\nbreak \"done\"\n}\n}\n",
         ),
+        (
+            "unresolved-literal-compound-assignment",
+            "pub fn f() -> Str {\nvar n = 0\nloop {\nn += 1\nbreak \"done\"\n}\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -44609,15 +44606,140 @@ fn loop_body_assignments_check_in_str_bodies() {
         stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "an immutable loop-body assignment should diagnose exactly: {stdout}"
     );
+}
 
-    let unresolved_compound = run_check(
-        "pub fn f() -> Str {\nvar n = 0\nloop {\nn += 1\nbreak \"done\"\n}\n}\n",
+#[test]
+fn unresolved_compound_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "remainder",
+            "pub fn f() -> Str {\nvar n = 0\nif true {\nn %= 2\n}\n\"done\"\n}\n",
+        ),
+        (
+            "bitwise",
+            "pub fn f() -> Str {\nvar n = 0\nif true {\nn &= 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "shift",
+            "pub fn f() -> Str {\nvar n = 0\nif true {\nn <<= 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "float-arithmetic",
+            "pub fn f() -> Str {\nvar x = 0.5\nif true {\nx += 1.5\n}\n\"done\"\n}\n",
+        ),
+        (
+            "later-primitive-pin",
+            "pub fn f() -> Str {\nvar n = 0\nif true {\nn += 1\n}\nvar small: U8 = n\n\"done\"\n}\n",
+        ),
+        (
+            "unresolved-operand-merge",
+            "pub fn f() -> Str {\nvar n = 0\nvar m = 1\nif true {\nn += m\n}\n\"done\"\n}\n",
+        ),
+        (
+            "merged-variable-later-pin",
+            "pub fn f() -> Str {\nvar n = 0\nvar m = 1\nif true {\nn += m\n}\nvar small: U8 = n\n\"done\"\n}\n",
+        ),
+        (
+            "concrete-operand-resolves-place",
+            "pub fn f() -> Str {\nvar n = 0\nvar step: U8 = 1\nif true {\nn += step\n}\nvar small: U8 = n\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (output, expected, context) in [
+        (
+            run_check(
+                "pub fn f() -> Str {\nvar n = 0\nif true {\nn += true\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "expected `I64`, found a Bool literal",
+            "an integer literal variable rejects a Bool compound operand",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nvar n = 0\nif true {\nn += 1.5\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "expected `I64`, found a floating-point literal",
+            "an integer literal variable rejects a float compound operand",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nvar n = 0\nif true {\nn <<= true\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "expected `U32`, found a Bool literal",
+            "a shift count checks as U32",
+        ),
+    ] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH")
+                && stdout.contains(expected)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{context}: {stdout}"
+        );
+    }
+
+    let shift_range = run_check(
+        "pub fn f() -> Str {\nvar n = 0\nif true {\nn <<= 4294967296\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&shift_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U32`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a shift count should range-check as U32: {stdout}"
+    );
+
+    let concrete_resolution_range = run_check(
+        "pub fn f() -> Str {\nvar n = 300\nvar step: U8 = 1\nif true {\nn += step\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&concrete_resolution_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "resolving through a concrete operand should recheck prior literal sites: {stdout}"
+    );
+
+    let pinned_range = run_check(
+        "pub fn f() -> Str {\nvar n = 0\nif true {\nn += 300\n}\nvar small: U8 = n\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&pinned_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a compound literal should range-check when its variable resolves: {stdout}"
+    );
+
+    let float_remainder = run_check(
+        "pub fn f() -> Str {\nvar x = 0.5\nif true {\nx %= 1.5\n}\n\"done\"\n}\n",
         "",
         &[],
         &[],
     );
     assert_check_stays_gated_without_syntax_errors(
-        &unresolved_compound,
-        "unresolved literal-variable compound places keep their inference slice gated",
+        &float_remainder,
+        "floating-point integer-only operator recovery remains outside this nested inference slice",
     );
 }
