@@ -45228,6 +45228,10 @@ fn record_field_array_copies_check_in_str_bodies() {
             "nested-field-copy-indexes",
             "type Inner { items: Array<I32, 2> }\ntype Outer { inner: Inner }\npub fn f(o: Outer) -> Str {\nlet copy = o.inner.items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
         ),
+        (
+            "indexed-base-field-copy",
+            "type Inner { items: Array<I32, 2> }\npub fn f(inners: Array<Inner, 1>) -> Str {\nlet copy = inners[0].items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -45244,6 +45248,19 @@ fn record_field_array_copies_check_in_str_bodies() {
     assert!(
         stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `U32`, found `I32`"),
         "copied field-array reads keep their exact element type: {stdout}"
+    );
+
+    let output = run_check(
+        "type Inner { items: Array<I32, 2> }\npub fn f(inners: Array<Inner, 1>) -> Str {\nlet copy = inners[true].items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal"),
+        "copying through an indexed base still validates the index: {stdout}"
     );
 
     for (output, context) in [

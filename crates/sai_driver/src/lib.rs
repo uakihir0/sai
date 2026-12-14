@@ -43625,6 +43625,23 @@ fn check_function_str_local_block(
             else {
                 return Ok(None);
             };
+            let Some(mut copy_diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut copy_diagnostics);
             str_bindings.insert(
                 binding,
                 StrLocalEntry {
@@ -47539,6 +47556,23 @@ fn str_stmt_block_unit(
                     else {
                         return Ok(None);
                     };
+                    let Some(mut copy_diagnostics) = str_indexed_place_index_diagnostics(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        &inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut copy_diagnostics);
                     inner_bindings.insert(
                         binding,
                         StrLocalEntry {
@@ -47939,6 +47973,23 @@ fn str_loop_level_block(
                     else {
                         return Ok(None);
                     };
+                    let Some(mut copy_diagnostics) = str_indexed_place_index_diagnostics(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut copy_diagnostics);
                     str_bindings.insert(
                         binding,
                         StrLocalEntry {
