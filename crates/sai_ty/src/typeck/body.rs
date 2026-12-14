@@ -17472,8 +17472,37 @@ fn collect_primitive_expression_nodes<'hir>(
             collect_primitive_expression_nodes(left, nodes);
             collect_primitive_expression_nodes(right, nodes);
         }
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => {
+            for element in elements {
+                collect_primitive_expression_nodes(element, nodes);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_primitive_expression_nodes(start, nodes);
+            }
+            if let Some(end) = end {
+                collect_primitive_expression_nodes(end, nodes);
+            }
+        }
+        ExprKind::FormatString(pieces) => {
+            for piece in pieces {
+                if let FmtPiece::Arg { expr, .. } = piece {
+                    collect_primitive_expression_nodes(expr, nodes);
+                }
+            }
+        }
+        ExprKind::AsCast { operand, .. } => collect_primitive_expression_nodes(operand, nodes),
         ExprKind::Call { callee, args, base } => {
             collect_primitive_expression_nodes(callee, nodes);
+            for argument in args {
+                collect_primitive_expression_nodes(argument.expr, nodes);
+            }
+            if let Some(base) = base {
+                collect_primitive_expression_nodes(base, nodes);
+            }
+        }
+        ExprKind::ContractOld { args, base } => {
             for argument in args {
                 collect_primitive_expression_nodes(argument.expr, nodes);
             }
@@ -17527,8 +17556,39 @@ fn collect_primitive_expression_nodes_shallow<'hir>(
             collect_primitive_expression_nodes_shallow(left, nodes);
             collect_primitive_expression_nodes_shallow(right, nodes);
         }
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => {
+            for element in elements {
+                collect_primitive_expression_nodes_shallow(element, nodes);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_primitive_expression_nodes_shallow(start, nodes);
+            }
+            if let Some(end) = end {
+                collect_primitive_expression_nodes_shallow(end, nodes);
+            }
+        }
+        ExprKind::FormatString(pieces) => {
+            for piece in pieces {
+                if let FmtPiece::Arg { expr, .. } = piece {
+                    collect_primitive_expression_nodes_shallow(expr, nodes);
+                }
+            }
+        }
+        ExprKind::AsCast { operand, .. } => {
+            collect_primitive_expression_nodes_shallow(operand, nodes)
+        }
         ExprKind::Call { callee, args, base } => {
             collect_primitive_expression_nodes_shallow(callee, nodes);
+            for argument in args {
+                collect_primitive_expression_nodes_shallow(argument.expr, nodes);
+            }
+            if let Some(base) = base {
+                collect_primitive_expression_nodes_shallow(base, nodes);
+            }
+        }
+        ExprKind::ContractOld { args, base } => {
             for argument in args {
                 collect_primitive_expression_nodes_shallow(argument.expr, nodes);
             }

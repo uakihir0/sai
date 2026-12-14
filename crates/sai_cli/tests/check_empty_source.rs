@@ -41889,6 +41889,11 @@ fn record_array_field_projection_index_operands_check() {
             "pub type Site {\n    pub id: U32\n}\npub type Snap {\n    pub sites: Array<Site, 1>\n}\nfn take(x: U32) -> U32 {\n    x\n}\npub fn f(s: Snap) -> U32 {\n    let index = 0\n    take(index)\n    s.sites[index].id\n}\n",
             "expected `USize`, found `U32`",
         ),
+        (
+            "array-literal-element",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> Array<U32, 1> {\n    [s.sites[true].id]\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
