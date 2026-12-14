@@ -38711,7 +38711,7 @@ fn str_literal_family_init(
     // folds must not treat two markers as the same composite type. Array
     // copies bind through a dedicated initializer case below, where the
     // copy itself preserves the source's exact type.
-    if entry.family == STR_ARRAY_FAMILY {
+    if str_array_family_element(entry.family).is_some() {
         return Ok(None);
     }
     // A literal-variable path resolves to the demanded primitive like
@@ -38795,7 +38795,7 @@ fn str_condition_operand_family(
         // `Array<Str, 2>` with `Array<Str, 3>`, so arrays stay outside the
         // comparison fast path.
         _ => str_binding_family(expr, locals, str_bindings, inputs)
-            .filter(|family| *family != STR_ARRAY_FAMILY),
+            .filter(|family| str_array_family_element(family).is_none()),
     }
 }
 
@@ -42421,7 +42421,8 @@ fn check_function_str_local_block(
                                 }
                             }
                         }
-                    } else if expected_family == STR_ARRAY_FAMILY || rhs_family == STR_ARRAY_FAMILY
+                    } else if str_array_family_element(expected_family).is_some()
+                        || str_array_family_element(rhs_family).is_some()
                     {
                         // The marker does not retain array length, so even
                         // marker-equal assignments cannot prove the exact
@@ -47104,7 +47105,9 @@ fn str_nested_local_assignment(
             return Ok(None);
         };
         diagnostics.append(&mut rhs_diagnostics);
-        if entry.family == STR_ARRAY_FAMILY || rhs_family == STR_ARRAY_FAMILY {
+        if str_array_family_element(entry.family).is_some()
+            || str_array_family_element(rhs_family).is_some()
+        {
             return Ok(None);
         }
         if rhs_family != entry.family && rhs_family != "`!`" {
@@ -47503,6 +47506,37 @@ fn str_stmt_block_unit(
                     }
                     None => (None, None),
                 };
+                // Copying an array binding in a nested statement is exact:
+                // the copy carries the source value's composite type even
+                // though the family marker itself omits the length. Keep
+                // array paths out of the scalar family walker, where marker
+                // equality would erase length differences.
+                if ty.is_none()
+                    && let ExprKind::Path(_) = init.kind
+                    && let Some(array_family) =
+                        str_binding_entry(init, locals, &inner_bindings, inputs).and_then(|entry| {
+                            str_array_family_element(entry.family).map(|_| entry.family)
+                        })
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        binding,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    inner_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: array_family,
+                            literal: None,
+                        },
+                    );
+                    continue;
+                }
                 // `let site = snapshot.sites[index]` in a nested
                 // statement context binds no scalar family, but the scan
                 // keys later field projections from the nominal element.
@@ -47875,6 +47909,37 @@ fn str_loop_level_block(
                     }
                     None => (None, None),
                 };
+                // Copying an array binding in a nested statement is exact:
+                // the copy carries the source value's composite type even
+                // though the family marker itself omits the length. Keep
+                // array paths out of the scalar family walker, where marker
+                // equality would erase length differences.
+                if ty.is_none()
+                    && let ExprKind::Path(_) = init.kind
+                    && let Some(array_family) =
+                        str_binding_entry(init, locals, str_bindings, inputs).and_then(|entry| {
+                            str_array_family_element(entry.family).map(|_| entry.family)
+                        })
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        binding,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    str_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: array_family,
+                            literal: None,
+                        },
+                    );
+                    continue;
+                }
                 // `let site = snapshot.sites[index]` in a nested
                 // statement context binds no scalar family, but the scan
                 // keys later field projections from the nominal element.

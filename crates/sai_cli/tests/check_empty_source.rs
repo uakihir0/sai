@@ -45138,3 +45138,79 @@ fn scalar_array_indexing_checks_in_str_bodies() {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
+
+#[test]
+fn array_values_stay_opaque_in_str_bodies() {
+    for (label, source) in [
+        (
+            "copy-indexes-in-nested-block",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nif true {\nlet copy = items\nvar x: I32 = copy[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copy-iterates-in-loop",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nlet copy = items\nfor x in copy {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copy-indexes-in-loop-body",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nloop {\nlet copy = items\nvar x: I32 = copy[0]\nbreak \"done\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The family marker records the element type but deliberately not the
+    // array length. Until exact composite identities are tracked, array
+    // values must not flow through scalar joins, comparisons, or
+    // assignments where marker equality would erase length differences.
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f(flag: Bool, a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\nlet x = if flag { a } else { b }\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "array branches with different lengths must not join as one scalar family",
+        ),
+        (
+            run_check(
+                "pub fn f(a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\nif a == b {\nreturn \"same\"\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "array equality must not erase length differences",
+        ),
+        (
+            run_check(
+                "pub fn f(var a: Array<I32, 2>, b: Array<I32, 4>) -> Str {\na = b\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "array assignment must not erase length differences",
+        ),
+        (
+            run_check(
+                "pub fn f(a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\nif a == b {\nreturn \"same\"\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "even same-shaped array equality waits for exact composite identities",
+        ),
+        (
+            run_check(
+                "pub fn f(var a: Array<I32, 2>, b: Array<I32, 2>) -> Str {\na = b\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "even same-shaped array assignment waits for exact composite identities",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
