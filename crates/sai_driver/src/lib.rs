@@ -19747,6 +19747,46 @@ fn check_function_body_primitive_local_block(
                         }
                         return;
                     }
+                    // A direct-call scrutinee carries the callee output's
+                    // own instantiation: nested matches such as
+                    // `match find_shift(..) { Some(shift) => .. }` must
+                    // type `shift` at that call's `Option<Shift>` track
+                    // even when an outer match already used
+                    // `Option<Clinician>`. The callsite table is exact
+                    // for direct outputs, unlike the body-wide mono key.
+                    if let ExprKind::Call { .. } = scrutinee.kind {
+                        let Some((output_def, instantiation)) =
+                            callsite_output_instantiations.get(&scrutinee.hir_id)
+                        else {
+                            return;
+                        };
+                        // The payload-index-to-parameter-index shortcut is
+                        // exact only for the fixed core shapes (`Some(T)`,
+                        // `Ok(T)`, `Err(E)`). User generic enums keep the
+                        // body-wide treatment rather than acquiring a new
+                        // approximation through call scrutinees.
+                        let core_option_def = synthesized_core_type_def(
+                            inputs,
+                            "Option",
+                            sai_resolve::prelude::CORE_OPTION_DEF_INDEX,
+                        );
+                        let core_result_def = synthesized_core_type_def(
+                            inputs,
+                            "Result",
+                            sai_resolve::prelude::CORE_RESULT_DEF_INDEX,
+                        );
+                        if Some(*output_def) != core_option_def
+                            && Some(*output_def) != core_result_def
+                        {
+                            return;
+                        }
+                        for arm in arms.iter() {
+                            indexed_pattern_instantiations
+                                .entry(arm.pat.hir_id)
+                                .or_insert_with(|| instantiation.clone());
+                        }
+                        return;
+                    }
                     // Tuple scrutinees key constructor leaves element-wise:
                     // in `match (sensor, lab) { (Some(reading), Some(limit))
                     // => .. }`, each leaf's payload instantiates through the

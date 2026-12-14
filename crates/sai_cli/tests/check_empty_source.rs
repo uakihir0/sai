@@ -41368,6 +41368,89 @@ pub fn f(x: Option<Rule>) -> U32 {
             true,
         ),
         (
+            "nested-direct-call-scrutinees-independent-tracks",
+            r#"pub type Clinician {
+    pub id: U32
+}
+pub type Shift {
+    pub id: U32,
+    pub start: U32
+}
+fn find_clinician(id: U32) -> Option<Clinician> {
+    Some(Clinician(id: id))
+}
+fn find_shift(id: U32) -> Option<Shift> {
+    Some(Shift(id: id, start: 0))
+}
+pub fn f() -> Bool {
+    match find_clinician(1) {
+        Some(_) => {
+            match find_shift(2) {
+                Some(shift) => shift.start == 0
+                None => false
+            }
+        }
+        None => false
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "direct-call-scrutinee-primitive-tracks",
+            r#"fn find_u32(flag: Bool) -> Option<U32> {
+    if flag { Some(1) } else { None }
+}
+fn find_str(flag: Bool) -> Option<Str> {
+    if flag { Some("x") } else { None }
+}
+pub fn f(flag: Bool) -> Bool {
+    match find_u32(flag) {
+        Some(number) => {
+            match find_str(flag) {
+                Some(text) => number == 1 and text == "x"
+                None => false
+            }
+        }
+        None => false
+    }
+}
+"#,
+            true,
+        ),
+        (
+            "direct-result-scrutinees-independent-tracks",
+            r#"pub type Clinician {
+    pub id: U32
+}
+pub type Shift {
+    pub id: U32,
+    pub start: U32
+}
+pub type LookupError {
+    pub message: Str
+}
+fn find_clinician(id: U32) -> Result<Clinician, LookupError> {
+    Ok(Clinician(id: id))
+}
+fn find_shift(id: U32) -> Result<Shift, LookupError> {
+    Ok(Shift(id: id, start: 0))
+}
+pub fn f() -> Bool {
+    match find_clinician(1) {
+        Ok(_) => {
+            match find_shift(2) {
+                Ok(shift) => shift.start == 0
+                Err(_) => false
+            }
+        }
+        Err(_) => false
+    }
+}
+"#,
+            true,
+        ),
+        (
             "same-instantiation-copy",
             r#"pub type Rule {
     pub id: U32
@@ -41651,6 +41734,92 @@ pub fn f(x: Option<Rule>) -> D {
             );
         }
     }
+
+    // Exactness: the per-callsite payload keeps its own record identity
+    // rather than merely falling behind the coverage gate, so passing a
+    // `Shift` where a `Clinician` is required diagnoses the real
+    // mismatch.
+    let cross_use = run_check(
+        r#"pub type Clinician {
+    pub id: U32
+}
+pub type Shift {
+    pub id: U32,
+    pub start: U32
+}
+fn find_clinician(id: U32) -> Option<Clinician> {
+    Some(Clinician(id: id))
+}
+fn find_shift(id: U32) -> Option<Shift> {
+    Some(Shift(id: id, start: 0))
+}
+fn use_clinician(clinician: Clinician) -> Bool {
+    clinician.id == 0
+}
+pub fn f() -> Bool {
+    match find_clinician(1) {
+        Some(_) => {
+            match find_shift(2) {
+                Some(shift) => use_clinician(shift)
+                None => false
+            }
+        }
+        None => false
+    }
+}
+"#,
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&cross_use.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `Clinician`, found `Shift`"),
+        "the exact payload identity should drive the mismatch diagnostic: {stdout}"
+    );
+}
+
+#[test]
+fn module_call_option_patterns_use_callsite_instantiations() {
+    // The corpus idiom nests module-member calls whose `Option` outputs
+    // differ (`policy.first_allergen_conflict` then
+    // `policy.nutrition_violation`). Each direct-call scrutinee keys its
+    // pattern from that callsite's output, so the second payload is not
+    // captured by the first body-wide nominal leaf.
+    let model = r#"pub type Clinician {
+    pub id: U32
+}
+pub type Shift {
+    pub id: U32,
+    pub start: U32
+}
+pub fn find_clinician(id: U32) -> Option<Clinician> {
+    Some(Clinician(id: id))
+}
+pub fn find_shift(id: U32) -> Option<Shift> {
+    Some(Shift(id: id, start: 0))
+}
+"#;
+    let source = r#"use acme:empty/model
+
+pub fn f() -> Bool {
+    match model.find_clinician(1) {
+        Some(_) => {
+            match model.find_shift(2) {
+                Some(shift) => shift.start == 0
+                None => false
+            }
+        }
+        None => false
+    }
+}
+"#;
+    let output = run_check(source, "", &[("src/model.sai", model)], &[]);
+    assert!(
+        output.status.success(),
+        "module-member call scrutinees should use their own output instantiations: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]
