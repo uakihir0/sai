@@ -23904,6 +23904,7 @@ fn check_function_body_primitive_local_block(
     // seed the receiver set alongside the `Str` parameters.
     let mut str_call_receivers = str_admissions.locals.clone();
     let mut inferred_str_array_bindings = HashSet::new();
+    let mut len_array_bindings = HashSet::new();
     let mut str_call_scanned = HashSet::new();
     index_str_method_call_receivers(
         block,
@@ -23914,6 +23915,7 @@ fn check_function_body_primitive_local_block(
         direct_call_signatures,
         Some(&composite_initial_bindings),
         &mut inferred_str_array_bindings,
+        &mut len_array_bindings,
         &mut str_call_receivers,
         &mut str_call_scanned,
     );
@@ -23926,6 +23928,7 @@ fn check_function_body_primitive_local_block(
         symbols,
         Some(&composite_initial_bindings),
         Some(&inferred_str_array_bindings),
+        None,
         &mut augmented_call_signatures,
     );
     let direct_call_signatures = if augmented_call_signatures.is_empty() {
@@ -35260,7 +35263,7 @@ fn str_method_call_output(name: Name, symbols: &Interner) -> Option<sai_resolve:
 // Whole-body `s.len()`/`s.is_empty()` indexing for a `-> Str` walk:
 // returns `call_signatures` augmented with the pseudo-signatures of
 // every supported receiver site — `Str` receivers for both methods and
-// array-typed record fields for `len` — or `None` when the body has
+// array-typed locals or record fields for `len` — or `None` when the body has
 // none. Run once at the top level — nested-block recursions share the
 // map.
 fn str_method_call_signatures(
@@ -35288,6 +35291,13 @@ fn str_method_call_signatures(
         .filter(|(_, entry)| entry.family == STR_ARRAY_FAMILY)
         .map(|(binding, _)| *binding)
         .collect();
+    // Array `len` is element-agnostic: every element-aware array family
+    // seed is a len receiver, even when its elements are primitive.
+    let mut array_receivers: HashSet<_> = str_bindings
+        .iter()
+        .filter(|(_, entry)| str_array_family_element(entry.family).is_some())
+        .map(|(binding, _)| *binding)
+        .collect();
     let mut scanned = HashSet::new();
     index_str_method_call_receivers(
         block,
@@ -35298,6 +35308,7 @@ fn str_method_call_signatures(
         call_signatures,
         None,
         &mut inferred_str_arrays,
+        &mut array_receivers,
         &mut receivers,
         &mut scanned,
     );
@@ -35309,6 +35320,7 @@ fn str_method_call_signatures(
         symbols,
         None,
         Some(&inferred_str_arrays),
+        Some(&array_receivers),
         &mut calls,
     );
     if calls.len() > before {
@@ -35348,8 +35360,9 @@ fn str_array_literal_is_str(
 }
 
 // The `let` bindings whose initializer yields `Str` — the receivers a
-// `s.len()`/`s.is_empty()` call may name. `receivers` starts with the
-// body's `Str` parameters (and `Str`-family seeds in the `-> Str`
+// `s.len()`/`s.is_empty()` call may name — alongside the bindings whose
+// initializer copies or forms an array for array `len`. `receivers` starts
+// with the body's `Str` parameters (and `Str`-family seeds in the `-> Str`
 // walk); the scan adds `let s: Str` and `let` bindings with a
 // `Str`-shaped initializer, recursing into nested blocks so a binding
 // at any depth seeds its own block's call sites. Shadowing stays
@@ -35365,6 +35378,7 @@ fn index_str_method_call_receivers(
         &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
     >,
     inferred_str_arrays: &mut HashSet<sai_hir::BindingId>,
+    array_receivers: &mut HashSet<sai_hir::BindingId>,
     receivers: &mut HashSet<sai_hir::BindingId>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -35390,6 +35404,7 @@ fn index_str_method_call_receivers(
                     call_signatures,
                     composite_initial_bindings,
                     inferred_str_arrays,
+                    array_receivers,
                     receivers,
                     scanned,
                 );
@@ -35418,8 +35433,25 @@ fn index_str_method_call_receivers(
                             }
                             _ => false,
                         };
+                    let inferred_len_array = ty.is_none()
+                        && match init.kind {
+                            ExprKind::Path(path) => {
+                                resolved_plain_local_path_binding(path, locals, inputs)
+                                    .is_some_and(|source| array_receivers.contains(&source))
+                            }
+                            ExprKind::Field { .. } => inputs
+                                .array_field_projections
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|fields| fields.contains_key(&init.hir_id)),
+                            _ => false,
+                        };
                     if inferred_str_array {
                         inferred_str_arrays.insert(binding);
+                        array_receivers.insert(binding);
+                    }
+                    if inferred_len_array {
+                        array_receivers.insert(binding);
                     }
                     let indexed_str = ty.is_none()
                         && str_indexed_method_receiver_is_str(
@@ -35456,6 +35488,7 @@ fn index_str_method_call_receivers(
                         call_signatures,
                         composite_initial_bindings,
                         inferred_str_arrays,
+                        array_receivers,
                         receivers,
                         scanned,
                     );
@@ -35471,6 +35504,7 @@ fn index_str_method_call_receivers(
                     call_signatures,
                     composite_initial_bindings,
                     inferred_str_arrays,
+                    array_receivers,
                     receivers,
                     scanned,
                 );
@@ -35483,6 +35517,7 @@ fn index_str_method_call_receivers(
                     call_signatures,
                     composite_initial_bindings,
                     inferred_str_arrays,
+                    array_receivers,
                     receivers,
                     scanned,
                 );
@@ -35497,6 +35532,7 @@ fn index_str_method_call_receivers(
                     call_signatures,
                     composite_initial_bindings,
                     inferred_str_arrays,
+                    array_receivers,
                     receivers,
                     scanned,
                 );
@@ -35510,6 +35546,7 @@ fn index_str_method_call_receivers(
                         call_signatures,
                         composite_initial_bindings,
                         inferred_str_arrays,
+                        array_receivers,
                         receivers,
                         scanned,
                     );
@@ -35524,6 +35561,7 @@ fn index_str_method_call_receivers(
                 call_signatures,
                 composite_initial_bindings,
                 inferred_str_arrays,
+                array_receivers,
                 receivers,
                 scanned,
             ),
@@ -35539,6 +35577,7 @@ fn index_str_method_call_receivers(
             call_signatures,
             composite_initial_bindings,
             inferred_str_arrays,
+            array_receivers,
             receivers,
             scanned,
         );
@@ -35561,6 +35600,7 @@ fn index_str_method_call_receivers_in_expr(
         &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
     >,
     inferred_str_arrays: &mut HashSet<sai_hir::BindingId>,
+    array_receivers: &mut HashSet<sai_hir::BindingId>,
     receivers: &mut HashSet<sai_hir::BindingId>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -35576,6 +35616,7 @@ fn index_str_method_call_receivers_in_expr(
             call_signatures,
             composite_initial_bindings,
             inferred_str_arrays,
+            array_receivers,
             receivers,
             scanned,
         ),
@@ -35588,6 +35629,7 @@ fn index_str_method_call_receivers_in_expr(
             call_signatures,
             composite_initial_bindings,
             inferred_str_arrays,
+            array_receivers,
             receivers,
             scanned,
         ),
@@ -35600,6 +35642,7 @@ fn index_str_method_call_receivers_in_expr(
             call_signatures,
             composite_initial_bindings,
             inferred_str_arrays,
+            array_receivers,
             receivers,
             scanned,
         ),
@@ -35612,6 +35655,7 @@ fn index_str_method_call_receivers_in_expr(
             call_signatures,
             composite_initial_bindings,
             inferred_str_arrays,
+            array_receivers,
             receivers,
             scanned,
         ),
@@ -35716,8 +35760,8 @@ fn str_indexed_method_receiver_is_str(
 // `Str` — a `Str`-tracked local path, a `Str` literal, an indexed
 // `Str` array element, or a `self` field of `Str` family in the
 // `-> Str` method walk — are registered as zero-parameter primitive
-// calls. Array-typed record-field receivers register `len` as well;
-// arrays have no `is_empty` method. Arity mismatches (`s.len(1)`),
+// calls. Array-typed local and record-field receivers register `len` as
+// well; arrays have no `is_empty` method. Arity mismatches (`s.len(1)`),
 // explicit generics (`s.len::<T>()`), and other methods (`s.trim()`)
 // are not registered and stay gated.
 fn index_str_method_call_sites(
@@ -35730,6 +35774,7 @@ fn index_str_method_call_sites(
         &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
     >,
     inferred_str_arrays: Option<&HashSet<sai_hir::BindingId>>,
+    array_receivers: Option<&HashSet<sai_hir::BindingId>>,
     calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
 ) {
     visit_block_expressions(block, &mut |expression| {
@@ -35767,9 +35812,14 @@ fn index_str_method_call_sites(
         // Arrays expose `len` but no `is_empty` method (§16.10.2), so
         // the array-field receiver fact admits only the former. `Str`
         // receivers above still admit both methods (§16.9.2).
-        let array_len_receiver = symbols.resolve(name.sym).ok().is_some_and(|resolved| {
+        let is_len = symbols.resolve(name.sym).ok().is_some_and(|resolved| {
             sai_syntax::normalize_identifier(resolved.as_ref()).as_str() == "len"
-        }) && array_field_method_receiver_is_array(base, inputs);
+        });
+        let path_array_receiver = matches!(base.kind, ExprKind::Path(path)
+            if resolved_plain_local_path_binding(path, locals, inputs)
+                .is_some_and(|binding| array_receivers.is_some_and(|arrays| arrays.contains(&binding))));
+        let array_len_receiver =
+            is_len && (array_field_method_receiver_is_array(base, inputs) || path_array_receiver);
         if str_method_call_receiver_is_str(base, receivers, locals, inputs)
             || str_indexed_method_receiver_is_str(
                 base,
