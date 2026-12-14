@@ -7241,6 +7241,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         enum_variant_counts: std::cell::RefCell::new(None),
         nominal_field_projections: std::cell::RefCell::new(None),
         array_field_projections: std::cell::RefCell::new(None),
+        composite_binding_shapes: std::cell::RefCell::new(None),
         tuple_field_projections: std::cell::RefCell::new(None),
         array_filled_sites: std::cell::RefCell::new(None),
         receiver_method_signatures: std::cell::RefCell::new(None),
