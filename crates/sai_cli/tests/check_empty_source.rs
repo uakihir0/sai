@@ -44125,6 +44125,85 @@ fn array_field_len_calls_check_in_str_bodies() {
 }
 
 #[test]
+fn array_binding_len_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "primitive-array-parameter",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "copied-primitive-array-parameter",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nlet copy = items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "chained-array-copy",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nlet first = items\nlet second = first\nvar n: USize = second.len()\n\"done\"\n}\n",
+        ),
+        (
+            "str-array-parameter",
+            "pub fn f(names: Array<Str, 2>) -> Str {\nvar n: USize = names.len()\n\"done\"\n}\n",
+        ),
+        (
+            "local-str-array-literal",
+            "pub fn f() -> Str {\nlet names = [\"a\", \"b\"]\nvar n: USize = names.len()\n\"done\"\n}\n",
+        ),
+        (
+            "len-as-range-end",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar total: USize = 0\nfor i in 0..items.len() {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "len-in-comparison",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nif items.len() > 0 {\nreturn \"found\"\n}\n\"empty\"\n}\n",
+        ),
+        (
+            "len-in-index-expression",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar x: I32 = items[items.len() - 1]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let annotation_mismatch = run_check(
+        "pub fn f(items: Array<I32, 4>) -> Str {\nlet count: U32 = items.len()\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&annotation_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `U32`, found `USize`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an array length should keep its exact USize type: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f(items: Array<I32, 4>) -> Str {\nif items.is_empty() {\nreturn \"empty\"\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "arrays expose len but not is_empty in the core library",
+        ),
+        (
+            run_check(
+                "pub type Series { readings: Array<U32, 4> }\npub fn f(series: Series) -> Str {\nlet readings = series.readings\nvar n: USize = readings.len()\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "copies of record-field arrays do not bind in the Str walker yet",
+        ),
+    ] {
+        assert_check_stays_gated(&output, context);
+    }
+}
+
+#[test]
 fn nested_scalar_mutations_check_in_str_bodies() {
     for (label, source) in [
         (
