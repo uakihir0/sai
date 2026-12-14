@@ -44179,26 +44179,15 @@ fn array_binding_len_calls_check_in_str_bodies() {
         "an array length should keep its exact USize type: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "pub fn f(items: Array<I32, 4>) -> Str {\nif items.is_empty() {\nreturn \"empty\"\n}\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "arrays expose len but not is_empty in the core library",
+    for (output, context) in [(
+        run_check(
+            "pub fn f(items: Array<I32, 4>) -> Str {\nif items.is_empty() {\nreturn \"empty\"\n}\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "pub type Series { readings: Array<U32, 4> }\npub fn f(series: Series) -> Str {\nlet readings = series.readings\nvar n: USize = readings.len()\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "copies of record-field arrays do not bind in the Str walker yet",
-        ),
-    ] {
+        "arrays expose len but not is_empty in the core library",
+    )] {
         assert_check_stays_gated(&output, context);
     }
 }
@@ -44942,26 +44931,15 @@ fn array_iteration_checks_in_str_bodies() {
         "an index inside the iterable projection should diagnose exactly: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "pub type R { x: I32 }\npub fn f(items: Array<R, 4>) -> Str {\nfor x in items {\n}\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "nominal array elements remain outside this scalar iteration slice",
+    for (output, context) in [(
+        run_check(
+            "pub type R { x: I32 }\npub fn f(items: Array<R, 4>) -> Str {\nfor x in items {\n}\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "pub type Series { readings: Array<U32, 4> }\npub fn f(series: Series) -> Str {\nlet readings = series.readings\nfor x in readings {\n}\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "copies of record-field arrays do not publish their element shape yet",
-        ),
-    ] {
+        "nominal array elements remain outside this scalar iteration slice",
+    )] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
@@ -45209,6 +45187,83 @@ fn array_values_stay_opaque_in_str_bodies() {
                 &[],
             ),
             "even same-shaped array assignment waits for exact composite identities",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
+
+#[test]
+fn record_field_array_copies_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "copy-indexes",
+            "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+        (
+            "chained-copy-indexes",
+            "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nlet again = copy\nvar x: I32 = again[1]\n\"done\"\n}\n",
+        ),
+        (
+            "copy-iterates",
+            "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nfor x in copy {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copy-len",
+            "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-copy-indexes-and-len",
+            "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nif true {\nlet copy = p.items\nvar x: I32 = copy[0]\nvar n: USize = copy.len()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-copy-indexes",
+            "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nloop {\nlet copy = p.items\nvar x: I32 = copy[0]\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "str-copy-indexes",
+            "type P { items: Array<Str, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\ncopy[0]\n}\n",
+        ),
+        (
+            "nested-field-copy-indexes",
+            "type Inner { items: Array<I32, 2> }\ntype Outer { inner: Inner }\npub fn f(o: Outer) -> Str {\nlet copy = o.inner.items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "type P { items: Array<I32, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nvar x: U32 = copy[0]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `U32`, found `I32`"),
+        "copied field-array reads keep their exact element type: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "type P { a: Array<I32, 2>, b: Array<I32, 4> }\npub fn f(p: P) -> Str {\nlet ca = p.a\nlet cb = p.b\nif ca == cb {\nreturn \"same\"\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "copied field arrays must not erase length differences in comparisons",
+        ),
+        (
+            run_check(
+                "type R { x: I32 }\ntype P { items: Array<R, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nvar x: I32 = copy[0].x\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "nominal element copies stay gated in the scalar-array walker",
         ),
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);

@@ -37945,6 +37945,22 @@ fn str_array_base_element_family(
     }
 }
 
+// The array family marker a copy initializer carries, whether the source
+// is another array binding or an array-typed record-field projection.
+// Copying is exact even though the marker itself omits the length.
+fn str_array_copy_family(
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> Option<&'static str> {
+    if !matches!(init.kind, ExprKind::Path(_) | ExprKind::Field { .. }) {
+        return None;
+    }
+    str_array_base_element_family(init, locals, str_bindings, inputs)
+        .and_then(str_array_family_for_element)
+}
+
 // Whether an initializer is an index expression whose element the scan
 // keyed as a nominal type. The key is the scan's type evidence; the `-> Str`
 // walker still validates the index operand at the initializer's source
@@ -43595,12 +43611,10 @@ fn check_function_str_local_block(
         }
         // Copying an array binding is exact even though the marker omits
         // the length: the copy simply carries the source value's type.
-        // This dedicated case keeps array paths out of the scalar family
+        // This dedicated case keeps array values out of the scalar family
         // walker, where marker equality would erase length differences.
         if ty.is_none()
-            && let ExprKind::Path(_) = init.kind
-            && let Some(array_family) = str_binding_entry(init, locals, str_bindings, inputs)
-                .and_then(|entry| str_array_family_element(entry.family).map(|_| entry.family))
+            && let Some(array_family) = str_array_copy_family(init, locals, str_bindings, inputs)
         {
             let PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -47509,14 +47523,11 @@ fn str_stmt_block_unit(
                 // Copying an array binding in a nested statement is exact:
                 // the copy carries the source value's composite type even
                 // though the family marker itself omits the length. Keep
-                // array paths out of the scalar family walker, where marker
+                // array values out of the scalar family walker, where marker
                 // equality would erase length differences.
                 if ty.is_none()
-                    && let ExprKind::Path(_) = init.kind
                     && let Some(array_family) =
-                        str_binding_entry(init, locals, &inner_bindings, inputs).and_then(|entry| {
-                            str_array_family_element(entry.family).map(|_| entry.family)
-                        })
+                        str_array_copy_family(init, locals, &inner_bindings, inputs)
                 {
                     let PatKind::Binding {
                         mode:
@@ -47912,14 +47923,11 @@ fn str_loop_level_block(
                 // Copying an array binding in a nested statement is exact:
                 // the copy carries the source value's composite type even
                 // though the family marker itself omits the length. Keep
-                // array paths out of the scalar family walker, where marker
+                // array values out of the scalar family walker, where marker
                 // equality would erase length differences.
                 if ty.is_none()
-                    && let ExprKind::Path(_) = init.kind
                     && let Some(array_family) =
-                        str_binding_entry(init, locals, str_bindings, inputs).and_then(|entry| {
-                            str_array_family_element(entry.family).map(|_| entry.family)
-                        })
+                        str_array_copy_family(init, locals, str_bindings, inputs)
                 {
                     let PatKind::Binding {
                         mode:
