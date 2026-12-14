@@ -45536,11 +45536,10 @@ fn str_block_diverges(block: &sai_hir::expressions::Block<'_>) -> bool {
 }
 
 // A statement-only block: every statement must be an admitted `Str`
-// `let` (literal or group-path initializer only — `if` initializers stay
-// gated here), an assert, or a unit statement expression; the tail must
-// be absent or itself a unit expression (the `while` desugaring's
-// `else { break }`). Recoverable diagnostics flow through like the
-// checker's statement walk.
+// `let`, an assert, a concrete scalar local mutation, or a unit
+// statement expression; the tail must be absent or itself a unit
+// expression (the `while` desugaring's `else { break }`). Recoverable
+// diagnostics flow through like the checker's statement walk.
 fn str_stmt_block_unit(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -45697,12 +45696,12 @@ fn str_stmt_block_unit(
                 );
             }
             // `place = e` inside a branch block mirrors the top-level
-            // walk for the concrete-family shapes: the place resolves
-            // to a visible mutable binding, and a literal right side
-            // either joins an unresolved literal-variable place as a
-            // constraint site or matches the place family exactly.
-            // Numeric merges and non-literal right sides the top-level
-            // walk models stay gated here exactly like before.
+            // walk for concrete-family places: the place resolves to a
+            // visible mutable binding, and the right side checks through
+            // the value-family machinery with the place as its
+            // expectation. Literal right sides still join unresolved
+            // literal-variable places as constraint sites; their numeric
+            // merges and non-literal resolution cases stay gated here.
             sai_hir::expressions::StmtKind::Assign { lhs, rhs } => {
                 let ExprKind::Path(path) = lhs.kind else {
                     return Ok(None);
@@ -45746,14 +45745,14 @@ fn str_stmt_block_unit(
                     .clone()
                     .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
                 let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
-                let ExprKind::Lit(literal) = rhs.kind else {
-                    return Ok(None);
-                };
                 if let Some(seed) = place_seed.as_ref() {
                     // A literal right side joins an unresolved literal
                     // variable as another constraint site — its range
                     // checks when the variable resolves. Once resolved,
                     // the numeric recheck stays with the top-level walk.
+                    let ExprKind::Lit(literal) = rhs.kind else {
+                        return Ok(None);
+                    };
                     if place_resolved.is_some() {
                         return Ok(None);
                     }
@@ -45781,31 +45780,172 @@ fn str_stmt_block_unit(
                         )?);
                     }
                 } else {
-                    // A concrete-family place takes a literal of exactly
-                    // its family: string literals into `Str` places, bool
-                    // literals into `Bool` places, and so on.
-                    let literal_family = match literal {
-                        Lit::Str(_) => "`Str`",
-                        Lit::Bool(_) => "`Bool`",
-                        Lit::Char(_) => "`Char`",
-                        Lit::Byte(_) => "`Byte`",
-                        // Numeric literals into concrete numeric places
-                        // range-check through the top-level walk's
-                        // machinery — gated here like before.
-                        Lit::Int { .. } | Lit::Float { .. } => return Ok(None),
-                        Lit::ByteStr(_) => return Ok(None),
+                    // Concrete-family places check any value-producing
+                    // right side through the same family machinery the
+                    // top-level assignment walk uses. Literal initializers
+                    // receive the place primitive as their expectation,
+                    // so `index = 1` range-checks as `USize` rather than
+                    // defaulting to `I64`. A diverging initializer is not
+                    // a concrete pin for the binding itself, so it stays
+                    // outside this slice rather than rejecting every later
+                    // reassignment as a `!` mismatch.
+                    if entry.family == "`!`" {
+                        return Ok(None);
+                    }
+                    let expected_prim = str_family_prim(entry.family);
+                    let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+                        owner,
+                        return_ty,
+                        rhs,
+                        locals,
+                        &inner_bindings,
+                        expected_prim,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
                     };
-                    if entry.family != literal_family {
+                    diagnostics.append(&mut rhs_diagnostics);
+                    if entry.family == STR_ARRAY_FAMILY || rhs_family == STR_ARRAY_FAMILY {
+                        return Ok(None);
+                    }
+                    if rhs_family != entry.family && rhs_family != "`!`" {
                         diagnostics.push(const_literal_diagnostic(
                             owner.id,
                             inputs,
                             snapshot,
                             rhs.span,
                             sai_diagnostics::Code::TypeMismatch,
-                            format!("expected {}, found {}", entry.family, literal_family),
+                            format!("expected {}, found {rhs_family}", entry.family),
                             "type mismatch",
                         )?);
                     }
+                }
+            }
+            // `place op= e` inside a branch block admits the concrete
+            // scalar shapes corpus loops use: numeric arithmetic,
+            // integer remainder/wrapping/bitwise operators, and
+            // integer/byte shifts. Unresolved literal variables and
+            // operator-error recovery stay with the top-level walk and
+            // gate here rather than being approximated.
+            sai_hir::expressions::StmtKind::AssignOp { op, lhs, rhs } => {
+                let arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+                let remainder = matches!(op, BinOp::Rem);
+                let wrapping = matches!(op, BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul);
+                let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                if !(arithmetic || remainder || wrapping || bitwise || shift) {
+                    return Ok(None);
+                }
+                let ExprKind::Path(path) = lhs.kind else {
+                    return Ok(None);
+                };
+                if path.root != PathRoot::Plain
+                    || path.segments.len() != 1
+                    || path.segments[0].args.is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(PathRes {
+                    base: Res::Local(binding),
+                    resolved_segments: 1,
+                    segment_count: 1,
+                }) = locals.paths.get(&path.hir_id)
+                else {
+                    return Ok(None);
+                };
+                if !inner_bindings.contains_key(binding) {
+                    return Ok(None);
+                }
+                if !matches!(
+                    locals.bindings.get(binding).map(|local| local.kind),
+                    Some(BindingKind::Var)
+                        | Some(BindingKind::VarParam)
+                        | Some(BindingKind::Pattern { var: true })
+                ) {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        lhs.span,
+                        sai_diagnostics::Code::AssignToImmutable,
+                        "cannot assign to an immutable place".to_owned(),
+                        "assignment target is not mutable",
+                    )?);
+                }
+                let entry = inner_bindings.get(binding).expect("place is bound");
+                let place_family = match entry.literal.as_ref() {
+                    Some(seed) => str_seed_resolved(seed).unwrap_or(entry.family),
+                    None => entry.family,
+                };
+                let Some(place_prim) = str_family_prim(place_family) else {
+                    return Ok(None);
+                };
+                if entry
+                    .literal
+                    .as_ref()
+                    .is_some_and(|seed| str_seed_resolved(seed).is_none())
+                {
+                    return Ok(None);
+                }
+                let integer = sai_ty::typeck::literal::is_integer_primitive(place_prim);
+                let numeric = integer
+                    || matches!(
+                        place_prim,
+                        sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                    );
+                let bitwise_capable = integer || place_prim == sai_resolve::prelude::PrimTy::Byte;
+                let operator_supported = if arithmetic {
+                    numeric
+                } else if remainder || wrapping {
+                    integer
+                } else {
+                    bitwise_capable
+                };
+                if !operator_supported {
+                    return Ok(None);
+                }
+                let expected_prim = if shift {
+                    sai_resolve::prelude::PrimTy::U32
+                } else {
+                    place_prim
+                };
+                let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    rhs,
+                    locals,
+                    &inner_bindings,
+                    Some(expected_prim),
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut rhs_diagnostics);
+                let Some(expected_family) = str_prim_family_name(expected_prim) else {
+                    return Ok(None);
+                };
+                if rhs_family != expected_family && rhs_family != "`!`" {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        rhs.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        format!("expected {expected_family}, found {rhs_family}"),
+                        "type mismatch",
+                    )?);
                 }
             }
             sai_hir::expressions::StmtKind::Expr(expr) => {

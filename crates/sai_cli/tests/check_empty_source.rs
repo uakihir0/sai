@@ -43416,3 +43416,100 @@ fn array_field_len_calls_check_in_str_bodies() {
         "an array length should keep its exact USize type: {stdout}"
     );
 }
+
+#[test]
+fn nested_scalar_mutations_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "plain-assignment-in-if",
+            "pub fn f(flag: Bool) -> Str {\nvar index: USize = 0\nif flag {\nindex = 1\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "computed-assignment-in-while",
+            "pub fn f() -> Str {\nvar index: USize = 0\nwhile index < 4 {\nindex = index + 1\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "compound-assignment-in-if",
+            "pub fn f(flag: Bool) -> Str {\nvar index: USize = 0\nif flag {\nindex += 1\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "compound-assignment-in-while",
+            "pub fn f() -> Str {\nvar index: USize = 0\nwhile index < 4 {\nindex += 1\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "compound-operator-families",
+            "pub fn f(flag: Bool) -> Str {\nvar small: U8 = 0\nvar bits: Byte = b'\\0'\nvar ratio: F64 = 1.5\nif flag {\nsmall += 2\nbits |= b'a'\nratio *= 2.0\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "shift-assignment",
+            "pub fn f(flag: Bool) -> Str {\nvar value: U32 = 1\nif flag {\nvalue <<= 3\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "array-length-loop",
+            "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nvar index: USize = 0\nwhile index < snapshot.names.len() {\nindex += 1\n}\n\"unknown\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let assignment_mismatch = run_check(
+        "pub fn f(flag: Bool) -> Str {\nvar index: USize = 0\nif flag {\nindex = true\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&assignment_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `USize`"),
+        "a mismatched nested assignment should diagnose exactly: {stdout}"
+    );
+
+    let compound_range = run_check(
+        "pub fn f(flag: Bool) -> Str {\nvar small: U8 = 0\nif flag {\nsmall += 256\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&compound_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`"),
+        "a nested compound assignment should range-check its literal: {stdout}"
+    );
+
+    let immutable = run_check(
+        "pub fn f(flag: Bool) -> Str {\nlet index: USize = 0\nif flag {\nindex += 1\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE"),
+        "a nested mutation of an immutable binding should diagnose exactly: {stdout}"
+    );
+
+    let byte_arithmetic = run_check(
+        "pub fn f(flag: Bool) -> Str {\nvar bits: Byte = b'\\0'\nif flag {\nbits += b'a'\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(
+        &byte_arithmetic,
+        "Byte bitwise operators do not make arithmetic valid",
+    );
+
+    let unresolved_numeric_variable = run_check(
+        "pub fn f() -> Str {\nvar index = 0\nwhile index < 4 {\nindex += 1\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(
+        &unresolved_numeric_variable,
+        "unresolved literal-variable places keep their inference slice gated",
+    );
+}
