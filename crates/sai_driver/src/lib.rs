@@ -46732,6 +46732,284 @@ fn str_block_diverges(block: &sai_hir::expressions::Block<'_>) -> bool {
         || block.tail.is_some_and(|tail| str_expr_diverges(tail))
 }
 
+// `place = e` inside a nested statement block mirrors the concrete
+// parts of the top-level walk. Literal right sides still join unresolved
+// literal-variable places as constraint sites; their numeric merges and
+// non-literal resolution cases stay gated here.
+#[allow(clippy::too_many_arguments)]
+fn str_nested_local_assignment(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let mut diagnostics = Vec::new();
+    let ExprKind::Path(path) = lhs.kind else {
+        return Ok(None);
+    };
+    if path.root != PathRoot::Plain || path.segments.len() != 1 || path.segments[0].args.is_some() {
+        return Ok(None);
+    }
+    let Some(PathRes {
+        base: Res::Local(binding),
+        resolved_segments: 1,
+        segment_count: 1,
+    }) = locals.paths.get(&path.hir_id)
+    else {
+        return Ok(None);
+    };
+    if !str_bindings.contains_key(binding) {
+        return Ok(None);
+    }
+    if !matches!(
+        locals.bindings.get(binding).map(|local| local.kind),
+        Some(BindingKind::Var)
+            | Some(BindingKind::VarParam)
+            | Some(BindingKind::Pattern { var: true })
+    ) {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            lhs.span,
+            sai_diagnostics::Code::AssignToImmutable,
+            "cannot assign to an immutable place".to_owned(),
+            "assignment target is not mutable",
+        )?);
+    }
+    let entry = str_bindings.get(binding).expect("place is bound");
+    let place_seed = entry
+        .literal
+        .clone()
+        .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
+    let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
+    if let Some(seed) = place_seed.as_ref() {
+        // A literal right side joins an unresolved literal
+        // variable as another constraint site — its range
+        // checks when the variable resolves. Once resolved,
+        // the numeric recheck stays with the top-level walk.
+        let ExprKind::Lit(literal) = rhs.kind else {
+            return Ok(None);
+        };
+        if place_resolved.is_some() {
+            return Ok(None);
+        }
+        if str_seed_same_kind(seed.literal, literal) {
+            let Some(static_literal) = str_static_literal(literal) else {
+                return Ok(None);
+            };
+            str_seed_root(seed)
+                .sites
+                .borrow_mut()
+                .push((static_literal, rhs.span));
+        } else {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                rhs.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!(
+                    "expected {}, found {}",
+                    str_seed_default_family(seed.literal),
+                    str_lit_kind_word(literal)
+                ),
+                "type mismatch",
+            )?);
+        }
+    } else {
+        // Concrete-family places check any value-producing
+        // right side through the same family machinery the
+        // top-level assignment walk uses. Literal initializers
+        // receive the place primitive as their expectation,
+        // so `index = 1` range-checks as `USize` rather than
+        // defaulting to `I64`. A diverging initializer is not
+        // a concrete pin for the binding itself, so it stays
+        // outside this slice rather than rejecting every later
+        // reassignment as a `!` mismatch.
+        if entry.family == "`!`" {
+            return Ok(None);
+        }
+        let expected_prim = str_family_prim(entry.family);
+        let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            rhs,
+            locals,
+            str_bindings,
+            expected_prim,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut rhs_diagnostics);
+        if entry.family == STR_ARRAY_FAMILY || rhs_family == STR_ARRAY_FAMILY {
+            return Ok(None);
+        }
+        if rhs_family != entry.family && rhs_family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                rhs.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected {}, found {rhs_family}", entry.family),
+                "type mismatch",
+            )?);
+        }
+    }
+    Ok(Some(diagnostics))
+}
+
+// `place op= e` inside a nested statement block admits the concrete
+// scalar shapes corpus loops use: numeric arithmetic, integer
+// remainder/wrapping/bitwise operators, and integer/byte shifts.
+// Unresolved literal variables and operator-error recovery stay with the
+// top-level walk and gate here rather than being approximated.
+#[allow(clippy::too_many_arguments)]
+fn str_nested_local_compound_assignment(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    op: BinOp,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let mut diagnostics = Vec::new();
+    let arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+    let remainder = matches!(op, BinOp::Rem);
+    let wrapping = matches!(op, BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul);
+    let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+    let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+    if !(arithmetic || remainder || wrapping || bitwise || shift) {
+        return Ok(None);
+    }
+    let ExprKind::Path(path) = lhs.kind else {
+        return Ok(None);
+    };
+    if path.root != PathRoot::Plain || path.segments.len() != 1 || path.segments[0].args.is_some() {
+        return Ok(None);
+    }
+    let Some(PathRes {
+        base: Res::Local(binding),
+        resolved_segments: 1,
+        segment_count: 1,
+    }) = locals.paths.get(&path.hir_id)
+    else {
+        return Ok(None);
+    };
+    if !str_bindings.contains_key(binding) {
+        return Ok(None);
+    }
+    if !matches!(
+        locals.bindings.get(binding).map(|local| local.kind),
+        Some(BindingKind::Var)
+            | Some(BindingKind::VarParam)
+            | Some(BindingKind::Pattern { var: true })
+    ) {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            lhs.span,
+            sai_diagnostics::Code::AssignToImmutable,
+            "cannot assign to an immutable place".to_owned(),
+            "assignment target is not mutable",
+        )?);
+    }
+    let entry = str_bindings.get(binding).expect("place is bound");
+    let place_family = match entry.literal.as_ref() {
+        Some(seed) => str_seed_resolved(seed).unwrap_or(entry.family),
+        None => entry.family,
+    };
+    let Some(place_prim) = str_family_prim(place_family) else {
+        return Ok(None);
+    };
+    if entry
+        .literal
+        .as_ref()
+        .is_some_and(|seed| str_seed_resolved(seed).is_none())
+    {
+        return Ok(None);
+    }
+    let integer = sai_ty::typeck::literal::is_integer_primitive(place_prim);
+    let numeric = integer
+        || matches!(
+            place_prim,
+            sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+        );
+    let bitwise_capable = integer || place_prim == sai_resolve::prelude::PrimTy::Byte;
+    let operator_supported = if arithmetic {
+        numeric
+    } else if remainder || wrapping {
+        integer
+    } else {
+        bitwise_capable
+    };
+    if !operator_supported {
+        return Ok(None);
+    }
+    let expected_prim = if shift {
+        sai_resolve::prelude::PrimTy::U32
+    } else {
+        place_prim
+    };
+    let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        rhs,
+        locals,
+        str_bindings,
+        Some(expected_prim),
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut rhs_diagnostics);
+    let Some(expected_family) = str_prim_family_name(expected_prim) else {
+        return Ok(None);
+    };
+    if rhs_family != expected_family && rhs_family != "`!`" {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            rhs.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {expected_family}, found {rhs_family}"),
+            "type mismatch",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 // A statement-only block: every statement must be an admitted `Str`
 // `let`, an assert, a concrete scalar local mutation, or a unit
 // statement expression; the tail must be absent or itself a unit
@@ -46966,233 +47244,14 @@ fn str_stmt_block_unit(
                     str_let_entry(init, family, pinned, locals, &inner_bindings, inputs),
                 );
             }
-            // `place = e` inside a branch block mirrors the top-level
-            // walk for concrete-family places: the place resolves to a
-            // visible mutable binding, and the right side checks through
-            // the value-family machinery with the place as its
-            // expectation. Literal right sides still join unresolved
-            // literal-variable places as constraint sites; their numeric
-            // merges and non-literal resolution cases stay gated here.
             sai_hir::expressions::StmtKind::Assign { lhs, rhs } => {
-                let ExprKind::Path(path) = lhs.kind else {
-                    return Ok(None);
-                };
-                if path.root != PathRoot::Plain
-                    || path.segments.len() != 1
-                    || path.segments[0].args.is_some()
-                {
-                    return Ok(None);
-                }
-                let Some(PathRes {
-                    base: Res::Local(binding),
-                    resolved_segments: 1,
-                    segment_count: 1,
-                }) = locals.paths.get(&path.hir_id)
-                else {
-                    return Ok(None);
-                };
-                if !inner_bindings.contains_key(binding) {
-                    return Ok(None);
-                }
-                if !matches!(
-                    locals.bindings.get(binding).map(|local| local.kind),
-                    Some(BindingKind::Var)
-                        | Some(BindingKind::VarParam)
-                        | Some(BindingKind::Pattern { var: true })
-                ) {
-                    diagnostics.push(const_literal_diagnostic(
-                        owner.id,
-                        inputs,
-                        snapshot,
-                        lhs.span,
-                        sai_diagnostics::Code::AssignToImmutable,
-                        "cannot assign to an immutable place".to_owned(),
-                        "assignment target is not mutable",
-                    )?);
-                }
-                let entry = inner_bindings.get(binding).expect("place is bound");
-                let place_seed = entry
-                    .literal
-                    .clone()
-                    .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
-                let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
-                if let Some(seed) = place_seed.as_ref() {
-                    // A literal right side joins an unresolved literal
-                    // variable as another constraint site — its range
-                    // checks when the variable resolves. Once resolved,
-                    // the numeric recheck stays with the top-level walk.
-                    let ExprKind::Lit(literal) = rhs.kind else {
-                        return Ok(None);
-                    };
-                    if place_resolved.is_some() {
-                        return Ok(None);
-                    }
-                    if str_seed_same_kind(seed.literal, literal) {
-                        let Some(static_literal) = str_static_literal(literal) else {
-                            return Ok(None);
-                        };
-                        str_seed_root(seed)
-                            .sites
-                            .borrow_mut()
-                            .push((static_literal, rhs.span));
-                    } else {
-                        diagnostics.push(const_literal_diagnostic(
-                            owner.id,
-                            inputs,
-                            snapshot,
-                            rhs.span,
-                            sai_diagnostics::Code::TypeMismatch,
-                            format!(
-                                "expected {}, found {}",
-                                str_seed_default_family(seed.literal),
-                                str_lit_kind_word(literal)
-                            ),
-                            "type mismatch",
-                        )?);
-                    }
-                } else {
-                    // Concrete-family places check any value-producing
-                    // right side through the same family machinery the
-                    // top-level assignment walk uses. Literal initializers
-                    // receive the place primitive as their expectation,
-                    // so `index = 1` range-checks as `USize` rather than
-                    // defaulting to `I64`. A diverging initializer is not
-                    // a concrete pin for the binding itself, so it stays
-                    // outside this slice rather than rejecting every later
-                    // reassignment as a `!` mismatch.
-                    if entry.family == "`!`" {
-                        return Ok(None);
-                    }
-                    let expected_prim = str_family_prim(entry.family);
-                    let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
-                        owner,
-                        return_ty,
-                        rhs,
-                        locals,
-                        &inner_bindings,
-                        expected_prim,
-                        type_paths,
-                        symbols,
-                        inputs,
-                        snapshot,
-                        target_cfg,
-                        call_signatures,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    diagnostics.append(&mut rhs_diagnostics);
-                    if entry.family == STR_ARRAY_FAMILY || rhs_family == STR_ARRAY_FAMILY {
-                        return Ok(None);
-                    }
-                    if rhs_family != entry.family && rhs_family != "`!`" {
-                        diagnostics.push(const_literal_diagnostic(
-                            owner.id,
-                            inputs,
-                            snapshot,
-                            rhs.span,
-                            sai_diagnostics::Code::TypeMismatch,
-                            format!("expected {}, found {rhs_family}", entry.family),
-                            "type mismatch",
-                        )?);
-                    }
-                }
-            }
-            // `place op= e` inside a branch block admits the concrete
-            // scalar shapes corpus loops use: numeric arithmetic,
-            // integer remainder/wrapping/bitwise operators, and
-            // integer/byte shifts. Unresolved literal variables and
-            // operator-error recovery stay with the top-level walk and
-            // gate here rather than being approximated.
-            sai_hir::expressions::StmtKind::AssignOp { op, lhs, rhs } => {
-                let arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
-                let remainder = matches!(op, BinOp::Rem);
-                let wrapping = matches!(op, BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul);
-                let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
-                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
-                if !(arithmetic || remainder || wrapping || bitwise || shift) {
-                    return Ok(None);
-                }
-                let ExprKind::Path(path) = lhs.kind else {
-                    return Ok(None);
-                };
-                if path.root != PathRoot::Plain
-                    || path.segments.len() != 1
-                    || path.segments[0].args.is_some()
-                {
-                    return Ok(None);
-                }
-                let Some(PathRes {
-                    base: Res::Local(binding),
-                    resolved_segments: 1,
-                    segment_count: 1,
-                }) = locals.paths.get(&path.hir_id)
-                else {
-                    return Ok(None);
-                };
-                if !inner_bindings.contains_key(binding) {
-                    return Ok(None);
-                }
-                if !matches!(
-                    locals.bindings.get(binding).map(|local| local.kind),
-                    Some(BindingKind::Var)
-                        | Some(BindingKind::VarParam)
-                        | Some(BindingKind::Pattern { var: true })
-                ) {
-                    diagnostics.push(const_literal_diagnostic(
-                        owner.id,
-                        inputs,
-                        snapshot,
-                        lhs.span,
-                        sai_diagnostics::Code::AssignToImmutable,
-                        "cannot assign to an immutable place".to_owned(),
-                        "assignment target is not mutable",
-                    )?);
-                }
-                let entry = inner_bindings.get(binding).expect("place is bound");
-                let place_family = match entry.literal.as_ref() {
-                    Some(seed) => str_seed_resolved(seed).unwrap_or(entry.family),
-                    None => entry.family,
-                };
-                let Some(place_prim) = str_family_prim(place_family) else {
-                    return Ok(None);
-                };
-                if entry
-                    .literal
-                    .as_ref()
-                    .is_some_and(|seed| str_seed_resolved(seed).is_none())
-                {
-                    return Ok(None);
-                }
-                let integer = sai_ty::typeck::literal::is_integer_primitive(place_prim);
-                let numeric = integer
-                    || matches!(
-                        place_prim,
-                        sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
-                    );
-                let bitwise_capable = integer || place_prim == sai_resolve::prelude::PrimTy::Byte;
-                let operator_supported = if arithmetic {
-                    numeric
-                } else if remainder || wrapping {
-                    integer
-                } else {
-                    bitwise_capable
-                };
-                if !operator_supported {
-                    return Ok(None);
-                }
-                let expected_prim = if shift {
-                    sai_resolve::prelude::PrimTy::U32
-                } else {
-                    place_prim
-                };
-                let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+                let Some(mut assignment_diagnostics) = str_nested_local_assignment(
                     owner,
                     return_ty,
+                    lhs,
                     rhs,
                     locals,
                     &inner_bindings,
-                    Some(expected_prim),
                     type_paths,
                     symbols,
                     inputs,
@@ -47203,21 +47262,28 @@ fn str_stmt_block_unit(
                 else {
                     return Ok(None);
                 };
-                diagnostics.append(&mut rhs_diagnostics);
-                let Some(expected_family) = str_prim_family_name(expected_prim) else {
+                diagnostics.append(&mut assignment_diagnostics);
+            }
+            sai_hir::expressions::StmtKind::AssignOp { op, lhs, rhs } => {
+                let Some(mut assignment_diagnostics) = str_nested_local_compound_assignment(
+                    owner,
+                    return_ty,
+                    op,
+                    lhs,
+                    rhs,
+                    locals,
+                    &inner_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
                     return Ok(None);
                 };
-                if rhs_family != expected_family && rhs_family != "`!`" {
-                    diagnostics.push(const_literal_diagnostic(
-                        owner.id,
-                        inputs,
-                        snapshot,
-                        rhs.span,
-                        sai_diagnostics::Code::TypeMismatch,
-                        format!("expected {expected_family}, found {rhs_family}"),
-                        "type mismatch",
-                    )?);
-                }
+                diagnostics.append(&mut assignment_diagnostics);
             }
             sai_hir::expressions::StmtKind::Expr(expr) => {
                 let Some(mut expr_diagnostics) = str_stmt_expr_unit(
@@ -47310,6 +47376,80 @@ fn str_loop_level_block(
     let mut clean_yield = false;
     let mut any_break = false;
     for stmt in block.stmts {
+        if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
+            if let Some(mut assignment_diagnostics) = str_projection_assignment(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut assignment_diagnostics);
+                continue;
+            }
+            if let Some(mut assignment_diagnostics) = str_nested_local_assignment(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut assignment_diagnostics);
+                continue;
+            }
+        }
+        if let sai_hir::expressions::StmtKind::AssignOp { op, lhs, rhs } = stmt.kind {
+            if let Some(mut assignment_diagnostics) = str_projection_compound_assignment(
+                owner,
+                return_ty,
+                op,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut assignment_diagnostics);
+                continue;
+            }
+            if let Some(mut assignment_diagnostics) = str_nested_local_compound_assignment(
+                owner,
+                return_ty,
+                op,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut assignment_diagnostics);
+                continue;
+            }
+        }
         match stmt.kind {
             sai_hir::expressions::StmtKind::Assert { cond, msg, .. } => {
                 let Some(mut cond_diagnostics) = str_condition(
