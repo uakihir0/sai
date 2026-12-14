@@ -7672,6 +7672,7 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         }
         let PatKind::Binding {
             binding: item_binding,
+            mode,
             sub: None,
             ..
         } = some_args[0].pat.kind
@@ -7679,6 +7680,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Err(());
         };
         self.known_bindings.insert(item_binding, item_type);
+        if mode == BindingMode::Var {
+            self.mutable_bindings.insert(item_binding);
+        }
         let ExprKind::Block(user_body) = some_arm.body.kind else {
             return Err(());
         };
