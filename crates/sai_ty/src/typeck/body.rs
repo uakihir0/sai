@@ -7670,18 +7670,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if some_path.root != PathRoot::Lang(LangItem::OptionSome) || some_args.len() != 1 {
             return Err(());
         }
-        let PatKind::Binding {
-            binding: item_binding,
-            mode,
-            sub: None,
-            ..
-        } = some_args[0].pat.kind
-        else {
-            return Err(());
-        };
-        self.known_bindings.insert(item_binding, item_type);
-        if mode == BindingMode::Var {
-            self.mutable_bindings.insert(item_binding);
+        match some_args[0].pat.kind {
+            PatKind::Binding {
+                binding: item_binding,
+                mode,
+                sub: None,
+                ..
+            } => {
+                self.known_bindings.insert(item_binding, item_type);
+                if mode == BindingMode::Var {
+                    self.mutable_bindings.insert(item_binding);
+                }
+            }
+            PatKind::Wild => {}
+            _ => return Err(()),
         }
         let ExprKind::Block(user_body) = some_arm.body.kind else {
             return Err(());
