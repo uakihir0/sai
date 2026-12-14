@@ -38165,6 +38165,331 @@ fn str_indexed_place_index_diagnostics(
     }
 }
 
+// The root local of a projection place. Mutability for tuple, index, and
+// record-field assignment is a property of this root binding, not of the
+// projection leaf itself.
+fn str_projection_place_root_binding(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_hir::BindingId> {
+    match expression.kind {
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Index(base, _) => str_projection_place_root_binding(base, locals, inputs),
+        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs),
+        _ => None,
+    }
+}
+
+// The scalar leaf type of a directly indexed array place when the scan
+// already knows the array's element type. Local arrays tracked by the
+// `Str` walker are arrays of `Str`; record-field arrays use the keyed
+// constructor leaf. Primitive arrays bound directly in the body do not
+// publish their composite shape to this walker yet, so they stay gated.
+fn str_array_element_leaf_family(
+    place: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> Option<&'static str> {
+    let ExprKind::Index(base, _) = place.kind else {
+        return None;
+    };
+    if str_array_index_base_is_str(base, locals, str_bindings, inputs) {
+        return Some("`Str`");
+    }
+    if !matches!(base.kind, ExprKind::Field { .. }) {
+        return None;
+    }
+    inputs
+        .array_field_projections
+        .borrow()
+        .as_ref()
+        .and_then(|fields| fields.get(&base.hir_id))
+        .and_then(|(elem, _)| match elem {
+            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
+                str_prim_family_name(*primitive)
+            }
+            sai_ty::typeck::body::ConstructorFieldType::Str => Some("`Str`"),
+            _ => None,
+        })
+}
+
+// A scalar projection place (`snapshot.count` or `snapshot.values[0]`)
+// in a `-> Str` body. The scan keys the leaf family exactly as it does
+// for reads; this wrapper validates index operands anywhere in the
+// projection chain and applies the root binding's mutability rule.
+// Nominal fields and tuple places stay outside this first slice.
+#[allow(clippy::too_many_arguments)]
+fn str_scalar_projection_place(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    place: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
+    let Some(family) = (match place.kind {
+        ExprKind::Field { .. } => str_self_field_projected_family(place, inputs),
+        ExprKind::Index(..) => str_array_element_leaf_family(place, locals, str_bindings, inputs),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let Some(root_binding) = str_projection_place_root_binding(place, locals, inputs) else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        place,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        locals
+            .bindings
+            .get(&root_binding)
+            .map(|binding| binding.kind),
+        Some(BindingKind::Var)
+            | Some(BindingKind::VarParam)
+            | Some(BindingKind::Pattern { var: true })
+    ) {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            place.span,
+            sai_diagnostics::Code::AssignToImmutable,
+            "cannot assign to an immutable place".to_owned(),
+            "assignment target is not mutable",
+        )?);
+    }
+    Ok(Some((family, diagnostics)))
+}
+
+// Check a scalar right side against a concrete projection-place family.
+// Primitive literals receive the leaf primitive as their expectation, so
+// range and literal-kind diagnostics keep the same spelling as scalar
+// local assignment.
+#[allow(clippy::too_many_arguments)]
+fn str_projection_place_rhs_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    rhs: &HirExpr<'_>,
+    place_family: &'static str,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let expected_prim = str_family_prim(place_family);
+    let Some((rhs_family, mut diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        rhs,
+        locals,
+        str_bindings,
+        expected_prim,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if rhs_family != place_family && rhs_family != "`!`" {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            rhs.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {place_family}, found {rhs_family}"),
+            "type mismatch",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
+// A scalar projection simple assignment (`snapshot.count = rhs`).
+#[allow(clippy::too_many_arguments)]
+fn str_projection_assignment(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some((place_family, mut diagnostics)) = str_scalar_projection_place(
+        owner,
+        return_ty,
+        lhs,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(mut rhs_diagnostics) = str_projection_place_rhs_diagnostics(
+        owner,
+        return_ty,
+        rhs,
+        place_family,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut rhs_diagnostics);
+    Ok(Some(diagnostics))
+}
+
+// A scalar projection compound assignment (`snapshot.count += rhs`).
+// The place itself is concrete, so the right operand follows the same
+// numeric/integer/shift rules the nested concrete-local walker uses.
+#[allow(clippy::too_many_arguments)]
+fn str_projection_compound_assignment(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    op: BinOp,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+    let remainder = matches!(op, BinOp::Rem);
+    let wrapping = matches!(op, BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul);
+    let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+    let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+    if !(arithmetic || remainder || wrapping || bitwise || shift) {
+        return Ok(None);
+    }
+    let Some((place_family, mut diagnostics)) = str_scalar_projection_place(
+        owner,
+        return_ty,
+        lhs,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(place_prim) = str_family_prim(place_family) else {
+        return Ok(None);
+    };
+    let integer = sai_ty::typeck::literal::is_integer_primitive(place_prim);
+    let numeric = integer
+        || matches!(
+            place_prim,
+            sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+        );
+    let bitwise_capable = integer || place_prim == sai_resolve::prelude::PrimTy::Byte;
+    let operator_supported = if arithmetic {
+        numeric
+    } else if remainder || wrapping {
+        integer
+    } else {
+        bitwise_capable
+    };
+    if !operator_supported {
+        return Ok(None);
+    }
+    let expected_prim = if shift {
+        sai_resolve::prelude::PrimTy::U32
+    } else {
+        place_prim
+    };
+    let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        rhs,
+        locals,
+        str_bindings,
+        Some(expected_prim),
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut rhs_diagnostics);
+    let Some(expected_family) = str_prim_family_name(expected_prim) else {
+        return Ok(None);
+    };
+    if rhs_family != expected_family && rhs_family != "`!`" {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            rhs.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {expected_family}, found {rhs_family}"),
+            "type mismatch",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 // A scan-keyed field projection together with validation of every index
 // operand in its base chain. The projection leaf family is scan evidence;
 // this wrapper is the point at which the expression is actually evaluated.
@@ -41687,6 +42012,23 @@ fn check_function_str_local_block(
         // immutable place reports ASSIGN_TO_IMMUTABLE while the right
         // side still checks against the place family.
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
+            if let Some(mut projection_diagnostics) = str_projection_assignment(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut projection_diagnostics);
+                continue;
+            }
             let place_binding = match lhs.kind {
                 ExprKind::Path(path)
                     if path.root == PathRoot::Plain
@@ -42018,6 +42360,24 @@ fn check_function_str_local_block(
             let logical = matches!(op, BinOp::And | BinOp::Or);
             if !(arithmetic || integer_only || shift || logical) {
                 return Ok(None);
+            }
+            if let Some(mut projection_diagnostics) = str_projection_compound_assignment(
+                owner,
+                return_ty,
+                op,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut projection_diagnostics);
+                continue;
             }
             let place_binding = match lhs.kind {
                 ExprKind::Path(path)
@@ -46402,6 +46762,45 @@ fn str_stmt_block_unit(
     let mut inner_bindings = str_bindings.clone();
     let mut diagnostics = Vec::new();
     for stmt in block.stmts {
+        if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind
+            && let Some(mut projection_diagnostics) = str_projection_assignment(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                &inner_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            diagnostics.append(&mut projection_diagnostics);
+            continue;
+        }
+        if let sai_hir::expressions::StmtKind::AssignOp { op, lhs, rhs } = stmt.kind
+            && let Some(mut projection_diagnostics) = str_projection_compound_assignment(
+                owner,
+                return_ty,
+                op,
+                lhs,
+                rhs,
+                locals,
+                &inner_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            diagnostics.append(&mut projection_diagnostics);
+            continue;
+        }
         match stmt.kind {
             sai_hir::expressions::StmtKind::Assert { cond, msg, .. } => {
                 let Some(mut cond_diagnostics) = str_condition(

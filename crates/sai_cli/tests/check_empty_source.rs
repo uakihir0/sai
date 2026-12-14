@@ -44388,3 +44388,151 @@ fn range_for_loops_check_in_str_bodies() {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
+
+#[test]
+fn projection_places_assign_in_str_bodies() {
+    for (label, source) in [
+        (
+            "primitive-field-assignment",
+            "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.count = 1\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-field-compound-assignment",
+            "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.count += 1\n\"done\"\n}\n",
+        ),
+        (
+            "nested-field-chain",
+            "pub type Inner { count: I32 }\npub type Outer { inner: Inner }\npub fn f(var outer: Outer) -> Str {\nouter.inner.count += 1\n\"done\"\n}\n",
+        ),
+        (
+            "field-mutation-in-if",
+            "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap, flag: Bool) -> Str {\nif flag {\nsnapshot.count += 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "str-field-assignment",
+            "pub type Snap { text: Str }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.text = \"x\"\nsnapshot.text\n}\n",
+        ),
+        (
+            "float-and-shift-compound-assignment",
+            "pub type Snap { score: F64, count: U8 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.score += 1.5\nsnapshot.count <<= 1\n\"done\"\n}\n",
+        ),
+        (
+            "literal-variable-right-side",
+            "pub type Snap { count: U8 }\npub fn f(var snapshot: Snap) -> Str {\nvar n = 1\nsnapshot.count = n\n\"done\"\n}\n",
+        ),
+        (
+            "computed-right-side",
+            "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap, n: I32) -> Str {\nsnapshot.count = n + 1\n\"done\"\n}\n",
+        ),
+        (
+            "array-element-field-assignment",
+            "pub type Site { count: I32 }\npub type Snap { sites: Array<Site, 2> }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.sites[0].count += 1\n\"done\"\n}\n",
+        ),
+        (
+            "record-array-element-assignment",
+            "pub type Snap { values: Array<I32, 4> }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.values[0] += 1\n\"done\"\n}\n",
+        ),
+        (
+            "str-array-element-assignment",
+            "pub fn f(var values: Array<Str, 2>) -> Str {\nvalues[0] = \"x\"\nvalues[0]\n}\n",
+        ),
+        (
+            "range-loop-field-mutation",
+            "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap) -> Str {\nvar start: I32 = 0\nfor i in start..start + 4 {\nsnapshot.count += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "variable-index-array-element-field",
+            "pub type Site { count: I32 }\npub type Snap { sites: Array<Site, 2> }\npub fn f(var snapshot: Snap, index: USize) -> Str {\nsnapshot.sites[index].count += 1\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let immutable = run_check(
+        "pub type Snap { count: I32 }\npub fn f(snapshot: Snap) -> Str {\nsnapshot.count += 1\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an immutable record root should diagnose exactly: {stdout}"
+    );
+
+    let mismatch = run_check(
+        "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.count = true\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I32`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a mismatched record-field assignment should diagnose exactly: {stdout}"
+    );
+
+    let compound_range = run_check(
+        "pub type Snap { count: U8 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.count += 300\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&compound_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a compound record-field assignment should range-check its literal: {stdout}"
+    );
+
+    let shift_count_mismatch = run_check(
+        "pub type Snap { count: U8 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.count <<= true\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&shift_count_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `U32`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a record-field shift count should diagnose exactly: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f(var values: Array<I32, 2>) -> Str {\nvalues[0] += 1\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "primitive arrays bound directly do not publish their element shape yet",
+        ),
+        (
+            run_check(
+                "pub type Snap { text: Str }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.text += \"x\"\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "Str compound assignment remains outside the scalar-operator slice",
+        ),
+        (
+            run_check(
+                "pub type Snap { count: I32 }\npub fn f(snapshot: Snap) -> Str {\nvar updated = snapshot\nupdated.count += 1\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "record-copy bindings remain outside this statement slice",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
