@@ -44491,15 +44491,6 @@ fn projection_places_assign_in_str_bodies() {
     for (output, context) in [
         (
             run_check(
-                "pub fn f(var values: Array<I32, 2>) -> Str {\nvalues[0] += 1\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "primitive arrays bound directly do not publish their element shape yet",
-        ),
-        (
-            run_check(
                 "pub type Snap { text: Str }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.text += \"x\"\n\"done\"\n}\n",
                 "",
                 &[],
@@ -44862,6 +44853,179 @@ fn array_iteration_checks_in_str_bodies() {
                 &[],
             ),
             "copies of record-field arrays do not publish their element shape yet",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
+
+#[test]
+fn scalar_array_indexing_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "indexed-read",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar x: I32 = items[0]\n\"done\"\n}\n",
+        ),
+        (
+            "copied-array-indexed-read",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nlet copy = items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-read-in-arithmetic",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar total: I32 = 0\ntotal += items[1]\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-read-in-nested-blocks",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nif true {\nvar x: I32 = items[0]\n}\nloop {\nvar y: I32 = items[1]\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "simple-assignment",
+            "pub fn f(var items: Array<I32, 4>) -> Str {\nitems[0] = 1\n\"done\"\n}\n",
+        ),
+        (
+            "compound-assignment",
+            "pub fn f(var items: Array<U8, 4>) -> Str {\nitems[0] += 1\n\"done\"\n}\n",
+        ),
+        (
+            "loop-body-assignment",
+            "pub fn f(var items: Array<I32, 4>) -> Str {\nloop {\nitems[0] += 1\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "record-field-indexed-read",
+            "pub type Series { readings: Array<U32, 4> }\npub fn f(series: Series) -> Str {\nvar x: U32 = series.readings[0]\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-record-base-read",
+            "pub type Site { readings: Array<U32, 4> }\npub type Snap { sites: Array<Site, 2> }\npub fn f(snapshot: Snap, index: USize) -> Str {\nvar x: U32 = snapshot.sites[index].readings[0]\n\"done\"\n}\n",
+        ),
+        (
+            "mutable-copy-assignment",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar copy = items\ncopy[0] = 1\n\"done\"\n}\n",
+        ),
+        (
+            "str-array-tail",
+            "pub fn f(names: Array<Str, 2>) -> Str {\nnames[0]\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let tail_mismatch = run_check(
+        "pub fn f(items: Array<I32, 4>) -> Str {\nitems[0]\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&tail_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `Str`, found `I32`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a primitive element tail should diagnose against Str exactly: {stdout}"
+    );
+
+    let read_mismatch = run_check(
+        "pub fn f(items: Array<I32, 4>) -> Str {\nvar x: U8 = items[0]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&read_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `U8`, found `I32`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an indexed read should keep its exact element type: {stdout}"
+    );
+
+    let immutable = run_check(
+        "pub fn f(items: Array<I32, 4>) -> Str {\nitems[0] = 1\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an immutable array root should diagnose exactly: {stdout}"
+    );
+
+    let bad_index = run_check(
+        "pub fn f(var items: Array<I32, 4>) -> Str {\nitems[true] = 1\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&bad_index.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an array index should check as USize: {stdout}"
+    );
+
+    let bad_base_index = run_check(
+        "pub type Site { readings: Array<U32, 4> }\npub type Snap { sites: Array<Site, 2> }\npub fn f(snapshot: Snap) -> Str {\nvar x: U32 = snapshot.sites[true].readings[0]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&bad_base_index.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an index inside the base projection should diagnose exactly: {stdout}"
+    );
+
+    let leaf_mismatch = run_check(
+        "pub fn f(var items: Array<I32, 4>) -> Str {\nitems[0] = true\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&leaf_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I32`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an element assignment should keep the leaf type: {stdout}"
+    );
+
+    let compound_range = run_check(
+        "pub fn f(var items: Array<U8, 4>) -> Str {\nitems[0] += 300\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&compound_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a compound element assignment should range-check its literal: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "unannotated primitive array literals do not publish their element shape yet",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "annotated primitive array literals do not publish their element shape yet",
         ),
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
