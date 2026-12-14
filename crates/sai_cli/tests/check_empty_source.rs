@@ -44233,6 +44233,10 @@ fn range_for_loops_check_in_str_bodies() {
             "pub fn f(n: I32) -> Str {\nvar total: I32 = 0\nfor i in 0..n + 1 {\ntotal += i\n}\n\"done\"\n}\n",
         ),
         (
+            "arithmetic-endpoint-keeps-inference-open",
+            "pub fn f() -> Str {\nvar start = 0\nvar total: I64 = 0\nfor i in start..start + 1 {\ntotal += i\n}\nvar small: I32 = start\n\"done\"\n}\n",
+        ),
+        (
             "array-length-endpoint",
             "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nvar total: USize = 0\nfor i in 0..snapshot.names.len() {\ntotal += i\n}\n\"done\"\n}\n",
         ),
@@ -44336,6 +44340,20 @@ fn range_for_loops_check_in_str_bodies() {
             && stdout.contains("expected `I32`, found `I64`")
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "two undetermined range endpoints should default the loop item to I64: {stdout}"
+    );
+
+    let concrete_composite_endpoint = run_check(
+        "pub fn f() -> Str {\nvar start = 0\nvar x: I64 = 1\nfor i in start..x + 1 {\n}\nvar small: I32 = start\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&concrete_composite_endpoint.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I32`, found `I64`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a concrete arithmetic endpoint should pin a literal-variable endpoint: {stdout}"
     );
 
     for (output, context) in [

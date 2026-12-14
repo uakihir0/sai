@@ -43743,6 +43743,142 @@ fn str_invalid_break_value(
     )
 }
 
+// Endpoint inference classes for the statement-position range-`for` walker.
+// They distinguish concrete integer anchors from still-open literal groups
+// because a composite `I64` family alone is ambiguous between the two.
+#[derive(Clone, Copy)]
+enum StrRangeEndpointClass {
+    Literal,
+    Concrete(sai_resolve::prelude::PrimTy),
+    LiteralCompositeI64,
+}
+
+fn str_range_endpoint_unifying_integer_op(operator: BinOp) -> bool {
+    matches!(
+        operator,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::WrapAdd
+            | BinOp::WrapSub
+            | BinOp::WrapMul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+    )
+}
+
+fn str_range_endpoint_unresolved_integer_leaf(
+    endpoint: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    if matches!(endpoint.kind, ExprKind::Lit(Lit::Int { .. })) {
+        return true;
+    }
+    str_binding_entry(endpoint, locals, str_bindings, inputs)
+        .and_then(|entry| entry.literal)
+        .is_some_and(|seed| {
+            matches!(seed.literal, Lit::Int { .. }) && str_seed_resolved(&seed).is_none()
+        })
+}
+
+fn str_range_endpoint_tree_is_literalish(
+    endpoint: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    if str_range_endpoint_unresolved_integer_leaf(endpoint, locals, str_bindings, inputs) {
+        return true;
+    }
+    match endpoint.kind {
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
+            str_range_endpoint_tree_is_literalish(operand, locals, str_bindings, inputs)
+        }
+        ExprKind::Binary(operator, lhs, rhs)
+            if str_range_endpoint_unifying_integer_op(operator) =>
+        {
+            str_range_endpoint_tree_is_literalish(lhs, locals, str_bindings, inputs)
+                && str_range_endpoint_tree_is_literalish(rhs, locals, str_bindings, inputs)
+        }
+        // A shift result takes the left operand's type; the count is
+        // independently `U32` and does not pin that result family.
+        ExprKind::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => {
+            str_range_endpoint_tree_is_literalish(lhs, locals, str_bindings, inputs)
+        }
+        ExprKind::Block(block) => block.tail.is_some_and(|tail| {
+            str_range_endpoint_tree_is_literalish(tail, locals, str_bindings, inputs)
+        }),
+        ExprKind::If { then, els, .. } => {
+            let then_literalish = then.tail.is_some_and(|tail| {
+                str_range_endpoint_tree_is_literalish(tail, locals, str_bindings, inputs)
+            });
+            then_literalish
+                && els.is_some_and(|els| {
+                    str_range_endpoint_tree_is_literalish(els, locals, str_bindings, inputs)
+                })
+        }
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().all(|arm| {
+                    str_range_endpoint_tree_is_literalish(arm.body, locals, str_bindings, inputs)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn str_range_endpoint_tree_has_concrete_anchor(
+    endpoint: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    if str_range_endpoint_unresolved_integer_leaf(endpoint, locals, str_bindings, inputs)
+        || matches!(endpoint.kind, ExprKind::Lit(_))
+    {
+        return false;
+    }
+    match endpoint.kind {
+        ExprKind::Path(_)
+        | ExprKind::ImplicitMember(_)
+        | ExprKind::Field { .. }
+        | ExprKind::TupleField { .. }
+        | ExprKind::Index(..)
+        | ExprKind::Call { .. } => true,
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
+            str_range_endpoint_tree_has_concrete_anchor(operand, locals, str_bindings, inputs)
+        }
+        ExprKind::Binary(operator, lhs, rhs)
+            if str_range_endpoint_unifying_integer_op(operator) =>
+        {
+            str_range_endpoint_tree_has_concrete_anchor(lhs, locals, str_bindings, inputs)
+                || str_range_endpoint_tree_has_concrete_anchor(rhs, locals, str_bindings, inputs)
+        }
+        ExprKind::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => {
+            str_range_endpoint_tree_has_concrete_anchor(lhs, locals, str_bindings, inputs)
+        }
+        ExprKind::Block(block) => block.tail.is_some_and(|tail| {
+            str_range_endpoint_tree_has_concrete_anchor(tail, locals, str_bindings, inputs)
+        }),
+        ExprKind::If { then, els, .. } => {
+            then.tail.is_some_and(|tail| {
+                str_range_endpoint_tree_has_concrete_anchor(tail, locals, str_bindings, inputs)
+            }) || els.is_some_and(|els| {
+                str_range_endpoint_tree_has_concrete_anchor(els, locals, str_bindings, inputs)
+            })
+        }
+        ExprKind::Match { arms, .. } => arms.iter().any(|arm| {
+            str_range_endpoint_tree_has_concrete_anchor(arm.body, locals, str_bindings, inputs)
+        }),
+        _ => false,
+    }
+}
+
 // A statement-position range `for` loop in a `-> Str` body. The HIR
 // carries the iterator-protocol desugaring; exactly like the kernel, this
 // walker recognizes that synthetic shape structurally instead of typing
@@ -43830,36 +43966,47 @@ fn str_range_for_loop(
 
     // Direct integer literals and unresolved integer-literal variables are
     // undetermined endpoints: a concrete sibling pins them, while two of
-    // them share the checker's `I64` fallback. Other expressions classify
-    // by the concrete family their own evaluation produced.
-    let unresolved_integer_endpoint = |endpoint: &HirExpr<'_>| {
-        if matches!(endpoint.kind, ExprKind::Lit(Lit::Int { .. })) {
-            return true;
-        }
-        str_binding_entry(endpoint, locals, str_bindings, inputs)
-            .and_then(|entry| entry.literal)
-            .is_some_and(|seed| {
-                matches!(seed.literal, Lit::Int { .. }) && str_seed_resolved(&seed).is_none()
-            })
-    };
+    // them share the checker's `I64` fallback. Composite `I64` endpoints
+    // need structural care: `x + 1` with `x: I64` is concrete, but
+    // `start + 1` with an unresolved literal variable is still an open
+    // literal group. Mistaking either one for the other fixes a shared
+    // inference variable too early or leaves it open unsoundly.
     let integer_family = |family: &'static str| {
         primitive_method_field_type(family.trim_matches('`'))
             .filter(|primitive| sai_ty::typeck::literal::is_integer_primitive(*primitive))
     };
-    let start_unresolved = unresolved_integer_endpoint(start);
-    let end_unresolved = unresolved_integer_endpoint(end);
-    let start_primitive = integer_family(start_family);
-    let end_primitive = integer_family(end_family);
-    let (range_primitive, pin_start, pin_end) = match (
-        start_unresolved,
-        end_unresolved,
-        start_primitive,
-        end_primitive,
-    ) {
-        (false, false, Some(start), Some(end)) if start == end => (start, false, false),
-        (true, true, _, _) => (sai_resolve::prelude::PrimTy::I64, false, false),
-        (true, false, _, Some(end)) => (end, true, false),
-        (false, true, Some(start), _) => (start, false, true),
+    let classify_endpoint = |endpoint: &HirExpr<'_>,
+                             family: &'static str|
+     -> Option<StrRangeEndpointClass> {
+        if str_range_endpoint_unresolved_integer_leaf(endpoint, locals, str_bindings, inputs) {
+            return Some(StrRangeEndpointClass::Literal);
+        }
+        let primitive = integer_family(family)?;
+        if primitive != sai_resolve::prelude::PrimTy::I64
+            || str_range_endpoint_tree_has_concrete_anchor(endpoint, locals, str_bindings, inputs)
+        {
+            return Some(StrRangeEndpointClass::Concrete(primitive));
+        }
+        str_range_endpoint_tree_is_literalish(endpoint, locals, str_bindings, inputs)
+            .then_some(StrRangeEndpointClass::LiteralCompositeI64)
+    };
+    let start_class = classify_endpoint(start, start_family);
+    let end_class = classify_endpoint(end, end_family);
+    use StrRangeEndpointClass::{Concrete, Literal, LiteralCompositeI64};
+    let (range_primitive, pin_start, pin_end) = match (start_class, end_class) {
+        (Some(Concrete(start)), Some(Concrete(end))) if start == end => (start, false, false),
+        (Some(Concrete(start)), Some(Literal)) => (start, false, true),
+        (Some(Literal), Some(Concrete(end))) => (end, true, false),
+        (Some(Literal), Some(Literal))
+        | (Some(Literal), Some(LiteralCompositeI64))
+        | (Some(LiteralCompositeI64), Some(Literal))
+        | (Some(LiteralCompositeI64), Some(LiteralCompositeI64)) => {
+            (sai_resolve::prelude::PrimTy::I64, false, false)
+        }
+        // A literal composite next to a concrete endpoint would need a
+        // second constrained walk so every interior literal joins that
+        // type. Until that rewalk exists, keep the shape gated rather
+        // than silently leaving its shared inference variables open.
         _ => return Ok(None),
     };
     let Some(range_family) = str_prim_family_name(range_primitive) else {
