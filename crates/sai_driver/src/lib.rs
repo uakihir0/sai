@@ -8923,7 +8923,7 @@ fn check_function_body_shape_dispatch(
                         target_cfg,
                     )
                     .is_some()
-                    || str_array_parameter_type_is_nominal_array(
+                    || str_array_parameter_type_is_opaque_array(
                         *parameter.ty,
                         type_paths,
                         symbols,
@@ -9059,7 +9059,7 @@ fn check_function_body_shape_dispatch(
             target_cfg,
         );
         let str_array_parameter = array_parameter_families.is_some();
-        let nominal_array_parameter = str_array_parameter_type_is_nominal_array(
+        let opaque_array_parameter = str_array_parameter_type_is_opaque_array(
             *parameter.ty,
             type_paths,
             symbols,
@@ -9069,7 +9069,7 @@ fn check_function_body_shape_dispatch(
         if (parameter_family.is_some()
             || nominal_parameter
             || str_array_parameter
-            || nominal_array_parameter)
+            || opaque_array_parameter)
             && matches!(
                 sig.ret.and_then(|ty| {
                     resolve_function_direct_type(*ty, type_paths, symbols, inputs)
@@ -9333,10 +9333,10 @@ fn check_function_body_shape_dispatch(
             str_array_parameter_type_families(*second.ty, type_paths, symbols, inputs, target_cfg);
         let first_str_array = first_array_families.is_some();
         let second_str_array = second_array_families.is_some();
-        let first_nominal_array = str_array_parameter_type_is_nominal_array(
+        let first_opaque_array = str_array_parameter_type_is_opaque_array(
             *first.ty, type_paths, symbols, inputs, target_cfg,
         );
-        let second_nominal_array = str_array_parameter_type_is_nominal_array(
+        let second_opaque_array = str_array_parameter_type_is_opaque_array(
             *second.ty, type_paths, symbols, inputs, target_cfg,
         );
         let first_admits = first_family.is_some()
@@ -9344,13 +9344,13 @@ fn check_function_body_shape_dispatch(
             || resolve_generic_record_instantiation(*first.ty, type_paths, symbols, inputs)
                 .is_some()
             || first_str_array
-            || first_nominal_array;
+            || first_opaque_array;
         let second_admits = second_family.is_some()
             || resolve_record_type_def(*second.ty, type_paths).is_some()
             || resolve_generic_record_instantiation(*second.ty, type_paths, symbols, inputs)
                 .is_some()
             || second_str_array
-            || second_nominal_array;
+            || second_opaque_array;
         if first_admits
             && second_admits
             && matches!(
@@ -37905,11 +37905,12 @@ fn str_array_parameter_type_families(
     str_array_family_for_element(element).map(|array| (array, element))
 }
 
-// Whether a parameter is a flat array whose element type is nominal.
-// Such a parameter admits into the `-> Str` walk as an opaque value —
-// unlike `Array<Str>` it seeds no family — while the body scan keys
-// indexed elements and their record projections by `DefId`.
-fn str_array_parameter_type_is_nominal_array(
+// Whether a parameter is an array whose element type cannot join the
+// scalar-array family walk. Such a parameter admits into the `-> Str`
+// walk as an opaque value — unlike `Array<Str>` it seeds no family —
+// while exact scan evidence supports element-agnostic operations such as
+// `len` and, for nominal elements, keyed record projections.
+fn str_array_parameter_type_is_opaque_array(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
     symbols: &Interner,
@@ -37921,9 +37922,10 @@ fn str_array_parameter_type_is_nominal_array(
             matches!(
                 shape,
                 sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. }
-                    if matches!(
+                    if !matches!(
                         elem.as_ref(),
-                        sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                        sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
+                            | sai_ty::typeck::body::CompositeBindingShape::Str
                     )
             )
         },

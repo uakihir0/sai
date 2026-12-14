@@ -45471,3 +45471,72 @@ fn exact_array_assignments_and_equality_check_in_str_bodies() {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
+
+#[test]
+fn opaque_array_len_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-element-parameter-len",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-array-parameter-len",
+            "pub fn f(items: Array<Array<I32, 2>, 1>) -> Str {\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-element-copy-len",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nlet copy = items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-array-copy-len",
+            "pub fn f(items: Array<Array<I32, 2>, 1>) -> Str {\nlet copy = items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "two-parameter-tuple-array-len",
+            "pub fn f(items: Array<(I32, Bool), 2>, flag: Bool) -> Str {\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "three-parameter-nested-array-len",
+            "pub fn f(flag: Bool, items: Array<Array<I32, 2>, 1>, count: USize) -> Str {\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar n: U32 = items.len()\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `U32`, found `USize`"),
+        "opaque array len keeps its exact USize result: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[0].0\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "tuple-array element indexing still needs the tuple-element slice",
+        ),
+        (
+            run_check(
+                "pub fn f(items: Array<Array<I32, 2>, 1>) -> Str {\nvar x: I32 = items[0][0]\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "nested-array element indexing still needs the nested-element slice",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
