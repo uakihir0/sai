@@ -44368,15 +44368,6 @@ fn range_for_loops_check_in_str_bodies() {
             ),
             "differing concrete range endpoint types remain outside the supported slice",
         ),
-        (
-            run_check(
-                "pub fn f(items: Array<I32, 4>) -> Str {\nfor item in items {\n}\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "array iteration in a Str body remains outside the range-loop slice",
-        ),
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
@@ -44742,4 +44733,137 @@ fn unresolved_compound_assignments_check_in_str_bodies() {
         &float_remainder,
         "floating-point integer-only operator recovery remains outside this nested inference slice",
     );
+}
+
+#[test]
+fn array_iteration_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "direct-primitive-array",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar total: I32 = 0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copied-primitive-array",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nlet copy = items\nvar total: I32 = 0\nfor x in copy {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "float-array",
+            "pub fn f(items: Array<F64, 4>) -> Str {\nvar total: F64 = 0.0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "bool-array-condition",
+            "pub fn f(items: Array<Bool, 4>) -> Str {\nfor x in items {\nif x {\nbreak\n}\n}\n\"done\"\n}\n",
+        ),
+        (
+            "str-array-parameter",
+            "pub fn f(names: Array<Str, 2>) -> Str {\nvar out = \"\"\nfor name in names {\nout = name\n}\nout\n}\n",
+        ),
+        (
+            "local-str-array-literal",
+            "pub fn f() -> Str {\nlet names = [\"a\", \"b\"]\nfor name in names {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "record-field-array",
+            "pub type Series { readings: Array<U32, 12> }\npub fn f(series: Series) -> Str {\nvar total: U32 = 0\nfor reading in series.readings {\ntotal += reading\n}\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-record-base",
+            "pub type Site { readings: Array<U32, 4> }\npub type Snap { sites: Array<Site, 2> }\npub fn f(snapshot: Snap, index: USize) -> Str {\nvar total: U32 = 0\nfor reading in snapshot.sites[index].readings {\ntotal += reading\n}\n\"done\"\n}\n",
+        ),
+        (
+            "wildcard-item",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nfor _ in items {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-array-iteration",
+            "pub fn f(items: Array<I32, 4>) -> Str {\nvar total: I32 = 0\nfor x in items {\nfor y in items {\ntotal += y\n}\n}\n\"done\"\n}\n",
+        ),
+        (
+            "multi-parameter-owner",
+            "pub fn f(items: Array<I32, 4>, flag: Bool, scale: I32) -> Str {\nvar total: I32 = 0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "unresolved-accumulator-resolves",
+            "pub fn f(items: Array<U8, 4>) -> Str {\nvar total = 0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let item_mismatch = run_check(
+        "pub fn f(items: Array<U8, 4>) -> Str {\nvar total: U32 = 0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&item_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `U32`, found `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "the loop item should keep the array's exact element type: {stdout}"
+    );
+
+    let immutable_item = run_check(
+        "pub fn f(items: Array<U8, 4>) -> Str {\nfor x in items {\nx += 1\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable_item.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "mutating an immutable loop item should diagnose exactly: {stdout}"
+    );
+
+    let valued_break = run_check(
+        "pub fn f(items: Array<U8, 4>) -> Str {\nfor x in items {\nbreak 1\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&valued_break.stdout);
+    assert!(
+        stdout.contains("INVALID_BREAK_VALUE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a valued break inside array iteration should diagnose exactly: {stdout}"
+    );
+
+    let bad_base_index = run_check(
+        "pub type Site { readings: Array<U32, 4> }\npub type Snap { sites: Array<Site, 2> }\npub fn f(snapshot: Snap) -> Str {\nfor reading in snapshot.sites[true].readings {\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&bad_base_index.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an index inside the iterable projection should diagnose exactly: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub type R { x: I32 }\npub fn f(items: Array<R, 4>) -> Str {\nfor x in items {\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "nominal array elements remain outside this scalar iteration slice",
+        ),
+        (
+            run_check(
+                "pub type Series { readings: Array<U32, 4> }\npub fn f(series: Series) -> Str {\nlet readings = series.readings\nfor x in readings {\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "copies of record-field arrays do not publish their element shape yet",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
 }

@@ -8915,13 +8915,14 @@ fn check_function_body_shape_dispatch(
                         inputs,
                     )
                     .is_some()
-                    || str_array_parameter_type_is_str_array(
+                    || str_array_parameter_type_families(
                         *parameter.ty,
                         type_paths,
                         symbols,
                         inputs,
                         target_cfg,
                     )
+                    .is_some()
                     || str_array_parameter_type_is_nominal_array(
                         *parameter.ty,
                         type_paths,
@@ -8954,7 +8955,7 @@ fn check_function_body_shape_dispatch(
                                 literal: None,
                             },
                         );
-                    } else if str_array_parameter_type_is_str_array(
+                    } else if let Some((array_family, _)) = str_array_parameter_type_families(
                         *parameter.ty,
                         type_paths,
                         symbols,
@@ -8964,7 +8965,7 @@ fn check_function_body_shape_dispatch(
                         str_bindings.insert(
                             body_parameter.binding,
                             StrLocalEntry {
-                                family: STR_ARRAY_FAMILY,
+                                family: array_family,
                                 literal: None,
                             },
                         );
@@ -9050,13 +9051,14 @@ fn check_function_body_shape_dispatch(
             || resolve_record_type_def(*parameter.ty, type_paths).is_some()
             || resolve_generic_record_instantiation(*parameter.ty, type_paths, symbols, inputs)
                 .is_some();
-        let str_array_parameter = str_array_parameter_type_is_str_array(
+        let array_parameter_families = str_array_parameter_type_families(
             *parameter.ty,
             type_paths,
             symbols,
             inputs,
             target_cfg,
         );
+        let str_array_parameter = array_parameter_families.is_some();
         let nominal_array_parameter = str_array_parameter_type_is_nominal_array(
             *parameter.ty,
             type_paths,
@@ -9089,11 +9091,11 @@ fn check_function_body_shape_dispatch(
                         literal: None,
                     },
                 );
-            } else if str_array_parameter {
+            } else if let Some((array_family, _)) = array_parameter_families {
                 str_bindings.insert(
                     body_parameter.binding,
                     StrLocalEntry {
-                        family: STR_ARRAY_FAMILY,
+                        family: array_family,
                         literal: None,
                     },
                 );
@@ -9325,12 +9327,12 @@ fn check_function_body_shape_dispatch(
         // Record parameters — bare or generically instantiated — admit
         // without a family exactly like the single-parameter walk: they seed
         // nothing and their field projections resolve through the scan tables.
-        let first_str_array = str_array_parameter_type_is_str_array(
-            *first.ty, type_paths, symbols, inputs, target_cfg,
-        );
-        let second_str_array = str_array_parameter_type_is_str_array(
-            *second.ty, type_paths, symbols, inputs, target_cfg,
-        );
+        let first_array_families =
+            str_array_parameter_type_families(*first.ty, type_paths, symbols, inputs, target_cfg);
+        let second_array_families =
+            str_array_parameter_type_families(*second.ty, type_paths, symbols, inputs, target_cfg);
+        let first_str_array = first_array_families.is_some();
+        let second_str_array = second_array_families.is_some();
         let first_nominal_array = str_array_parameter_type_is_nominal_array(
             *first.ty, type_paths, symbols, inputs, target_cfg,
         );
@@ -9369,11 +9371,11 @@ fn check_function_body_shape_dispatch(
                         literal: None,
                     },
                 );
-            } else if first_str_array {
+            } else if let Some((array_family, _)) = first_array_families {
                 str_bindings.insert(
                     first_body.binding,
                     StrLocalEntry {
-                        family: STR_ARRAY_FAMILY,
+                        family: array_family,
                         literal: None,
                     },
                 );
@@ -9386,11 +9388,11 @@ fn check_function_body_shape_dispatch(
                         literal: None,
                     },
                 );
-            } else if second_str_array {
+            } else if let Some((array_family, _)) = second_array_families {
                 str_bindings.insert(
                     second_body.binding,
                     StrLocalEntry {
-                        family: STR_ARRAY_FAMILY,
+                        family: array_family,
                         literal: None,
                     },
                 );
@@ -37767,25 +37769,76 @@ fn str_binding_entry(
     }
 }
 
-fn str_array_composite_shape_is_str_array(
-    shape: &sai_ty::typeck::body::CompositeBindingShape,
-) -> bool {
-    matches!(
-        shape,
-        sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. }
-            if matches!(elem.as_ref(), sai_ty::typeck::body::CompositeBindingShape::Str)
-    )
+// Family marker for a built-in array with one scalar element family.
+// The marker deliberately omits the length: it is an admission/binding
+// fact, never enough evidence that two array values have the same type.
+fn str_array_family_for_element(element: &'static str) -> Option<&'static str> {
+    Some(match element {
+        "`Str`" => STR_ARRAY_FAMILY,
+        "`I8`" => "`Array<I8>`",
+        "`I16`" => "`Array<I16>`",
+        "`I32`" => "`Array<I32>`",
+        "`I64`" => "`Array<I64>`",
+        "`ISize`" => "`Array<ISize>`",
+        "`U8`" => "`Array<U8>`",
+        "`U16`" => "`Array<U16>`",
+        "`U32`" => "`Array<U32>`",
+        "`U64`" => "`Array<U64>`",
+        "`USize`" => "`Array<USize>`",
+        "`F32`" => "`Array<F32>`",
+        "`F64`" => "`Array<F64>`",
+        "`Bool`" => "`Array<Bool>`",
+        "`Byte`" => "`Array<Byte>`",
+        "`Char`" => "`Array<Char>`",
+        _ => return None,
+    })
 }
 
-fn str_array_parameter_type_is_str_array(
+fn str_array_family_element(family: &str) -> Option<&'static str> {
+    Some(match family {
+        "`Array<Str>`" => "`Str`",
+        "`Array<I8>`" => "`I8`",
+        "`Array<I16>`" => "`I16`",
+        "`Array<I32>`" => "`I32`",
+        "`Array<I64>`" => "`I64`",
+        "`Array<ISize>`" => "`ISize`",
+        "`Array<U8>`" => "`U8`",
+        "`Array<U16>`" => "`U16`",
+        "`Array<U32>`" => "`U32`",
+        "`Array<U64>`" => "`U64`",
+        "`Array<USize>`" => "`USize`",
+        "`Array<F32>`" => "`F32`",
+        "`Array<F64>`" => "`F64`",
+        "`Array<Bool>`" => "`Bool`",
+        "`Array<Byte>`" => "`Byte`",
+        "`Array<Char>`" => "`Char`",
+        _ => return None,
+    })
+}
+
+// The array-binding marker and scalar element family for a flat array
+// parameter. Nominal and nested composite elements stay opaque to the
+// `Str` walker.
+fn str_array_parameter_type_families(
     ty: Ty<'_>,
     type_paths: Option<&TypeOwnerPathResolution>,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     target_cfg: &TargetCfg,
-) -> bool {
-    resolve_composite_binding_shape(ty, type_paths, symbols, inputs, target_cfg)
-        .is_some_and(|shape| str_array_composite_shape_is_str_array(&shape))
+) -> Option<(&'static str, &'static str)> {
+    let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
+        resolve_composite_binding_shape(ty, type_paths, symbols, inputs, target_cfg)?
+    else {
+        return None;
+    };
+    let element = match elem.as_ref() {
+        sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
+            str_prim_family_name(*primitive)?
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Str => "`Str`",
+        _ => return None,
+    };
+    str_array_family_for_element(element).map(|array| (array, element))
 }
 
 // Whether a parameter is a flat array whose element type is nominal.
@@ -43491,8 +43544,8 @@ fn check_function_str_local_block(
         // walker, where marker equality would erase length differences.
         if ty.is_none()
             && let ExprKind::Path(_) = init.kind
-            && str_binding_entry(init, locals, str_bindings, inputs)
-                .is_some_and(|entry| entry.family == STR_ARRAY_FAMILY)
+            && let Some(array_family) = str_binding_entry(init, locals, str_bindings, inputs)
+                .and_then(|entry| str_array_family_element(entry.family).map(|_| entry.family))
         {
             let PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -43506,7 +43559,7 @@ fn check_function_str_local_block(
             str_bindings.insert(
                 binding,
                 StrLocalEntry {
-                    family: STR_ARRAY_FAMILY,
+                    family: array_family,
                     literal: None,
                 },
             );
@@ -44239,6 +44292,106 @@ fn str_range_endpoint_tree_has_concrete_anchor(
     }
 }
 
+// The single receiver of the `IntoIterator::into_iter` call a `for`
+// loop desugars to. Range and array iteration classify that receiver
+// separately, but both recognize exactly this protocol entry shape.
+fn str_for_loop_iterable<'hir>(scrutinee: &HirExpr<'hir>) -> Option<&'hir HirExpr<'hir>> {
+    let ExprKind::Call {
+        callee,
+        args,
+        base: None,
+    } = scrutinee.kind
+    else {
+        return None;
+    };
+    let ExprKind::Path(callee_path) = callee.kind else {
+        return None;
+    };
+    if callee_path.root != PathRoot::Lang(sai_hir::types::LangItem::IntoIteratorIntoIter)
+        || !callee_path.segments.is_empty()
+        || args.len() != 1
+        || args[0].name.is_some()
+    {
+        return None;
+    }
+    Some(args[0].expr)
+}
+
+// The user item binding and body inside the iterator-protocol
+// desugaring shared by range and array `for` loops. The structural
+// checks mirror the kernel's recognizer: one outer `%iter` arm, a
+// `ForLoop` loop whose tail matches `Iterator.next`, and a `Some` arm
+// carrying either a plain binding or wildcard item pattern.
+fn str_for_loop_user_body<'hir>(
+    arms: &[HirArm<'hir>],
+) -> Option<(
+    Option<sai_hir::BindingId>,
+    &'hir HirBlock<'hir>,
+    Option<Symbol>,
+)> {
+    let [outer_arm] = arms else {
+        return None;
+    };
+    let ExprKind::Loop {
+        body: loop_body,
+        label: loop_label,
+        source: LoopSource::ForLoop,
+        ..
+    } = outer_arm.body.kind
+    else {
+        return None;
+    };
+    let next_match = loop_body.tail?;
+    let ExprKind::Match {
+        scrutinee: next_scrutinee,
+        arms: next_arms,
+        source: MatchSource::ForLoop,
+    } = next_match.kind
+    else {
+        return None;
+    };
+    let ExprKind::Call {
+        callee: next_callee,
+        ..
+    } = next_scrutinee.kind
+    else {
+        return None;
+    };
+    let ExprKind::Path(next_path) = next_callee.kind else {
+        return None;
+    };
+    if next_path.root != PathRoot::Lang(sai_hir::types::LangItem::IteratorNext) {
+        return None;
+    }
+    let [some_arm, _none_arm] = next_arms else {
+        return None;
+    };
+    let PatKind::Ctor {
+        path: some_path,
+        args: Some(some_args),
+        has_rest: false,
+    } = some_arm.pat.kind
+    else {
+        return None;
+    };
+    if some_path.root != PathRoot::Lang(sai_hir::types::LangItem::OptionSome)
+        || some_args.len() != 1
+    {
+        return None;
+    }
+    let item_binding = match some_args[0].pat.kind {
+        PatKind::Binding {
+            binding, sub: None, ..
+        } => Some(binding),
+        PatKind::Wild => None,
+        _ => return None,
+    };
+    let ExprKind::Block(user_body) = some_arm.body.kind else {
+        return None;
+    };
+    Some((item_binding, user_body, loop_label.map(|label| label.name)))
+}
+
 // A statement-position range `for` loop in a `-> Str` body. The HIR
 // carries the iterator-protocol desugaring; exactly like the kernel, this
 // walker recognizes that synthetic shape structurally instead of typing
@@ -44246,7 +44399,7 @@ fn str_range_endpoint_tree_has_concrete_anchor(
 // a concrete endpoint pins an integer-literal endpoint to its type, two
 // undetermined endpoints use the `I64` default, and a loop item binding
 // seeds the user body at the resulting integer family (a wildcard item
-// binds nothing). Array iteration stays outside this slice.
+// binds nothing). Non-range iterables fall through to the array walker.
 #[allow(clippy::too_many_arguments)]
 fn str_range_for_loop(
     owner: &HirOwner<'_>,
@@ -44262,29 +44415,14 @@ fn str_range_for_loop(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    let ExprKind::Call {
-        callee,
-        args,
-        base: None,
-    } = scrutinee.kind
-    else {
+    let Some(iterable) = str_for_loop_iterable(scrutinee) else {
         return Ok(None);
     };
-    let ExprKind::Path(callee_path) = callee.kind else {
-        return Ok(None);
-    };
-    if callee_path.root != PathRoot::Lang(sai_hir::types::LangItem::IntoIteratorIntoIter)
-        || !callee_path.segments.is_empty()
-        || args.len() != 1
-        || args[0].name.is_some()
-    {
-        return Ok(None);
-    }
     let ExprKind::Range {
         start: Some(start),
         end: Some(end),
         ..
-    } = args[0].expr.kind
+    } = iterable.kind
     else {
         return Ok(None);
     };
@@ -44430,69 +44568,7 @@ fn str_range_for_loop(
     diagnostics.append(&mut end_diagnostics);
     diagnostics.append(&mut end_validation);
 
-    // The single outer arm binds the hidden `%iter`; its body is the
-    // `ForLoop`-sourced loop whose tail matches `Iterator.next` on it.
-    // The first arm of that match wraps the user item pattern and body.
-    let [outer_arm] = arms else {
-        return Ok(None);
-    };
-    let ExprKind::Loop {
-        body: loop_body,
-        label: loop_label,
-        source: LoopSource::ForLoop,
-        ..
-    } = outer_arm.body.kind
-    else {
-        return Ok(None);
-    };
-    let Some(next_match) = loop_body.tail else {
-        return Ok(None);
-    };
-    let ExprKind::Match {
-        scrutinee: next_scrutinee,
-        arms: next_arms,
-        source: MatchSource::ForLoop,
-    } = next_match.kind
-    else {
-        return Ok(None);
-    };
-    let ExprKind::Call {
-        callee: next_callee,
-        ..
-    } = next_scrutinee.kind
-    else {
-        return Ok(None);
-    };
-    let ExprKind::Path(next_path) = next_callee.kind else {
-        return Ok(None);
-    };
-    if next_path.root != PathRoot::Lang(sai_hir::types::LangItem::IteratorNext) {
-        return Ok(None);
-    }
-    let [some_arm, _none_arm] = next_arms else {
-        return Ok(None);
-    };
-    let PatKind::Ctor {
-        path: some_path,
-        args: Some(some_args),
-        has_rest: false,
-    } = some_arm.pat.kind
-    else {
-        return Ok(None);
-    };
-    if some_path.root != PathRoot::Lang(sai_hir::types::LangItem::OptionSome)
-        || some_args.len() != 1
-    {
-        return Ok(None);
-    }
-    let item_binding = match some_args[0].pat.kind {
-        PatKind::Binding {
-            binding, sub: None, ..
-        } => Some(binding),
-        PatKind::Wild => None,
-        _ => return Ok(None),
-    };
-    let ExprKind::Block(user_body) = some_arm.body.kind else {
+    let Some((item_binding, user_body, loop_label)) = str_for_loop_user_body(arms) else {
         return Ok(None);
     };
 
@@ -44520,7 +44596,121 @@ fn str_range_for_loop(
         target_cfg,
         false,
         StrStmtLoopFrame::While,
-        loop_label.map(|label| label.name),
+        loop_label,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut body_diagnostics);
+    Ok(Some(diagnostics))
+}
+
+// The scalar element family of an array iterable the `Str` walker can
+// already shape exactly: a local carrying a scalar-array parameter or
+// copy marker, or an array-typed record-field projection whose
+// primitive/`Str` leaf the body scan keyed. Nominal elements, array
+// literals other than `Str` arrays, and copies of record-field arrays
+// do not publish enough shape to this walk yet.
+fn str_array_iterable_element_family(
+    iterable: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> Option<&'static str> {
+    match iterable.kind {
+        ExprKind::Path(_) => str_binding_entry(iterable, locals, str_bindings, inputs)
+            .and_then(|entry| str_array_family_element(entry.family)),
+        ExprKind::Field { .. } => inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .and_then(|fields| fields.get(&iterable.hir_id))
+            .and_then(|(elem, _)| match elem {
+                sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
+                    str_prim_family_name(*primitive)
+                }
+                sai_ty::typeck::body::ConstructorFieldType::Str => Some("`Str`"),
+                _ => None,
+            }),
+        _ => None,
+    }
+}
+
+// A statement-position array `for` loop in a `-> Str` body. Like the
+// range walker, this recognizes the iterator-protocol desugaring
+// structurally rather than typing the protocol machinery. The admitted
+// iterable shapes are conservative projection facts; the loop item then
+// seeds the user body with the array's scalar element family. Index
+// operands in the iterable's base chain still evaluate as `USize`.
+#[allow(clippy::too_many_arguments)]
+fn str_array_for_loop(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[HirArm<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(iterable) = str_for_loop_iterable(scrutinee) else {
+        return Ok(None);
+    };
+    let Some(element_family) =
+        str_array_iterable_element_family(iterable, locals, str_bindings, inputs)
+    else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        iterable,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some((item_binding, user_body, loop_label)) = str_for_loop_user_body(arms) else {
+        return Ok(None);
+    };
+
+    let mut loop_bindings = str_bindings.clone();
+    if let Some(item_binding) = item_binding {
+        loop_bindings.insert(
+            item_binding,
+            StrLocalEntry {
+                family: element_family,
+                literal: None,
+            },
+        );
+    }
+    let Some(mut body_diagnostics) = str_stmt_block_unit(
+        owner,
+        return_ty,
+        user_body,
+        locals,
+        &loop_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        false,
+        StrStmtLoopFrame::While,
+        loop_label,
         call_signatures,
     )?
     else {
@@ -44989,7 +45179,23 @@ fn str_stmt_expr_unit(
             source,
         } => {
             if source == MatchSource::ForLoop {
-                return str_range_for_loop(
+                if let Some(diagnostics) = str_range_for_loop(
+                    owner,
+                    return_ty,
+                    scrutinee,
+                    arms,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    return Ok(Some(diagnostics));
+                }
+                return str_array_for_loop(
                     owner,
                     return_ty,
                     scrutinee,
