@@ -44536,3 +44536,88 @@ fn projection_places_assign_in_str_bodies() {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
+
+#[test]
+fn loop_body_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "scalar-assignment",
+            "pub fn f() -> Str {\nvar index: USize = 0\nloop {\nindex = 1\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "scalar-compound-assignment",
+            "pub fn f() -> Str {\nvar index: USize = 0\nloop {\nindex += 1\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "assignment-in-loop-if-else",
+            "pub fn f(flag: Bool) -> Str {\nvar index: USize = 0\nloop {\nif flag {\nindex = 1\n} else {\nindex += 1\n}\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "loop-local-assignment",
+            "pub fn f() -> Str {\nloop {\nvar small: U8 = 0\nsmall += 1\nif small == 1 {\nbreak \"done\"\n}\n}\n}\n",
+        ),
+        (
+            "projection-assignment",
+            "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap) -> Str {\nloop {\nsnapshot.count += 1\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "unresolved-literal-simple-assignment",
+            "pub fn f() -> Str {\nvar n = 0\nloop {\nn = 1\nbreak \"done\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let mismatch = run_check(
+        "pub fn f() -> Str {\nvar index: USize = 0\nloop {\nindex = true\nbreak \"done\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a mismatched loop-body assignment should diagnose exactly: {stdout}"
+    );
+
+    let range = run_check(
+        "pub fn f() -> Str {\nvar small: U8 = 0\nloop {\nsmall += 300\nbreak \"done\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a loop-body compound assignment should range-check its literal: {stdout}"
+    );
+
+    let immutable = run_check(
+        "pub fn f() -> Str {\nlet index: USize = 0\nloop {\nindex += 1\nbreak \"done\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an immutable loop-body assignment should diagnose exactly: {stdout}"
+    );
+
+    let unresolved_compound = run_check(
+        "pub fn f() -> Str {\nvar n = 0\nloop {\nn += 1\nbreak \"done\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated_without_syntax_errors(
+        &unresolved_compound,
+        "unresolved literal-variable compound places keep their inference slice gated",
+    );
+}
