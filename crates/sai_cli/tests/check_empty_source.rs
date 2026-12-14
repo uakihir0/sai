@@ -44192,3 +44192,181 @@ fn nested_scalar_mutations_check_in_str_bodies() {
         "unresolved literal-variable places keep their inference slice gated",
     );
 }
+
+#[test]
+fn range_for_loops_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "literal-range-empty-body",
+            "pub fn f() -> Str {\nfor i in 0..4 {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "wildcard-loop-item-const-endpoint",
+            "pub const LIMIT: USize = 4\npub fn f() -> Str {\nvar total: USize = 0\nfor _ in 0..LIMIT {\ntotal += 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "literal-range-scalar-mutation",
+            "pub fn f() -> Str {\nvar total: I64 = 0\nfor i in 0..4 {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "inclusive-range",
+            "pub fn f() -> Str {\nvar total: I64 = 0\nfor i in 0..=4 {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "endpoint-type-inference",
+            "pub fn f(n: I32) -> Str {\nvar total: I32 = 0\nfor i in 0..n {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "inferred-variable-endpoint",
+            "pub fn f(n: I32) -> Str {\nvar start = 0\nvar total: I32 = 0\nfor i in start..n {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "str-assignment-in-loop-body",
+            "pub fn f() -> Str {\nvar out: Str = \"\"\nfor i in 0..2 {\nout = \"x\"\n}\nout\n}\n",
+        ),
+        (
+            "break-and-continue",
+            "pub fn f(n: I32) -> Str {\nvar total: I32 = 0\nfor i in 0..n {\nif i < 0 {\ncontinue\n}\nif i > 3 {\nbreak\n}\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "computed-endpoint",
+            "pub fn f(n: I32) -> Str {\nvar total: I32 = 0\nfor i in 0..n + 1 {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "array-length-endpoint",
+            "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nvar total: USize = 0\nfor i in 0..snapshot.names.len() {\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "mutable-loop-item",
+            "pub fn f(n: I32) -> Str {\nfor var i in 0..n {\ni += 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "labeled-nested-control-flow",
+            "pub fn f(n: I32) -> Str {\nvar total: I32 = 0\n'outer: for i in 0..n {\n'inner: while true {\nbreak 'inner\n}\nif i < 0 {\ncontinue 'outer\n}\nif i > 3 {\nbreak 'outer\n}\ntotal += i\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-range-tail-position",
+            "pub fn f(n: I32) -> Str {\nvar total: I32 = 0\nfor i in 0..n {\nfor j in 0..n {\ntotal += j\n}\n}\n\"done\"\n}\n",
+        ),
+        (
+            "return-inside-loop",
+            "pub fn f(n: I32) -> Str {\nfor i in 0..n {\nif i > 3 {\nreturn \"early\"\n}\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let valued_break = run_check(
+        "pub fn f() -> Str {\nfor i in 0..4 {\nbreak 1\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&valued_break.stdout);
+    assert!(
+        stdout.contains("INVALID_BREAK_VALUE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a valued break from a for loop should diagnose exactly: {stdout}"
+    );
+
+    let endpoint_range = run_check(
+        "pub fn f(n: U8) -> Str {\nfor i in 300..n {\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&endpoint_range.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE")
+            && stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an inferred range endpoint should keep its exact integer type: {stdout}"
+    );
+
+    let immutable_item = run_check(
+        "pub fn f() -> Str {\nfor i in 0..4 {\ni += 1\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable_item.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "mutating the loop item should diagnose exactly: {stdout}"
+    );
+
+    let mutation_mismatch = run_check(
+        "pub fn f() -> Str {\nvar total: I64 = 0\nfor i in 0..4 {\ntotal = true\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&mutation_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I64`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a mismatched mutation in a for loop should diagnose exactly: {stdout}"
+    );
+
+    let return_mismatch = run_check(
+        "pub fn f() -> Str {\nfor i in 0..4 {\nreturn 1\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&return_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `Str`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a mismatched return in a for loop should diagnose exactly: {stdout}"
+    );
+
+    let default_item_family = run_check(
+        "pub fn f() -> Str {\nvar total: I32 = 0\nfor i in 0..4 {\ntotal += i\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&default_item_family.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I32`, found `I64`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "two undetermined range endpoints should default the loop item to I64: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f(end: F64) -> Str {\nfor i in 0..end {\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "a non-integer range endpoint remains outside the supported slice",
+        ),
+        (
+            run_check(
+                "pub fn f(start: I32, end: I64) -> Str {\nfor i in start..end {\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "differing concrete range endpoint types remain outside the supported slice",
+        ),
+        (
+            run_check(
+                "pub fn f(items: Array<I32, 4>) -> Str {\nfor item in items {\n}\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "array iteration in a Str body remains outside the range-loop slice",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}

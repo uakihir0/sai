@@ -43743,6 +43743,286 @@ fn str_invalid_break_value(
     )
 }
 
+// A statement-position range `for` loop in a `-> Str` body. The HIR
+// carries the iterator-protocol desugaring; exactly like the kernel, this
+// walker recognizes that synthetic shape structurally instead of typing
+// the protocol machinery. Range bounds evaluate as integer expressions,
+// a concrete endpoint pins an integer-literal endpoint to its type, two
+// undetermined endpoints use the `I64` default, and a loop item binding
+// seeds the user body at the resulting integer family (a wildcard item
+// binds nothing). Array iteration stays outside this slice.
+#[allow(clippy::too_many_arguments)]
+fn str_range_for_loop(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[HirArm<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Call {
+        callee,
+        args,
+        base: None,
+    } = scrutinee.kind
+    else {
+        return Ok(None);
+    };
+    let ExprKind::Path(callee_path) = callee.kind else {
+        return Ok(None);
+    };
+    if callee_path.root != PathRoot::Lang(sai_hir::types::LangItem::IntoIteratorIntoIter)
+        || !callee_path.segments.is_empty()
+        || args.len() != 1
+        || args[0].name.is_some()
+    {
+        return Ok(None);
+    }
+    let ExprKind::Range {
+        start: Some(start),
+        end: Some(end),
+        ..
+    } = args[0].expr.kind
+    else {
+        return Ok(None);
+    };
+
+    let Some((start_family, start_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        start,
+        locals,
+        str_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some((end_family, mut end_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        end,
+        locals,
+        str_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    // Direct integer literals and unresolved integer-literal variables are
+    // undetermined endpoints: a concrete sibling pins them, while two of
+    // them share the checker's `I64` fallback. Other expressions classify
+    // by the concrete family their own evaluation produced.
+    let unresolved_integer_endpoint = |endpoint: &HirExpr<'_>| {
+        if matches!(endpoint.kind, ExprKind::Lit(Lit::Int { .. })) {
+            return true;
+        }
+        str_binding_entry(endpoint, locals, str_bindings, inputs)
+            .and_then(|entry| entry.literal)
+            .is_some_and(|seed| {
+                matches!(seed.literal, Lit::Int { .. }) && str_seed_resolved(&seed).is_none()
+            })
+    };
+    let integer_family = |family: &'static str| {
+        primitive_method_field_type(family.trim_matches('`'))
+            .filter(|primitive| sai_ty::typeck::literal::is_integer_primitive(*primitive))
+    };
+    let start_unresolved = unresolved_integer_endpoint(start);
+    let end_unresolved = unresolved_integer_endpoint(end);
+    let start_primitive = integer_family(start_family);
+    let end_primitive = integer_family(end_family);
+    let (range_primitive, pin_start, pin_end) = match (
+        start_unresolved,
+        end_unresolved,
+        start_primitive,
+        end_primitive,
+    ) {
+        (false, false, Some(start), Some(end)) if start == end => (start, false, false),
+        (true, true, _, _) => (sai_resolve::prelude::PrimTy::I64, false, false),
+        (true, false, _, Some(end)) => (end, true, false),
+        (false, true, Some(start), _) => (start, false, true),
+        _ => return Ok(None),
+    };
+    let Some(range_family) = str_prim_family_name(range_primitive) else {
+        return Ok(None);
+    };
+
+    // Literal endpoints validate against the final integer type. Existing
+    // literal-variable endpoints resolve only when the other endpoint
+    // pinned them — two undetermined variables stay open exactly like the
+    // kernel's range-bound inference slice.
+    let validate_endpoint =
+        |endpoint: &HirExpr<'_>,
+         pinned: bool|
+         -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+            let mut diagnostics = Vec::new();
+            if let ExprKind::Lit(Lit::Int { .. }) = endpoint.kind {
+                let Some(mut literal_diagnostics) = check_const_literal_against_type(
+                    owner.id,
+                    ConstLiteralType::Primitive(range_primitive),
+                    endpoint,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut literal_diagnostics);
+            } else if pinned
+                && let Some(seed) = str_binding_entry(endpoint, locals, str_bindings, inputs)
+                    .and_then(|entry| entry.literal)
+                    .filter(|seed| {
+                        matches!(seed.literal, Lit::Int { .. }) && str_seed_resolved(seed).is_none()
+                    })
+            {
+                str_seed_resolve(
+                    owner,
+                    &seed,
+                    range_family,
+                    &mut diagnostics,
+                    inputs,
+                    snapshot,
+                    symbols,
+                    target_cfg,
+                )?;
+            }
+            Ok(Some(diagnostics))
+        };
+    let Some(mut start_validation) = validate_endpoint(start, pin_start)? else {
+        return Ok(None);
+    };
+    let Some(mut end_validation) = validate_endpoint(end, pin_end)? else {
+        return Ok(None);
+    };
+    // Endpoint validation is part of that endpoint's evaluation: keep its
+    // diagnostics in source order rather than appending both literal
+    // checks after the end expression's own diagnostics.
+    let mut diagnostics = start_diagnostics;
+    diagnostics.append(&mut start_validation);
+    diagnostics.append(&mut end_diagnostics);
+    diagnostics.append(&mut end_validation);
+
+    // The single outer arm binds the hidden `%iter`; its body is the
+    // `ForLoop`-sourced loop whose tail matches `Iterator.next` on it.
+    // The first arm of that match wraps the user item pattern and body.
+    let [outer_arm] = arms else {
+        return Ok(None);
+    };
+    let ExprKind::Loop {
+        body: loop_body,
+        label: loop_label,
+        source: LoopSource::ForLoop,
+        ..
+    } = outer_arm.body.kind
+    else {
+        return Ok(None);
+    };
+    let Some(next_match) = loop_body.tail else {
+        return Ok(None);
+    };
+    let ExprKind::Match {
+        scrutinee: next_scrutinee,
+        arms: next_arms,
+        source: MatchSource::ForLoop,
+    } = next_match.kind
+    else {
+        return Ok(None);
+    };
+    let ExprKind::Call {
+        callee: next_callee,
+        ..
+    } = next_scrutinee.kind
+    else {
+        return Ok(None);
+    };
+    let ExprKind::Path(next_path) = next_callee.kind else {
+        return Ok(None);
+    };
+    if next_path.root != PathRoot::Lang(sai_hir::types::LangItem::IteratorNext) {
+        return Ok(None);
+    }
+    let [some_arm, _none_arm] = next_arms else {
+        return Ok(None);
+    };
+    let PatKind::Ctor {
+        path: some_path,
+        args: Some(some_args),
+        has_rest: false,
+    } = some_arm.pat.kind
+    else {
+        return Ok(None);
+    };
+    if some_path.root != PathRoot::Lang(sai_hir::types::LangItem::OptionSome)
+        || some_args.len() != 1
+    {
+        return Ok(None);
+    }
+    let item_binding = match some_args[0].pat.kind {
+        PatKind::Binding {
+            binding, sub: None, ..
+        } => Some(binding),
+        PatKind::Wild => None,
+        _ => return Ok(None),
+    };
+    let ExprKind::Block(user_body) = some_arm.body.kind else {
+        return Ok(None);
+    };
+
+    let mut loop_bindings = str_bindings.clone();
+    if let Some(item_binding) = item_binding {
+        loop_bindings.insert(
+            item_binding,
+            StrLocalEntry {
+                family: range_family,
+                literal: None,
+            },
+        );
+    }
+    let Some(mut body_diagnostics) = str_stmt_block_unit(
+        owner,
+        return_ty,
+        user_body,
+        locals,
+        &loop_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        false,
+        StrStmtLoopFrame::While,
+        loop_label.map(|label| label.name),
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut body_diagnostics);
+    Ok(Some(diagnostics))
+}
+
 // Statement-position expressions inside a `Str` body admit unit-shaped
 // control flow and emit the checker's recoverable diagnostics:
 // `str_condition`/`str_assert_msg` condition and message mismatches,
@@ -44194,12 +44474,29 @@ fn str_stmt_expr_unit(
         // desugarings for scalar scrutinees too — their synthesized
         // `_` arms carry non-block bodies (`()` for a missing else,
         // `break` for `while let`, an else-if `if`/`match` chain for
-        // `else if let`). `for`/`try` sources stay gated.
+        // `else if let`). Range-`for` desugarings take their own
+        // structural walk; `try` sources stay gated.
         ExprKind::Match {
             scrutinee,
             arms,
             source,
         } => {
+            if source == MatchSource::ForLoop {
+                return str_range_for_loop(
+                    owner,
+                    return_ty,
+                    scrutinee,
+                    arms,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                );
+            }
             if !matches!(
                 source,
                 MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
