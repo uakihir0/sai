@@ -45583,3 +45583,108 @@ fn nominal_array_iteration_checks_in_str_bodies() {
         "nominal array iteration validates indexed iterable bases: {stdout}"
     );
 }
+
+#[test]
+fn array_filled_bindings_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "primitive-filled-index",
+            "pub fn f() -> Str {\nlet items = Array<I32, 2>.filled(1)\nvar x: I32 = items[0]\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-filled-len",
+            "pub fn f() -> Str {\nlet items = Array<I32, 2>.filled(1)\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-filled-iteration",
+            "pub fn f() -> Str {\nlet items = Array<I32, 2>.filled(1)\nvar total: I32 = 0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "str-filled-index-tail",
+            "pub fn f() -> Str {\nlet items = Array<Str, 2>.filled(\"a\")\nitems[0]\n}\n",
+        ),
+        (
+            "copy-filled-index",
+            "pub fn f() -> Str {\nlet items = Array<I32, 2>.filled(1)\nlet copy = items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+        (
+            "variable-filled-index",
+            "pub fn f() -> Str {\nlet fill = 1\nlet items = Array<I32, 2>.filled(fill)\nvar x: I32 = items[0]\n\"done\"\n}\n",
+        ),
+        (
+            "filled-exact-equality-and-assignment",
+            "pub fn f() -> Str {\nvar xs = Array<I32, 2>.filled(1)\nlet ys = Array<I32, 2>.filled(2)\nif xs == ys {\nxs = ys\n}\nvar x: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-filled-index",
+            "pub fn f() -> Str {\nif true {\nlet items = Array<I32, 2>.filled(1)\nvar x: I32 = items[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-body-filled-index",
+            "pub fn f() -> Str {\nloop {\nlet items = Array<I32, 2>.filled(1)\nvar x: I32 = items[0]\nbreak \"done\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "fill-type-mismatch",
+            "pub fn f() -> Str {\nlet items = Array<I32, 2>.filled(true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "fill-range-mismatch",
+            "pub fn f() -> Str {\nlet items = Array<U8, 2>.filled(300)\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "fill-variable-type-mismatch",
+            "pub fn f() -> Str {\nlet fill = true\nlet items = Array<I32, 2>.filled(fill)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "filled-assignment-length-mismatch",
+            "pub fn f() -> Str {\nvar xs = Array<I32, 2>.filled(1)\nlet ys = Array<I32, 3>.filled(1)\nxs = ys\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH",
+            "expected array length 2, found 3",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+
+    for (output, context) in [
+        (
+            run_check(
+                "type P { x: I32 }\npub fn f() -> Str {\nlet items = Array<P, 2>.filled(P(x: 1))\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "nominal filled arrays still need record fill validation",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet items = Array<I32, 2>.filled(1, 2)\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "wrong-arity filled calls remain outside the builtin shape",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
