@@ -45263,26 +45263,95 @@ fn record_field_array_copies_check_in_str_bodies() {
         "copying through an indexed base still validates the index: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "type P { a: Array<I32, 2>, b: Array<I32, 4> }\npub fn f(p: P) -> Str {\nlet ca = p.a\nlet cb = p.b\nif ca == cb {\nreturn \"same\"\n}\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "copied field arrays must not erase length differences in comparisons",
+    for (output, context) in [(
+        run_check(
+            "type P { a: Array<I32, 2>, b: Array<I32, 4> }\npub fn f(p: P) -> Str {\nlet ca = p.a\nlet cb = p.b\nif ca == cb {\nreturn \"same\"\n}\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "type R { x: I32 }\ntype P { items: Array<R, 2> }\npub fn f(p: P) -> Str {\nlet copy = p.items\nvar x: I32 = copy[0].x\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "nominal element copies stay gated in the scalar-array walker",
-        ),
-    ] {
+        "copied field arrays must not erase length differences in comparisons",
+    )] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
+}
+
+#[test]
+fn nominal_array_copies_and_len_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "parameter-len",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "copy-len",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nlet copy = items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "chained-copy-len",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nlet copy = items\nlet again = copy\nvar n: USize = again.len()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-copy-len",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nif true {\nlet copy = items\nvar n: USize = copy.len()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "field-len",
+            "type P { x: I32 }\ntype Series { items: Array<P, 2> }\npub fn f(series: Series) -> Str {\nvar n: USize = series.items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "field-copy-len",
+            "type P { x: I32 }\ntype Series { items: Array<P, 2> }\npub fn f(series: Series) -> Str {\nlet copy = series.items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "copy-index-projection",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nlet copy = items\nvar x: I32 = copy[0].x\n\"done\"\n}\n",
+        ),
+        (
+            "field-copy-index-projection",
+            "type P { x: I32 }\ntype Series { items: Array<P, 2> }\npub fn f(series: Series) -> Str {\nlet copy = series.items\nvar x: I32 = copy[0].x\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-base-copy-len",
+            "type P { x: I32 }\ntype Inner { items: Array<P, 2> }\npub fn f(inners: Array<Inner, 1>) -> Str {\nlet copy = inners[0].items\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nvar n: U32 = items.len()\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `U32`, found `USize`"),
+        "nominal array len keeps its exact USize result: {stdout}"
+    );
+
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nif items.is_empty() {\nreturn \"empty\"\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated_without_syntax_errors(
+        &output,
+        "arrays have no is_empty method even when their elements are nominal",
+    );
+
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nlet copy = items\nfor item in copy {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated_without_syntax_errors(
+        &output,
+        "nominal array iteration still needs the record-element loop slice",
+    );
 }

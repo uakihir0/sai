@@ -23723,6 +23723,11 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(merged_array_field_projections.clone())
     };
+    *inputs.composite_binding_shapes.borrow_mut() = if composite_initial_bindings.is_empty() {
+        None
+    } else {
+        Some(composite_initial_bindings.clone())
+    };
     *inputs.tuple_field_projections.borrow_mut() = if merged_tuple_field_projections.is_empty() {
         None
     } else {
@@ -35298,6 +35303,15 @@ fn str_method_call_signatures(
         .filter(|(_, entry)| str_array_family_element(entry.family).is_some())
         .map(|(binding, _)| *binding)
         .collect();
+    if let Some(shapes) = inputs.composite_binding_shapes.borrow().as_ref() {
+        array_receivers.extend(shapes.iter().filter_map(|(binding, shape)| {
+            matches!(
+                shape,
+                sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            )
+            .then_some(*binding)
+        }));
+    }
     let mut scanned = HashSet::new();
     index_str_method_call_receivers(
         block,
@@ -37959,6 +37973,47 @@ fn str_array_copy_family(
     }
     str_array_base_element_family(init, locals, str_bindings, inputs)
         .and_then(str_array_family_for_element)
+}
+
+// The scan-projected exact array shape of a path or field projection.
+// Unlike the scalar-array family marker this retains the element identity
+// and length; the `Str` walker uses it only for operations that do not
+// need to represent the array as a scalar family.
+fn str_array_expression_shape(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match expression.kind {
+        ExprKind::Path(path) => {
+            let binding = resolved_plain_local_path_binding(path, locals, inputs)?;
+            inputs
+                .composite_binding_shapes
+                .borrow()
+                .as_ref()?
+                .get(&binding)
+                .cloned()
+        }
+        ExprKind::Field { .. } => {
+            let (elem, len) = inputs
+                .array_field_projections
+                .borrow()
+                .as_ref()?
+                .get(&expression.hir_id)
+                .cloned()?;
+            Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: Box::new(constructor_leaf_composite_shape(&elem)?),
+                len,
+            })
+        }
+        _ => None,
+    }
+    .filter(|shape| {
+        matches!(
+            shape,
+            sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+        )
+    })
 }
 
 // Whether an initializer is an index expression whose element the scan
@@ -43651,6 +43706,39 @@ fn check_function_str_local_block(
             );
             continue;
         }
+        // Nominal-element arrays cannot join the scalar-array family
+        // walk, but copying one is still exact. Admit the copy statement
+        // without seeding a family: element-agnostic call sites keyed by
+        // the scan (notably `len`) can use the copy, while scalar uses
+        // stay conservatively gated.
+        if ty.is_none() && str_array_expression_shape(init, locals, inputs).is_some() {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            let Some(mut copy_diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut copy_diagnostics);
+            continue;
+        }
         // An unannotated homogeneous `Str` array literal binds the array
         // family marker. Every element evaluates through the value walk,
         // so calls and literals keep their own diagnostics; mixed or
@@ -47582,6 +47670,39 @@ fn str_stmt_block_unit(
                     );
                     continue;
                 }
+                // Opaque (nominal-element) array copies are exact even
+                // though they seed no scalar family. Admit the statement
+                // so scan-keyed element-agnostic operations can use it;
+                // scalar uses of the copy remain gated.
+                if ty.is_none() && str_array_expression_shape(init, locals, inputs).is_some() {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(mut copy_diagnostics) = str_indexed_place_index_diagnostics(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        &inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut copy_diagnostics);
+                    continue;
+                }
                 // `let site = snapshot.sites[index]` in a nested
                 // statement context binds no scalar family, but the scan
                 // keys later field projections from the nominal element.
@@ -47997,6 +48118,39 @@ fn str_loop_level_block(
                             literal: None,
                         },
                     );
+                    continue;
+                }
+                // Opaque (nominal-element) array copies are exact even
+                // though they seed no scalar family. Admit the statement
+                // so scan-keyed element-agnostic operations can use it;
+                // scalar uses of the copy remain gated.
+                if ty.is_none() && str_array_expression_shape(init, locals, inputs).is_some() {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(mut copy_diagnostics) = str_indexed_place_index_diagnostics(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut copy_diagnostics);
                     continue;
                 }
                 // `let site = snapshot.sites[index]` in a nested
@@ -53831,6 +53985,13 @@ struct CurrentOwnerInputs {
     nominal_field_projections: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
     array_field_projections: std::cell::RefCell<
         Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorFieldType, usize)>>,
+    >,
+    // Composite shapes the body scan projected for local bindings —
+    // parameters, annotated or call-produced composites, field-projection
+    // copies, and path copies. The `Str` walker uses these as exact type
+    // evidence for element-agnostic array operations such as `len`.
+    composite_binding_shapes: std::cell::RefCell<
+        Option<HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>>,
     >,
     tuple_field_projections:
         std::cell::RefCell<Option<HashMap<HirId, Vec<sai_ty::typeck::body::ConstructorFieldType>>>>,
@@ -61612,6 +61773,7 @@ impl RootDatabase {
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
             array_field_projections: std::cell::RefCell::new(None),
+            composite_binding_shapes: std::cell::RefCell::new(None),
             tuple_field_projections: std::cell::RefCell::new(None),
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
