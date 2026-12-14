@@ -39763,6 +39763,10 @@ fn range_for_loops_check() {
             "let-binding-body",
             "pub fn f(n: I32) -> I32 {\nfor i in 0..n {\nlet x = i\n}\nn\n}\n",
         ),
+        (
+            "mutable-range-item",
+            "pub fn f(n: I32) -> I32 {\nfor var i in 0..n {\ni += 1\n}\nn\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -39835,6 +39839,10 @@ fn array_iteration_and_nested_for_loops_check() {
             "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor i in 0..items.len() {\ntotal += items[i]\n}\nfor x in items {\ntotal += x\n}\ntotal\n}\n",
         ),
         (
+            "mutable-array-item",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nfor var x in items {\nx += 1\n}\n0\n}\n",
+        ),
+        (
             "nested-range-tail-position",
             "pub fn f(n: I32) -> I32 {\nfor i in 0..n {\nfor j in 0..n {\n}\n}\nn\n}\n",
         ),
@@ -39847,6 +39855,18 @@ fn array_iteration_and_nested_for_loops_check() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
+    let immutable_item = run_check(
+        "pub fn f(items: Array<I32, 4>) -> I32 {\nfor x in items {\nx += 1\n}\n0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&immutable_item.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a non-var loop item should stay immutable: {stdout}"
+    );
+
     // Strings are not iterable in the admitted slice — iteration over
     // non-array non-range receivers stays gated.
     let output = run_check(
