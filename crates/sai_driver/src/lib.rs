@@ -46878,8 +46878,10 @@ fn str_nested_local_assignment(
 // `place op= e` inside a nested statement block admits the concrete
 // scalar shapes corpus loops use: numeric arithmetic, integer
 // remainder/wrapping/bitwise operators, and integer/byte shifts.
-// Unresolved literal variables and operator-error recovery stay with the
-// top-level walk and gate here rather than being approximated.
+// Unresolved literal-variable places admit literal right sides as
+// constraint sites (and shift counts as `U32`), merge same-kind operand
+// variables, and resolve from concrete operand paths. Composite operand
+// and operator-error recovery stay with the top-level walk.
 #[allow(clippy::too_many_arguments)]
 fn str_nested_local_compound_assignment(
     owner: &HirOwner<'_>,
@@ -46946,12 +46948,135 @@ fn str_nested_local_compound_assignment(
     let Some(place_prim) = str_family_prim(place_family) else {
         return Ok(None);
     };
-    if entry
+    if let Some(seed) = entry
         .literal
         .as_ref()
-        .is_some_and(|seed| str_seed_resolved(seed).is_none())
+        .filter(|seed| str_seed_resolved(seed).is_none())
     {
-        return Ok(None);
+        if shift {
+            // The count is independently `U32`; the integer literal
+            // variable being shifted stays open exactly like the
+            // desugared `x = x << count`.
+            if !matches!(seed.literal, Lit::Int { .. }) {
+                return Ok(None);
+            }
+            let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+                owner,
+                return_ty,
+                rhs,
+                locals,
+                str_bindings,
+                Some(sai_resolve::prelude::PrimTy::U32),
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut rhs_diagnostics);
+            if rhs_family != "`U32`" && rhs_family != "`!`" {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    rhs.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!("expected `U32`, found {rhs_family}"),
+                    "type mismatch",
+                )?);
+            }
+            return Ok(Some(diagnostics));
+        }
+        if let ExprKind::Lit(literal) = rhs.kind {
+            if !str_seed_same_kind(seed.literal, literal) {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    rhs.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected {}, found {}",
+                        str_seed_default_family(seed.literal),
+                        str_lit_kind_word(literal)
+                    ),
+                    "type mismatch",
+                )?);
+                return Ok(Some(diagnostics));
+            }
+            // Integer-only and bitwise operators are valid for every
+            // type an integer literal variable can take. Floating-point
+            // arithmetic is the one open-literal arithmetic case; float
+            // remainder/bitwise recovery remains with the top-level
+            // walk.
+            if matches!(seed.literal, Lit::Float { .. }) && !arithmetic {
+                return Ok(None);
+            }
+            let Some(static_literal) = str_static_literal(literal) else {
+                return Ok(None);
+            };
+            str_seed_root(seed)
+                .sites
+                .borrow_mut()
+                .push((static_literal, rhs.span));
+            return Ok(Some(diagnostics));
+        }
+        if !matches!(rhs.kind, ExprKind::Path(_)) {
+            return Ok(None);
+        }
+        let Some(rhs_entry) = str_binding_entry(rhs, locals, str_bindings, inputs) else {
+            return Ok(None);
+        };
+        if let Some(rhs_seed) = rhs_entry
+            .literal
+            .as_ref()
+            .filter(|rhs_seed| str_seed_resolved(rhs_seed).is_none())
+        {
+            // Two open literal variables must share one operand type in
+            // the desugared arithmetic/bitwise expression.
+            if !str_seed_same_kind(seed.literal, rhs_seed.literal)
+                || (matches!(seed.literal, Lit::Float { .. }) && !arithmetic)
+            {
+                return Ok(None);
+            }
+            str_seed_merge(seed, rhs_seed);
+            return Ok(Some(diagnostics));
+        }
+        let rhs_family = rhs_entry
+            .literal
+            .as_ref()
+            .and_then(|rhs_seed| str_seed_resolved(rhs_seed))
+            .unwrap_or(rhs_entry.family);
+        let Some(rhs_prim) = str_family_prim(rhs_family) else {
+            return Ok(None);
+        };
+        let operator_accepts = if arithmetic {
+            sai_ty::typeck::literal::is_integer_primitive(rhs_prim)
+                || matches!(
+                    rhs_prim,
+                    sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                )
+        } else {
+            sai_ty::typeck::literal::is_integer_primitive(rhs_prim)
+        };
+        if !operator_accepts || !str_seed_accepts_family(seed.literal, rhs_family) {
+            return Ok(None);
+        }
+        str_seed_resolve(
+            owner,
+            seed,
+            rhs_family,
+            &mut diagnostics,
+            inputs,
+            snapshot,
+            symbols,
+            target_cfg,
+        )?;
+        return Ok(Some(diagnostics));
     }
     let integer = sai_ty::typeck::literal::is_integer_primitive(place_prim);
     let numeric = integer
