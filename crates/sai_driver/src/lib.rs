@@ -31520,18 +31520,18 @@ fn range_for_stmt_shape_is_supported(
     if some_args.len() != 1 {
         return false;
     }
-    let PatKind::Binding {
-        binding: item_binding,
-        ..
-    } = some_args[0].pat.kind
-    else {
-        return false;
+    let item_binding = match some_args[0].pat.kind {
+        PatKind::Binding { binding, .. } => Some(binding),
+        PatKind::Wild => None,
+        _ => return false,
     };
     let ExprKind::Block(user_body) = some_arm.body.kind else {
         return false;
     };
     let mut body_bindings = preceding_bindings.clone();
-    body_bindings.insert(item_binding);
+    if let Some(item_binding) = item_binding {
+        body_bindings.insert(item_binding);
+    }
     for stmt in user_body.stmts {
         if !primitive_let_statement_shape_is_supported(
             stmt,

@@ -39767,6 +39767,10 @@ fn range_for_loops_check() {
             "mutable-range-item",
             "pub fn f(n: I32) -> I32 {\nfor var i in 0..n {\ni += 1\n}\nn\n}\n",
         ),
+        (
+            "wildcard-range-item",
+            "pub fn f(n: I32) -> I32 {\nfor _ in 0..n {\n}\nn\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -39841,6 +39845,10 @@ fn array_iteration_and_nested_for_loops_check() {
         (
             "mutable-array-item",
             "pub fn f(items: Array<I32, 4>) -> I32 {\nfor var x in items {\nx += 1\n}\n0\n}\n",
+        ),
+        (
+            "wildcard-array-item",
+            "pub fn f(items: Array<I32, 4>) -> I32 {\nvar total = 0\nfor _ in items {\ntotal += 1\n}\ntotal\n}\n",
         ),
         (
             "nested-range-tail-position",
