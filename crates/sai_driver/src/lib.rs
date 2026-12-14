@@ -43743,6 +43743,433 @@ fn str_invalid_break_value(
     )
 }
 
+// Endpoint inference classes for the statement-position range-`for` walker.
+// They distinguish concrete integer anchors from still-open literal groups
+// because a composite `I64` family alone is ambiguous between the two.
+#[derive(Clone, Copy)]
+enum StrRangeEndpointClass {
+    Literal,
+    Concrete(sai_resolve::prelude::PrimTy),
+    LiteralCompositeI64,
+}
+
+fn str_range_endpoint_unifying_integer_op(operator: BinOp) -> bool {
+    matches!(
+        operator,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::WrapAdd
+            | BinOp::WrapSub
+            | BinOp::WrapMul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+    )
+}
+
+fn str_range_endpoint_unresolved_integer_leaf(
+    endpoint: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    if matches!(endpoint.kind, ExprKind::Lit(Lit::Int { .. })) {
+        return true;
+    }
+    str_binding_entry(endpoint, locals, str_bindings, inputs)
+        .and_then(|entry| entry.literal)
+        .is_some_and(|seed| {
+            matches!(seed.literal, Lit::Int { .. }) && str_seed_resolved(&seed).is_none()
+        })
+}
+
+fn str_range_endpoint_tree_is_literalish(
+    endpoint: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    if str_range_endpoint_unresolved_integer_leaf(endpoint, locals, str_bindings, inputs) {
+        return true;
+    }
+    match endpoint.kind {
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
+            str_range_endpoint_tree_is_literalish(operand, locals, str_bindings, inputs)
+        }
+        ExprKind::Binary(operator, lhs, rhs)
+            if str_range_endpoint_unifying_integer_op(operator) =>
+        {
+            str_range_endpoint_tree_is_literalish(lhs, locals, str_bindings, inputs)
+                && str_range_endpoint_tree_is_literalish(rhs, locals, str_bindings, inputs)
+        }
+        // A shift result takes the left operand's type; the count is
+        // independently `U32` and does not pin that result family.
+        ExprKind::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => {
+            str_range_endpoint_tree_is_literalish(lhs, locals, str_bindings, inputs)
+        }
+        ExprKind::Block(block) => block.tail.is_some_and(|tail| {
+            str_range_endpoint_tree_is_literalish(tail, locals, str_bindings, inputs)
+        }),
+        ExprKind::If { then, els, .. } => {
+            let then_literalish = then.tail.is_some_and(|tail| {
+                str_range_endpoint_tree_is_literalish(tail, locals, str_bindings, inputs)
+            });
+            then_literalish
+                && els.is_some_and(|els| {
+                    str_range_endpoint_tree_is_literalish(els, locals, str_bindings, inputs)
+                })
+        }
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().all(|arm| {
+                    str_range_endpoint_tree_is_literalish(arm.body, locals, str_bindings, inputs)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn str_range_endpoint_tree_has_concrete_anchor(
+    endpoint: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    if str_range_endpoint_unresolved_integer_leaf(endpoint, locals, str_bindings, inputs)
+        || matches!(endpoint.kind, ExprKind::Lit(_))
+    {
+        return false;
+    }
+    match endpoint.kind {
+        ExprKind::Path(_)
+        | ExprKind::ImplicitMember(_)
+        | ExprKind::Field { .. }
+        | ExprKind::TupleField { .. }
+        | ExprKind::Index(..)
+        | ExprKind::Call { .. } => true,
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
+            str_range_endpoint_tree_has_concrete_anchor(operand, locals, str_bindings, inputs)
+        }
+        ExprKind::Binary(operator, lhs, rhs)
+            if str_range_endpoint_unifying_integer_op(operator) =>
+        {
+            str_range_endpoint_tree_has_concrete_anchor(lhs, locals, str_bindings, inputs)
+                || str_range_endpoint_tree_has_concrete_anchor(rhs, locals, str_bindings, inputs)
+        }
+        ExprKind::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => {
+            str_range_endpoint_tree_has_concrete_anchor(lhs, locals, str_bindings, inputs)
+        }
+        ExprKind::Block(block) => block.tail.is_some_and(|tail| {
+            str_range_endpoint_tree_has_concrete_anchor(tail, locals, str_bindings, inputs)
+        }),
+        ExprKind::If { then, els, .. } => {
+            then.tail.is_some_and(|tail| {
+                str_range_endpoint_tree_has_concrete_anchor(tail, locals, str_bindings, inputs)
+            }) || els.is_some_and(|els| {
+                str_range_endpoint_tree_has_concrete_anchor(els, locals, str_bindings, inputs)
+            })
+        }
+        ExprKind::Match { arms, .. } => arms.iter().any(|arm| {
+            str_range_endpoint_tree_has_concrete_anchor(arm.body, locals, str_bindings, inputs)
+        }),
+        _ => false,
+    }
+}
+
+// A statement-position range `for` loop in a `-> Str` body. The HIR
+// carries the iterator-protocol desugaring; exactly like the kernel, this
+// walker recognizes that synthetic shape structurally instead of typing
+// the protocol machinery. Range bounds evaluate as integer expressions,
+// a concrete endpoint pins an integer-literal endpoint to its type, two
+// undetermined endpoints use the `I64` default, and a loop item binding
+// seeds the user body at the resulting integer family (a wildcard item
+// binds nothing). Array iteration stays outside this slice.
+#[allow(clippy::too_many_arguments)]
+fn str_range_for_loop(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[HirArm<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Call {
+        callee,
+        args,
+        base: None,
+    } = scrutinee.kind
+    else {
+        return Ok(None);
+    };
+    let ExprKind::Path(callee_path) = callee.kind else {
+        return Ok(None);
+    };
+    if callee_path.root != PathRoot::Lang(sai_hir::types::LangItem::IntoIteratorIntoIter)
+        || !callee_path.segments.is_empty()
+        || args.len() != 1
+        || args[0].name.is_some()
+    {
+        return Ok(None);
+    }
+    let ExprKind::Range {
+        start: Some(start),
+        end: Some(end),
+        ..
+    } = args[0].expr.kind
+    else {
+        return Ok(None);
+    };
+
+    let Some((start_family, start_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        start,
+        locals,
+        str_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some((end_family, mut end_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        end,
+        locals,
+        str_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    // Direct integer literals and unresolved integer-literal variables are
+    // undetermined endpoints: a concrete sibling pins them, while two of
+    // them share the checker's `I64` fallback. Composite `I64` endpoints
+    // need structural care: `x + 1` with `x: I64` is concrete, but
+    // `start + 1` with an unresolved literal variable is still an open
+    // literal group. Mistaking either one for the other fixes a shared
+    // inference variable too early or leaves it open unsoundly.
+    let integer_family = |family: &'static str| {
+        primitive_method_field_type(family.trim_matches('`'))
+            .filter(|primitive| sai_ty::typeck::literal::is_integer_primitive(*primitive))
+    };
+    let classify_endpoint = |endpoint: &HirExpr<'_>,
+                             family: &'static str|
+     -> Option<StrRangeEndpointClass> {
+        if str_range_endpoint_unresolved_integer_leaf(endpoint, locals, str_bindings, inputs) {
+            return Some(StrRangeEndpointClass::Literal);
+        }
+        let primitive = integer_family(family)?;
+        if primitive != sai_resolve::prelude::PrimTy::I64
+            || str_range_endpoint_tree_has_concrete_anchor(endpoint, locals, str_bindings, inputs)
+        {
+            return Some(StrRangeEndpointClass::Concrete(primitive));
+        }
+        str_range_endpoint_tree_is_literalish(endpoint, locals, str_bindings, inputs)
+            .then_some(StrRangeEndpointClass::LiteralCompositeI64)
+    };
+    let start_class = classify_endpoint(start, start_family);
+    let end_class = classify_endpoint(end, end_family);
+    use StrRangeEndpointClass::{Concrete, Literal, LiteralCompositeI64};
+    let (range_primitive, pin_start, pin_end) = match (start_class, end_class) {
+        (Some(Concrete(start)), Some(Concrete(end))) if start == end => (start, false, false),
+        (Some(Concrete(start)), Some(Literal)) => (start, false, true),
+        (Some(Literal), Some(Concrete(end))) => (end, true, false),
+        (Some(Literal), Some(Literal))
+        | (Some(Literal), Some(LiteralCompositeI64))
+        | (Some(LiteralCompositeI64), Some(Literal))
+        | (Some(LiteralCompositeI64), Some(LiteralCompositeI64)) => {
+            (sai_resolve::prelude::PrimTy::I64, false, false)
+        }
+        // A literal composite next to a concrete endpoint would need a
+        // second constrained walk so every interior literal joins that
+        // type. Until that rewalk exists, keep the shape gated rather
+        // than silently leaving its shared inference variables open.
+        _ => return Ok(None),
+    };
+    let Some(range_family) = str_prim_family_name(range_primitive) else {
+        return Ok(None);
+    };
+
+    // Literal endpoints validate against the final integer type. Existing
+    // literal-variable endpoints resolve only when the other endpoint
+    // pinned them — two undetermined variables stay open exactly like the
+    // kernel's range-bound inference slice.
+    let validate_endpoint =
+        |endpoint: &HirExpr<'_>,
+         pinned: bool|
+         -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+            let mut diagnostics = Vec::new();
+            if let ExprKind::Lit(Lit::Int { .. }) = endpoint.kind {
+                let Some(mut literal_diagnostics) = check_const_literal_against_type(
+                    owner.id,
+                    ConstLiteralType::Primitive(range_primitive),
+                    endpoint,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut literal_diagnostics);
+            } else if pinned
+                && let Some(seed) = str_binding_entry(endpoint, locals, str_bindings, inputs)
+                    .and_then(|entry| entry.literal)
+                    .filter(|seed| {
+                        matches!(seed.literal, Lit::Int { .. }) && str_seed_resolved(seed).is_none()
+                    })
+            {
+                str_seed_resolve(
+                    owner,
+                    &seed,
+                    range_family,
+                    &mut diagnostics,
+                    inputs,
+                    snapshot,
+                    symbols,
+                    target_cfg,
+                )?;
+            }
+            Ok(Some(diagnostics))
+        };
+    let Some(mut start_validation) = validate_endpoint(start, pin_start)? else {
+        return Ok(None);
+    };
+    let Some(mut end_validation) = validate_endpoint(end, pin_end)? else {
+        return Ok(None);
+    };
+    // Endpoint validation is part of that endpoint's evaluation: keep its
+    // diagnostics in source order rather than appending both literal
+    // checks after the end expression's own diagnostics.
+    let mut diagnostics = start_diagnostics;
+    diagnostics.append(&mut start_validation);
+    diagnostics.append(&mut end_diagnostics);
+    diagnostics.append(&mut end_validation);
+
+    // The single outer arm binds the hidden `%iter`; its body is the
+    // `ForLoop`-sourced loop whose tail matches `Iterator.next` on it.
+    // The first arm of that match wraps the user item pattern and body.
+    let [outer_arm] = arms else {
+        return Ok(None);
+    };
+    let ExprKind::Loop {
+        body: loop_body,
+        label: loop_label,
+        source: LoopSource::ForLoop,
+        ..
+    } = outer_arm.body.kind
+    else {
+        return Ok(None);
+    };
+    let Some(next_match) = loop_body.tail else {
+        return Ok(None);
+    };
+    let ExprKind::Match {
+        scrutinee: next_scrutinee,
+        arms: next_arms,
+        source: MatchSource::ForLoop,
+    } = next_match.kind
+    else {
+        return Ok(None);
+    };
+    let ExprKind::Call {
+        callee: next_callee,
+        ..
+    } = next_scrutinee.kind
+    else {
+        return Ok(None);
+    };
+    let ExprKind::Path(next_path) = next_callee.kind else {
+        return Ok(None);
+    };
+    if next_path.root != PathRoot::Lang(sai_hir::types::LangItem::IteratorNext) {
+        return Ok(None);
+    }
+    let [some_arm, _none_arm] = next_arms else {
+        return Ok(None);
+    };
+    let PatKind::Ctor {
+        path: some_path,
+        args: Some(some_args),
+        has_rest: false,
+    } = some_arm.pat.kind
+    else {
+        return Ok(None);
+    };
+    if some_path.root != PathRoot::Lang(sai_hir::types::LangItem::OptionSome)
+        || some_args.len() != 1
+    {
+        return Ok(None);
+    }
+    let item_binding = match some_args[0].pat.kind {
+        PatKind::Binding {
+            binding, sub: None, ..
+        } => Some(binding),
+        PatKind::Wild => None,
+        _ => return Ok(None),
+    };
+    let ExprKind::Block(user_body) = some_arm.body.kind else {
+        return Ok(None);
+    };
+
+    let mut loop_bindings = str_bindings.clone();
+    if let Some(item_binding) = item_binding {
+        loop_bindings.insert(
+            item_binding,
+            StrLocalEntry {
+                family: range_family,
+                literal: None,
+            },
+        );
+    }
+    let Some(mut body_diagnostics) = str_stmt_block_unit(
+        owner,
+        return_ty,
+        user_body,
+        locals,
+        &loop_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        false,
+        StrStmtLoopFrame::While,
+        loop_label.map(|label| label.name),
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut body_diagnostics);
+    Ok(Some(diagnostics))
+}
+
 // Statement-position expressions inside a `Str` body admit unit-shaped
 // control flow and emit the checker's recoverable diagnostics:
 // `str_condition`/`str_assert_msg` condition and message mismatches,
@@ -44194,12 +44621,29 @@ fn str_stmt_expr_unit(
         // desugarings for scalar scrutinees too — their synthesized
         // `_` arms carry non-block bodies (`()` for a missing else,
         // `break` for `while let`, an else-if `if`/`match` chain for
-        // `else if let`). `for`/`try` sources stay gated.
+        // `else if let`). Range-`for` desugarings take their own
+        // structural walk; `try` sources stay gated.
         ExprKind::Match {
             scrutinee,
             arms,
             source,
         } => {
+            if source == MatchSource::ForLoop {
+                return str_range_for_loop(
+                    owner,
+                    return_ty,
+                    scrutinee,
+                    arms,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                );
+            }
             if !matches!(
                 source,
                 MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
