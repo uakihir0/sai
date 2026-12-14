@@ -9922,7 +9922,9 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         let elem = *elem;
         // The index synthesizes separately (spec 6.7.1 step 2): integer
         // literals unify with `USize`; concrete `USize` operands fit;
-        // anything else is trait-based and stays gated.
+        // scalar mismatches diagnose at the operand. Nominal and
+        // composite operands may be trait-based indexing instead, so
+        // those stay gated for that slice.
         if let ExprKind::Lit(literal) = index.kind {
             if primitive_literal_kind(literal) == Some(PrimitiveLiteralKind::Integer) {
                 let local_type = self.local_type_for_unannotated_literal(
@@ -9936,15 +9938,89 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                 self.record_expression_type(index.hir_id, LocalType::Concrete(PrimTy::USize));
                 return Ok(elem);
             }
-            return Err(());
+            // Built-in indexing checks the operand against `USize`
+            // (spec 6.7.1). A non-integer literal can never satisfy that
+            // expectation, so report it at the operand and recover with
+            // the element type instead of discarding the whole body shape.
+            self.errors.push(PrimitiveBodyError {
+                node: index.hir_id,
+                kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                    expected: ScalarType::Primitive(PrimTy::USize),
+                    found: scalar_literal_kind(literal),
+                },
+            });
+            return Ok(elem);
         }
         match self.check_operand_local_type(index)? {
-            LocalType::Concrete(PrimTy::USize) => Ok(elem),
+            // `!` coerces to the index type like every other type — a
+            // diverging index never reaches the bounds check.
+            LocalType::Concrete(PrimTy::USize | PrimTy::Never) => Ok(elem),
+            LocalType::Concrete(found) => {
+                self.errors.push(PrimitiveBodyError {
+                    node: index.hir_id,
+                    kind: PrimitiveBodyErrorKind::TypeMismatch {
+                        expected: PrimTy::USize,
+                        found,
+                    },
+                });
+                Ok(elem)
+            }
+            LocalType::Str => {
+                self.errors.push(PrimitiveBodyError {
+                    node: index.hir_id,
+                    kind: PrimitiveBodyErrorKind::ScalarTypeMismatch {
+                        expected: ScalarType::Primitive(PrimTy::USize),
+                        found: ScalarType::Str,
+                    },
+                });
+                Ok(elem)
+            }
+            // Nominal and composite operands may belong to the trait-based
+            // indexing slice (range indexing above all), so they stay gated
+            // rather than reporting as builtin-index mismatches.
+            LocalType::Nominal(_) | LocalType::Composite(_) => Err(()),
+            // The index already carries its own diagnostic; the array's
+            // element type is still exact, so recovery can continue
+            // without cascading a second error at the projection.
+            LocalType::Error(_) => Ok(elem),
             LocalType::LiteralVariable(id) | LocalType::ErrorLiteralVariable(id) => {
+                // A use earlier in source order may already have fixed
+                // the literal group (`take_u32(i)` before `xs[i]`). That
+                // fixed type is the operand type now; only an unresolved
+                // integer variable unifies with `USize` here.
+                if let Some(found) = self.literal_variable_group_type(id) {
+                    if found == PrimTy::USize {
+                        return Ok(elem);
+                    }
+                    self.errors.push(PrimitiveBodyError {
+                        node: index.hir_id,
+                        kind: PrimitiveBodyErrorKind::TypeMismatch {
+                            expected: PrimTy::USize,
+                            found,
+                        },
+                    });
+                    return Ok(elem);
+                }
+                let literal_kind = self.literal_variables.get(id).map(|variable| variable.kind);
+                if let Some(kind) =
+                    literal_kind.filter(|kind| *kind != PrimitiveLiteralKind::Integer)
+                {
+                    // Only integer literal variables can unify with
+                    // `USize`; an unresolved float variable is already a
+                    // certain family mismatch even though it has not
+                    // defaulted to `F64` yet.
+                    self.errors.push(PrimitiveBodyError {
+                        node: index.hir_id,
+                        kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                            expected: ScalarType::Primitive(PrimTy::USize),
+                            found: ScalarLiteralKind::Primitive(kind),
+                        },
+                    });
+                    return Ok(elem);
+                }
                 self.resolve_literal_variable(id, PrimTy::USize)?;
                 Ok(elem)
             }
-            _ => Err(()),
         }
     }
 
@@ -13935,6 +14011,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         if let Some(fields) = self.input.nominal_field_projections {
             projection_ids.extend(fields.keys().copied());
         }
+        // Composite-valued field projections are scan keys too: copying
+        // `s.sites[i].vals` or `.pair` must not skip validation of `i`
+        // merely because the leaf is not itself a scalar projection.
+        if let Some(fields) = self.input.array_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
+        if let Some(fields) = self.input.tuple_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
         if let Some(fields) = self.input.str_self_field_projections {
             projection_ids.extend(fields.keys().copied());
         }
@@ -13991,6 +14076,20 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
         match base.kind {
             ExprKind::Call { .. } => {
                 self.check_direct_call(base)?;
+            }
+            // An indexed projection base — `s.sites[i]` in
+            // `s.sites[i].id` — is not just a type-keying artifact:
+            // its index operand must satisfy builtin indexing exactly
+            // like the same expression in a value position. The scan
+            // keys the outer projection without descending here, so
+            // validation is the only place this constraint is checked.
+            ExprKind::Index(array, index) => {
+                self.check_builtin_index(array, index)?;
+                // The indexing walk types an array-typed field base from
+                // its scan key without re-walking that field's own base.
+                // Recurse so `make().sites[i].id` still validates the
+                // call inside the projection chain.
+                self.check_projection_base_chain(array)?;
             }
             ExprKind::Field { .. } => self.check_projection_base_chain(base)?,
             _ => {}
@@ -17399,8 +17498,37 @@ fn collect_primitive_expression_nodes<'hir>(
             collect_primitive_expression_nodes(left, nodes);
             collect_primitive_expression_nodes(right, nodes);
         }
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => {
+            for element in elements {
+                collect_primitive_expression_nodes(element, nodes);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_primitive_expression_nodes(start, nodes);
+            }
+            if let Some(end) = end {
+                collect_primitive_expression_nodes(end, nodes);
+            }
+        }
+        ExprKind::FormatString(pieces) => {
+            for piece in pieces {
+                if let FmtPiece::Arg { expr, .. } = piece {
+                    collect_primitive_expression_nodes(expr, nodes);
+                }
+            }
+        }
+        ExprKind::AsCast { operand, .. } => collect_primitive_expression_nodes(operand, nodes),
         ExprKind::Call { callee, args, base } => {
             collect_primitive_expression_nodes(callee, nodes);
+            for argument in args {
+                collect_primitive_expression_nodes(argument.expr, nodes);
+            }
+            if let Some(base) = base {
+                collect_primitive_expression_nodes(base, nodes);
+            }
+        }
+        ExprKind::ContractOld { args, base } => {
             for argument in args {
                 collect_primitive_expression_nodes(argument.expr, nodes);
             }
@@ -17454,8 +17582,39 @@ fn collect_primitive_expression_nodes_shallow<'hir>(
             collect_primitive_expression_nodes_shallow(left, nodes);
             collect_primitive_expression_nodes_shallow(right, nodes);
         }
+        ExprKind::Tuple(elements) | ExprKind::Array(elements) => {
+            for element in elements {
+                collect_primitive_expression_nodes_shallow(element, nodes);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_primitive_expression_nodes_shallow(start, nodes);
+            }
+            if let Some(end) = end {
+                collect_primitive_expression_nodes_shallow(end, nodes);
+            }
+        }
+        ExprKind::FormatString(pieces) => {
+            for piece in pieces {
+                if let FmtPiece::Arg { expr, .. } = piece {
+                    collect_primitive_expression_nodes_shallow(expr, nodes);
+                }
+            }
+        }
+        ExprKind::AsCast { operand, .. } => {
+            collect_primitive_expression_nodes_shallow(operand, nodes)
+        }
         ExprKind::Call { callee, args, base } => {
             collect_primitive_expression_nodes_shallow(callee, nodes);
+            for argument in args {
+                collect_primitive_expression_nodes_shallow(argument.expr, nodes);
+            }
+            if let Some(base) = base {
+                collect_primitive_expression_nodes_shallow(base, nodes);
+            }
+        }
+        ExprKind::ContractOld { args, base } => {
             for argument in args {
                 collect_primitive_expression_nodes_shallow(argument.expr, nodes);
             }

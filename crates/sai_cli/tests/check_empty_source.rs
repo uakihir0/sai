@@ -41854,6 +41854,93 @@ fn record_array_field_indexing_checks() {
 }
 
 #[test]
+fn record_array_field_projection_index_operands_check() {
+    // Projection chains type the field leaf through the scan tables, but
+    // that shortcut must not skip the index operand itself: built-in array
+    // indexing still checks the operand against `USize` (spec 6.7.1).
+    for (label, source, expected) in [
+        (
+            "direct-bool-literal",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario) -> U32 {\n    s.sites[true].id\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "direct-u32-variable",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario, index: U32) -> U32 {\n    s.sites[index].id\n}\n",
+            "expected `USize`, found `U32`",
+        ),
+        (
+            "element-let-bool-literal",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario) -> U32 {\n    let site = s.sites[true]\n    site.id\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "parameter-array-bool-literal",
+            "@derive(Copy, Clone)\npub type Reading {\n    pub pm25: U32\n}\npub fn f(xs: Array<Reading, 4>) -> U32 {\n    xs[true].pm25\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "nested-call-argument",
+            "pub type Site {\n    pub id: U32\n}\npub type Snap {\n    pub sites: Array<Site, 1>\n}\nfn make(flag: Bool) -> Snap {\n    Snap(sites: [Site(id: 1)])\n}\npub fn f() -> U32 {\n    make(0).sites[0].id\n}\n",
+            "expected `Bool`, found an integer literal",
+        ),
+        (
+            "locked-u32-literal-variable",
+            "pub type Site {\n    pub id: U32\n}\npub type Snap {\n    pub sites: Array<Site, 1>\n}\nfn take(x: U32) -> U32 {\n    x\n}\npub fn f(s: Snap) -> U32 {\n    let index = 0\n    take(index)\n    s.sites[index].id\n}\n",
+            "expected `USize`, found `U32`",
+        ),
+        (
+            "array-literal-element",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> Array<U32, 1> {\n    [s.sites[true].id]\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "float-literal-variable",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> U32 {\n    let index = 0.0\n    s.sites[index].id\n}\n",
+            "expected `USize`, found a floating-point literal",
+        ),
+        (
+            "array-field-copy",
+            "pub type Site {\n    pub vals: Array<U32, 1>\n}\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> U32 {\n    let xs = s.sites[true].vals\n    xs[0]\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "tuple-field-copy",
+            "pub type Site {\n    pub pair: (U32, U32)\n}\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> U32 {\n    let pair = s.sites[true].pair\n    pair.0\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail: {stdout}");
+        assert!(
+            stdout.contains("\"code\":\"TYPE_MISMATCH\"")
+                && stdout.contains(expected)
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report the precise type mismatch without a gate: {stdout}"
+        );
+    }
+
+    for (label, source) in [
+        (
+            "usize-variable",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario, index: USize) -> U32 {\n    s.sites[index].id\n}\n",
+        ),
+        (
+            "inferred-integer-variable",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 4>\n}\npub fn f(s: Scenario) -> U32 {\n    let index = 0\n    s.sites[index].id\n}\n",
+        ),
+    ] {
+        let valid = run_check(source, "", &[], &[]);
+        assert!(
+            valid.status.success(),
+            "{label} should check through the same projection chain: {}",
+            String::from_utf8_lossy(&valid.stdout)
+        );
+    }
+}
+
+#[test]
 fn call_output_array_iteration_and_binding_checks() {
     // `let xs = make_arr()` seeds the binding's composite shape from the
     // callee's signed array output exactly like an annotation or a
