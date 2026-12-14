@@ -41894,6 +41894,21 @@ fn record_array_field_projection_index_operands_check() {
             "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> Array<U32, 1> {\n    [s.sites[true].id]\n}\n",
             "expected `USize`, found a Bool literal",
         ),
+        (
+            "float-literal-variable",
+            "@derive(Copy, Clone)\npub type Site {\n    pub id: U32\n}\n@derive(Copy, Clone)\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> U32 {\n    let index = 0.0\n    s.sites[index].id\n}\n",
+            "expected `USize`, found a floating-point literal",
+        ),
+        (
+            "array-field-copy",
+            "pub type Site {\n    pub vals: Array<U32, 1>\n}\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> U32 {\n    let xs = s.sites[true].vals\n    xs[0]\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "tuple-field-copy",
+            "pub type Site {\n    pub pair: (U32, U32)\n}\npub type Scenario {\n    pub sites: Array<Site, 1>\n}\npub fn f(s: Scenario) -> U32 {\n    let pair = s.sites[true].pair\n    pair.0\n}\n",
+            "expected `USize`, found a Bool literal",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);

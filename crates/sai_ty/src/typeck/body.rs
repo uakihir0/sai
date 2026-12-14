@@ -10001,6 +10001,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
                     });
                     return Ok(elem);
                 }
+                let literal_kind = self.literal_variables.get(id).map(|variable| variable.kind);
+                if let Some(kind) =
+                    literal_kind.filter(|kind| *kind != PrimitiveLiteralKind::Integer)
+                {
+                    // Only integer literal variables can unify with
+                    // `USize`; an unresolved float variable is already a
+                    // certain family mismatch even though it has not
+                    // defaulted to `F64` yet.
+                    self.errors.push(PrimitiveBodyError {
+                        node: index.hir_id,
+                        kind: PrimitiveBodyErrorKind::ScalarLiteralTypeMismatch {
+                            expected: ScalarType::Primitive(PrimTy::USize),
+                            found: ScalarLiteralKind::Primitive(kind),
+                        },
+                    });
+                    return Ok(elem);
+                }
                 self.resolve_literal_variable(id, PrimTy::USize)?;
                 Ok(elem)
             }
@@ -13992,6 +14009,15 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             projection_ids.extend(fields.keys().copied());
         }
         if let Some(fields) = self.input.nominal_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
+        // Composite-valued field projections are scan keys too: copying
+        // `s.sites[i].vals` or `.pair` must not skip validation of `i`
+        // merely because the leaf is not itself a scalar projection.
+        if let Some(fields) = self.input.array_field_projections {
+            projection_ids.extend(fields.keys().copied());
+        }
+        if let Some(fields) = self.input.tuple_field_projections {
             projection_ids.extend(fields.keys().copied());
         }
         if let Some(fields) = self.input.str_self_field_projections {
