@@ -44919,9 +44919,9 @@ fn str_range_for_loop(
 // The scalar element family of an array iterable the `Str` walker can
 // already shape exactly: a local carrying a scalar-array parameter or
 // copy marker, or an array-typed record-field projection whose
-// primitive/`Str` leaf the body scan keyed. Nominal elements, array
-// literals other than `Str` arrays, and copies of record-field arrays
-// do not publish enough shape to this walk yet.
+// primitive/`Str` leaf the body scan keyed. Nominal elements iterate
+// through the opaque-object path below; primitive array literals other
+// than `Str` arrays do not publish enough shape to this walk yet.
 fn str_array_iterable_element_family(
     iterable: &HirExpr<'_>,
     locals: &LocalResolution,
@@ -44929,6 +44929,19 @@ fn str_array_iterable_element_family(
     inputs: &CurrentOwnerInputs,
 ) -> Option<&'static str> {
     str_array_base_element_family(iterable, locals, str_bindings, inputs)
+}
+
+// Whether an array iterable has exact scan shape even though its
+// element cannot seed the scalar-family loop item. The loop itself is
+// element-agnostic; opaque items simply seed no family. Nominal items
+// still project fields through the scan's keyed `DefId` evidence, while
+// unsupported whole-item uses remain gated.
+fn str_array_iterable_has_exact_shape(
+    iterable: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    str_array_expression_shape(iterable, locals, inputs).is_some()
 }
 
 // A statement-position array `for` loop in a `-> Str` body. Like the
@@ -44955,11 +44968,12 @@ fn str_array_for_loop(
     let Some(iterable) = str_for_loop_iterable(scrutinee) else {
         return Ok(None);
     };
-    let Some(element_family) =
-        str_array_iterable_element_family(iterable, locals, str_bindings, inputs)
-    else {
+    let element_family = str_array_iterable_element_family(iterable, locals, str_bindings, inputs);
+    let exact_opaque_shape =
+        element_family.is_none() && str_array_iterable_has_exact_shape(iterable, locals, inputs);
+    if element_family.is_none() && !exact_opaque_shape {
         return Ok(None);
-    };
+    }
     let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
         owner,
         return_ty,
@@ -44981,7 +44995,7 @@ fn str_array_for_loop(
     };
 
     let mut loop_bindings = str_bindings.clone();
-    if let Some(item_binding) = item_binding {
+    if let (Some(item_binding), Some(element_family)) = (item_binding, element_family) {
         loop_bindings.insert(
             item_binding,
             StrLocalEntry {

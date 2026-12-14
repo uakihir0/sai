@@ -44931,18 +44931,6 @@ fn array_iteration_checks_in_str_bodies() {
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "an index inside the iterable projection should diagnose exactly: {stdout}"
     );
-
-    for (output, context) in [(
-        run_check(
-            "pub type R { x: I32 }\npub fn f(items: Array<R, 4>) -> Str {\nfor x in items {\n}\n\"done\"\n}\n",
-            "",
-            &[],
-            &[],
-        ),
-        "nominal array elements remain outside this scalar iteration slice",
-    )] {
-        assert_check_stays_gated_without_syntax_errors(&output, context);
-    }
 }
 
 #[test]
@@ -45317,17 +45305,6 @@ fn nominal_array_copies_and_len_check_in_str_bodies() {
         &output,
         "arrays have no is_empty method even when their elements are nominal",
     );
-
-    let output = run_check(
-        "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nlet copy = items\nfor item in copy {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    assert_check_stays_gated_without_syntax_errors(
-        &output,
-        "nominal array iteration still needs the record-element loop slice",
-    );
 }
 
 #[test]
@@ -45539,4 +45516,70 @@ fn opaque_array_len_checks_in_str_bodies() {
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
+}
+
+#[test]
+fn nominal_array_iteration_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "parameter-iteration",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nfor item in items {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copy-iteration",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nlet copy = items\nfor item in copy {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "field-array-iteration",
+            "type P { x: I32 }\ntype Series { items: Array<P, 2> }\npub fn f(series: Series) -> Str {\nfor item in series.items {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-base-field-iteration",
+            "type P { x: I32 }\ntype Inner { items: Array<P, 2> }\npub fn f(inners: Array<Inner, 1>) -> Str {\nfor item in inners[0].items {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "wildcard-item",
+            "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nfor _ in items {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-array-iteration",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nfor item in items {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-array-iteration",
+            "pub fn f(items: Array<Array<I32, 2>, 1>) -> Str {\nfor row in items {\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "type P { x: I32 }\npub fn f(items: Array<P, 2>) -> Str {\nfor item in items {\nvar x: U32 = item.x\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `U32`, found `I32`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "the loop item keeps its exact record field type: {stdout}"
+    );
+
+    let output = run_check(
+        "type P { x: I32 }\ntype Inner { items: Array<P, 2> }\npub fn f(inners: Array<Inner, 1>) -> Str {\nfor item in inners[true].items {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `USize`, found a Bool literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "nominal array iteration validates indexed iterable bases: {stdout}"
+    );
 }
