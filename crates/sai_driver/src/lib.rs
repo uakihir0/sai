@@ -35178,8 +35178,10 @@ fn str_method_call_output(name: Name, symbols: &Interner) -> Option<sai_resolve:
 
 // Whole-body `s.len()`/`s.is_empty()` indexing for a `-> Str` walk:
 // returns `call_signatures` augmented with the pseudo-signatures of
-// every `Str`-receiver site, or `None` when the body has none. Run
-// once at the top level — nested-block recursions share the map.
+// every supported receiver site — `Str` receivers for both methods and
+// array-typed record fields for `len` — or `None` when the body has
+// none. Run once at the top level — nested-block recursions share the
+// map.
 fn str_method_call_signatures(
     block: &HirBlock<'_>,
     str_bindings: &StrLocalBindings,
@@ -35568,6 +35570,22 @@ fn str_method_call_receiver_is_str(
     }
 }
 
+// Whether a field-projection receiver is array-typed. The primitive
+// scan keys every array-typed record-field projection in this table;
+// unlike the `Str`-element test above, mere presence is enough because
+// array `len` applies to arrays of every element type.
+fn array_field_method_receiver_is_array(
+    expression: &HirExpr<'_>,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    matches!(expression.kind, ExprKind::Field { .. })
+        && inputs
+            .array_field_projections
+            .borrow()
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(&expression.hir_id))
+}
+
 // Whether an indexed receiver reads a `Str` array element. Path bases use
 // the driver-projected composite binding shape (parameters, annotated or
 // `.filled` bindings, and copies); field bases use the array projection
@@ -35617,9 +35635,10 @@ fn str_indexed_method_receiver_is_str(
 // `Str` — a `Str`-tracked local path, a `Str` literal, an indexed
 // `Str` array element, or a `self` field of `Str` family in the
 // `-> Str` method walk — are registered as zero-parameter primitive
-// calls. Arity mismatches (`s.len(1)`), explicit generics
-// (`s.len::<T>()`), and other `Str` methods (`s.trim()`) are not
-// registered and stay gated.
+// calls. Array-typed record-field receivers register `len` as well;
+// arrays have no `is_empty` method. Arity mismatches (`s.len(1)`),
+// explicit generics (`s.len::<T>()`), and other methods (`s.trim()`)
+// are not registered and stay gated.
 fn index_str_method_call_sites(
     block: &HirBlock<'_>,
     receivers: &HashSet<sai_hir::BindingId>,
@@ -35664,6 +35683,12 @@ fn index_str_method_call_sites(
         let Some(output) = str_method_call_output(name, symbols) else {
             return;
         };
+        // Arrays expose `len` but no `is_empty` method (§16.10.2), so
+        // the array-field receiver fact admits only the former. `Str`
+        // receivers above still admit both methods (§16.9.2).
+        let array_len_receiver = symbols.resolve(name.sym).ok().is_some_and(|resolved| {
+            sai_syntax::normalize_identifier(resolved.as_ref()).as_str() == "len"
+        }) && array_field_method_receiver_is_array(base, inputs);
         if str_method_call_receiver_is_str(base, receivers, locals, inputs)
             || str_indexed_method_receiver_is_str(
                 base,
@@ -35672,6 +35697,7 @@ fn index_str_method_call_sites(
                 composite_initial_bindings,
                 inferred_str_arrays,
             )
+            || array_len_receiver
         {
             calls.entry(expression.hir_id).or_insert(
                 sai_ty::typeck::body::PrimitiveCallSignature {

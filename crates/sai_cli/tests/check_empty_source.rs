@@ -43340,3 +43340,79 @@ fn nested_array_nominal_chained_indexing_checks() {
         "an unknown nested element field should diagnose exactly: {stdout}"
     );
 }
+
+#[test]
+fn array_field_len_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "len-in-comparison",
+            "pub type Site { id: U32, name: Str }\npub type Snap { sites: Array<Site, 4> }\npub fn f(snapshot: Snap) -> Str {\nif 0 < snapshot.sites.len() {\nreturn \"found\"\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "len-initializer-copy",
+            "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nlet count = snapshot.names.len()\nif count > 0 {\nreturn \"found\"\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "str-field-is-empty-condition",
+            "pub type Snap { title: Str }\npub fn f(snapshot: Snap) -> Str {\nif snapshot.title.is_empty() {\nreturn \"empty\"\n}\n\"unknown\"\n}\n",
+        ),
+        (
+            "str-element-array",
+            "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nif 0 < snapshot.names.len() {\nreturn \"found\"\n}\n\"unknown\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let cross_module = run_check(
+        "use acme:empty/model.{Snap}\npub fn f(snapshot: Snap) -> Str {\nif 0 < snapshot.sites.len() {\nreturn \"found\"\n}\n\"unknown\"\n}\n",
+        "",
+        &[(
+            "src/model.sai",
+            "pub type Site { id: U32, name: Str }\npub type Snap { sites: Array<Site, 4> }\n",
+        )],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&cross_module.stdout);
+    assert!(
+        cross_module.status.success(),
+        "cross-module array fields should key len receivers: {stdout}"
+    );
+
+    let array_is_empty = run_check(
+        "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nif snapshot.names.is_empty() {\nreturn \"empty\"\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated(
+        &array_is_empty,
+        "arrays expose len but not is_empty in the core library",
+    );
+
+    let comparison_mismatch = run_check(
+        "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nif snapshot.names.len() == \"x\" {\nreturn \"found\"\n}\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&comparison_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `USize`, found `Str`"),
+        "a string comparison against an array length should diagnose exactly: {stdout}"
+    );
+
+    let annotation_mismatch = run_check(
+        "pub type Snap { names: Array<Str, 4> }\npub fn f(snapshot: Snap) -> Str {\nlet count: U32 = snapshot.names.len()\n\"unknown\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&annotation_mismatch.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `U32`, found `USize`"),
+        "an array length should keep its exact USize type: {stdout}"
+    );
+}
