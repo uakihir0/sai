@@ -46202,3 +46202,69 @@ fn indexed_array_assignments_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn indexed_composite_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-copy-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nlet pair = items[0]\nitems[1] = pair\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-row-to-row-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0] = items[1]\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>, flag: Bool) -> Str {\nif flag {\nitems[0] = items[1]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nominal-copy-assignment",
+            "type P { x: I32 }\npub fn f(var items: Array<P, 2>) -> Str {\nlet item = items[0]\nitems[1] = item\n\"done\"\n}\n",
+        ),
+        (
+            "nominal-row-to-row-assignment",
+            "type P { x: I32 }\npub fn f(var items: Array<P, 2>) -> Str {\nitems[0] = items[1]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "tuple-element-mismatch",
+            "pub fn f(var items: Array<(U32, Bool), 2>, other: Array<(I32, Bool), 2>) -> Str {\nitems[0] = other[0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `(U32, Bool)`, found `(I32, Bool)`",
+        ),
+        (
+            "tuple-arity-mismatch",
+            "pub fn f(var items: Array<(I32, Bool), 2>, other: Array<(I32,), 2>) -> Str {\nitems[0] = other[0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `(I32, Bool)`, found `(I32,)`",
+        ),
+        (
+            "nominal-type-mismatch",
+            "type P { x: I32 }\ntype Q { x: I32 }\npub fn f(var items: Array<P, 2>, other: Array<Q, 2>) -> Str {\nitems[0] = other[0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `P`, found `Q`",
+        ),
+        (
+            "composite-scalar-mismatch",
+            "pub fn f(var items: Array<(I32, Bool), 2>, scalars: Array<I32, 2>) -> Str {\nitems[0] = scalars[0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `(I32, Bool)`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
