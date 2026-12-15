@@ -58542,40 +58542,52 @@ fn push_numeric_composite_use_constraint(
         return;
     }
 
-    // Arithmetic preserves the numeric operand type through the expression
-    // tree, so an exact expectation on the whole expression constrains a
-    // projected composite leaf inside it (`var x: I32 = pair.0 + 1`).
-    // Logical operators do not propagate their result type to operands;
-    // comparison operands receive peer constraints in the collector rather
-    // than through this result-expectation recursion.
-    let sai_ty::typeck::body::CompositeBindingShape::Primitive(_) = expected else {
-        return;
-    };
-    match expression.kind {
-        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
-            push_numeric_composite_use_constraint(
-                constraints,
-                candidate_bindings,
-                operand,
-                expected,
-                locals,
-                inputs,
-            );
-        }
-        ExprKind::Binary(operator, left, right)
-            if homogeneous_operand_constraint_binop(operator) =>
-        {
-            for operand in [left, right] {
+    // Composite expectations decompose structurally through tuple and
+    // array literals. Array length mismatches do not affect the homogeneous
+    // element type; tuple literals recurse only when their arity matches so
+    // positional leaves remain aligned.
+    match (expected, expression.kind) {
+        (
+            sai_ty::typeck::body::CompositeBindingShape::Tuple(expected_elements),
+            ExprKind::Tuple(elements),
+        ) if expected_elements.len() == elements.len() => {
+            for (expected_element, element) in expected_elements.iter().zip(elements.iter()) {
                 push_numeric_composite_use_constraint(
                     constraints,
                     candidate_bindings,
-                    operand,
-                    expected,
+                    element,
+                    expected_element,
                     locals,
                     inputs,
                 );
             }
+            return;
         }
+        (
+            sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: expected_element,
+                ..
+            },
+            ExprKind::Array(elements),
+        ) => {
+            for element in elements {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    element,
+                    expected_element,
+                    locals,
+                    inputs,
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // Result expectations propagate through control-flow expressions for
+    // primitive and composite shapes alike.
+    match expression.kind {
         ExprKind::Block(block) => {
             if let Some(tail) = block.tail {
                 push_numeric_composite_use_constraint(
@@ -58616,6 +58628,43 @@ fn push_numeric_composite_use_constraint(
                     constraints,
                     candidate_bindings,
                     arm.body,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        _ => {}
+    }
+
+    // Arithmetic preserves the numeric operand type through the expression
+    // tree, so an exact primitive expectation on the whole expression
+    // constrains a projected composite leaf inside it
+    // (`var x: I32 = pair.0 + 1`). Logical operators do not propagate their
+    // result type to operands; comparison operands receive peer constraints
+    // in the collector rather than through this result-expectation recursion.
+    let sai_ty::typeck::body::CompositeBindingShape::Primitive(_) = expected else {
+        return;
+    };
+    match expression.kind {
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
+            push_numeric_composite_use_constraint(
+                constraints,
+                candidate_bindings,
+                operand,
+                expected,
+                locals,
+                inputs,
+            );
+        }
+        ExprKind::Binary(operator, left, right)
+            if homogeneous_operand_constraint_binop(operator) =>
+        {
+            for operand in [left, right] {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    operand,
                     expected,
                     locals,
                     inputs,

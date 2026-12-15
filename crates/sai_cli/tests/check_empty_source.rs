@@ -47986,3 +47986,29 @@ fn assignment_numeric_composite_constraints_check_in_str_bodies() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn composite_expression_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-literal-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar nested: (I32, Str) = (pair.0, \"x\")\npair.1\n}\n",
+        ),
+        (
+            "array-literal-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar values: Array<I32, 1> = [pair.0]\npair.1\n}\n",
+        ),
+        (
+            "nested-composite-literal-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar nested: (Array<I32, 1>, Str) = ([pair.0], \"x\")\npair.1\n}\n",
+        ),
+        (
+            "if-composite-annotation",
+            "pub fn f(c: Bool) -> Str {\nlet pair = (1, \"x\")\nvar nested: (I32, Str) = if c {\n(pair.0, \"x\")\n} else {\n(2, \"y\")\n}\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
