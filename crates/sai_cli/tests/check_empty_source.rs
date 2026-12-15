@@ -47450,3 +47450,53 @@ fn composite_if_branch_statements_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_block_expressions_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "annotated-tuple-block",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = {\nlet x = 1\n(x, true)\n}\nvar y: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "annotated-array-block",
+            "pub fn f() -> Str {\nlet xs: Array<I32, 2> = {\nlet x: I32 = 1\n[x, 2]\n}\nvar y: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+        (
+            "record-block",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet p: P = {\nlet x = 1\nP(x: x)\n}\nvar y: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "composite-block-call-argument",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take({\nlet x = 1\n(x, true)\n})\n\"done\"\n}\n",
+        ),
+        (
+            "composite-block-assignment",
+            "pub fn f() -> Str {\nvar pair: (I32, Bool) = (0, false)\npair = {\nlet x = 1\n(x, true)\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "block-tail-mismatch",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = {\nlet x: Bool = true\n(x, true)\n}\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "block-statement-mismatch",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = {\nlet x: I32 = true\n(x, true)\n}\n\"done\"\n}\n",
+            "expected `I32`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}

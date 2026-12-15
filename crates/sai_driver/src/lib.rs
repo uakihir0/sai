@@ -38786,13 +38786,13 @@ fn str_exact_composite_literal_element_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// Validate one branch block of a composite `if` expression. Purely local
-// `let`, assert, and assignment statements validate through the ordinary
-// statement walk; their bindings remain visible to the branch tail, while
-// literal defaulting stays open until that tail applies the composite
-// shape's constraints.
+// Validate one composite block expression. Purely local `let`, assert,
+// and assignment statements validate through the ordinary statement walk;
+// their bindings remain visible to the block tail, while literal
+// defaulting stays open until that tail applies the composite shape's
+// constraints.
 #[allow(clippy::too_many_arguments)]
-fn str_composite_if_branch_block_diagnostics(
+fn str_composite_block_diagnostics(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     block: &sai_hir::expressions::Block<'_>,
@@ -38925,7 +38925,7 @@ fn str_composite_if_expression_diagnostics(
     else {
         return Ok(None);
     };
-    let Some(mut then_diagnostics) = str_composite_if_branch_block_diagnostics(
+    let Some(mut then_diagnostics) = str_composite_block_diagnostics(
         owner,
         return_ty,
         then,
@@ -38944,7 +38944,7 @@ fn str_composite_if_expression_diagnostics(
     };
     diagnostics.append(&mut then_diagnostics);
     let else_diagnostics = match els.kind {
-        ExprKind::Block(block) => str_composite_if_branch_block_diagnostics(
+        ExprKind::Block(block) => str_composite_block_diagnostics(
             owner,
             return_ty,
             block,
@@ -39002,6 +39002,23 @@ fn str_tuple_literal_element_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if let ExprKind::Block(block) = element.kind {
+        return str_composite_block_diagnostics(
+            owner,
+            return_ty,
+            block,
+            expected_shape,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
+    }
+
     if matches!(element.kind, ExprKind::If { .. }) {
         return str_composite_if_expression_diagnostics(
             owner,
@@ -49292,7 +49309,7 @@ fn str_exact_composite_assignment_diagnostics(
             shape
         } else if matches!(
             rhs.kind,
-            ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::If { .. }
+            ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::If { .. } | ExprKind::Block(_)
         ) && matches!(
             expected_shape,
             sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
