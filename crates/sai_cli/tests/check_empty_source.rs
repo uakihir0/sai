@@ -47399,3 +47399,54 @@ fn composite_if_initializers_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_if_branch_statements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-if-branch-lets",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nlet x = 1\n(x, true)\n} else {\nlet x = 2\n(x, false)\n}\nvar y: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "array-if-branch-statements",
+            "pub fn f(c: Bool) -> Str {\nlet xs: Array<I32, 2> = if c {\nlet x: I32 = 1\nlet y: I32 = 2\n[x, y]\n} else {\n[3, 4]\n}\nvar z: I32 = xs[1]\n\"done\"\n}\n",
+        ),
+        (
+            "record-if-branch-constructor",
+            "type P { x: I32 }\npub fn f(c: Bool) -> Str {\nlet p: P = if c {\nlet x: I32 = 1\nP(x: x)\n} else {\nP(x: 2)\n}\nvar y: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "branch-assert-statement",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nassert(c)\n(1, true)\n} else {\n(2, false)\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "branch-statement-literal-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nlet x: I32 = true\n(x, true)\n} else {\n(2, false)\n}\n\"done\"\n}\n",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "branch-tail-binding-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nlet x: Bool = true\n(x, true)\n} else {\n(2, false)\n}\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "unused-branch-literal-defaults",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nlet x = 18446744073709551615\n(1, true)\n} else {\n(2, false)\n}\n\"done\"\n}\n",
+            "integer literal is out of range for `I64`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
