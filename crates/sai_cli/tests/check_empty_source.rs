@@ -48825,3 +48825,87 @@ fn resolved_literal_variable_assignments_check_in_str_bodies() {
         "wrong-kind literal assignment should diagnose without a gate: {stdout}"
     );
 }
+
+#[test]
+fn arithmetic_comparison_operands_check_in_str_conditions() {
+    for (label, source) in [
+        (
+            "arithmetic-left",
+            "pub fn f(n: I32) -> Str {\nif n + 1 > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+        (
+            "arithmetic-both-sides",
+            "pub fn f(a: I32, b: I32) -> Str {\nif a + 1 < b - 2 {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+        ),
+        (
+            "float-arithmetic",
+            "pub fn f(x: F64) -> Str {\nif x + 1.5 > 0.0 {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+        ),
+        (
+            "bitwise-operand",
+            "pub fn f(n: I32) -> Str {\nif n & 3 == 1 {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+        ),
+        (
+            "shift-operand",
+            "pub fn f(n: I32) -> Str {\nif n << 2 > 8 {\n\"big\"\n} else {\"small\"\n}\n}\n",
+        ),
+        (
+            "nested-comparison-operand",
+            "pub fn f(a: I32, b: I32) -> Str {\nif (a < b) == true {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+        ),
+        (
+            "logical-operand",
+            "pub fn f(a: Bool, b: Bool) -> Str {\nif (a and b) == true {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+        ),
+        (
+            "call-in-arithmetic",
+            "pub fn give() -> I32 { 5 }\npub fn f(n: I32) -> Str {\nif n + give() > 0 {\n\"pos\"\n} else {\"other\"\n}\n}\n",
+        ),
+        (
+            "literal-seed-pins-through-comparison",
+            "pub fn f(n: I32) -> Str {\nvar i = 0\nwhile i + 1 < n {\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "literal-seed-pins-reversed",
+            "pub fn f(n: I32) -> Str {\nvar i = 0\nif n > i + 1 {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Diagnostics inside arithmetic operands match the primitive kernel:
+    // a literal the comparison pin pushes out of range, an operator the
+    // operand type does not support, and a logical operand of the wrong
+    // type all report rather than gate.
+    for (label, source, code) in [
+        (
+            "pin-pushes-literal-out-of-range",
+            "pub fn f(n: I8) -> Str {\nvar i = 0\nif i + 200 < n {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "float-remainder-operator",
+            "pub fn f(x: F64) -> Str {\nif x % 2.0 > 0.0 {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+            "OPERATOR_NOT_SUPPORTED",
+        ),
+        (
+            "logical-operand-type",
+            "pub fn f(n: I32) -> Str {\nif (n and true) == true {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "arithmetic-against-bool",
+            "pub fn f(n: I32) -> Str {\nif n + 1 > true {\n\"yes\"\n} else {\"no\"\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose {code} without a gate: {stdout}"
+        );
+    }
+}
