@@ -48073,3 +48073,42 @@ fn index_numeric_composite_constraints_check_in_str_bodies() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn enum_constructor_bindings_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "unit-variant-binding",
+            "enum E { A, B }\npub fn f() -> Str {\nlet value = E.A\n\"done\"\n}\n",
+        ),
+        (
+            "unit-variant-copy",
+            "enum E { A, B }\npub fn f() -> Str {\nlet value = E.A\nlet copy = value\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-variant-binding",
+            "enum E { V(I32), W }\npub fn f() -> Str {\nlet value = E.V(1)\n\"done\"\n}\n",
+        ),
+        (
+            "record-variant-binding",
+            "enum E { V(x: I32), W }\npub fn f() -> Str {\nlet value = E.V(x: 1)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "enum E { V(I32), W }\npub fn f() -> Str {\nlet value = E.V(true)\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("expected `I32`, found `Bool`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a payload mismatch should diagnose without a gate: {stdout}"
+    );
+}

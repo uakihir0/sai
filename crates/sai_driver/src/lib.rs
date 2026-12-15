@@ -18695,6 +18695,7 @@ fn check_function_body_primitive_local_block(
                             ExprKind::Lit(Lit::Bool(_) | Lit::Byte(_) | Lit::Char(_) | Lit::Str(_))
                                 | ExprKind::FormatString(_)
                                 | ExprKind::Path(_)
+                                | ExprKind::Field { .. }
                                 | ExprKind::Call { .. }
                                 | ExprKind::Tuple(_)
                                 | ExprKind::Array(_)
@@ -38755,12 +38756,12 @@ fn str_record_constructor_diagnostics(
 }
 
 // Validate an unannotated local whose initializer is a scan-keyed record
-// constructor. The constructor itself supplies the expected nominal
+// or enum constructor. The constructor itself supplies the expected nominal
 // identity, so unlike annotated positions there is no separate shape to
 // compare; the binding's exact shape is seeded scan-side for copies and
 // projections.
 #[allow(clippy::too_many_arguments)]
-fn str_unannotated_record_constructor_init(
+fn str_unannotated_constructor_init(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     init: &HirExpr<'_>,
@@ -38774,7 +38775,19 @@ fn str_unannotated_record_constructor_init(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     let ExprKind::Call { args, base, .. } = init.kind else {
-        return Ok(None);
+        return str_unannotated_enum_constructor_init(
+            owner,
+            return_ty,
+            init,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
     };
     let Some(site) = inputs
         .record_constructor_sites
@@ -38782,7 +38795,19 @@ fn str_unannotated_record_constructor_init(
         .as_ref()
         .and_then(|sites| sites.get(&init.hir_id).cloned())
     else {
-        return Ok(None);
+        return str_unannotated_enum_constructor_init(
+            owner,
+            return_ty,
+            init,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
     };
     str_record_constructor_diagnostics(
         owner,
@@ -38791,6 +38816,68 @@ fn str_unannotated_record_constructor_init(
         args,
         base,
         site.def,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
+// Validate an unannotated local whose initializer constructs an enum.
+// Unit variants have no interior to validate; payload variants reuse the
+// exact nominal-element walker with the constructor's own identity as the
+// expectation, so payload leaves diagnose without inventing a second type
+// inference path. The scan seeds the binding's nominal shape separately.
+#[allow(clippy::too_many_arguments)]
+fn str_unannotated_enum_constructor_init(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if matches!(init.kind, ExprKind::Path(_) | ExprKind::Field { .. })
+        && inputs
+            .enum_unit_variant_sites
+            .borrow()
+            .as_ref()
+            .is_some_and(|sites| sites.contains_key(&init.hir_id))
+    {
+        return Ok(Some(Vec::new()));
+    }
+    if !matches!(init.kind, ExprKind::Call { .. }) {
+        return Ok(None);
+    }
+    let def = inputs
+        .enum_tuple_variant_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&init.hir_id).map(|(def, _)| *def))
+        .or_else(|| {
+            inputs
+                .enum_record_variant_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&init.hir_id).map(|(def, _)| *def))
+        });
+    let Some(def) = def else {
+        return Ok(None);
+    };
+    str_exact_composite_literal_element_diagnostics(
+        owner,
+        return_ty,
+        init,
+        &sai_ty::typeck::body::CompositeBindingShape::Nominal(def),
         locals,
         str_bindings,
         type_paths,
@@ -46518,7 +46605,7 @@ fn check_function_str_local_block(
             return Ok(None);
         }
         if ty.is_none()
-            && let Some(mut constructor_diagnostics) = str_unannotated_record_constructor_init(
+            && let Some(mut constructor_diagnostics) = str_unannotated_constructor_init(
                 owner,
                 return_ty,
                 init,
@@ -51137,20 +51224,19 @@ fn str_stmt_block_unit_with_bindings(
                     return Ok(None);
                 }
                 if ty.is_none()
-                    && let Some(mut constructor_diagnostics) =
-                        str_unannotated_record_constructor_init(
-                            owner,
-                            return_ty,
-                            init,
-                            locals,
-                            &inner_bindings,
-                            type_paths,
-                            symbols,
-                            inputs,
-                            snapshot,
-                            target_cfg,
-                            call_signatures,
-                        )?
+                    && let Some(mut constructor_diagnostics) = str_unannotated_constructor_init(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        &inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
                 {
                     let PatKind::Binding {
                         mode:
@@ -51914,20 +52000,19 @@ fn str_loop_level_block(
                     return Ok(None);
                 }
                 if ty.is_none()
-                    && let Some(mut constructor_diagnostics) =
-                        str_unannotated_record_constructor_init(
-                            owner,
-                            return_ty,
-                            init,
-                            locals,
-                            str_bindings,
-                            type_paths,
-                            symbols,
-                            inputs,
-                            snapshot,
-                            target_cfg,
-                            call_signatures,
-                        )?
+                    && let Some(mut constructor_diagnostics) = str_unannotated_constructor_init(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
                 {
                     let PatKind::Binding {
                         mode:
