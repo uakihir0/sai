@@ -42920,7 +42920,7 @@ fn check_function_str_local_block(
         // immutable place reports ASSIGN_TO_IMMUTABLE while the right
         // side still checks against the place family.
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
-            if let Some(mut array_diagnostics) = str_indexed_array_projection_assignment(
+            if let Some(mut array_diagnostics) = str_indexed_composite_projection_assignment(
                 owner,
                 return_ty,
                 lhs,
@@ -43013,7 +43013,7 @@ fn check_function_str_local_block(
                     .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
                 let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
                 let expected_family = place_resolved.unwrap_or(entry.family);
-                if let Some(mut array_diagnostics) = str_exact_array_assignment_diagnostics(
+                if let Some(mut array_diagnostics) = str_exact_composite_assignment_diagnostics(
                     owner,
                     return_ty,
                     lhs,
@@ -47997,12 +47997,63 @@ fn str_block_diverges(block: &sai_hir::expressions::Block<'_>) -> bool {
         || block.tail.is_some_and(|tail| str_expr_diverges(tail))
 }
 
-// Exact-array assignment validation shared by the top-level and nested
-// `-> Str` walkers. Unlike the length-erasing family marker, the scan's
-// composite shape proves the full array type; mismatches mirror the
-// primitive walker's independent length and element diagnostics.
+// User-facing composite shape text for exact assignment diagnostics.
+// Nominal shapes carry only their `DefId`; recover a declared record
+// name from the local or foreign scans when one is visible, falling back
+// to the opaque nominal wording used by the underlying kernel shapes.
+fn composite_assignment_shape_display(
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+) -> String {
+    use sai_ty::typeck::body::CompositeBindingShape;
+    match shape {
+        CompositeBindingShape::Primitive(primitive) => const_primitive_name(*primitive).to_string(),
+        CompositeBindingShape::Str => "Str".to_owned(),
+        CompositeBindingShape::Nominal(def) => {
+            let local_name = inputs.record_type_defs.borrow().as_ref().and_then(|defs| {
+                defs.iter()
+                    .find_map(|(name, record_def)| (record_def == def).then(|| name.clone()))
+            });
+            local_name
+                .or_else(|| {
+                    inputs
+                        .foreign_record_scans
+                        .borrow()
+                        .as_ref()
+                        .and_then(|foreign| foreign.get(def))
+                        .map(|scan| scan.declared_name.clone())
+                })
+                .unwrap_or_else(|| "nominal".to_owned())
+        }
+        CompositeBindingShape::Tuple(elements) => {
+            let rendered = elements
+                .iter()
+                .map(|element| composite_assignment_shape_display(element, inputs))
+                .collect::<Vec<_>>();
+            if rendered.len() == 1 {
+                format!("({},)", rendered[0])
+            } else {
+                format!("({})", rendered.join(", "))
+            }
+        }
+        CompositeBindingShape::Array { elem, len } => {
+            format!(
+                "Array<{}, {}>",
+                composite_assignment_shape_display(elem, inputs),
+                len
+            )
+        }
+    }
+}
+
+// Exact-composite assignment validation shared by the top-level and
+// nested `-> Str` walkers. Unlike the length-erasing family marker, the
+// scan's composite shape proves full array, tuple, and nominal identity.
+// Array mismatches mirror the primitive walker's independent length and
+// element diagnostics; other exact composite mismatches report their
+// rendered shapes.
 #[allow(clippy::too_many_arguments)]
-fn str_exact_array_assignment_diagnostics(
+fn str_exact_composite_assignment_diagnostics(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     lhs: &HirExpr<'_>,
@@ -48017,11 +48068,19 @@ fn str_exact_array_assignment_diagnostics(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     let (Some(expected_shape), Some(rhs_shape)) = (
-        str_array_expression_shape(lhs, locals, inputs),
-        str_array_expression_shape(rhs, locals, inputs),
+        str_composite_expression_shape(lhs, locals, inputs),
+        str_composite_expression_shape(rhs, locals, inputs),
     ) else {
         return Ok(None);
     };
+    if !matches!(
+        expected_shape,
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+    ) {
+        return Ok(None);
+    }
     let mut diagnostics = Vec::new();
     for operand in [lhs, rhs] {
         let Some(mut operand_index_diagnostics) = str_indexed_place_index_diagnostics(
@@ -48042,7 +48101,7 @@ fn str_exact_array_assignment_diagnostics(
         };
         diagnostics.append(&mut operand_index_diagnostics);
     }
-    let (
+    if let (
         sai_ty::typeck::body::CompositeBindingShape::Array {
             elem: expected_elem,
             len: expected_len,
@@ -48052,21 +48111,34 @@ fn str_exact_array_assignment_diagnostics(
             len: rhs_len,
         },
     ) = (&expected_shape, &rhs_shape)
-    else {
-        return Ok(None);
-    };
-    if expected_len != rhs_len {
-        diagnostics.push(const_literal_diagnostic(
-            owner.id,
-            inputs,
-            snapshot,
-            rhs.span,
-            sai_diagnostics::Code::ArrayLengthMismatch,
-            format!("expected array length {expected_len}, found {rhs_len}"),
-            "array length mismatch",
-        )?);
-    }
-    if expected_elem != rhs_elem {
+    {
+        if expected_len != rhs_len {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                rhs.span,
+                sai_diagnostics::Code::ArrayLengthMismatch,
+                format!("expected array length {expected_len}, found {rhs_len}"),
+                "array length mismatch",
+            )?);
+        }
+        if expected_elem != rhs_elem {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                rhs.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!(
+                    "expected `{}`, found `{}`",
+                    composite_assignment_shape_display(expected_elem, inputs),
+                    composite_assignment_shape_display(rhs_elem, inputs)
+                ),
+                "type mismatch",
+            )?);
+        }
+    } else if expected_shape != rhs_shape {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
             inputs,
@@ -48075,8 +48147,8 @@ fn str_exact_array_assignment_diagnostics(
             sai_diagnostics::Code::TypeMismatch,
             format!(
                 "expected `{}`, found `{}`",
-                composite_binding_shape_display(expected_elem),
-                composite_binding_shape_display(rhs_elem)
+                composite_assignment_shape_display(&expected_shape, inputs),
+                composite_assignment_shape_display(&rhs_shape, inputs)
             ),
             "type mismatch",
         )?);
@@ -48084,13 +48156,13 @@ fn str_exact_array_assignment_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// A whole-array assignment whose left side is reached through indexing,
-// such as `rows[0] = row`. The exact-shape assignment checker validates
-// both projection chains and compares length plus element identity; this
-// wrapper adds the root binding's mutability rule, mirroring scalar
-// projection assignment.
+// A whole-composite assignment whose left side is reached through
+// indexing, such as `rows[0] = row` or `pairs[0] = pair`. The exact-shape
+// assignment checker validates both projection chains and compares array,
+// tuple, or nominal identity; this wrapper adds the root binding's
+// mutability rule, mirroring scalar projection assignment.
 #[allow(clippy::too_many_arguments)]
-fn str_indexed_array_projection_assignment(
+fn str_indexed_composite_projection_assignment(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     lhs: &HirExpr<'_>,
@@ -48110,7 +48182,7 @@ fn str_indexed_array_projection_assignment(
     let Some(root_binding) = str_projection_place_root_binding(lhs, locals, inputs) else {
         return Ok(None);
     };
-    let Some(mut diagnostics) = str_exact_array_assignment_diagnostics(
+    let Some(mut diagnostics) = str_exact_composite_assignment_diagnostics(
         owner,
         return_ty,
         lhs,
@@ -48255,7 +48327,7 @@ fn str_nested_local_assignment(
         if entry.family == "`!`" {
             return Ok(None);
         }
-        if let Some(mut array_diagnostics) = str_exact_array_assignment_diagnostics(
+        if let Some(mut array_diagnostics) = str_exact_composite_assignment_diagnostics(
             owner,
             return_ty,
             lhs,
@@ -49011,7 +49083,7 @@ fn str_stmt_block_unit(
                 );
             }
             sai_hir::expressions::StmtKind::Assign { lhs, rhs } => {
-                if let Some(mut array_diagnostics) = str_indexed_array_projection_assignment(
+                if let Some(mut array_diagnostics) = str_indexed_composite_projection_assignment(
                     owner,
                     return_ty,
                     lhs,
@@ -49160,7 +49232,7 @@ fn str_loop_level_block(
     let mut any_break = false;
     for stmt in block.stmts {
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
-            if let Some(mut array_diagnostics) = str_indexed_array_projection_assignment(
+            if let Some(mut array_diagnostics) = str_indexed_composite_projection_assignment(
                 owner,
                 return_ty,
                 lhs,
