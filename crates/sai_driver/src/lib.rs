@@ -16982,6 +16982,13 @@ fn check_function_body_primitive_local_block(
                 // constructed or projected yet, so every use gates.
                 if let Some(def) = resolve_record_type_def(*parameter.ty, type_paths) {
                     nominal_initial_bindings.insert(body_parameter.binding, def);
+                    // Keep the same nominal identity in the exact composite
+                    // table too: tuple/array leaves can then carry record
+                    // parameters without erasing them to opaque scalars.
+                    composite_initial_bindings.insert(
+                        body_parameter.binding,
+                        sai_ty::typeck::body::CompositeBindingShape::Nominal(def),
+                    );
                     if nominal_instantiation_partial_eq_evidence(
                         def,
                         inputs,
@@ -21525,15 +21532,41 @@ fn check_function_body_primitive_local_block(
                                 };
                                 record_name
                             }
-                        } else if let ExprKind::Field { .. } | ExprKind::Index(..) = base.kind {
+                        } else if matches!(
+                            base.kind,
+                            ExprKind::Field { .. }
+                                | ExprKind::Index(..)
+                                | ExprKind::TupleField { .. }
+                        ) {
                             // `o.inner.x` — a chained projection reads through
                             // the inner projection's nominal record type
                             // (spec 6.7.1). The scan runs to a fixpoint, so
                             // the inner entry is present regardless of visit
                             // order. An indexed base (`xs[0].x`) reads the
-                            // same nominal entry the array-element scan keys.
-                            let Some(inner_def) = merged_nominal_fields.get(&base.hir_id) else {
-                                return;
+                            // same nominal entry the array-element scan keys;
+                            // a tuple-projection base (`pair.0.x`) reads the
+                            // exact tuple leaf shape instead.
+                            let inner_def = if matches!(base.kind, ExprKind::TupleField { .. }) {
+                                let Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                    inner_def,
+                                )) = composite_shape_of_projection_expression(
+                                    base,
+                                    locals,
+                                    inputs,
+                                    &composite_initial_bindings,
+                                    &merged_array_field_projections,
+                                    direct_call_signatures,
+                                )
+                                else {
+                                    return;
+                                };
+                                inner_def
+                            } else {
+                                let Some(inner_def) = merged_nominal_fields.get(&base.hir_id)
+                                else {
+                                    return;
+                                };
+                                *inner_def
                             };
                             let Some(record_name) = inputs
                                 .record_type_defs
@@ -21541,11 +21574,11 @@ fn check_function_body_primitive_local_block(
                                 .as_ref()
                                 .and_then(|defs| {
                                     defs.iter().find_map(|(name, def)| {
-                                        (*def == *inner_def && records.contains_key(name.as_str()))
+                                        (*def == inner_def && records.contains_key(name.as_str()))
                                             .then(|| name.clone())
                                     })
                                 })
-                                .or_else(|| foreign_record_projection_key(inputs, *inner_def))
+                                .or_else(|| foreign_record_projection_key(inputs, inner_def))
                             else {
                                 return;
                             };
@@ -38414,6 +38447,27 @@ fn str_exact_composite_literal_element_diagnostics(
     let Some(actual_shape) =
         str_composite_expression_shape(element, locals, inputs, call_signatures)
     else {
+        // A scalar path is still a certain mismatch against the composite
+        // leaf. Exact composite paths take the shape comparison above; this
+        // fallback only keeps the family-only scalar fact from falling back
+        // to the whole-body gate.
+        if matches!(element.kind, ExprKind::Path(_)) {
+            if let Some(entry) = str_binding_entry(element, locals, str_bindings, inputs) {
+                return Ok(Some(vec![const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    element.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected `{}`, found {}",
+                        composite_assignment_shape_display(expected_shape, inputs),
+                        entry.family
+                    ),
+                    "type mismatch",
+                )?]));
+            }
+        }
         return Ok(None);
     };
     let Some(mut diagnostics) = str_indexed_place_index_diagnostics(

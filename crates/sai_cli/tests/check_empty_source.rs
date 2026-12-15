@@ -44532,6 +44532,10 @@ fn projection_places_assign_in_str_bodies() {
             "pub type Snap { count: I32 }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.count += 1\n\"done\"\n}\n",
         ),
         (
+            "copied-record-field-compound-assignment",
+            "pub type Snap { count: I32 }\npub fn f(snapshot: Snap) -> Str {\nvar updated = snapshot\nupdated.count += 1\n\"done\"\n}\n",
+        ),
+        (
             "nested-field-chain",
             "pub type Inner { count: I32 }\npub type Outer { inner: Inner }\npub fn f(var outer: Outer) -> Str {\nouter.inner.count += 1\n\"done\"\n}\n",
         ),
@@ -44635,26 +44639,15 @@ fn projection_places_assign_in_str_bodies() {
         "a record-field shift count should diagnose exactly: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "pub type Snap { text: Str }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.text += \"x\"\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "Str compound assignment remains outside the scalar-operator slice",
+    for (output, context) in [(
+        run_check(
+            "pub type Snap { text: Str }\npub fn f(var snapshot: Snap) -> Str {\nsnapshot.text += \"x\"\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "pub type Snap { count: I32 }\npub fn f(snapshot: Snap) -> Str {\nvar updated = snapshot\nupdated.count += 1\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "record-copy bindings remain outside this statement slice",
-        ),
-    ] {
+        "Str compound assignment remains outside the scalar-operator slice",
+    )] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
@@ -46746,6 +46739,52 @@ fn composite_tuple_literal_elements_check_in_str_bodies() {
             "fn make(x: I32) -> (Bool, Str) {\n(true, \"text\")\n}\npub fn f() -> Str {\nlet pair: (I32, (Bool, Str)) = (1, make(true))\n\"done\"\n}\n",
             "TYPE_MISMATCH",
             "expected `I32`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn nominal_tuple_elements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "nominal-element-parameter",
+            "type P { x: I32 }\npub fn f(p: P) -> Str {\nlet pair: (P, Bool) = (p, true)\nvar x: I32 = pair.0.x\n\"done\"\n}\n",
+        ),
+        (
+            "copied-tuple-nominal-element",
+            "type P { x: I32 }\npub fn f(p: P) -> Str {\nlet pair: (P, Bool) = (p, true)\nlet copy = pair\nvar x: I32 = copy.0.x\n\"done\"\n}\n",
+        ),
+        (
+            "nested-nominal-element",
+            "type P { x: I32 }\npub fn f(p: P) -> Str {\nlet pair: (I32, (P, Bool)) = (1, (p, true))\nvar x: I32 = pair.1.0.x\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "nominal-element-type-mismatch",
+            "type P { x: I32 }\ntype Q { x: I32 }\npub fn f(q: Q) -> Str {\nlet pair: (P, Bool) = (q, true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `P`, found `Q`",
+        ),
+        (
+            "scalar-element-type-mismatch",
+            "type P { x: I32 }\npub fn f(x: I32) -> Str {\nlet pair: (P, Bool) = (x, true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `P`, found `I32`",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
