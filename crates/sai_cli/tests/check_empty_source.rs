@@ -47130,3 +47130,105 @@ fn nominal_composite_equality_checks_in_str_bodies() {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
+
+#[test]
+fn record_constructor_elements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "annotated-record-constructor",
+            "type P { x: I32 }\npub fn f() -> Str {\nvar p: P = P(x: 1)\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-constructor-element",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet pair: (P, I32) = (P(x: 1), 2)\n\"done\"\n}\n",
+        ),
+        (
+            "array-constructor-element",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet items: Array<P, 2> = [P(x: 1), P(x: 2)]\n\"done\"\n}\n",
+        ),
+        (
+            "constructor-call-argument",
+            "type P { x: I32 }\nfn take(p: P) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take(P(x: 1))\n\"done\"\n}\n",
+        ),
+        (
+            "record-path-call-argument",
+            "type P { x: I32 }\nfn take(p: P) -> Bool {\ntrue\n}\npub fn f(p: P) -> Str {\nvar ok: Bool = take(p)\n\"done\"\n}\n",
+        ),
+        (
+            "nested-record-constructor-field",
+            "type Inner { x: I32 }\ntype Outer { inner: Inner, label: Str }\npub fn f() -> Str {\nvar outer: Outer = Outer(inner: Inner(x: 1), label: \"ok\")\n\"done\"\n}\n",
+        ),
+        (
+            "composite-record-field",
+            "type P { pair: (I32, Bool), xs: Array<U8, 2> }\npub fn f() -> Str {\nvar p: P = P(pair: (1, true), xs: [1, 2])\n\"done\"\n}\n",
+        ),
+        (
+            "functional-update-base",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nlet base: P = P(x: 1, y: 2)\nvar updated: P = P(x: 3, ..base)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "constructor-field-type-mismatch",
+            "type P { x: I32 }\npub fn f() -> Str {\nvar p: P = P(x: true)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "constructor-field-range-mismatch",
+            "type P { x: U8 }\npub fn f() -> Str {\nvar p: P = P(x: 300)\n\"done\"\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "nested-constructor-field-type-mismatch",
+            "type Inner { x: I32 }\ntype Outer { inner: Inner, label: Str }\npub fn f() -> Str {\nvar outer: Outer = Outer(inner: Inner(x: true), label: \"ok\")\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "constructor-composite-field-element-mismatch",
+            "type P { pair: (I32, Bool) }\npub fn f() -> Str {\nvar p: P = P(pair: (true, true))\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "wrong-constructor-record",
+            "type P { x: I32 }\ntype Q { x: I32 }\npub fn f() -> Str {\nvar p: P = Q(x: 1)\n\"done\"\n}\n",
+            "expected `P`, found `Q`",
+        ),
+        (
+            "missing-constructor-field",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nvar p: P = P(x: 1)\n\"done\"\n}\n",
+            "missing fields `y`",
+        ),
+        (
+            "unknown-constructor-field",
+            "type P { x: I32 }\npub fn f() -> Str {\nvar p: P = P(x: 1, z: 2)\n\"done\"\n}\n",
+            "unknown record field",
+        ),
+        (
+            "duplicate-constructor-field",
+            "type P { x: I32 }\npub fn f() -> Str {\nvar p: P = P(x: 1, x: 2)\n\"done\"\n}\n",
+            "field is initialized more than once",
+        ),
+        (
+            "unnamed-constructor-field",
+            "type P { x: I32 }\npub fn f() -> Str {\nvar p: P = P(1)\n\"done\"\n}\n",
+            "record constructor arguments must name a field",
+        ),
+        (
+            "redundant-update-base",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nlet base: P = P(x: 1, y: 2)\nvar updated: P = P(x: 3, y: 4, ..base)\n\"done\"\n}\n",
+            "all fields are initialized; the update base is redundant",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
