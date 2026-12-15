@@ -22705,6 +22705,144 @@ fn check_function_body_primitive_local_block(
                         break;
                     }
                 }
+                // Constraint propagation runs before defaults. Any numeric
+                // hole still open at this point has no use-site evidence, so
+                // complete it with the language defaults (`I64`/`F64`) just
+                // like the primitive kernel does at the end of inference.
+                let constructor_tables = ConcreteInferenceConstructorTables {
+                    record_sites: &constructor_sites,
+                    enum_unit_sites: &enum_variant_sites,
+                    enum_tuple_sites: &enum_tuple_variant_sites,
+                    enum_record_sites: &enum_record_variant_sites,
+                };
+                let numeric_candidate_bindings = concrete_inference_inits
+                    .values()
+                    .copied()
+                    .collect::<HashSet<_>>();
+                // Defaults can be the first exact shape on a copy-chain
+                // source. Alternate inference and copy/projection
+                // propagation in a small fixpoint: hash-map iteration order
+                // must not decide whether `let copy = pair` is visible
+                // before a nested composite using `copy` is inferred.
+                loop {
+                    let numeric_constraints = if numeric_candidate_bindings.is_empty() {
+                        Vec::new()
+                    } else {
+                        collect_numeric_composite_use_constraints(
+                            &body.value,
+                            &numeric_candidate_bindings,
+                            locals,
+                            inputs,
+                            type_paths,
+                            symbols,
+                            target_cfg,
+                            direct_call_signatures,
+                            &concrete_inferred_binding_shapes,
+                            &composite_initial_bindings,
+                            &constructor_tables,
+                            &copy_edges,
+                            &numeric_projection_copy_edges,
+                        )
+                    };
+                    let mut changed = false;
+                    for (init_id, binding) in &concrete_inference_inits {
+                        if concrete_inferred_binding_shapes.contains_key(binding) {
+                            continue;
+                        }
+                        let Some(init_expr) = expr_by_hir_id(body_block, *init_id) else {
+                            continue;
+                        };
+                        let mut partial = partial_concrete_literal_composite_shape(
+                            init_expr,
+                            locals,
+                            inputs,
+                            &concrete_inferred_binding_shapes,
+                            direct_call_signatures,
+                            &constructor_tables,
+                        );
+                        apply_numeric_composite_constraints(
+                            *binding,
+                            &mut partial,
+                            &numeric_constraints,
+                        );
+                        let Some(shape) = defaulted_partial_composite_shape(&partial) else {
+                            continue;
+                        };
+                        concrete_inferred_binding_shapes.insert(*binding, shape.clone());
+                        if matches!(
+                            shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                        ) {
+                            composite_initial_bindings.insert(*binding, shape);
+                        }
+                        changed = true;
+                    }
+                    for (source, target) in &copy_edges {
+                        let source_shape = concrete_inferred_binding_shapes
+                            .get(source)
+                            .or_else(|| composite_initial_bindings.get(source))
+                            .cloned();
+                        let Some(shape) = source_shape else {
+                            continue;
+                        };
+                        if !concrete_inferred_binding_shapes.contains_key(target) {
+                            concrete_inferred_binding_shapes.insert(*target, shape.clone());
+                            changed = true;
+                        }
+                        if matches!(
+                            shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                        ) && !composite_initial_bindings.contains_key(target)
+                        {
+                            composite_initial_bindings.insert(*target, shape);
+                            changed = true;
+                        }
+                    }
+                    if !projection_shape_copy_inits.is_empty() {
+                        visit_block_expressions(body_block, &mut |expression| {
+                            if !matches!(
+                                expression.kind,
+                                ExprKind::Index(..) | ExprKind::TupleField { .. }
+                            ) {
+                                return;
+                            }
+                            let Some(binding) = projection_shape_copy_inits.get(&expression.hir_id)
+                            else {
+                                return;
+                            };
+                            if concrete_inferred_binding_shapes.contains_key(binding) {
+                                return;
+                            }
+                            let Some(shape) = composite_shape_of_projection_expression(
+                                expression,
+                                locals,
+                                inputs,
+                                &composite_initial_bindings,
+                                &merged_array_field_projections,
+                                direct_call_signatures,
+                            ) else {
+                                return;
+                            };
+                            concrete_inferred_binding_shapes.insert(*binding, shape.clone());
+                            if matches!(
+                                shape,
+                                sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                    | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                    | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                            ) {
+                                composite_initial_bindings.insert(*binding, shape);
+                            }
+                            changed = true;
+                        });
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -58872,6 +59010,48 @@ fn exact_partial_composite_shape(
             })
         }
         PartialCompositeShape::Numeric(_) | PartialCompositeShape::Unknown => None,
+    }
+}
+
+/// Complete a partial composite shape by applying the language's
+/// numeric-literal defaults: integer holes become `I64` and float holes
+/// become `F64`. This runs only after use constraints have had their
+/// chance to narrow the holes; unknown leaves stay unknown.
+fn defaulted_partial_composite_shape(
+    shape: &PartialCompositeShape,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match shape {
+        PartialCompositeShape::Primitive(primitive) => Some(
+            sai_ty::typeck::body::CompositeBindingShape::Primitive(*primitive),
+        ),
+        PartialCompositeShape::Str => Some(sai_ty::typeck::body::CompositeBindingShape::Str),
+        PartialCompositeShape::Nominal(def) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+        }
+        PartialCompositeShape::Numeric(NumericCompositeLiteralKind::Integer) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                sai_resolve::prelude::PrimTy::I64,
+            ))
+        }
+        PartialCompositeShape::Numeric(NumericCompositeLiteralKind::Float) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                sai_resolve::prelude::PrimTy::F64,
+            ))
+        }
+        PartialCompositeShape::Tuple(elements) => {
+            let elements = elements
+                .iter()
+                .map(defaulted_partial_composite_shape)
+                .collect::<Option<Vec<_>>>()?;
+            Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements))
+        }
+        PartialCompositeShape::Array { elem, len } => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: Box::new(defaulted_partial_composite_shape(elem)?),
+                len: *len,
+            })
+        }
+        PartialCompositeShape::Unknown => None,
     }
 }
 
