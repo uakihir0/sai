@@ -18841,7 +18841,20 @@ fn check_function_body_primitive_local_block(
                                             .unwrap_or(callee_name.as_ref()),
                                     );
                                     if records.contains_key(&normalized) {
-                                        nominal_binding_record_names.insert(binding, normalized);
+                                        nominal_binding_record_names
+                                            .insert(binding, normalized.clone());
+                                        if let Some(def) =
+                                            inputs.record_type_defs.borrow().as_ref().and_then(
+                                                |defs| defs.get(normalized.as_str()).copied(),
+                                            )
+                                        {
+                                            composite_initial_bindings.insert(
+                                                binding,
+                                                sai_ty::typeck::body::CompositeBindingShape::Nominal(
+                                                    def,
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -18849,14 +18862,22 @@ fn check_function_body_primitive_local_block(
                             // Qualified construction `util.Point(...)`: name the
                             // binding after the record's declared name so field
                             // projections resolve (IR-1369).
-                            if let Some(record_name) = inputs
+                            if let Some(site) = inputs
                                 .qualified_constructor_sites
                                 .borrow()
                                 .as_ref()
                                 .and_then(|sites| sites.get(&init.hir_id))
-                                .and_then(|site| foreign_record_projection_key(inputs, site.def))
+                                .cloned()
                             {
-                                nominal_binding_record_names.insert(binding, record_name);
+                                composite_initial_bindings.insert(
+                                    binding,
+                                    sai_ty::typeck::body::CompositeBindingShape::Nominal(site.def),
+                                );
+                                if let Some(record_name) =
+                                    foreign_record_projection_key(inputs, site.def)
+                                {
+                                    nominal_binding_record_names.insert(binding, record_name);
+                                }
                             }
                         }
                     }
@@ -38609,6 +38630,54 @@ fn str_record_constructor_diagnostics(
     Ok(Some(diagnostics))
 }
 
+// Validate an unannotated local whose initializer is a scan-keyed record
+// constructor. The constructor itself supplies the expected nominal
+// identity, so unlike annotated positions there is no separate shape to
+// compare; the binding's exact shape is seeded scan-side for copies and
+// projections.
+#[allow(clippy::too_many_arguments)]
+fn str_unannotated_record_constructor_init(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Call { args, base, .. } = init.kind else {
+        return Ok(None);
+    };
+    let Some(site) = inputs
+        .record_constructor_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&init.hir_id).cloned())
+    else {
+        return Ok(None);
+    };
+    str_record_constructor_diagnostics(
+        owner,
+        return_ty,
+        init,
+        args,
+        base,
+        site.def,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
 // Validate a composite expression used as one tuple-literal element.
 // Tuple literals themselves are handled leaf-wise by the recursive
 // caller; paths, projections, and direct composite-output calls already
@@ -45459,6 +45528,32 @@ fn check_function_str_local_block(
         }) {
             return Ok(None);
         }
+        if ty.is_none()
+            && let Some(mut constructor_diagnostics) = str_unannotated_record_constructor_init(
+                owner,
+                return_ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut constructor_diagnostics);
+            continue;
+        }
         // Composite values cannot join the scalar family walk, but copying
         // one is still exact. Admit the copy statement without seeding a
         // family: the scan's exact composite shape keys projection and
@@ -49910,6 +50005,34 @@ fn str_stmt_block_unit(
                 }) {
                     return Ok(None);
                 }
+                if ty.is_none()
+                    && let Some(mut constructor_diagnostics) =
+                        str_unannotated_record_constructor_init(
+                            owner,
+                            return_ty,
+                            init,
+                            locals,
+                            &inner_bindings,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut constructor_diagnostics);
+                    continue;
+                }
                 // Composite copies are exact even though they seed no
                 // scalar family. Admit the statement so scan-keyed exact
                 // projections and element-agnostic operations can use it;
@@ -50554,6 +50677,34 @@ fn str_loop_level_block(
                     resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
                 }) {
                     return Ok(None);
+                }
+                if ty.is_none()
+                    && let Some(mut constructor_diagnostics) =
+                        str_unannotated_record_constructor_init(
+                            owner,
+                            return_ty,
+                            init,
+                            locals,
+                            str_bindings,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut constructor_diagnostics);
+                    continue;
                 }
                 // Composite copies are exact even though they seed no
                 // scalar family. Admit the statement so scan-keyed exact
