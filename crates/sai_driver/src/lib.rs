@@ -18695,6 +18695,7 @@ fn check_function_body_primitive_local_block(
                             ExprKind::Lit(Lit::Bool(_) | Lit::Byte(_) | Lit::Char(_) | Lit::Str(_))
                                 | ExprKind::FormatString(_)
                                 | ExprKind::Path(_)
+                                | ExprKind::Call { .. }
                                 | ExprKind::Tuple(_)
                                 | ExprKind::Array(_)
                         )
@@ -58125,15 +58126,37 @@ struct ConcreteInferenceConstructorTables<'a> {
     >,
 }
 
+/// Whether an undetermined numeric literal can take this concrete leaf
+/// type. Integer literals do not infer `Byte` in Sai's literal family;
+/// byte values have their own explicit literal form.
+fn numeric_literal_fits_composite_leaf(
+    expression: &HirExpr<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+) -> bool {
+    let sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) = shape else {
+        return false;
+    };
+    match expression.kind {
+        ExprKind::Lit(Lit::Int { .. }) => sai_ty::typeck::literal::is_integer_primitive(*primitive),
+        ExprKind::Lit(Lit::Float { .. }) => matches!(
+            primitive,
+            sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+        ),
+        _ => false,
+    }
+}
+
 /// The exact composite shape of an unannotated concrete expression
-/// whose leaves are already concrete without numeric literal inference.
-/// Integer and floating-point literals stay unknown here: their type is
-/// constraint-dependent, and seeding a default before those constraints
-/// are mirrored would be unsound. Paths read through the scan-local exact
-/// binding table, so concrete copies and annotated scalars can serve as
-/// composite literal leaves. For an array whose later elements are
-/// inconsistent, the first concrete leaf is still a sound recovery
-/// expectation — the element-wise validator reports the mismatch.
+/// whose leaves are already concrete without whole-body numeric literal
+/// inference. Bare integer and floating-point literals stay unknown because
+/// their type is constraint-dependent, and seeding a default before those
+/// constraints are mirrored would be unsound. An array literal may still use
+/// a concrete sibling element as its numeric anchor because array elements
+/// necessarily unify. Paths read through the scan-local exact binding table,
+/// so concrete copies and annotated scalars can serve as composite literal
+/// leaves. For an array whose later elements are inconsistent, the first
+/// concrete leaf is still a sound recovery expectation — the element-wise
+/// validator reports the mismatch.
 fn concrete_literal_composite_shape(
     expression: &HirExpr<'_>,
     locals: &LocalResolution,
@@ -58231,14 +58254,40 @@ fn concrete_literal_composite_shape(
             Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements))
         }
         ExprKind::Array(elements) if !elements.is_empty() => {
-            let elem = concrete_literal_composite_shape(
+            let mut element_shape = concrete_literal_composite_shape(
                 &elements[0],
                 locals,
                 inputs,
                 binding_shapes,
                 call_signatures,
                 constructor_tables,
-            )?;
+            );
+            if element_shape.is_none()
+                && matches!(
+                    elements[0].kind,
+                    ExprKind::Lit(Lit::Int { .. } | Lit::Float { .. })
+                )
+            {
+                // Array elements unify, so a later concrete element is a
+                // sound anchor for leading numeric literals (`[1, x]` at
+                // `x: I32`). This is still local array inference only;
+                // unconstrained `[1, 2]` keeps its literal variables for
+                // the later constraint-inference slice.
+                element_shape = elements[1..].iter().find_map(|element| {
+                    concrete_literal_composite_shape(
+                        element,
+                        locals,
+                        inputs,
+                        binding_shapes,
+                        call_signatures,
+                        constructor_tables,
+                    )
+                    .filter(|shape| numeric_literal_fits_composite_leaf(&elements[0], shape))
+                });
+            }
+            let Some(elem) = element_shape else {
+                return None;
+            };
             for element in &elements[1..] {
                 if concrete_literal_composite_shape(
                     element,
@@ -58249,6 +58298,7 @@ fn concrete_literal_composite_shape(
                     constructor_tables,
                 )
                 .is_none()
+                    && !numeric_literal_fits_composite_leaf(element, &elem)
                 {
                     return None;
                 }
