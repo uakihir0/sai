@@ -39223,6 +39223,57 @@ fn str_tuple_literal_element_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    // `return` diverges with `!`, so it fits every composite branch
+    // shape. The returned value still checks against the surrounding
+    // `-> Str` result exactly like a scalar return tail.
+    if let ExprKind::Return(value) = element.kind {
+        return match value {
+            Some(value) => {
+                // The composite element walker does not carry the
+                // enclosing loop frame. A control-flow-dependent return
+                // value could otherwise diagnose a valid outer `break`
+                // as loop-less, so those shapes stay conservatively
+                // gated; plain scalar return values still validate here.
+                let mut has_break_or_continue = false;
+                visit_expression_tree(value, &mut |inner| {
+                    if matches!(
+                        inner.kind,
+                        ExprKind::Break { .. } | ExprKind::Continue { .. }
+                    ) {
+                        has_break_or_continue = true;
+                    }
+                });
+                if has_break_or_continue {
+                    return Ok(None);
+                }
+                check_function_str_tail(
+                    owner,
+                    return_ty,
+                    value,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    false,
+                    StrStmtLoopFrame::None,
+                    call_signatures,
+                )
+            }
+            None => Ok(Some(vec![const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                element.span,
+                sai_diagnostics::Code::TypeMismatch,
+                "expected `Str`, found `()`".to_owned(),
+                "type mismatch",
+            )?])),
+        };
+    }
+
     if matches!(element.kind, ExprKind::Match { .. }) {
         return str_composite_match_expression_diagnostics(
             owner,
