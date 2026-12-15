@@ -40151,9 +40151,10 @@ fn str_composite_expression_shape(
             elements.get(index? as usize).cloned()
         }
         // A direct composite-or-record-returning call is already an exact
-        // shape at its expression site. Call arguments are validated by
-        // the indexed-place walk before any consumer uses the shape.
-        ExprKind::Call { base: None, .. } => {
+        // shape at its expression site. Constructor calls key even when a
+        // record-update base is present; other call arguments are validated
+        // by the indexed-place walk before any consumer uses the shape.
+        ExprKind::Call { .. } => {
             if let Some(shape) = str_constructor_expression_shape(expression, inputs) {
                 return Some(shape);
             }
