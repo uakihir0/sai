@@ -37977,6 +37977,44 @@ fn str_array_copy_family(
         .and_then(str_array_family_for_element)
 }
 
+// The kernel-style rendering of a literal that cannot inhabit an
+// expected primitive/`Str` element type. Concrete literal kinds report
+// their type (`Bool`, `Char`, ...), while numeric literals retain their
+// literal-kind wording because integer and floating-point literals are
+// inference variables until a numeric type accepts them.
+fn str_constructor_literal_type_mismatch(
+    elem: &sai_ty::typeck::body::ConstructorFieldType,
+    literal: Lit<'_>,
+    symbols: &Interner,
+    pointer_width: u8,
+) -> Option<&'static str> {
+    let type_mismatch = match elem {
+        sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => matches!(
+            sai_ty::typeck::literal::check_primitive_literal(
+                *primitive,
+                literal,
+                symbols,
+                pointer_width,
+            ),
+            sai_ty::typeck::literal::PrimitiveLiteralResult::TypeMismatch
+        ),
+        sai_ty::typeck::body::ConstructorFieldType::Str => !matches!(literal, Lit::Str(_)),
+        _ => false,
+    };
+    if !type_mismatch {
+        return None;
+    }
+    Some(match literal {
+        Lit::Int { .. } => "an integer literal",
+        Lit::Float { .. } => "a floating-point literal",
+        Lit::Bool(_) => "`Bool`",
+        Lit::Byte(_) => "`Byte`",
+        Lit::Char(_) => "`Char`",
+        Lit::Str(_) => "`Str`",
+        Lit::ByteStr(_) => "a byte-string literal",
+    })
+}
+
 // Validate an unannotated `Array<T, N>.filled(value)` initializer whose
 // element is primitive or `Str`, returning the array family the binding
 // should seed. The scan keys the exact site; this walk independently
@@ -38028,41 +38066,24 @@ fn str_array_filled_scalar_init(
     // than like an annotated literal initialization (`found a Bool
     // literal`). Range errors for the right literal kind still come from
     // the pinned expression walk below.
-    if let ExprKind::Lit(literal) = args[0].expr.kind {
-        let type_mismatch = match elem {
-            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => matches!(
-                sai_ty::typeck::literal::check_primitive_literal(
-                    primitive,
-                    literal,
-                    symbols,
-                    target_cfg.pointer_width(),
-                ),
-                sai_ty::typeck::literal::PrimitiveLiteralResult::TypeMismatch
-            ),
-            sai_ty::typeck::body::ConstructorFieldType::Str => !matches!(literal, Lit::Str(_)),
-            _ => false,
-        };
-        if type_mismatch {
-            let found = match literal {
-                Lit::Int { .. } => "an integer literal".to_owned(),
-                Lit::Float { .. } => "a floating-point literal".to_owned(),
-                Lit::Bool(_) => "`Bool`".to_owned(),
-                Lit::Byte(_) => "`Byte`".to_owned(),
-                Lit::Char(_) => "`Char`".to_owned(),
-                Lit::Str(_) => "`Str`".to_owned(),
-                Lit::ByteStr(_) => "a byte-string literal".to_owned(),
-            };
-            let diagnostics = vec![const_literal_diagnostic(
-                owner.id,
-                inputs,
-                snapshot,
-                args[0].expr.span,
-                sai_diagnostics::Code::TypeMismatch,
-                format!("expected {element_family}, found {found}"),
-                "type mismatch",
-            )?];
-            return Ok(Some((diagnostics, array_family)));
-        }
+    if let ExprKind::Lit(literal) = args[0].expr.kind
+        && let Some(found) = str_constructor_literal_type_mismatch(
+            &elem,
+            literal,
+            symbols,
+            target_cfg.pointer_width(),
+        )
+    {
+        let diagnostics = vec![const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            args[0].expr.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {element_family}, found {found}"),
+            "type mismatch",
+        )?];
+        return Ok(Some((diagnostics, array_family)));
     }
     let Some((family, mut diagnostics)) = str_expr_family(
         owner,
@@ -38091,6 +38112,125 @@ fn str_array_filled_scalar_init(
             format!("expected {element_family}, found {family}"),
             "type mismatch",
         )?);
+    }
+    Ok(Some((diagnostics, array_family)))
+}
+
+// Validate an annotated non-empty array literal whose element type is
+// primitive or `Str`. The annotation fixes the numeric literal inference
+// variables elementwise, so no whole-array inference state is needed;
+// unannotated numeric literals therefore remain outside this slice.
+#[allow(clippy::too_many_arguments)]
+fn str_annotated_array_literal_scalar_init(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    ty: Option<&Ty<'_>>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<(Vec<Diagnostic>, &'static str)>, OwnerControlFlowResolutionError> {
+    let Some(ty) = ty else {
+        return Ok(None);
+    };
+    let ExprKind::Array(elements) = init.kind else {
+        return Ok(None);
+    };
+    if elements.is_empty() {
+        return Ok(None);
+    }
+    let Some((element_ty, expected_len)) =
+        resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width())
+    else {
+        return Ok(None);
+    };
+    let (element_family, expected) =
+        match resolve_function_direct_type(*element_ty, type_paths, symbols, inputs) {
+            Some(FunctionDirectType::Primitive(primitive)) => {
+                let Some(family) = str_prim_family_name(primitive) else {
+                    return Ok(None);
+                };
+                (family, Some(primitive))
+            }
+            Some(FunctionDirectType::Str) => ("`Str`", None),
+            _ => return Ok(None),
+        };
+    let Some(array_family) = str_array_family_for_element(element_family) else {
+        return Ok(None);
+    };
+    let element_leaf = match expected {
+        Some(primitive) => sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive),
+        None => sai_ty::typeck::body::ConstructorFieldType::Str,
+    };
+    let mut diagnostics = Vec::new();
+    if elements.len() as u128 != expected_len {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            init.span,
+            sai_diagnostics::Code::ArrayLengthMismatch,
+            format!(
+                "expected array length {expected_len}, found {}",
+                elements.len()
+            ),
+            "array length mismatch",
+        )?);
+    }
+    for element in elements {
+        if let ExprKind::Lit(literal) = element.kind
+            && let Some(found) = str_constructor_literal_type_mismatch(
+                &element_leaf,
+                literal,
+                symbols,
+                target_cfg.pointer_width(),
+            )
+        {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                element.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected {element_family}, found {found}"),
+                "type mismatch",
+            )?);
+            continue;
+        }
+        let Some((family, mut element_diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            element,
+            locals,
+            str_bindings,
+            expected,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut element_diagnostics);
+        if family != element_family && family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                element.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected {element_family}, found {family}"),
+                "type mismatch",
+            )?);
+        }
     }
     Ok(Some((diagnostics, array_family)))
 }
@@ -43876,6 +44016,11 @@ fn check_function_str_local_block(
                     };
                     (Some(name), Some(primitive))
                 }
+                _ if resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width())
+                    .is_some() =>
+                {
+                    (None, None)
+                }
                 _ => return Ok(None),
             },
             None => (None, None),
@@ -43914,6 +44059,46 @@ fn check_function_str_local_block(
             };
             diagnostics.append(&mut element_diagnostics);
             continue;
+        }
+        if let Some((mut literal_diagnostics, array_family)) =
+            str_annotated_array_literal_scalar_init(
+                owner,
+                return_ty,
+                ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut literal_diagnostics);
+            str_bindings.insert(
+                binding,
+                StrLocalEntry {
+                    family: array_family,
+                    literal: None,
+                },
+            );
+            continue;
+        }
+        if ty.is_some_and(|ty| {
+            resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
+        }) {
+            return Ok(None);
         }
         if ty.is_none()
             && let Some((mut filled_diagnostics, array_family)) = str_array_filled_scalar_init(
@@ -48019,11 +48204,61 @@ fn str_stmt_block_unit(
                                 };
                                 (Some(name), Some(primitive))
                             }
+                            _ if resolve_const_array_type(
+                                *ty,
+                                type_paths,
+                                target_cfg.pointer_width(),
+                            )
+                            .is_some() =>
+                            {
+                                (None, None)
+                            }
                             _ => return Ok(None),
                         }
                     }
                     None => (None, None),
                 };
+                if let Some((mut literal_diagnostics, array_family)) =
+                    str_annotated_array_literal_scalar_init(
+                        owner,
+                        return_ty,
+                        ty,
+                        init,
+                        locals,
+                        &inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        binding,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut literal_diagnostics);
+                    inner_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: array_family,
+                            literal: None,
+                        },
+                    );
+                    continue;
+                }
+                if ty.is_some_and(|ty| {
+                    resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
+                }) {
+                    return Ok(None);
+                }
                 if ty.is_none()
                     && let Some((mut filled_diagnostics, array_family)) =
                         str_array_filled_scalar_init(
@@ -48505,11 +48740,61 @@ fn str_loop_level_block(
                                 };
                                 (Some(name), Some(primitive))
                             }
+                            _ if resolve_const_array_type(
+                                *ty,
+                                type_paths,
+                                target_cfg.pointer_width(),
+                            )
+                            .is_some() =>
+                            {
+                                (None, None)
+                            }
                             _ => return Ok(None),
                         }
                     }
                     None => (None, None),
                 };
+                if let Some((mut literal_diagnostics, array_family)) =
+                    str_annotated_array_literal_scalar_init(
+                        owner,
+                        return_ty,
+                        ty,
+                        init,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        binding,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut literal_diagnostics);
+                    str_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: array_family,
+                            literal: None,
+                        },
+                    );
+                    continue;
+                }
+                if ty.is_some_and(|ty| {
+                    resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
+                }) {
+                    return Ok(None);
+                }
                 if ty.is_none()
                     && let Some((mut filled_diagnostics, array_family)) =
                         str_array_filled_scalar_init(

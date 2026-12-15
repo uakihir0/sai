@@ -45082,26 +45082,15 @@ fn scalar_array_indexing_checks_in_str_bodies() {
         "a compound element assignment should range-check its literal: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "unannotated primitive array literals do not publish their element shape yet",
+    for (output, context) in [(
+        run_check(
+            "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "annotated primitive array literals do not publish their element shape yet",
-        ),
-    ] {
+        "unannotated primitive array literals do not publish their element shape yet",
+    )] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
@@ -45683,6 +45672,156 @@ fn array_filled_bindings_check_in_str_bodies() {
                 &[],
             ),
             "wrong-arity filled calls remain outside the builtin shape",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
+
+#[test]
+fn annotated_array_literals_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "primitive-index",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-len",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1, 2]\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-iteration",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1, 2]\nvar total: I32 = 0\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "str-index-tail",
+            "pub fn f() -> Str {\nlet items: Array<Str, 2> = [\"a\", \"b\"]\nitems[0]\n}\n",
+        ),
+        (
+            "bool-index-condition",
+            "pub fn f() -> Str {\nlet items: Array<Bool, 2> = [true, false]\nif items[0] {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+        ),
+        (
+            "float-index",
+            "pub fn f() -> Str {\nlet items: Array<F64, 2> = [1.5, 2.5]\nvar x: F64 = items[0]\n\"done\"\n}\n",
+        ),
+        (
+            "copy-index",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1, 2]\nlet copy = items\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-index",
+            "pub fn f() -> Str {\nif true {\nlet items: Array<I32, 2> = [1, 2]\nvar x: I32 = items[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-body-index",
+            "pub fn f() -> Str {\nloop {\nlet items: Array<I32, 2> = [1, 2]\nvar x: I32 = items[0]\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "mutable-element-assignment",
+            "pub fn f() -> Str {\nvar items: Array<I32, 2> = [1, 2]\nitems[0] = 3\nvar x: I32 = items[0]\n\"done\"\n}\n",
+        ),
+        (
+            "exact-equality-and-assignment",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [1, 2]\nlet ys: Array<I32, 2> = [3, 4]\nif xs == ys {\nxs = ys\n}\nvar x: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "length-mismatch",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1]\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH",
+            "expected array length 2, found 1",
+        ),
+        (
+            "bool-element-mismatch",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [true, 1]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "float-element-mismatch",
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = [1.5, 1]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a floating-point literal",
+        ),
+        (
+            "variable-element-mismatch",
+            "pub fn f() -> Str {\nlet fill = true\nlet items: Array<I32, 2> = [fill, 1]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "range-mismatch",
+            "pub fn f() -> Str {\nlet items: Array<U8, 2> = [300, 1]\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "whole-assignment-length-mismatch",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [1, 2]\nlet ys: Array<I32, 3> = [3, 4, 5]\nxs = ys\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH",
+            "expected array length 2, found 3",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+
+    let both = run_check(
+        "pub fn f() -> Str {\nlet items: Array<I32, 2> = [true]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&both.stdout);
+    assert!(
+        stdout.contains("ARRAY_LENGTH_MISMATCH")
+            && stdout.contains("expected array length 2, found 1")
+            && stdout.contains("TYPE_MISMATCH")
+            && stdout.contains("expected `I32`, found `Bool`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "length and element diagnostics should both surface: {stdout}"
+    );
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet items: Array<I32, 0> = []\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "empty array literals remain outside the kernel-backed slice",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "unannotated numeric array literals still need element type inference",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet items: Array<I32, 2> = 1\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "non-literal initializers never fall through an array annotation as scalars",
         ),
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
