@@ -41508,6 +41508,67 @@ fn str_composite_output_call_init(
     )
 }
 
+// A nominal receiver-method call (`point.get()`), resolved through the
+// scan's exact nominal shape and the impl signature index. The scalar
+// mirror can consume primitive and `Str` outputs directly; nominal and
+// unit outputs stay with the composite/statement admissions.
+fn str_nominal_receiver_method_call(
+    expression: &HirExpr<'_>,
+    callee: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<(Vec<StrCallParameter>, &'static str, sai_hir::DefId)> {
+    if !matches!(expression.kind, ExprKind::Call { base: None, .. }) {
+        return None;
+    }
+    let ExprKind::Field {
+        base,
+        name,
+        args: None,
+    } = callee.kind
+    else {
+        return None;
+    };
+    if !str_call_callee_is_method_syntax(inputs.source.text(), callee.span.range.end().to_usize()) {
+        return None;
+    }
+    let sai_ty::typeck::body::CompositeBindingShape::Nominal(receiver_def) =
+        str_composite_expression_shape(base, locals, inputs, call_signatures)?
+    else {
+        return None;
+    };
+    let spelling = symbols.resolve(name.sym).ok()?;
+    let method_name =
+        sai_syntax::normalize_identifier(spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()));
+    let (parameters, output) = inputs
+        .receiver_method_signatures
+        .borrow()
+        .as_ref()
+        .and_then(|index| index.get(&receiver_def))
+        .and_then(|table| table.get(method_name.as_str()))
+        .cloned()?;
+    let parameters = parameters
+        .iter()
+        .map(|parameter| match parameter {
+            FunctionDirectType::Primitive(primitive) => str_prim_family_name(*primitive)
+                .map(|family| StrCallParameter::Scalar(family, Some(*primitive))),
+            FunctionDirectType::Str => Some(StrCallParameter::Scalar("`Str`", None)),
+            FunctionDirectType::Record(def) => Some(StrCallParameter::Composite(
+                sai_ty::typeck::body::CompositeBindingShape::Nominal(*def),
+            )),
+            FunctionDirectType::Unit => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let output = match output {
+        FunctionDirectType::Primitive(primitive) => str_prim_family_name(primitive)?,
+        FunctionDirectType::Str => "`Str`",
+        FunctionDirectType::Record(_) | FunctionDirectType::Unit => return None,
+    };
+    Some((parameters, output, receiver_def))
+}
+
 // The family a value-position expression produces, with its own
 // diagnostics: literals and paths through `str_literal_family_init`, an
 // `if` the branch join (`expected <then>, found <else>` on a differing
@@ -42680,6 +42741,7 @@ fn str_expr_family(
             // (parameter family, expected primitive) pairs unify the
             // two signature kinds; a `Str` parameter has no primitive
             // expectation to forward.
+            let mut nominal_receiver_def = None;
             let Some((parameters, result_family)) = (if let Some(signature) =
                 call_signatures.and_then(|signatures| signatures.get(&expr.hir_id))
             {
@@ -42714,6 +42776,18 @@ fn str_expr_family(
                     return Ok(None);
                 };
                 Some((parameters, result_family))
+            } else if let Some((parameters, result_family, receiver_def)) =
+                str_nominal_receiver_method_call(
+                    expr,
+                    callee,
+                    locals,
+                    inputs,
+                    symbols,
+                    call_signatures,
+                )
+            {
+                nominal_receiver_def = Some(receiver_def);
+                Some((parameters, result_family))
             } else {
                 str_self_method_call(expr, inputs).map(|signature| {
                     (
@@ -42730,7 +42804,32 @@ fn str_expr_family(
             }) else {
                 return Ok(None);
             };
-            let Some(diagnostics) = str_call_argument_diagnostics(
+            let mut diagnostics = Vec::new();
+            if let Some(receiver_def) = nominal_receiver_def {
+                let ExprKind::Field { base, .. } = callee.kind else {
+                    return Ok(None);
+                };
+                let Some(mut receiver_diagnostics) =
+                    str_exact_composite_literal_element_diagnostics(
+                        owner,
+                        return_ty,
+                        base,
+                        &sai_ty::typeck::body::CompositeBindingShape::Nominal(receiver_def),
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut receiver_diagnostics);
+            }
+            let Some(mut call_diagnostics) = str_call_argument_diagnostics(
                 owner,
                 return_ty,
                 expr,
@@ -42749,6 +42848,7 @@ fn str_expr_family(
             else {
                 return Ok(None);
             };
+            diagnostics.append(&mut call_diagnostics);
             Ok(Some((result_family, diagnostics)))
         }
         ExprKind::Block(block) => str_block_family(
