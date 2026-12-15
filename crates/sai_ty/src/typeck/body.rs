@@ -5514,6 +5514,47 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
             return Ok(LocalType::Concrete(PrimTy::Bool));
         }
 
+        // A composite literal compared with an exact composite operand
+        // uses that operand as its inference expectation: `pair == (1,
+        // true)` resolves the literal leaves element-wise just like the
+        // same literal in an annotated `let`. Count and leaf mismatches
+        // therefore keep their precise diagnostics rather than falling
+        // back to the unsupported-comparison gate.
+        if matches!(operator, BinOp::Eq | BinOp::Ne) {
+            // Do not evaluate a composite literal in an inference position
+            // before the expectation pass below: that would create orphan
+            // numeric literal variables (and possibly cross-element noise)
+            // whose resolution the expectation itself is supposed to decide.
+            let left_composite = if matches!(left.kind, ExprKind::Tuple(_) | ExprKind::Array(_)) {
+                None
+            } else {
+                match self.check_operand_local_type(left) {
+                    Ok(LocalType::Composite(index)) => Some(index),
+                    _ => None,
+                }
+            };
+            let right_composite = if matches!(right.kind, ExprKind::Tuple(_) | ExprKind::Array(_)) {
+                None
+            } else {
+                match self.check_operand_local_type(right) {
+                    Ok(LocalType::Composite(index)) => Some(index),
+                    _ => None,
+                }
+            };
+            for (composite, literal) in [(left_composite, right), (right_composite, left)] {
+                let Some(composite) = composite else {
+                    continue;
+                };
+                if !matches!(literal.kind, ExprKind::Tuple(_) | ExprKind::Array(_))
+                    || !self.composite_shape_is_equality_comparable(composite)
+                {
+                    continue;
+                }
+                self.check_composite_expr_expected(literal, LocalType::Composite(composite))?;
+                return Ok(LocalType::Concrete(PrimTy::Bool));
+            }
+        }
+
         // `Str` operands compare like primitives: all six operators are
         // built-in for `Str` (spec 6.8.7 — `==` byte equality, `<`
         // lexicographic byte order). A `Str` literal or `Str`-typed path

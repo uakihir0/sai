@@ -43657,6 +43657,26 @@ fn structural_tuple_and_array_equality_checks() {
             "pub fn f(a: (I32, I32), b: (I32, I32)) -> I32 {\nif a == b { 1 } else { 2 }\n}\n",
         ),
         (
+            "tuple-literal-operand",
+            "pub fn f(a: (I32, Bool)) -> Bool {\na == (1, true)\n}\n",
+        ),
+        (
+            "left-tuple-literal-operand",
+            "pub fn f(a: (I32, Bool)) -> Bool {\n(1, true) == a\n}\n",
+        ),
+        (
+            "array-literal-operand",
+            "pub fn f(a: Array<I32, 2>) -> Bool {\na == [1, 2]\n}\n",
+        ),
+        (
+            "tuple-literal-inequality-operand",
+            "pub fn f(a: (I32, Bool)) -> Bool {\na != (1, true)\n}\n",
+        ),
+        (
+            "nested-tuple-literal-operand",
+            "pub fn f(a: ((I32, Bool), Str)) -> Bool {\n((1, true), \"text\") == a\n}\n",
+        ),
+        (
             "derived-enum-element",
             "@derive(PartialEq)\nenum Color {\nRed,\nBlue,\n}\npub fn f(a: (Color, I32), b: (Color, I32)) -> Bool {\na == b\n}\n",
         ),
@@ -43676,6 +43696,36 @@ fn structural_tuple_and_array_equality_checks() {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "tuple-literal-arity-mismatch",
+            "pub fn f(a: (I32, Bool)) -> Bool {\na == (1,)\n}\n",
+            "expected a tuple of arity 2, found arity 1",
+        ),
+        (
+            "tuple-literal-element-mismatch",
+            "pub fn f(a: (I32, Bool)) -> Bool {\na == (true, true)\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "array-literal-length-mismatch",
+            "pub fn f(a: Array<I32, 2>) -> Bool {\na == [1]\n}\n",
+            "expected array length 2, found 1",
+        ),
+        (
+            "array-literal-range-mismatch",
+            "pub fn f(a: Array<U8, 2>) -> Bool {\na == [300, 2]\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
     }
 
     // The structural rule's premises stay gated exactly like the wider
@@ -43711,10 +43761,6 @@ fn structural_tuple_and_array_equality_checks() {
         (
             "distinct-nominal-elements",
             "@derive(PartialEq)\ntype P { x: I32 }\ntype Q { x: I32 }\npub fn f(a: (P, I32), b: (Q, I32)) -> Bool {\na == b\n}\n",
-        ),
-        (
-            "composite-literal-operand",
-            "pub fn f(a: (I32, I32)) -> Bool {\na == (1, 2)\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
