@@ -22556,6 +22556,7 @@ fn check_function_body_primitive_local_block(
                             direct_call_signatures,
                             &concrete_inferred_binding_shapes,
                             &composite_initial_bindings,
+                            &constructor_tables,
                         )
                     };
                     for (init_id, binding) in &concrete_inference_inits {
@@ -58814,6 +58815,55 @@ fn scan_exact_primitive_expression_type(
     }
 }
 
+/// The constructor field leaf matched by a named or shorthand argument.
+/// Constructor calls permit `P(x)` as shorthand for `P(x: x)` when the
+/// argument is a plain one-segment path, so the constraint mirror uses the
+/// same field lookup rule as constructor validation.
+fn constructor_argument_leaf<'a>(
+    argument: &HirArg<'_>,
+    fields: &'a [(Symbol, sai_ty::typeck::body::ConstructorFieldType)],
+) -> Option<&'a sai_ty::typeck::body::ConstructorFieldType> {
+    let field_sym = if let Some(name) = argument.name {
+        name.sym
+    } else if let ExprKind::Path(path) = argument.expr.kind {
+        if path.root == PathRoot::Plain
+            && path.segments.len() == 1
+            && path.segments[0].args.is_none()
+        {
+            path.segments[0].name.sym
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(name, _)| *name == field_sym)
+        .map(|(_, leaf)| leaf)
+}
+
+fn push_constructor_leaf_numeric_constraint(
+    constraints: &mut Vec<NumericCompositeConstraint>,
+    candidate_bindings: &HashSet<sai_hir::BindingId>,
+    expression: &HirExpr<'_>,
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) {
+    let Some(expected) = constructor_leaf_composite_shape(leaf) else {
+        return;
+    };
+    push_numeric_composite_use_constraint(
+        constraints,
+        candidate_bindings,
+        expression,
+        &expected,
+        locals,
+        inputs,
+    );
+}
+
 /// Collect exact use-site constraints for inferred composite literals.
 /// This is not a general type inference pass: it mirrors only positions
 /// where Sai already has an exact annotation, assignment type, arithmetic
@@ -58834,6 +58884,7 @@ fn collect_numeric_composite_use_constraints(
         sai_ty::typeck::body::CompositeBindingShape,
     >,
     composite_bindings: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    constructor_tables: &ConcreteInferenceConstructorTables<'_>,
 ) -> Vec<NumericCompositeConstraint> {
     let mut constraints = Vec::new();
     visit_expression_tree(body, &mut |expression| {
@@ -58880,6 +58931,50 @@ fn collect_numeric_composite_use_constraints(
                             candidate_bindings,
                             argument.expr,
                             &expected,
+                            locals,
+                            inputs,
+                        );
+                    }
+                }
+            }
+            if let Some(site) = constructor_tables.record_sites.get(&expression.hir_id) {
+                for argument in args {
+                    if let Some(leaf) = constructor_argument_leaf(argument, &site.fields) {
+                        push_constructor_leaf_numeric_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            argument.expr,
+                            leaf,
+                            locals,
+                            inputs,
+                        );
+                    }
+                }
+            }
+            if let Some((_, payload)) = constructor_tables.enum_tuple_sites.get(&expression.hir_id)
+            {
+                for (argument, leaf) in args.iter().zip(payload.iter()) {
+                    if argument.name.is_none() {
+                        push_constructor_leaf_numeric_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            argument.expr,
+                            leaf,
+                            locals,
+                            inputs,
+                        );
+                    }
+                }
+            }
+            if let Some((_, fields)) = constructor_tables.enum_record_sites.get(&expression.hir_id)
+            {
+                for argument in args {
+                    if let Some(leaf) = constructor_argument_leaf(argument, fields) {
+                        push_constructor_leaf_numeric_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            argument.expr,
+                            leaf,
                             locals,
                             inputs,
                         );

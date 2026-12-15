@@ -48012,3 +48012,42 @@ fn composite_expression_numeric_composite_constraints_check_in_str_bodies() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
+
+#[test]
+fn constructor_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "record-field-constructor",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet point = P(x: pair.0)\npair.1\n}\n",
+        ),
+        (
+            "enum-tuple-payload-constructor",
+            "enum E { V(I32), W }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet nested = (E.V(pair.0), \"x\")\npair.1\n}\n",
+        ),
+        (
+            "enum-record-payload-constructor",
+            "enum E { V(x: I32), W }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet nested = (E.V(x: pair.0), \"x\")\npair.1\n}\n",
+        ),
+        (
+            "nested-record-field-constructor",
+            "type P { values: Array<I32, 1> }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet point = P(values: [pair.0])\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "type P { x: U8 }\npub fn f() -> Str {\nlet pair = (256, \"x\")\nlet point = P(x: pair.0)\npair.1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a constructor-constrained numeric leaf should keep its range diagnostic: {stdout}"
+    );
+}
