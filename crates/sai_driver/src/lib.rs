@@ -22558,6 +22558,7 @@ fn check_function_body_primitive_local_block(
                             &concrete_inferred_binding_shapes,
                             &composite_initial_bindings,
                             &constructor_tables,
+                            &copy_edges,
                         )
                     };
                     for (init_id, binding) in &concrete_inference_inits {
@@ -58656,6 +58657,7 @@ fn peer_operand_constraint_binop(operator: BinOp) -> bool {
 /// path (for example `take_pair(pair)` or `let nested: (I32, Str) =
 /// pair.1`); `Leaf` applies one primitive at the projected leaf (for
 /// example `take_i32(pair.0)`).
+#[derive(Clone)]
 enum NumericCompositeConstraint {
     Whole {
         binding: sai_hir::BindingId,
@@ -59025,6 +59027,79 @@ fn push_constructor_leaf_numeric_constraint(
     );
 }
 
+// Copy initializers preserve the exact type of their source, so numeric
+// constraints propagate across the copy in either direction. Traverse the
+// undirected copy-edge component but only retarget constraints to the
+// inference candidates themselves; annotated or otherwise exact copies are
+// already visible through the ordinary binding-shape tables.
+fn numeric_composite_copy_aliases(
+    binding: sai_hir::BindingId,
+    copy_edges: &[(sai_hir::BindingId, sai_hir::BindingId)],
+) -> HashSet<sai_hir::BindingId> {
+    let mut seen = HashSet::from([binding]);
+    let mut pending = vec![binding];
+    while let Some(current) = pending.pop() {
+        for (source, target) in copy_edges {
+            let next = if *source == current {
+                Some(*target)
+            } else if *target == current {
+                Some(*source)
+            } else {
+                None
+            };
+            if let Some(next) = next
+                && seen.insert(next)
+            {
+                pending.push(next);
+            }
+        }
+    }
+    seen
+}
+
+fn retarget_numeric_composite_constraint(
+    constraint: &NumericCompositeConstraint,
+    binding: sai_hir::BindingId,
+) -> NumericCompositeConstraint {
+    match constraint {
+        NumericCompositeConstraint::Whole { path, shape, .. } => {
+            NumericCompositeConstraint::Whole {
+                binding,
+                path: path.clone(),
+                shape: shape.clone(),
+            }
+        }
+        NumericCompositeConstraint::Leaf {
+            path, primitive, ..
+        } => NumericCompositeConstraint::Leaf {
+            binding,
+            path: path.clone(),
+            primitive: *primitive,
+        },
+    }
+}
+
+fn expand_numeric_composite_copy_constraints(
+    constraints: Vec<NumericCompositeConstraint>,
+    candidate_bindings: &HashSet<sai_hir::BindingId>,
+    copy_edges: &[(sai_hir::BindingId, sai_hir::BindingId)],
+) -> Vec<NumericCompositeConstraint> {
+    let mut expanded = Vec::with_capacity(constraints.len());
+    for constraint in constraints {
+        let binding = match &constraint {
+            NumericCompositeConstraint::Whole { binding, .. }
+            | NumericCompositeConstraint::Leaf { binding, .. } => *binding,
+        };
+        expanded.push(constraint.clone());
+        for alias in numeric_composite_copy_aliases(binding, copy_edges) {
+            if alias != binding && candidate_bindings.contains(&alias) {
+                expanded.push(retarget_numeric_composite_constraint(&constraint, alias));
+            }
+        }
+    }
+    expanded
+}
+
 /// Collect exact use-site constraints for inferred composite literals.
 /// This is not a general type inference pass: it mirrors only positions
 /// where Sai already has an exact annotation, assignment type, arithmetic
@@ -59046,6 +59121,7 @@ fn collect_numeric_composite_use_constraints(
     >,
     composite_bindings: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
     constructor_tables: &ConcreteInferenceConstructorTables<'_>,
+    copy_edges: &[(sai_hir::BindingId, sai_hir::BindingId)],
 ) -> Vec<NumericCompositeConstraint> {
     let mut constraints = Vec::new();
     visit_expression_tree(body, &mut |expression| {
@@ -59287,7 +59363,7 @@ fn collect_numeric_composite_use_constraints(
             }
         }
     });
-    constraints
+    expand_numeric_composite_copy_constraints(constraints, candidate_bindings, copy_edges)
 }
 
 fn partial_composite_shape_at_path_mut<'a>(
