@@ -46011,3 +46011,53 @@ fn tuple_array_element_projections_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn indexed_composite_copies_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-element-copy-projection",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nlet pair = items[0]\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "nested-nominal-row-copy-iteration",
+            "type P { x: I32 }\npub fn f(rows: Array<Array<P, 2>, 2>) -> Str {\nlet row = rows[0]\nfor item in row {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-row-copy-of-copy-len",
+            "type P { x: I32 }\npub fn f(rows: Array<Array<P, 2>, 2>) -> Str {\nlet row = rows[0]\nlet copy = row\nvar n: USize = copy.len()\n\"done\"\n}\n",
+        ),
+        (
+            "record-field-row-copy-len",
+            "type P { x: I32 }\ntype Outer { rows: Array<Array<P, 2>, 2> }\npub fn f(outer: Outer) -> Str {\nlet row = outer.rows[0]\nvar n: USize = row.len()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "copy-index-type-mismatch",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nlet pair = items[true]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "copied-tuple-element-type-mismatch",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nlet pair = items[0]\nvar x: U32 = pair.0\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
