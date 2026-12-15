@@ -47676,3 +47676,106 @@ fn composite_diverging_branches_check_in_str_bodies() {
         "a bad diverging return should keep its scalar diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn inferred_concrete_composite_literals_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-literal-projection",
+            "pub fn f() -> Str {\nlet pair = (true, \"x\")\npair.1\n}\n",
+        ),
+        (
+            "nested-tuple-literal-projection",
+            "pub fn f() -> Str {\nlet pair = (true, (\"x\", false))\npair.1.0\n}\n",
+        ),
+        (
+            "inferred-tuple-copy",
+            "pub fn f() -> Str {\nlet pair = (true, \"x\")\nlet copy = pair\ncopy.1\n}\n",
+        ),
+        (
+            "inferred-tuple-path-elements",
+            "pub fn f() -> Str {\nlet flag = true\nlet name = \"x\"\nlet pair = (flag, name)\npair.1\n}\n",
+        ),
+        (
+            "inferred-array-annotated-path-elements",
+            "pub fn f() -> Str {\nvar first: Str = \"x\"\nlet values = [first, \"y\"]\nvalues[0]\n}\n",
+        ),
+        (
+            "inferred-nested-composite-path-element",
+            "fn make_pair() -> (Bool, Str) {\n(true, \"x\")\n}\npub fn f() -> Str {\nlet pair = make_pair()\nlet nested = (pair, true)\nnested.0.1\n}\n",
+        ),
+        (
+            "inferred-call-output-elements",
+            "fn make_flag() -> Bool {\ntrue\n}\nfn make_name() -> Str {\n\"x\"\n}\npub fn f() -> Str {\nlet pair = (make_flag(), make_name())\npair.1\n}\n",
+        ),
+        (
+            "inferred-tuple-in-if-branch",
+            "pub fn f() -> Str {\nif true {\nlet pair = (true, \"x\")\npair.1\n} else {\n\"y\"\n}\n}\n",
+        ),
+        (
+            "inferred-record-constructor-element",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet pair = (P(x: 1), \"x\")\npair.1\n}\n",
+        ),
+        (
+            "inferred-enum-variant-elements",
+            "enum E { A }\npub fn f() -> Str {\nlet pair = (E.A, \"x\")\npair.1\n}\n",
+        ),
+        (
+            "inferred-enum-payload-variant-elements",
+            "enum E { A, B(I32) }\npub fn f() -> Str {\nlet pair = (E.A, (E.B(1), \"x\"))\npair.1.1\n}\n",
+        ),
+        (
+            "inferred-record-variant-element",
+            "enum E { R(x: I32) }\npub fn f() -> Str {\nlet pair = (E.R(x: 1), \"x\")\npair.1\n}\n",
+        ),
+        (
+            "inferred-tuple-call-argument",
+            "fn take(pair: (Bool, Str)) -> Bool {\npair.0\n}\npub fn f() -> Str {\nlet pair = (true, \"x\")\nvar ok: Bool = take(pair)\n\"done\"\n}\n",
+        ),
+        (
+            "array-literal-index",
+            "pub fn f() -> Str {\nlet flags = [true, false]\nif flags[0] {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+        ),
+        (
+            "nested-block-literal-binding",
+            "pub fn f(c: Bool) -> Str {\nif c {\nlet pair = (true, \"x\")\nvar s: Str = pair.1\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet values = [true, \"x\"]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("expected `Bool`, found `Str`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a heterogeneous inferred array should report the element mismatch: {stdout}"
+    );
+
+    for (label, source, message) in [
+        (
+            "tuple-variant-payload-mismatch",
+            "enum E { B(I32) }\npub fn f() -> Str {\nlet pair = (E.B(true), \"x\")\npair.1\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "tuple-variant-arity-mismatch",
+            "enum E { B(I32) }\npub fn f() -> Str {\nlet pair = (E.B(), \"x\")\npair.1\n}\n",
+            "wrong number of variant arguments",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
