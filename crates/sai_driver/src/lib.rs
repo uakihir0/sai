@@ -18547,6 +18547,12 @@ fn check_function_body_primitive_local_block(
             // so the seeding happens inside the scan fixpoint through
             // this initializer-hir-id → binding index.
             let mut projection_copy_inits: HashMap<HirId, sai_hir::BindingId> = HashMap::new();
+            // Index initializers additionally copy the element shape of
+            // an exact composite array (`let row = rows[0]`). They scan
+            // separately so bodies without indexed composite copies do
+            // not pay for another whole-body expression walk.
+            let mut indexed_projection_copy_inits: HashMap<HirId, sai_hir::BindingId> =
+                HashMap::new();
             // `let n = if c { N(..) } else { N(..) }` — structural
             // initializers infer their record type from their leaves
             // once the scan names them, so they seed inside the
@@ -18562,6 +18568,9 @@ fn check_function_body_primitive_local_block(
                 if let PatKind::Binding { binding, .. } = pat.kind {
                     if matches!(init.kind, ExprKind::Field { .. } | ExprKind::Index(..)) {
                         projection_copy_inits.insert(init.hir_id, binding);
+                    }
+                    if matches!(init.kind, ExprKind::Index(..)) {
+                        indexed_projection_copy_inits.insert(init.hir_id, binding);
                     }
                     // `let z = make()` — the call output's instantiation
                     // seeds the binding exactly like an annotation would:
@@ -21446,6 +21455,7 @@ fn check_function_body_primitive_local_block(
                         + merged_unknown_fields.len()
                         + nominal_binding_record_names.len()
                         + binding_instantiations.len()
+                        + composite_initial_bindings.len()
                         + receiver_augmented_signatures.len();
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Field { base, name, .. } = expression.kind else {
@@ -22073,6 +22083,46 @@ fn check_function_body_primitive_local_block(
                         };
                         nominal_binding_record_names.insert(item_binding, record_name);
                     });
+                    // `let row = rows[0]` / `let pair = items[0]` — an
+                    // indexed composite value copies its exact element
+                    // shape into the binding. The projection-copy table
+                    // already keys index initializers for nominal copies;
+                    // seeding them here lets tuple rows project `.0` and
+                    // nested rows iterate without erasing the value to an
+                    // opaque whole-array copy. Primitive and `Str` elements
+                    // already type through the scalar index walker.
+                    if !indexed_projection_copy_inits.is_empty() {
+                        visit_block_expressions(body_block, &mut |expression| {
+                            if !matches!(expression.kind, ExprKind::Index(..)) {
+                                return;
+                            }
+                            let Some(binding) =
+                                indexed_projection_copy_inits.get(&expression.hir_id)
+                            else {
+                                return;
+                            };
+                            if composite_initial_bindings.contains_key(binding) {
+                                return;
+                            }
+                            let Some(shape) = composite_shape_of_projection_expression(
+                                expression,
+                                locals,
+                                inputs,
+                                &composite_initial_bindings,
+                                &merged_array_field_projections,
+                            ) else {
+                                return;
+                            };
+                            if matches!(
+                                shape,
+                                sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                    | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                    | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                            ) {
+                                composite_initial_bindings.insert(*binding, shape);
+                            }
+                        });
+                    }
                     // `let i = o.inner` — once the scan names the
                     // projection's record type, the binding copies it,
                     // so `i.v` and deeper chains (`let j = i.leaf`)
@@ -22384,6 +22434,7 @@ fn check_function_body_primitive_local_block(
                         + merged_unknown_fields.len()
                         + nominal_binding_record_names.len()
                         + binding_instantiations.len()
+                        + composite_initial_bindings.len()
                         + receiver_augmented_signatures.len();
                     if entries_after == entries_before {
                         break;
@@ -55245,6 +55296,68 @@ fn constructor_leaf_composite_shape(
     }
 }
 
+/// The composite shape a projection expression reads as: paths resolve
+/// through their binding's seeded shape, array-typed field projections
+/// through the keyed field tables, indexing projects an array's element,
+/// and tuple indexing projects the corresponding element. Keeping scalar
+/// leaves exact here is useful to the recursive projection even though
+/// callers usually consume only tuple, array, or nominal results.
+fn composite_shape_of_projection_expression(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    composite_initial_bindings: &HashMap<
+        sai_hir::BindingId,
+        sai_ty::typeck::body::CompositeBindingShape,
+    >,
+    merged_array_field_projections: &HashMap<
+        HirId,
+        (sai_ty::typeck::body::ConstructorFieldType, usize),
+    >,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match expression.kind {
+        ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
+            .and_then(|binding| composite_initial_bindings.get(&binding).cloned()),
+        ExprKind::Field { .. } => merged_array_field_projections
+            .get(&expression.hir_id)
+            .and_then(|(elem, len)| {
+                Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                    elem: Box::new(constructor_leaf_composite_shape(elem)?),
+                    len: *len,
+                })
+            }),
+        ExprKind::Index(base, _) => {
+            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
+                composite_shape_of_projection_expression(
+                    base,
+                    locals,
+                    inputs,
+                    composite_initial_bindings,
+                    merged_array_field_projections,
+                )?
+            else {
+                return None;
+            };
+            Some(elem.as_ref().clone())
+        }
+        ExprKind::TupleField { base, index } => {
+            let sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) =
+                composite_shape_of_projection_expression(
+                    base,
+                    locals,
+                    inputs,
+                    composite_initial_bindings,
+                    merged_array_field_projections,
+                )?
+            else {
+                return None;
+            };
+            elements.get(index? as usize).cloned()
+        }
+        _ => None,
+    }
+}
+
 /// The composite array shape an expression reads as when it is
 /// array-typed at all: paths resolve through their binding's seeded
 /// shape, field projections through the keyed array-field tables, and
@@ -55264,46 +55377,19 @@ fn composite_shape_of_array_expression(
         (sai_ty::typeck::body::ConstructorFieldType, usize),
     >,
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
-    match expression.kind {
-        ExprKind::Path(path) => {
-            match resolved_plain_local_path_binding(path, locals, inputs)
-                .and_then(|binding| composite_initial_bindings.get(&binding))?
-            {
-                shape @ sai_ty::typeck::body::CompositeBindingShape::Array { .. } => {
-                    Some(shape.clone())
-                }
-                _ => None,
-            }
-        }
-        ExprKind::Field { .. } => merged_array_field_projections
-            .get(&expression.hir_id)
-            .and_then(|(elem, len)| {
-                Some(sai_ty::typeck::body::CompositeBindingShape::Array {
-                    elem: Box::new(constructor_leaf_composite_shape(elem)?),
-                    len: *len,
-                })
-            }),
-        ExprKind::Index(base, _) => {
-            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
-                composite_shape_of_array_expression(
-                    base,
-                    locals,
-                    inputs,
-                    composite_initial_bindings,
-                    merged_array_field_projections,
-                )?
-            else {
-                return None;
-            };
-            match elem.as_ref() {
-                shape @ sai_ty::typeck::body::CompositeBindingShape::Array { .. } => {
-                    Some(shape.clone())
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    composite_shape_of_projection_expression(
+        expression,
+        locals,
+        inputs,
+        composite_initial_bindings,
+        merged_array_field_projections,
+    )
+    .filter(|shape| {
+        matches!(
+            shape,
+            sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+        )
+    })
 }
 
 /// Substitute one array element that is exactly a record type parameter.
