@@ -47500,3 +47500,67 @@ fn composite_block_expressions_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_match_expressions_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "bool-match-tuple-initializer",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = match c {\ntrue => (1, true),\nfalse => (2, false),\n}\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "integer-match-array-initializer",
+            "pub fn f(n: I32) -> Str {\nlet xs: Array<I32, 2> = match n {\n1 => [1, 2],\n_ => [3, 4],\n}\nvar x: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+        (
+            "binding-arm-value",
+            "pub fn f(n: I32) -> Str {\nlet pair: (I32, Bool) = match n {\nvalue => (value, true),\n}\n\"done\"\n}\n",
+        ),
+        (
+            "block-arm-statements",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = match c {\ntrue => {\nlet x = 1\n(x, true)\n}\n_ => (2, false),\n}\n\"done\"\n}\n",
+        ),
+        (
+            "composite-match-call-argument",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f(c: Bool) -> Str {\nvar ok: Bool = take(match c {\ntrue => (1, true),\n_ => (2, false),\n})\n\"done\"\n}\n",
+        ),
+        (
+            "composite-match-assignment",
+            "pub fn f(c: Bool) -> Str {\nvar pair: (I32, Bool) = (0, false)\npair = match c {\ntrue => (1, true),\n_ => (2, false),\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "match-arm-element-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = match c {\ntrue => (true, true),\n_ => (2, false),\n}\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "match-arm-arity-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = match c {\ntrue => (1, true),\n_ => (2,),\n}\n\"done\"\n}\n",
+            "expected tuple of arity 2, found tuple of arity 1",
+        ),
+        (
+            "match-not-exhaustive",
+            "pub fn f(n: I32) -> Str {\nlet pair: (I32, Bool) = match n {\n1 => (1, true),\n}\n\"done\"\n}\n",
+            "match is not exhaustive",
+        ),
+        (
+            "match-unreachable-arm",
+            "pub fn f(n: I32) -> Str {\nlet pair: (I32, Bool) = match n {\n_ => (1, true),\n2 => (2, false),\n}\n\"done\"\n}\n",
+            "arm can never match",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
