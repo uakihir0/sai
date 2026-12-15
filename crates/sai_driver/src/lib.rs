@@ -39411,6 +39411,197 @@ fn str_condition_operand_family(
     }
 }
 
+// The scalar-family mirror of one direct-call parameter. Composite and
+// record parameters stay unrepresentable here exactly like the value
+// walk's family mirror: admitting them by name would erase the type
+// identity the kernel checks leaf-wise.
+fn str_direct_call_parameter_mirror(
+    parameter: &sai_ty::typeck::body::PrimitiveCallParameter,
+) -> Option<(&'static str, Option<sai_resolve::prelude::PrimTy>)> {
+    match parameter {
+        sai_ty::typeck::body::PrimitiveCallParameter::Primitive(primitive) => {
+            str_prim_family_name(*primitive).map(|family| (family, Some(*primitive)))
+        }
+        sai_ty::typeck::body::PrimitiveCallParameter::Str => Some(("`Str`", None)),
+        sai_ty::typeck::body::PrimitiveCallParameter::Composite(_)
+        | sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => None,
+    }
+}
+
+// Validate a direct/self call's callee chain, arity, named-argument
+// misuse, and positional arguments against already-mirrored scalar
+// parameter families. This is shared by the value walker (which turns
+// the output into a scalar family) and composite-output call admissions
+// (which consume the callee's array shape through the scan instead).
+#[allow(clippy::too_many_arguments)]
+fn str_call_argument_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    call: &HirExpr<'_>,
+    callee: &HirExpr<'_>,
+    args: &[sai_hir::expressions::Arg<'_>],
+    parameters: &[(&'static str, Option<sai_resolve::prelude::PrimTy>)],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        callee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    // Mirrors `check_direct_call`: an arity mismatch reports
+    // WRONG_ARGUMENT_COUNT and still checks the shared positional prefix;
+    // named arguments report on every written argument.
+    if args.len() != parameters.len() {
+        let noun = if parameters.len() == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            call.span,
+            sai_diagnostics::Code::WrongArgumentCount,
+            format!(
+                "function expects {} {noun} but found {}",
+                parameters.len(),
+                args.len()
+            ),
+            "wrong number of arguments",
+        )?);
+    }
+    for (index, argument) in args.iter().enumerate() {
+        if let Some(name) = &argument.name {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                name.span,
+                sai_diagnostics::Code::NamedArgumentOnFunction,
+                "named arguments are only allowed when constructing a record".to_owned(),
+                "named argument is not allowed in a function call",
+            )?);
+        }
+        let Some((parameter_family, expected)) = parameters.get(index) else {
+            continue;
+        };
+        let Some((family, mut arg_diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            argument.expr,
+            locals,
+            str_bindings,
+            *expected,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut arg_diagnostics);
+        if family != *parameter_family && family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                argument.expr.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected {parameter_family}, found {family}"),
+                "type mismatch",
+            )?);
+        }
+    }
+    Ok(Some(diagnostics))
+}
+
+// Validate a call whose direct signature returns an array. The array
+// itself never enters the scalar-family walker; the body scan seeds the
+// binding's exact composite shape from the signature, while this helper
+// still checks the call exactly like a scalar-returning call.
+#[allow(clippy::too_many_arguments)]
+fn str_array_output_call_init(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Call {
+        callee,
+        args,
+        base: None,
+        ..
+    } = init.kind
+    else {
+        return Ok(None);
+    };
+    let Some(signature) = call_signatures.and_then(|signatures| signatures.get(&init.hir_id))
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        signature.output,
+        sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+            sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+        )
+    ) {
+        return Ok(None);
+    }
+    let Some(parameters) = signature
+        .parameters
+        .iter()
+        .map(str_direct_call_parameter_mirror)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    str_call_argument_diagnostics(
+        owner,
+        return_ty,
+        init,
+        callee,
+        args,
+        &parameters,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
 // The family a value-position expression produces, with its own
 // diagnostics: literals and paths through `str_literal_family_init`, an
 // `if` the branch join (`expected <then>, found <else>` on a differing
@@ -40583,26 +40774,7 @@ fn str_expr_family(
                 let Some(parameters) = signature
                     .parameters
                     .iter()
-                    .map(|parameter| match parameter {
-                        sai_ty::typeck::body::PrimitiveCallParameter::Primitive(primitive) => {
-                            str_prim_family_name(*primitive)
-                                .map(|family| (family, Some(*primitive)))
-                        }
-                        // A `Str` parameter takes `Str`-family arguments
-                        // with no primitive expectation to forward.
-                        sai_ty::typeck::body::PrimitiveCallParameter::Str => Some(("`Str`", None)),
-                        // Composite parameters are unrepresentable in the
-                        // `Str`-validation family mirror — the call falls
-                        // back to the ordinary walk.
-                        sai_ty::typeck::body::PrimitiveCallParameter::Composite(_) => None,
-                        // Record parameters are unrepresentable in the
-                        // family mirror: the mirror cannot compare
-                        // nominal identity (the kernel does that in
-                        // primitive walks), so a record-carrying
-                        // signature gates the call in `-> Str` bodies
-                        // rather than admitting a wrong record type.
-                        sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => None,
-                    })
+                    .map(str_direct_call_parameter_mirror)
                     .collect::<Option<Vec<_>>>()
                 else {
                     return Ok(None);
@@ -40622,8 +40794,9 @@ fn str_expr_family(
                     // Unit-output calls yield no value to mirror — the
                     // kernel owns their statement-position checking.
                     sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
-                    // Composite outputs are not `Str` families — calls
-                    // yielding them gate in the `-> Str` mirror.
+                    // Composite outputs are not `Str` families — array
+                    // outputs bind through the scan-keyed initializer
+                    // admission instead of this scalar family mirror.
                     sai_ty::typeck::body::PrimitiveCallOutput::Composite(_) => None,
                 }) else {
                     return Ok(None);
@@ -40643,10 +40816,13 @@ fn str_expr_family(
             }) else {
                 return Ok(None);
             };
-            let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+            let Some(diagnostics) = str_call_argument_diagnostics(
                 owner,
                 return_ty,
+                expr,
                 callee,
+                args,
+                &parameters,
                 locals,
                 str_bindings,
                 type_paths,
@@ -40659,78 +40835,6 @@ fn str_expr_family(
             else {
                 return Ok(None);
             };
-            // Mirrors `check_direct_call`: an arity mismatch reports
-            // WRONG_ARGUMENT_COUNT and still checks the shared
-            // positional prefix; named arguments report on every
-            // written argument.
-            if args.len() != parameters.len() {
-                let noun = if parameters.len() == 1 {
-                    "argument"
-                } else {
-                    "arguments"
-                };
-                diagnostics.push(const_literal_diagnostic(
-                    owner.id,
-                    inputs,
-                    snapshot,
-                    expr.span,
-                    sai_diagnostics::Code::WrongArgumentCount,
-                    format!(
-                        "function expects {} {noun} but found {}",
-                        parameters.len(),
-                        args.len()
-                    ),
-                    "wrong number of arguments",
-                )?);
-            }
-            for (index, argument) in args.iter().enumerate() {
-                // Mirrors the checker: named arguments on a function call
-                // report NAMED_ARGUMENT_ON_FUNCTION but still check
-                // positionally.
-                if let Some(name) = &argument.name {
-                    diagnostics.push(const_literal_diagnostic(
-                        owner.id,
-                        inputs,
-                        snapshot,
-                        name.span,
-                        sai_diagnostics::Code::NamedArgumentOnFunction,
-                        "named arguments are only allowed when constructing a record".to_owned(),
-                        "named argument is not allowed in a function call",
-                    )?);
-                }
-                let Some((parameter_family, expected)) = parameters.get(index) else {
-                    continue;
-                };
-                let Some((family, mut arg_diagnostics)) = str_expr_family(
-                    owner,
-                    return_ty,
-                    argument.expr,
-                    locals,
-                    str_bindings,
-                    *expected,
-                    type_paths,
-                    symbols,
-                    inputs,
-                    snapshot,
-                    target_cfg,
-                    call_signatures,
-                )?
-                else {
-                    return Ok(None);
-                };
-                diagnostics.append(&mut arg_diagnostics);
-                if family != *parameter_family && family != "`!`" {
-                    diagnostics.push(const_literal_diagnostic(
-                        owner.id,
-                        inputs,
-                        snapshot,
-                        argument.expr.span,
-                        sai_diagnostics::Code::TypeMismatch,
-                        format!("expected {parameter_family}, found {family}"),
-                        "type mismatch",
-                    )?);
-                }
-            }
             Ok(Some((result_family, diagnostics)))
         }
         ExprKind::Block(block) => str_block_family(
@@ -44426,6 +44530,38 @@ fn check_function_str_local_block(
                     literal: None,
                 },
             );
+            continue;
+        }
+        // A call returning an array produces no scalar family, but the
+        // scan seeds the binding's exact composite output shape. Validate
+        // the call here so indexing, iteration, and copies of the result
+        // use that shape instead of falling back to the family mirror's
+        // composite-output gate.
+        if ty.is_none()
+            && let Some(mut call_diagnostics) = str_array_output_call_init(
+                owner,
+                return_ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding: _,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut call_diagnostics);
             continue;
         }
         // Composite values cannot join the scalar family walk, but copying
@@ -48605,6 +48741,36 @@ fn str_stmt_block_unit(
                     );
                     continue;
                 }
+                // An array-returning call seeds no scalar family, but the
+                // scan keys the binding's exact output shape. Validate the
+                // call here exactly like scalar-returning calls.
+                if ty.is_none()
+                    && let Some(mut call_diagnostics) = str_array_output_call_init(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        &inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut call_diagnostics);
+                    continue;
+                }
                 // Composite copies are exact even though they seed no
                 // scalar family. Admit the statement so scan-keyed exact
                 // projections and element-agnostic operations can use it;
@@ -49149,6 +49315,36 @@ fn str_loop_level_block(
                             literal: None,
                         },
                     );
+                    continue;
+                }
+                // An array-returning call seeds no scalar family, but the
+                // scan keys the binding's exact output shape. Validate the
+                // call here exactly like scalar-returning calls.
+                if ty.is_none()
+                    && let Some(mut call_diagnostics) = str_array_output_call_init(
+                        owner,
+                        return_ty,
+                        init,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut call_diagnostics);
                     continue;
                 }
                 // Composite copies are exact even though they seed no
