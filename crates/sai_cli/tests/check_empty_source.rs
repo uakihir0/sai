@@ -48313,3 +48313,49 @@ fn base_update_constructor_assignments_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn nominal_method_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "record-method-output",
+            "type P { x: I32 }\nimpl P {\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar n: I32 = point.get()\n\"done\"\n}\n",
+        ),
+        (
+            "enum-method-output",
+            "enum E { V(I32), W }\nimpl E {\npub fn value(self: borrow Self) -> I32 {\nmatch self {\nE.V(x) => x,\nE.W => 0,\n}\n}\n}\npub fn f() -> Str {\nlet value = E.V(1)\nvar n: I32 = value.value()\n\"done\"\n}\n",
+        ),
+        (
+            "method-argument",
+            "type P { x: I32 }\nimpl P {\npub fn add(self: borrow Self, n: I32) -> I32 { self.x + n }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar n: I32 = point.add(2)\n\"done\"\n}\n",
+        ),
+        (
+            "constructor-receiver",
+            "type P { x: I32 }\nimpl P {\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f() -> Str {\nvar n: I32 = P(x: 1).get()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "argument-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn add(self: borrow Self, n: I32) -> I32 { self.x + n }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar n: I32 = point.add(true)\n\"done\"\n}\n",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "constructor-receiver-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f() -> Str {\nvar n: I32 = P(x: true).get()\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+}
