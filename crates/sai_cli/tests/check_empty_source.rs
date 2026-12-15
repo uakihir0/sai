@@ -46840,3 +46840,73 @@ fn tuple_literal_equality_checks_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn array_literal_equality_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "right-array-literal-condition",
+            "pub fn f(a: Array<I32, 2>) -> Str {\nif a == [1, 2] {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "left-array-literal-value",
+            "pub fn f(a: Array<I32, 2>) -> Str {\nvar same: Bool = [1, 2] == a\n\"done\"\n}\n",
+        ),
+        (
+            "nested-array-literal",
+            "pub fn f(a: Array<Array<I32, 2>, 2>) -> Str {\nif [[1, 2], [3, 4]] == a {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "tuple-element-array-literal",
+            "pub fn f(a: (Array<I32, 2>, Bool)) -> Str {\nif a == ([1, 2], true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "annotated-tuple-array-literal-element",
+            "pub fn f() -> Str {\nlet pair: (Array<I32, 2>, Bool) = ([1, 2], true)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "array-literal-length-mismatch",
+            "pub fn f(a: Array<I32, 2>) -> Str {\nif a == [1] {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "expected array length 2, found 1",
+        ),
+        (
+            "array-literal-element-mismatch",
+            "pub fn f(a: Array<I32, 2>) -> Str {\nif a == [1, true] {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "array-literal-range-mismatch",
+            "pub fn f(a: Array<U8, 2>) -> Str {\nif a == [300, 2] {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "nested-array-literal-length-mismatch",
+            "pub fn f(a: Array<Array<I32, 2>, 2>) -> Str {\nif [[1], [3, 4]] == a {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "expected array length 2, found 1",
+        ),
+        (
+            "tuple-array-element-length-mismatch",
+            "pub fn f(a: (Array<I32, 2>, Bool)) -> Str {\nif a == ([1], true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "expected array length 2, found 1",
+        ),
+        (
+            "annotated-tuple-array-element-mismatch",
+            "pub fn f() -> Str {\nlet pair: (Array<I32, 2>, Bool) = ([1, true], true)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
