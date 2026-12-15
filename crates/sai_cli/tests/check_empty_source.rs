@@ -46960,6 +46960,11 @@ fn composite_literal_assignments_check_in_str_bodies() {
             "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0] = (true, true)\n\"done\"\n}\n",
             "expected `I32`, found `Bool`",
         ),
+        (
+            "tuple-field-composite-copy-mismatch",
+            "pub fn f() -> Str {\nvar pair: ((I32, Str), Str) = ((0, \"x\"), \"done\")\nlet replacement: (Bool, Str) = (true, \"y\")\npair.0 = replacement\n\"done\"\n}\n",
+            "expected `(I32, Str)`, found `(Bool, Str)`",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -46981,6 +46986,20 @@ fn composite_literal_assignments_check_in_str_bodies() {
             && stdout.contains("cannot assign to an immutable place")
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "immutable composite assignment should diagnose exactly: {stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair: ((I32, Str), Str) = ((0, \"x\"), \"done\")\nlet replacement: (I32, Str) = (1, \"y\")\npair.0 = replacement\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE")
+            && stdout.contains("cannot assign to an immutable place")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "immutable tuple-field composite assignment should diagnose exactly: {stdout}"
     );
 
     assert_check_stays_gated_without_syntax_errors(
@@ -47911,6 +47930,55 @@ fn control_flow_numeric_composite_constraints_check_in_str_bodies() {
         (
             "tuple-leaf-block-annotation",
             "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = {\npair.0\n}\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet pair = (1, \"x\")\npair.1\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "a tuple numeric leaf with no exact use constraint remains conservative",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet values = [1, 2]\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "an unused numeric array remains conservative",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
+
+#[test]
+fn assignment_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-assignment-peer",
+            "pub fn f() -> Str {\nvar pair = (1, \"x\")\nlet typed: I32 = 2\npair.0 = typed\npair.1\n}\n",
+        ),
+        (
+            "array-element-assignment-peer",
+            "pub fn f() -> Str {\nvar values = [1, 2]\nlet typed: I32 = 3\nvalues[0] = typed\n\"done\"\n}\n",
+        ),
+        (
+            "whole-tuple-assignment-peer",
+            "pub fn f() -> Str {\nvar pair = (1, \"x\")\nlet replacement: (I32, Str) = (2, \"y\")\npair = replacement\npair.1\n}\n",
+        ),
+        (
+            "nested-tuple-assignment-peer",
+            "pub fn f() -> Str {\nvar pair = ((1, \"x\"), \"done\")\nlet replacement: (I32, Str) = (2, \"y\")\npair.0 = replacement\npair.1\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
