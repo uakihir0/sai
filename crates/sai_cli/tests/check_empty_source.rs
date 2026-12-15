@@ -46960,6 +46960,11 @@ fn composite_literal_assignments_check_in_str_bodies() {
             "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0] = (true, true)\n\"done\"\n}\n",
             "expected `I32`, found `Bool`",
         ),
+        (
+            "tuple-field-composite-copy-mismatch",
+            "pub fn f() -> Str {\nvar pair: ((I32, Str), Str) = ((0, \"x\"), \"done\")\nlet replacement: (Bool, Str) = (true, \"y\")\npair.0 = replacement\n\"done\"\n}\n",
+            "expected `(I32, Str)`, found `(Bool, Str)`",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -46981,6 +46986,20 @@ fn composite_literal_assignments_check_in_str_bodies() {
             && stdout.contains("cannot assign to an immutable place")
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "immutable composite assignment should diagnose exactly: {stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair: ((I32, Str), Str) = ((0, \"x\"), \"done\")\nlet replacement: (I32, Str) = (1, \"y\")\npair.0 = replacement\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE")
+            && stdout.contains("cannot assign to an immutable place")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "immutable tuple-field composite assignment should diagnose exactly: {stdout}"
     );
 
     assert_check_stays_gated_without_syntax_errors(
@@ -47865,4 +47884,192 @@ fn use_constrained_numeric_composite_literals_check_in_str_bodies() {
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "a constrained tuple literal should keep its range diagnostic: {stdout}"
     );
+}
+
+#[test]
+fn arithmetic_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-arithmetic-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = pair.0 + 1\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-negation-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = -pair.0\npair.1\n}\n",
+        ),
+        (
+            "array-element-compound-assignment",
+            "pub fn f() -> Str {\nvar n: I32 = 0\nlet values = [1, 2]\nn += values[1]\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-leaf-arithmetic-peer",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar typed: I32 = 2\nvar n = pair.0 + typed\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-comparison-peer",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar typed: I32 = 2\nif pair.0 == typed {\n\"same\"\n} else {\npair.1\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn control_flow_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-if-annotation",
+            "pub fn f(c: Bool) -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = if c {\npair.0\n} else {\n2\n}\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-match-annotation",
+            "pub fn f(c: Bool) -> Str {\nlet pair = (1.0, \"x\")\nvar n: F32 = match c {\ntrue => pair.0,\nfalse => 2.0,\n}\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-block-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = {\npair.0\n}\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (output, context) in [
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet pair = (1, \"x\")\npair.1\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "a tuple numeric leaf with no exact use constraint remains conservative",
+        ),
+        (
+            run_check(
+                "pub fn f() -> Str {\nlet values = [1, 2]\n\"done\"\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "an unused numeric array remains conservative",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}
+
+#[test]
+fn assignment_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-assignment-peer",
+            "pub fn f() -> Str {\nvar pair = (1, \"x\")\nlet typed: I32 = 2\npair.0 = typed\npair.1\n}\n",
+        ),
+        (
+            "array-element-assignment-peer",
+            "pub fn f() -> Str {\nvar values = [1, 2]\nlet typed: I32 = 3\nvalues[0] = typed\n\"done\"\n}\n",
+        ),
+        (
+            "whole-tuple-assignment-peer",
+            "pub fn f() -> Str {\nvar pair = (1, \"x\")\nlet replacement: (I32, Str) = (2, \"y\")\npair = replacement\npair.1\n}\n",
+        ),
+        (
+            "nested-tuple-assignment-peer",
+            "pub fn f() -> Str {\nvar pair = ((1, \"x\"), \"done\")\nlet replacement: (I32, Str) = (2, \"y\")\npair.0 = replacement\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn composite_expression_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-literal-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar nested: (I32, Str) = (pair.0, \"x\")\npair.1\n}\n",
+        ),
+        (
+            "array-literal-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar values: Array<I32, 1> = [pair.0]\npair.1\n}\n",
+        ),
+        (
+            "nested-composite-literal-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar nested: (Array<I32, 1>, Str) = ([pair.0], \"x\")\npair.1\n}\n",
+        ),
+        (
+            "if-composite-annotation",
+            "pub fn f(c: Bool) -> Str {\nlet pair = (1, \"x\")\nvar nested: (I32, Str) = if c {\n(pair.0, \"x\")\n} else {\n(2, \"y\")\n}\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn constructor_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "record-field-constructor",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet point = P(x: pair.0)\npair.1\n}\n",
+        ),
+        (
+            "enum-tuple-payload-constructor",
+            "enum E { V(I32), W }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet nested = (E.V(pair.0), \"x\")\npair.1\n}\n",
+        ),
+        (
+            "enum-record-payload-constructor",
+            "enum E { V(x: I32), W }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet nested = (E.V(x: pair.0), \"x\")\npair.1\n}\n",
+        ),
+        (
+            "nested-record-field-constructor",
+            "type P { values: Array<I32, 1> }\npub fn f() -> Str {\nlet pair = (1, \"x\")\nlet point = P(values: [pair.0])\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "type P { x: U8 }\npub fn f() -> Str {\nlet pair = (256, \"x\")\nlet point = P(x: pair.0)\npair.1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a constructor-constrained numeric leaf should keep its range diagnostic: {stdout}"
+    );
+}
+
+#[test]
+fn index_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-index",
+            "pub fn f() -> Str {\nlet pair = (0, \"x\")\nlet values = [\"a\", \"b\"]\nlet value = values[pair.0]\nvalue\n}\n",
+        ),
+        (
+            "arithmetic-index",
+            "pub fn f() -> Str {\nlet pair = (0, \"x\")\nlet values = [\"a\", \"b\"]\nlet value = values[pair.0 + 1]\nvalue\n}\n",
+        ),
+        (
+            "nested-tuple-index",
+            "pub fn f() -> Str {\nlet nested = (\"outer\", (0, \"x\"))\nlet values = [\"a\", \"b\"]\nlet value = values[nested.1.0]\nvalue\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
 }

@@ -22542,18 +22542,23 @@ fn check_function_body_primitive_local_block(
                         .values()
                         .copied()
                         .collect::<HashSet<_>>();
-                    let numeric_constraints = collect_numeric_composite_use_constraints(
-                        &body.value,
-                        &numeric_candidate_bindings,
-                        locals,
-                        inputs,
-                        type_paths,
-                        symbols,
-                        target_cfg,
-                        direct_call_signatures,
-                        &concrete_inferred_binding_shapes,
-                        &composite_initial_bindings,
-                    );
+                    let numeric_constraints = if numeric_candidate_bindings.is_empty() {
+                        Vec::new()
+                    } else {
+                        collect_numeric_composite_use_constraints(
+                            &body.value,
+                            &numeric_candidate_bindings,
+                            locals,
+                            inputs,
+                            type_paths,
+                            symbols,
+                            target_cfg,
+                            direct_call_signatures,
+                            &concrete_inferred_binding_shapes,
+                            &composite_initial_bindings,
+                            &constructor_tables,
+                        )
+                    };
                     for (init_id, binding) in &concrete_inference_inits {
                         if concrete_inferred_binding_shapes.contains_key(binding) {
                             continue;
@@ -44169,7 +44174,10 @@ fn str_condition(
         let mut calls_failed = false;
         let mut call_families = [None, None];
         for (index, operand) in [lhs, rhs].into_iter().enumerate() {
-            if !matches!(operand.kind, ExprKind::Call { .. } | ExprKind::Index(..)) {
+            if !matches!(
+                operand.kind,
+                ExprKind::Call { .. } | ExprKind::Index(..) | ExprKind::TupleField { .. }
+            ) {
                 continue;
             }
             let Some((family, mut diagnostics)) = str_expr_family(
@@ -44712,7 +44720,7 @@ fn check_function_str_local_block(
         // immutable place reports ASSIGN_TO_IMMUTABLE while the right
         // side still checks against the place family.
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
-            if let Some(mut array_diagnostics) = str_indexed_composite_projection_assignment(
+            if let Some(mut array_diagnostics) = str_composite_projection_assignment(
                 owner,
                 return_ty,
                 lhs,
@@ -50236,13 +50244,13 @@ fn str_exact_composite_assignment_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// A whole-composite assignment whose left side is reached through
-// indexing, such as `rows[0] = row` or `pairs[0] = pair`. The exact-shape
-// assignment checker validates both projection chains and compares array,
-// tuple, or nominal identity; this wrapper adds the root binding's
-// mutability rule, mirroring scalar projection assignment.
+// A whole-composite assignment whose left side is reached through a
+// projection, such as `rows[0] = row` or `pair.0 = nested`. The
+// exact-shape assignment checker validates both projection chains and
+// compares array, tuple, or nominal identity; this wrapper adds the root
+// binding's mutability rule, mirroring scalar projection assignment.
 #[allow(clippy::too_many_arguments)]
-fn str_indexed_composite_projection_assignment(
+fn str_composite_projection_assignment(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     lhs: &HirExpr<'_>,
@@ -50256,7 +50264,7 @@ fn str_indexed_composite_projection_assignment(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    if !matches!(lhs.kind, ExprKind::Index(..)) {
+    if !matches!(lhs.kind, ExprKind::Index(..) | ExprKind::TupleField { .. }) {
         return Ok(None);
     }
     let Some(root_binding) = str_projection_place_root_binding(lhs, locals, inputs) else {
@@ -51333,7 +51341,7 @@ fn str_stmt_block_unit_with_bindings(
                 );
             }
             sai_hir::expressions::StmtKind::Assign { lhs, rhs } => {
-                if let Some(mut array_diagnostics) = str_indexed_composite_projection_assignment(
+                if let Some(mut array_diagnostics) = str_composite_projection_assignment(
                     owner,
                     return_ty,
                     lhs,
@@ -51530,7 +51538,7 @@ fn str_loop_level_block(
     let mut any_break = false;
     for stmt in block.stmts {
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
-            if let Some(mut array_diagnostics) = str_indexed_composite_projection_assignment(
+            if let Some(mut array_diagnostics) = str_composite_projection_assignment(
                 owner,
                 return_ty,
                 lhs,
@@ -58450,6 +58458,38 @@ fn composite_access_path(
     }
 }
 
+/// Arithmetic and bitwise operators whose operands share one type in the
+/// primitive fragment. Shifts are deliberately excluded: their right-hand
+/// side has an independent integer type.
+fn homogeneous_operand_constraint_binop(operator: BinOp) -> bool {
+    matches!(
+        operator,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::WrapAdd
+            | BinOp::WrapSub
+            | BinOp::WrapMul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+    )
+}
+
+/// Operators whose two operands must agree even though the result does
+/// not itself carry the operand type. Equality and ordering comparisons
+/// therefore propagate peer constraints (`pair.0 == typed`) but never
+/// propagate their `Bool` result backwards.
+fn peer_operand_constraint_binop(operator: BinOp) -> bool {
+    homogeneous_operand_constraint_binop(operator)
+        || matches!(
+            operator,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        )
+}
+
 /// A use-site constraint for a numeric hole in one inferred composite
 /// literal. `Whole` applies an exact composite shape at the projected
 /// path (for example `take_pair(pair)` or `let nested: (I32, Str) =
@@ -58476,36 +58516,359 @@ fn push_numeric_composite_use_constraint(
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
 ) {
-    let Some((binding, path)) = composite_access_path(expression, locals, inputs) else {
-        return;
-    };
-    if !candidate_bindings.contains(&binding) {
+    if let Some((binding, path)) = composite_access_path(expression, locals, inputs) {
+        if !candidate_bindings.contains(&binding) {
+            return;
+        }
+        match expected {
+            shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }) => {
+                constraints.push(NumericCompositeConstraint::Whole {
+                    binding,
+                    path,
+                    shape: shape.clone(),
+                });
+            }
+            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive)
+                if !path.is_empty() =>
+            {
+                constraints.push(NumericCompositeConstraint::Leaf {
+                    binding,
+                    path,
+                    primitive: *primitive,
+                });
+            }
+            _ => {}
+        }
         return;
     }
-    match expected {
-        shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-        | sai_ty::typeck::body::CompositeBindingShape::Array { .. }) => {
-            constraints.push(NumericCompositeConstraint::Whole {
-                binding,
-                path,
-                shape: shape.clone(),
-            });
+
+    // Composite expectations decompose structurally through tuple and
+    // array literals. Array length mismatches do not affect the homogeneous
+    // element type; tuple literals recurse only when their arity matches so
+    // positional leaves remain aligned.
+    match (expected, expression.kind) {
+        (
+            sai_ty::typeck::body::CompositeBindingShape::Tuple(expected_elements),
+            ExprKind::Tuple(elements),
+        ) if expected_elements.len() == elements.len() => {
+            for (expected_element, element) in expected_elements.iter().zip(elements.iter()) {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    element,
+                    expected_element,
+                    locals,
+                    inputs,
+                );
+            }
+            return;
         }
-        sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) if !path.is_empty() => {
-            constraints.push(NumericCompositeConstraint::Leaf {
-                binding,
-                path,
-                primitive: *primitive,
-            });
+        (
+            sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: expected_element,
+                ..
+            },
+            ExprKind::Array(elements),
+        ) => {
+            for element in elements {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    element,
+                    expected_element,
+                    locals,
+                    inputs,
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // Result expectations propagate through control-flow expressions for
+    // primitive and composite shapes alike.
+    match expression.kind {
+        ExprKind::Block(block) => {
+            if let Some(tail) = block.tail {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    tail,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        ExprKind::If { then, els, .. } => {
+            if let Some(tail) = then.tail {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    tail,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+            if let Some(els) = els {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    els,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    arm.body,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        _ => {}
+    }
+
+    // Arithmetic preserves the numeric operand type through the expression
+    // tree, so an exact primitive expectation on the whole expression
+    // constrains a projected composite leaf inside it
+    // (`var x: I32 = pair.0 + 1`). Logical operators do not propagate their
+    // result type to operands; comparison operands receive peer constraints
+    // in the collector rather than through this result-expectation recursion.
+    let sai_ty::typeck::body::CompositeBindingShape::Primitive(_) = expected else {
+        return;
+    };
+    match expression.kind {
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
+            push_numeric_composite_use_constraint(
+                constraints,
+                candidate_bindings,
+                operand,
+                expected,
+                locals,
+                inputs,
+            );
+        }
+        ExprKind::Binary(operator, left, right)
+            if homogeneous_operand_constraint_binop(operator) =>
+        {
+            for operand in [left, right] {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    operand,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
         }
         _ => {}
     }
 }
 
+fn exact_composite_shape_at_path<'a>(
+    mut shape: &'a sai_ty::typeck::body::CompositeBindingShape,
+    path: &[CompositeAccessStep],
+) -> Option<&'a sai_ty::typeck::body::CompositeBindingShape> {
+    for step in path {
+        shape = match (shape, step) {
+            (
+                sai_ty::typeck::body::CompositeBindingShape::Tuple(elements),
+                CompositeAccessStep::Tuple(index),
+            ) => elements.get(*index)?,
+            (
+                sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. },
+                CompositeAccessStep::ArrayElement,
+            ) => elem.as_ref(),
+            _ => return None,
+        };
+    }
+    Some(shape)
+}
+
+/// The scan-local exact composite shape of a path, projection, or direct
+/// composite-output call. Unlike `scan_exact_primitive_expression_type`,
+/// this preserves tuple, array, nominal, and `Str` results so assignments
+/// from an exact composite can constrain numeric holes in an inferred
+/// composite binding.
+fn scan_exact_composite_expression_type(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    binding_shapes: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    composite_bindings: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match expression.kind {
+        ExprKind::Path(_) | ExprKind::TupleField { .. } | ExprKind::Index(..) => {
+            let (binding, path) = composite_access_path(expression, locals, inputs)?;
+            if path.is_empty() {
+                return binding_shapes.get(&binding).cloned();
+            }
+            let shape = composite_bindings.get(&binding)?;
+            exact_composite_shape_at_path(shape, &path).cloned()
+        }
+        ExprKind::Call { .. } => match &call_signatures?.get(&expression.hir_id)?.output {
+            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive) => Some(
+                sai_ty::typeck::body::CompositeBindingShape::Primitive(*primitive),
+            ),
+            sai_ty::typeck::body::PrimitiveCallOutput::Str => {
+                Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+            }
+            sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => {
+                Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+            }
+            sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape) => Some(shape.clone()),
+            sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
+        },
+        _ => scan_exact_primitive_expression_type(
+            expression,
+            locals,
+            inputs,
+            binding_shapes,
+            composite_bindings,
+            call_signatures,
+        )
+        .map(sai_ty::typeck::body::CompositeBindingShape::Primitive),
+    }
+}
+
+/// A deliberately small exact primitive synthesizer used only to propagate
+/// numeric peer constraints (`pair.0 + typed`). It recognizes direct exact
+/// bindings, exact composite projections, direct primitive-output calls,
+/// and arithmetic shapes whose result type is already fixed by one side.
+fn scan_exact_primitive_expression_type(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    primitive_binding_shapes: &HashMap<
+        sai_hir::BindingId,
+        sai_ty::typeck::body::CompositeBindingShape,
+    >,
+    composite_bindings: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    match expression.kind {
+        ExprKind::Path(_) | ExprKind::TupleField { .. } | ExprKind::Index(..) => {
+            let (binding, path) = composite_access_path(expression, locals, inputs)?;
+            if path.is_empty() {
+                let sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) =
+                    primitive_binding_shapes.get(&binding)?
+                else {
+                    return None;
+                };
+                return Some(*primitive);
+            }
+            let shape = composite_bindings.get(&binding)?;
+            let sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) =
+                exact_composite_shape_at_path(shape, &path)?
+            else {
+                return None;
+            };
+            Some(*primitive)
+        }
+        ExprKind::Call { .. } => match &call_signatures?.get(&expression.hir_id)?.output {
+            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive) => Some(*primitive),
+            _ => None,
+        },
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => scan_exact_primitive_expression_type(
+            operand,
+            locals,
+            inputs,
+            primitive_binding_shapes,
+            composite_bindings,
+            call_signatures,
+        ),
+        ExprKind::Binary(operator, left, right)
+            if homogeneous_operand_constraint_binop(operator) =>
+        {
+            scan_exact_primitive_expression_type(
+                left,
+                locals,
+                inputs,
+                primitive_binding_shapes,
+                composite_bindings,
+                call_signatures,
+            )
+            .or_else(|| {
+                scan_exact_primitive_expression_type(
+                    right,
+                    locals,
+                    inputs,
+                    primitive_binding_shapes,
+                    composite_bindings,
+                    call_signatures,
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The constructor field leaf matched by a named or shorthand argument.
+/// Constructor calls permit `P(x)` as shorthand for `P(x: x)` when the
+/// argument is a plain one-segment path, so the constraint mirror uses the
+/// same field lookup rule as constructor validation.
+fn constructor_argument_leaf<'a>(
+    argument: &HirArg<'_>,
+    fields: &'a [(Symbol, sai_ty::typeck::body::ConstructorFieldType)],
+) -> Option<&'a sai_ty::typeck::body::ConstructorFieldType> {
+    let field_sym = if let Some(name) = argument.name {
+        name.sym
+    } else if let ExprKind::Path(path) = argument.expr.kind {
+        if path.root == PathRoot::Plain
+            && path.segments.len() == 1
+            && path.segments[0].args.is_none()
+        {
+            path.segments[0].name.sym
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(name, _)| *name == field_sym)
+        .map(|(_, leaf)| leaf)
+}
+
+fn push_constructor_leaf_numeric_constraint(
+    constraints: &mut Vec<NumericCompositeConstraint>,
+    candidate_bindings: &HashSet<sai_hir::BindingId>,
+    expression: &HirExpr<'_>,
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) {
+    let Some(expected) = constructor_leaf_composite_shape(leaf) else {
+        return;
+    };
+    push_numeric_composite_use_constraint(
+        constraints,
+        candidate_bindings,
+        expression,
+        &expected,
+        locals,
+        inputs,
+    );
+}
+
 /// Collect exact use-site constraints for inferred composite literals.
 /// This is not a general type inference pass: it mirrors only positions
-/// where Sai already has an exact annotation or call parameter, so filling
-/// a numeric hole is sound rather than a guessed default.
+/// where Sai already has an exact annotation, assignment type, arithmetic
+/// peer, or call parameter, so filling a numeric hole is sound rather than
+/// a guessed default.
 #[allow(clippy::too_many_arguments)]
 fn collect_numeric_composite_use_constraints(
     body: &HirExpr<'_>,
@@ -58521,9 +58884,49 @@ fn collect_numeric_composite_use_constraints(
         sai_ty::typeck::body::CompositeBindingShape,
     >,
     composite_bindings: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    constructor_tables: &ConcreteInferenceConstructorTables<'_>,
 ) -> Vec<NumericCompositeConstraint> {
     let mut constraints = Vec::new();
     visit_expression_tree(body, &mut |expression| {
+        // Built-in indexing unifies an unresolved integer index with
+        // `USize` (spec 6.7.1). The recursive constraint walker also
+        // propagates that expectation through arithmetic and control-flow
+        // index expressions.
+        if let ExprKind::Index(_, index) = expression.kind {
+            push_numeric_composite_use_constraint(
+                &mut constraints,
+                candidate_bindings,
+                index,
+                &sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                    sai_resolve::prelude::PrimTy::USize,
+                ),
+                locals,
+                inputs,
+            );
+        }
+        if let ExprKind::Binary(operator, left, right) = expression.kind
+            && peer_operand_constraint_binop(operator)
+        {
+            for (operand, peer) in [(left, right), (right, left)] {
+                if let Some(primitive) = scan_exact_primitive_expression_type(
+                    peer,
+                    locals,
+                    inputs,
+                    primitive_binding_shapes,
+                    composite_bindings,
+                    call_signatures,
+                ) {
+                    push_numeric_composite_use_constraint(
+                        &mut constraints,
+                        candidate_bindings,
+                        operand,
+                        &sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive),
+                        locals,
+                        inputs,
+                    );
+                }
+            }
+        }
         if let ExprKind::Call { args, .. } = expression.kind {
             if let Some(signature) =
                 call_signatures.and_then(|signatures| signatures.get(&expression.hir_id))
@@ -58544,6 +58947,50 @@ fn collect_numeric_composite_use_constraints(
                             candidate_bindings,
                             argument.expr,
                             &expected,
+                            locals,
+                            inputs,
+                        );
+                    }
+                }
+            }
+            if let Some(site) = constructor_tables.record_sites.get(&expression.hir_id) {
+                for argument in args {
+                    if let Some(leaf) = constructor_argument_leaf(argument, &site.fields) {
+                        push_constructor_leaf_numeric_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            argument.expr,
+                            leaf,
+                            locals,
+                            inputs,
+                        );
+                    }
+                }
+            }
+            if let Some((_, payload)) = constructor_tables.enum_tuple_sites.get(&expression.hir_id)
+            {
+                for (argument, leaf) in args.iter().zip(payload.iter()) {
+                    if argument.name.is_none() {
+                        push_constructor_leaf_numeric_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            argument.expr,
+                            leaf,
+                            locals,
+                            inputs,
+                        );
+                    }
+                }
+            }
+            if let Some((_, fields)) = constructor_tables.enum_record_sites.get(&expression.hir_id)
+            {
+                for argument in args {
+                    if let Some(leaf) = constructor_argument_leaf(argument, fields) {
+                        push_constructor_leaf_numeric_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            argument.expr,
+                            leaf,
                             locals,
                             inputs,
                         );
@@ -58580,37 +59027,75 @@ fn collect_numeric_composite_use_constraints(
                             );
                         }
                     }
-                    StmtKind::Assign { lhs, rhs } => {
-                        let ExprKind::Path(lhs_path) = lhs.kind else {
-                            continue;
-                        };
-                        let Some(lhs_binding) =
-                            resolved_plain_local_path_binding(lhs_path, locals, inputs)
-                        else {
-                            continue;
-                        };
-                        let expected = if let Some(
-                            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive),
-                        ) = primitive_binding_shapes.get(&lhs_binding)
-                        {
-                            Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
-                                *primitive,
-                            ))
-                        } else {
-                            composite_bindings.get(&lhs_binding).cloned()
-                        };
-                        if let Some(expected) = expected {
-                            push_numeric_composite_use_constraint(
-                                &mut constraints,
-                                candidate_bindings,
-                                rhs,
-                                &expected,
-                                locals,
-                                inputs,
-                            );
+                    _ => {}
+                }
+                let assignment = match statement.kind {
+                    StmtKind::Assign { lhs, rhs } => Some((lhs, rhs)),
+                    StmtKind::AssignOp { op, lhs, rhs }
+                        if homogeneous_operand_constraint_binop(op) =>
+                    {
+                        Some((lhs, rhs))
+                    }
+                    _ => None,
+                };
+                if let Some((lhs, rhs)) = assignment {
+                    // Assignment type equality is bidirectional for this
+                    // small mirror: an exact left-hand side constrains a
+                    // candidate in the value, while an exact value also
+                    // constrains a candidate being mutated through a tuple
+                    // or array projection.
+                    if let Some(expected) = scan_exact_composite_expression_type(
+                        lhs,
+                        locals,
+                        inputs,
+                        primitive_binding_shapes,
+                        composite_bindings,
+                        call_signatures,
+                    ) {
+                        push_numeric_composite_use_constraint(
+                            &mut constraints,
+                            candidate_bindings,
+                            rhs,
+                            &expected,
+                            locals,
+                            inputs,
+                        );
+                    }
+                    if let Some((lhs_binding, lhs_path)) =
+                        composite_access_path(lhs, locals, inputs)
+                        && candidate_bindings.contains(&lhs_binding)
+                        && let Some(rhs_shape) = scan_exact_composite_expression_type(
+                            rhs,
+                            locals,
+                            inputs,
+                            primitive_binding_shapes,
+                            composite_bindings,
+                            call_signatures,
+                        )
+                    {
+                        match rhs_shape {
+                            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive)
+                                if !lhs_path.is_empty() =>
+                            {
+                                constraints.push(NumericCompositeConstraint::Leaf {
+                                    binding: lhs_binding,
+                                    path: lhs_path,
+                                    primitive,
+                                });
+                            }
+                            shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                            | sai_ty::typeck::body::CompositeBindingShape::Array {
+                                ..
+                            }) => {
+                                constraints.push(NumericCompositeConstraint::Whole {
+                                    binding: lhs_binding,
+                                    path: lhs_path,
+                                    shape,
+                                });
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
                 }
             }
         }
