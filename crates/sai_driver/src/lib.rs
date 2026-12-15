@@ -21975,7 +21975,7 @@ fn check_function_body_primitive_local_block(
                         if nominal_binding_record_names.contains_key(&item_binding) {
                             return;
                         }
-                        let element_def = match args[0].expr.kind {
+                        let element_shape = match args[0].expr.kind {
                             ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Index(..) => {
                                 composite_shape_of_array_expression(
                                     args[0].expr,
@@ -21992,12 +21992,7 @@ fn check_function_body_primitive_local_block(
                                     else {
                                         return None;
                                     };
-                                    match elem.as_ref() {
-                                        sai_ty::typeck::body::CompositeBindingShape::Nominal(
-                                            def,
-                                        ) => Some(*def),
-                                        _ => None,
-                                    }
+                                    Some(elem.as_ref().clone())
                                 })
                             }
                             // `for document in data.documents()` — the
@@ -22014,14 +22009,29 @@ fn check_function_body_primitive_local_block(
                                             elem,
                                             ..
                                         },
-                                    ) => match elem.as_ref() {
-                                        sai_ty::typeck::body::CompositeBindingShape::Nominal(
-                                            def,
-                                        ) => Some(*def),
-                                        _ => None,
-                                    },
+                                    ) => Some(elem.as_ref().clone()),
                                     _ => None,
                                 }),
+                            _ => None,
+                        };
+                        let Some(element_shape) = element_shape else {
+                            return;
+                        };
+                        // Composite iteration items keep their exact shape
+                        // for element-agnostic operations and recursive
+                        // projection scans. Primitive/`Str` items already
+                        // type through the iterator kernel's scalar item
+                        // path, so they deliberately stay out of this
+                        // composite-only table.
+                        if !matches!(
+                            element_shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Str
+                        ) {
+                            composite_initial_bindings.insert(item_binding, element_shape.clone());
+                        }
+                        let element_def = match element_shape {
+                            sai_ty::typeck::body::CompositeBindingShape::Nominal(def) => Some(def),
                             _ => None,
                         };
                         let Some(element_def) = element_def else {
@@ -35832,8 +35842,13 @@ fn index_str_method_call_sites(
         let path_array_receiver = matches!(base.kind, ExprKind::Path(path)
             if resolved_plain_local_path_binding(path, locals, inputs)
                 .is_some_and(|binding| array_receivers.is_some_and(|arrays| arrays.contains(&binding))));
-        let array_len_receiver =
-            is_len && (array_field_method_receiver_is_array(base, inputs) || path_array_receiver);
+        let indexed_array_receiver = is_len
+            && matches!(base.kind, ExprKind::Index(..))
+            && str_array_expression_shape(base, locals, inputs).is_some();
+        let array_len_receiver = is_len
+            && (array_field_method_receiver_is_array(base, inputs)
+                || path_array_receiver
+                || indexed_array_receiver);
         if str_method_call_receiver_is_str(base, receivers, locals, inputs)
             || str_indexed_method_receiver_is_str(
                 base,
@@ -37942,9 +37957,29 @@ fn str_array_base_element_family(
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
 ) -> Option<&'static str> {
+    fn scalar_element_family(
+        shape: sai_ty::typeck::body::CompositeBindingShape,
+    ) -> Option<&'static str> {
+        let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
+            return None;
+        };
+        match elem.as_ref() {
+            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
+                str_prim_family_name(*primitive)
+            }
+            sai_ty::typeck::body::CompositeBindingShape::Str => Some("`Str`"),
+            _ => None,
+        }
+    }
     match base.kind {
         ExprKind::Path(_) => str_binding_entry(base, locals, str_bindings, inputs)
-            .and_then(|entry| str_array_family_element(entry.family)),
+            .and_then(|entry| str_array_family_element(entry.family))
+            .or_else(|| {
+                str_array_expression_shape(base, locals, inputs).and_then(scalar_element_family)
+            }),
+        ExprKind::Index(..) => {
+            str_array_expression_shape(base, locals, inputs).and_then(scalar_element_family)
+        }
         ExprKind::Field { .. } => inputs
             .array_field_projections
             .borrow()
@@ -37962,7 +37997,7 @@ fn str_array_base_element_family(
 }
 
 // The array family marker a copy initializer carries, whether the source
-// is another array binding or an array-typed record-field projection.
+// is another array binding or an array-typed field/index projection.
 // Copying is exact even though the marker itself omits the length.
 fn str_array_copy_family(
     init: &HirExpr<'_>,
@@ -37970,7 +38005,10 @@ fn str_array_copy_family(
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
 ) -> Option<&'static str> {
-    if !matches!(init.kind, ExprKind::Path(_) | ExprKind::Field { .. }) {
+    if !matches!(
+        init.kind,
+        ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Index(..)
+    ) {
         return None;
     }
     str_array_base_element_family(init, locals, str_bindings, inputs)
@@ -38235,7 +38273,7 @@ fn str_annotated_array_literal_scalar_init(
     Ok(Some((diagnostics, array_family)))
 }
 
-// The scan-projected exact array shape of a path or field projection.
+// The scan-projected exact array shape of a path or field/index projection.
 // Unlike the scalar-array family marker this retains the element identity
 // and length; the `Str` walker uses it only for operations that do not
 // need to represent the array as a scalar family.
@@ -38265,6 +38303,18 @@ fn str_array_expression_shape(
                 elem: Box::new(constructor_leaf_composite_shape(&elem)?),
                 len,
             })
+        }
+        // Indexing a nested array projects the element shape exactly:
+        // `items[0]` is the inner array when `items` is
+        // `Array<Array<T, N>, M>`. The index operands themselves are
+        // validated by the caller's indexed-place walk.
+        ExprKind::Index(base, _) => {
+            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
+                str_array_expression_shape(base, locals, inputs)?
+            else {
+                return None;
+            };
+            Some(elem.as_ref().clone())
         }
         _ => None,
     }
@@ -47608,22 +47658,26 @@ fn str_exact_array_assignment_diagnostics(
     ) else {
         return Ok(None);
     };
-    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
-        owner,
-        return_ty,
-        rhs,
-        locals,
-        str_bindings,
-        type_paths,
-        symbols,
-        inputs,
-        snapshot,
-        target_cfg,
-        call_signatures,
-    )?
-    else {
-        return Ok(None);
-    };
+    let mut diagnostics = Vec::new();
+    for operand in [lhs, rhs] {
+        let Some(mut operand_index_diagnostics) = str_indexed_place_index_diagnostics(
+            owner,
+            return_ty,
+            operand,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut operand_index_diagnostics);
+    }
     let (
         sai_ty::typeck::body::CompositeBindingShape::Array {
             elem: expected_elem,
