@@ -38708,28 +38708,34 @@ fn str_tuple_projection_element_shape(
     Some(elements.get(index? as usize).cloned())
 }
 
-// Equality is implemented for arrays whose leaf the primitive walker
-// already compares without nominal `PartialEq` resolution. Nominal and
-// nested composite elements stay outside this small exact-type slice.
-fn str_array_shape_has_scalar_equality_element(
+// Structural equality is implemented for composite shapes whose leaves
+// the primitive walker already compares without nominal `PartialEq`
+// resolution: primitives and `Str`, recursively through tuples and
+// arrays. Nominal leaves need implementation evidence and stay outside
+// this exact-type slice.
+fn str_composite_shape_has_scalar_equality(
     shape: &sai_ty::typeck::body::CompositeBindingShape,
 ) -> bool {
-    let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
-        return false;
-    };
-    matches!(
-        elem.as_ref(),
+    match shape {
         sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
-            | sai_ty::typeck::body::CompositeBindingShape::Str
-    )
+        | sai_ty::typeck::body::CompositeBindingShape::Str => true,
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) => {
+            elements.iter().all(str_composite_shape_has_scalar_equality)
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } => {
+            str_composite_shape_has_scalar_equality(elem)
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Nominal(_) => false,
+    }
 }
 
-// Exact-array equality evidence shared by value and condition positions.
-// Only identical shapes admit: unequal lengths/elements and absent exact
-// evidence both stay gated, matching the primitive walker's conservative
-// stage rather than manufacturing a partial type diagnostic.
+// Exact scalar-composite equality evidence shared by value and condition
+// positions. Only identical shapes admit: unequal arity/length/elements
+// and absent exact evidence both stay gated, matching the primitive
+// walker's conservative stage rather than manufacturing a partial type
+// diagnostic.
 #[allow(clippy::too_many_arguments)]
-fn str_exact_array_equality_diagnostics(
+fn str_exact_scalar_composite_equality_diagnostics(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     lhs: &HirExpr<'_>,
@@ -38744,14 +38750,18 @@ fn str_exact_array_equality_diagnostics(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     let (Some(left_shape), Some(right_shape)) = (
-        str_array_expression_shape(lhs, locals, inputs, call_signatures),
-        str_array_expression_shape(rhs, locals, inputs, call_signatures),
+        str_composite_expression_shape(lhs, locals, inputs, call_signatures),
+        str_composite_expression_shape(rhs, locals, inputs, call_signatures),
     ) else {
         return Ok(None);
     };
-    if left_shape != right_shape
-        || !str_array_shape_has_scalar_equality_element(&left_shape)
-        || !str_array_shape_has_scalar_equality_element(&right_shape)
+    if !matches!(
+        left_shape,
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+    ) || left_shape != right_shape
+        || !str_composite_shape_has_scalar_equality(&left_shape)
+        || !str_composite_shape_has_scalar_equality(&right_shape)
     {
         return Ok(None);
     }
@@ -40177,11 +40187,11 @@ fn str_expr_family(
             }
         }
         ExprKind::Binary(operator, lhs, rhs) => {
-            // Exact array equality works in value position too: the scan's
-            // composite identity proves both length and element type, while
+            // Exact scalar-composite equality works in value position too: the
+            // scan's composite identity proves shape and element types, while
             // the length-erasing family marker must never do so.
             if matches!(operator, BinOp::Eq | BinOp::Ne)
-                && let Some(diagnostics) = str_exact_array_equality_diagnostics(
+                && let Some(diagnostics) = str_exact_scalar_composite_equality_diagnostics(
                     owner,
                     return_ty,
                     lhs,
@@ -42642,12 +42652,12 @@ fn str_condition(
         rhs,
     ) = cond.kind
     {
-        // Exact composite evidence admits array equality when both sides
-        // have the same array type. The family marker intentionally lacks
-        // the length, so differing or unknown shapes remain gated rather
-        // than unifying by element family alone.
+        // Exact composite evidence admits scalar equality when both sides
+        // have the same composite shape. The family marker intentionally
+        // lacks length and arity, so differing or unknown shapes remain
+        // gated rather than unifying by element family alone.
         if matches!(operator, BinOp::Eq | BinOp::Ne)
-            && let Some(mut equality_diagnostics) = str_exact_array_equality_diagnostics(
+            && let Some(mut equality_diagnostics) = str_exact_scalar_composite_equality_diagnostics(
                 owner,
                 return_ty,
                 lhs,
