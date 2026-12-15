@@ -48275,3 +48275,41 @@ fn projection_copy_numeric_composite_constraints_check_in_str_bodies() {
         "a projection-copy-constrained numeric leaf should keep its range diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn base_update_constructor_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "record-update-assignment",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nvar point = P(x: 1, y: 2)\npoint = P(x: 3, ..point)\n\"done\"\n}\n",
+        ),
+        (
+            "copied-record-update-assignment",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nvar point = P(x: 1, y: 2)\nlet copy = point\npoint = P(x: 3, ..copy)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "payload-mismatch",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nvar point = P(x: 1, y: 2)\npoint = P(x: true, ..point)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "wrong-base-record",
+            "type P { x: I32, y: I32 }\ntype Q { x: I32, y: I32 }\npub fn f() -> Str {\nvar point = P(x: 1, y: 2)\nlet other = Q(x: 1, y: 2)\npoint = P(x: 3, ..other)\n\"done\"\n}\n",
+            "expected `P`, found `Q`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+}
