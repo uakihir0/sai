@@ -48462,3 +48462,62 @@ fn unit_output_call_statements_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_output_methods_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-output-binding",
+            "type P { x: I32 }\nimpl P {\npub fn pair(self: borrow Self) -> (I32, I32) { (self.x, self.x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet pair = point.pair()\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-output-projection",
+            "type P { x: I32 }\nimpl P {\npub fn pair(self: borrow Self) -> (I32, I32) { (self.x, self.x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet pair = point.pair()\nvar n: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "array-output-binding",
+            "type P { x: I32 }\nimpl P {\npub fn repeated(self: borrow Self) -> Array<I32, 2> { [self.x, self.x] }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet xs = point.repeated()\nvar n: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-output-argument",
+            "type P { x: I32 }\nimpl P {\npub fn scaled(self: borrow Self, n: I32) -> (I32, I32) { (self.x, n) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet pair = point.scaled(2)\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-parameter",
+            "type P { x: I32 }\nimpl P {\npub fn consume(self: borrow Self, pair: (I32, Bool)) -> I32 { pair.0 }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar n: I32 = point.consume((1, true))\n\"done\"\n}\n",
+        ),
+        (
+            "associated-tuple-output",
+            "type P { x: I32 }\nimpl P {\npub fn pair_default() -> (I32, I32) { (1, 2) }\n}\npub fn f() -> Str {\nlet pair = P.pair_default()\nvar n: I32 = pair.0\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "output-assignment-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn pair(self: borrow Self) -> (I32, I32) { (self.x, self.x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar pair: (I32, Bool) = point.pair()\n\"done\"\n}\n",
+            "expected `(I32, Bool)`, found `(I32, I32)`",
+        ),
+        (
+            "argument-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn scaled(self: borrow Self, n: I32) -> (I32, I32) { (self.x, n) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet pair = point.scaled(true)\n\"done\"\n}\n",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "tuple-parameter-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn consume(self: borrow Self, pair: (I32, Bool)) -> I32 { pair.0 }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar n: I32 = point.consume((true, false))\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+}
