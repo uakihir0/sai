@@ -47937,27 +47937,22 @@ fn control_flow_numeric_composite_constraints_check_in_str_bodies() {
         assert!(output.status.success(), "{label} should check: {stdout}");
     }
 
-    for (output, context) in [
+    // Numeric composite leaves without a use constraint are no longer
+    // stuck behind the stage gate: they default to `I64`/`F64` at the end
+    // of inference (spec 5.16.5), just like scalar numeric literals.
+    for (label, source) in [
         (
-            run_check(
-                "pub fn f() -> Str {\nlet pair = (1, \"x\")\npair.1\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "a tuple numeric leaf with no exact use constraint remains conservative",
+            "defaulted-tuple-leaf",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\npair.1\n}\n",
         ),
         (
-            run_check(
-                "pub fn f() -> Str {\nlet values = [1, 2]\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "an unused numeric array remains conservative",
+            "defaulted-unused-array",
+            "pub fn f() -> Str {\nlet values = [1, 2]\n\"done\"\n}\n",
         ),
     ] {
-        assert_check_stays_gated_without_syntax_errors(&output, context);
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
 
@@ -48520,4 +48515,80 @@ fn composite_output_methods_check_in_str_bodies() {
             "{label} should diagnose without a gate: {stdout}"
         );
     }
+}
+
+#[test]
+fn default_numeric_composites_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-projection-assignment",
+            "pub fn f() -> Str {\nvar pair = (1, true)\npair.0 = 2\n\"done\"\n}\n",
+        ),
+        (
+            "array-index-assignment",
+            "pub fn f() -> Str {\nvar xs = [1, 2]\nxs[0] = 3\n\"done\"\n}\n",
+        ),
+        (
+            "array-for-loop",
+            "pub fn f() -> Str {\nlet xs = [1, 2]\nfor x in xs {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-copy",
+            "pub fn f() -> Str {\nlet pair = (1, true)\nlet copy = pair\nvar nested = (copy, 2)\nnested.1 = 3\n\"done\"\n}\n",
+        ),
+        (
+            "constrained-leaf-with-default-sibling",
+            "pub fn f() -> Str {\nvar pair = (1, 2)\nvar x: U8 = pair.0\npair.1 = 3\n\"done\"\n}\n",
+        ),
+        (
+            "float-default",
+            "pub fn f() -> Str {\nvar pair = (1.5, true)\npair.0 = 2.5\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The scan feeds primitive bodies too: an explicit constraint that
+    // reaches a composite leaf through another composite must still win
+    // over the end-of-inference default there.
+    let output = run_check(
+        "pub fn f() -> U8 {\nlet a = (1, true)\nlet b = (a.0, true)\nb.0\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "primitive composite constraint regression case should check: {stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair = (9223372036854775808, true)\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `I64`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a defaulted numeric composite literal should range-check without a gate: {stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f() -> Str {\nvar pair = (300, 2)\nvar x: U8 = pair.0\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("integer literal is out of range for `I64`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an explicit use constraint should still win over the default: {stdout}"
+    );
 }
