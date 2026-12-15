@@ -15481,7 +15481,8 @@ fn assoc_fn_signature(
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     type_paths: &TypeOwnerPathResolution,
-) -> Option<(String, Vec<FunctionDirectType>, FunctionDirectType, bool)> {
+    target_cfg: &TargetCfg,
+) -> Option<(String, AssocMethodSignature, bool)> {
     let OwnerNode::ImplItem(method) = member_hir.node else {
         return None;
     };
@@ -15516,11 +15517,15 @@ fn assoc_fn_signature(
     {
         return None;
     }
-    let parameters = sig
+    let mut parameters = Vec::new();
+    let mut composite_parameters = HashMap::new();
+    for (param_index, parameter) in sig
         .params
         .iter()
         .filter(|parameter| !parameter.is_self)
-        .map(|parameter| {
+        .enumerate()
+    {
+        let resolved =
             match resolve_function_direct_type(*parameter.ty, Some(type_paths), symbols, inputs) {
                 Some(FunctionDirectType::Primitive(primitive))
                     if sai_ty::typeck::literal::supports_primitive_literal(primitive) =>
@@ -15532,9 +15537,31 @@ fn assoc_fn_signature(
                 Some(FunctionDirectType::Unit | FunctionDirectType::Primitive(_)) => None,
                 None => resolve_record_type_def(*parameter.ty, Some(type_paths))
                     .map(FunctionDirectType::Record),
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
+            };
+        if let Some(resolved) = resolved {
+            parameters.push(resolved);
+            continue;
+        }
+        let Some(shape) = resolve_composite_binding_shape(
+            *parameter.ty,
+            Some(type_paths),
+            symbols,
+            inputs,
+            target_cfg,
+        ) else {
+            return None;
+        };
+        if !matches!(
+            shape,
+            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+        ) {
+            return None;
+        }
+        composite_parameters.insert(param_index, shape);
+        parameters.push(FunctionDirectType::Unit);
+    }
+    let mut composite_output = None;
     let output = match sig.ret {
         None => FunctionDirectType::Unit,
         Some(return_ty) => {
@@ -15548,7 +15575,22 @@ fn assoc_fn_signature(
                 Some(FunctionDirectType::Unit) => FunctionDirectType::Unit,
                 None => match resolve_record_type_def(*return_ty, Some(type_paths)) {
                     Some(def) => FunctionDirectType::Record(def),
-                    None => return None,
+                    None => match resolve_composite_binding_shape(
+                        *return_ty,
+                        Some(type_paths),
+                        symbols,
+                        inputs,
+                        target_cfg,
+                    ) {
+                        Some(
+                            shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }),
+                        ) => {
+                            composite_output = Some(shape);
+                            FunctionDirectType::Unit
+                        }
+                        _ => return None,
+                    },
                 },
                 _ => return None,
             }
@@ -15557,7 +15599,16 @@ fn assoc_fn_signature(
     let spelling = symbols.resolve(method.name.sym).ok()?;
     let name =
         sai_syntax::normalize_identifier(spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()));
-    Some((name, parameters, output, has_receiver))
+    Some((
+        name,
+        AssocMethodSignature {
+            parameters,
+            output,
+            composite_parameters,
+            composite_output,
+        },
+        has_receiver,
+    ))
 }
 
 // The `self.<method>(..)` call signatures for one impl: every member
@@ -22416,42 +22467,9 @@ fn check_function_body_primitive_local_block(
                             let Some((parameters, output)) = receiver_index
                                 .get(&type_def)
                                 .and_then(|table| table.get(method_name.as_str()))
+                                .and_then(assoc_method_primitive_signature_parts)
                             else {
                                 return;
-                            };
-                            let Some(parameters) = parameters
-                                .iter()
-                                .map(|parameter| match parameter {
-                                    FunctionDirectType::Primitive(primitive) => Some(
-                                        sai_ty::typeck::body::PrimitiveCallParameter::Primitive(
-                                            *primitive,
-                                        ),
-                                    ),
-                                    FunctionDirectType::Str => {
-                                        Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
-                                    }
-                                    FunctionDirectType::Record(def) => Some(
-                                        sai_ty::typeck::body::PrimitiveCallParameter::Record(*def),
-                                    ),
-                                    FunctionDirectType::Unit => None,
-                                })
-                                .collect::<Option<Vec<_>>>()
-                            else {
-                                return;
-                            };
-                            let output = match output {
-                                FunctionDirectType::Primitive(primitive) => {
-                                    sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
-                                }
-                                FunctionDirectType::Str => {
-                                    sai_ty::typeck::body::PrimitiveCallOutput::Str
-                                }
-                                FunctionDirectType::Unit => {
-                                    sai_ty::typeck::body::PrimitiveCallOutput::Unit
-                                }
-                                FunctionDirectType::Record(def) => {
-                                    sai_ty::typeck::body::PrimitiveCallOutput::Record(*def)
-                                }
                             };
                             receiver_augmented_signatures.insert(
                                 expression.hir_id,
@@ -22463,6 +22481,38 @@ fn check_function_body_primitive_local_block(
                             );
                         };
                         visit_block_expressions(body_block, &mut scan_receiver);
+                    }
+                    // Receiver-method composite outputs seed bindings only
+                    // after the receiver scan signs the call: unlike direct
+                    // calls, those signatures do not exist when the initial
+                    // let-binding walk runs.
+                    for (init_id, binding) in &structural_copy_inits {
+                        if composite_initial_bindings.contains_key(binding) {
+                            continue;
+                        }
+                        let output_shape =
+                            receiver_augmented_signatures
+                                .get(init_id)
+                                .and_then(|signature| match &signature.output {
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape)
+                                        if matches!(
+                                        shape,
+                                        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                            | sai_ty::typeck::body::CompositeBindingShape::Array {
+                                                ..
+                                            }
+                                    ) =>
+                                    {
+                                        Some(shape.clone())
+                                    }
+                                    sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => Some(
+                                        sai_ty::typeck::body::CompositeBindingShape::Nominal(*def),
+                                    ),
+                                    _ => None,
+                                });
+                        if let Some(shape) = output_shape {
+                            composite_initial_bindings.insert(*binding, shape);
+                        }
                     }
                     // `let n = if c { N(v: 1) } else { N(v: 2) }` —
                     // the initializer's record type infers from its
@@ -34011,6 +34061,64 @@ enum FunctionDirectType {
     Record(DefId),
 }
 
+// An inherent-method signature. Like free-function signatures, tuple
+// and array positions use the composite sidecars with a `Unit`
+// placeholder in the positional direct-type fields.
+#[derive(Clone, Debug)]
+struct AssocMethodSignature {
+    parameters: Vec<FunctionDirectType>,
+    output: FunctionDirectType,
+    composite_parameters: HashMap<usize, sai_ty::typeck::body::CompositeBindingShape>,
+    composite_output: Option<sai_ty::typeck::body::CompositeBindingShape>,
+}
+
+// Convert an inherent-method signature into the call signature shape
+// the primitive body kernel already consumes for free functions.
+fn assoc_method_primitive_signature_parts(
+    signature: &AssocMethodSignature,
+) -> Option<(
+    Vec<sai_ty::typeck::body::PrimitiveCallParameter>,
+    sai_ty::typeck::body::PrimitiveCallOutput,
+)> {
+    let parameters = signature
+        .parameters
+        .iter()
+        .enumerate()
+        .map(|(param_index, parameter)| {
+            if let Some(shape) = signature.composite_parameters.get(&param_index) {
+                return Some(sai_ty::typeck::body::PrimitiveCallParameter::Composite(
+                    shape.clone(),
+                ));
+            }
+            match parameter {
+                FunctionDirectType::Primitive(primitive) => Some(
+                    sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*primitive),
+                ),
+                FunctionDirectType::Str => Some(sai_ty::typeck::body::PrimitiveCallParameter::Str),
+                FunctionDirectType::Record(def) => {
+                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
+                }
+                FunctionDirectType::Unit => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let direct_output = match signature.output {
+        FunctionDirectType::Primitive(primitive) => {
+            sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive)
+        }
+        FunctionDirectType::Str => sai_ty::typeck::body::PrimitiveCallOutput::Str,
+        FunctionDirectType::Unit => sai_ty::typeck::body::PrimitiveCallOutput::Unit,
+        FunctionDirectType::Record(def) => sai_ty::typeck::body::PrimitiveCallOutput::Record(def),
+    };
+    let output = match (&direct_output, &signature.composite_output) {
+        (sai_ty::typeck::body::PrimitiveCallOutput::Unit, Some(shape)) => {
+            sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape.clone())
+        }
+        _ => direct_output,
+    };
+    Some((parameters, output))
+}
+
 #[derive(Clone, Debug)]
 enum ConstConstructorType {
     Scalar(FunctionDirectType),
@@ -34774,10 +34882,7 @@ fn direct_primitive_call_sites(
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
-    assoc_signatures: &HashMap<
-        DefId,
-        HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
-    >,
+    assoc_signatures: &HashMap<DefId, HashMap<String, AssocMethodSignature>>,
     self_type_def: Option<DefId>,
 ) -> HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature> {
     let mut calls = HashMap::new();
@@ -35172,10 +35277,7 @@ fn index_direct_call_sites_in_block(
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
-    assoc_signatures: &HashMap<
-        DefId,
-        HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
-    >,
+    assoc_signatures: &HashMap<DefId, HashMap<String, AssocMethodSignature>>,
     calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
     self_type_def: Option<DefId>,
 ) {
@@ -35350,10 +35452,7 @@ fn direct_primitive_call_site(
     requesting_package: PackageId,
     inputs: &CurrentOwnerInputs,
     members: &ModuleMemberIndex<'_>,
-    assoc_signatures: &HashMap<
-        DefId,
-        HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
-    >,
+    assoc_signatures: &HashMap<DefId, HashMap<String, AssocMethodSignature>>,
     self_type_def: Option<DefId>,
 ) -> Option<sai_ty::typeck::body::PrimitiveCallSignature> {
     let ExprKind::Call {
@@ -35449,41 +35548,12 @@ fn direct_primitive_call_site(
                         )
                     });
                 if let Some(spelling) = method_name {
-                    if let Some((parameters, output)) = assoc_signatures
+                    if let Some(signature) = assoc_signatures
                         .get(type_def)
                         .and_then(|table| table.get(spelling.as_str()))
                     {
-                        let output = match output {
-                            FunctionDirectType::Primitive(primitive) => {
-                                sai_ty::typeck::body::PrimitiveCallOutput::Primitive(*primitive)
-                            }
-                            FunctionDirectType::Str => {
-                                sai_ty::typeck::body::PrimitiveCallOutput::Str
-                            }
-                            FunctionDirectType::Unit => {
-                                sai_ty::typeck::body::PrimitiveCallOutput::Unit
-                            }
-                            FunctionDirectType::Record(def) => {
-                                sai_ty::typeck::body::PrimitiveCallOutput::Record(*def)
-                            }
-                        };
-                        let parameters = parameters
-                            .iter()
-                            .map(|parameter| match parameter {
-                                FunctionDirectType::Primitive(primitive) => {
-                                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Primitive(
-                                        *primitive,
-                                    ))
-                                }
-                                FunctionDirectType::Str => {
-                                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Str)
-                                }
-                                FunctionDirectType::Record(def) => {
-                                    Some(sai_ty::typeck::body::PrimitiveCallParameter::Record(*def))
-                                }
-                                FunctionDirectType::Unit => None,
-                            })
-                            .collect::<Option<Vec<_>>>()?;
+                        let (parameters, output) =
+                            assoc_method_primitive_signature_parts(signature)?;
                         return Some(sai_ty::typeck::body::PrimitiveCallSignature {
                             callee: callee.hir_id,
                             parameters,
@@ -40206,6 +40276,15 @@ fn str_composite_expression_shape(
                 .and_then(|signatures| signatures.get(&expression.hir_id))
                 .map(|signature| signature.output.clone())
             {
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape))
+                    if matches!(
+                        shape,
+                        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                    ) =>
+                {
+                    Some(shape)
+                }
                 Some(sai_ty::typeck::body::PrimitiveCallOutput::Record(def)) => {
                     Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
                 }
@@ -41486,11 +41565,11 @@ fn str_call_argument_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// Validate a call whose direct signature returns an array, tuple, or
-// record. The composite itself never enters the scalar-family walker;
-// the body scan seeds the binding's exact shape from the signature,
-// while this helper still checks the call exactly like a scalar-returning
-// call.
+// Validate a direct or receiver-method call whose signature returns an
+// array, tuple, or record. The composite itself never enters the
+// scalar-family walker; the body scan seeds the binding's exact shape
+// from the signature, while this helper still checks the call exactly
+// like a scalar-returning call.
 #[allow(clippy::too_many_arguments)]
 fn str_composite_output_call_init(
     owner: &HirOwner<'_>,
@@ -41549,16 +41628,22 @@ fn str_composite_output_call_init(
             call_signatures,
         );
     }
-    if let Some((parameters, FunctionDirectType::Record(_), receiver_def)) =
-        str_nominal_receiver_method_signature(
-            init,
-            callee,
-            locals,
-            inputs,
-            symbols,
-            call_signatures,
-        )
-    {
+    if let Some((
+        parameters,
+        sai_ty::typeck::body::PrimitiveCallOutput::Record(_)
+        | sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Array { .. },
+        ),
+        receiver_def,
+    )) = str_nominal_receiver_method_signature(
+        init,
+        callee,
+        locals,
+        inputs,
+        symbols,
+        call_signatures,
+    ) {
         return str_nominal_method_call_diagnostics(
             owner,
             return_ty,
@@ -41582,8 +41667,8 @@ fn str_composite_output_call_init(
 
 // A nominal receiver-method signature (`point.get()`), resolved through
 // the scan's exact nominal shape and the impl signature index. Keeping
-// the output as `FunctionDirectType` lets scalar and composite admissions
-// accept precisely the output kinds they can represent.
+// the output as a primitive-call output lets scalar, composite, and unit
+// admissions accept precisely the kinds they can represent.
 fn str_nominal_receiver_method_signature(
     expression: &HirExpr<'_>,
     callee: &HirExpr<'_>,
@@ -41591,7 +41676,11 @@ fn str_nominal_receiver_method_signature(
     inputs: &CurrentOwnerInputs,
     symbols: &Interner,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
-) -> Option<(Vec<StrCallParameter>, FunctionDirectType, sai_hir::DefId)> {
+) -> Option<(
+    Vec<StrCallParameter>,
+    sai_ty::typeck::body::PrimitiveCallOutput,
+    sai_hir::DefId,
+)> {
     if !matches!(expression.kind, ExprKind::Call { base: None, .. }) {
         return None;
     }
@@ -41614,24 +41703,15 @@ fn str_nominal_receiver_method_signature(
     let spelling = symbols.resolve(name.sym).ok()?;
     let method_name =
         sai_syntax::normalize_identifier(spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()));
-    let (parameters, output) = inputs
-        .receiver_method_signatures
-        .borrow()
+    let borrow = inputs.receiver_method_signatures.borrow();
+    let signature = borrow
         .as_ref()
         .and_then(|index| index.get(&receiver_def))
-        .and_then(|table| table.get(method_name.as_str()))
-        .cloned()?;
-    let parameters = parameters
+        .and_then(|table| table.get(method_name.as_str()))?;
+    let (primitive_parameters, output) = assoc_method_primitive_signature_parts(signature)?;
+    let parameters = primitive_parameters
         .iter()
-        .map(|parameter| match parameter {
-            FunctionDirectType::Primitive(primitive) => str_prim_family_name(*primitive)
-                .map(|family| StrCallParameter::Scalar(family, Some(*primitive))),
-            FunctionDirectType::Str => Some(StrCallParameter::Scalar("`Str`", None)),
-            FunctionDirectType::Record(def) => Some(StrCallParameter::Composite(
-                sai_ty::typeck::body::CompositeBindingShape::Nominal(*def),
-            )),
-            FunctionDirectType::Unit => None,
-        })
+        .map(str_direct_call_parameter_shape)
         .collect::<Option<Vec<_>>>()?;
     Some((parameters, output, receiver_def))
 }
@@ -41656,9 +41736,13 @@ fn str_nominal_receiver_method_call(
         call_signatures,
     )?;
     let output = match output {
-        FunctionDirectType::Primitive(primitive) => str_prim_family_name(primitive)?,
-        FunctionDirectType::Str => "`Str`",
-        FunctionDirectType::Record(_) | FunctionDirectType::Unit => return None,
+        sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive) => {
+            str_prim_family_name(primitive)?
+        }
+        sai_ty::typeck::body::PrimitiveCallOutput::Str => "`Str`",
+        sai_ty::typeck::body::PrimitiveCallOutput::Record(_)
+        | sai_ty::typeck::body::PrimitiveCallOutput::Composite(_)
+        | sai_ty::typeck::body::PrimitiveCallOutput::Unit => return None,
     };
     Some((parameters, output, receiver_def))
 }
@@ -48235,7 +48319,7 @@ fn str_unit_output_call_statement(
             call_signatures,
         );
     }
-    if let Some((parameters, FunctionDirectType::Unit, receiver_def)) =
+    if let Some((parameters, sai_ty::typeck::body::PrimitiveCallOutput::Unit, receiver_def)) =
         str_nominal_receiver_method_signature(
             expr,
             callee,
@@ -58454,11 +58538,7 @@ struct CurrentOwnerInputs {
     // leading `self` receiver. Set per owner where the direct-call
     // scan runs.
     receiver_method_signatures: std::cell::RefCell<
-        Option<
-            std::sync::Arc<
-                HashMap<DefId, HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>>,
-            >,
-        >,
+        Option<std::sync::Arc<HashMap<DefId, HashMap<String, AssocMethodSignature>>>>,
     >,
     // Foreign record declarations (IR-1367): field scans keyed by the
     // record's `DefId` for records declared in sibling modules of the
@@ -67839,12 +67919,14 @@ impl RootDatabase {
         self.resolve_function_owner_analyses(collection, module_tree, snapshot)
     }
 
-    /// Index selfless inherent-method signatures (`Type.method(..)` —
-    /// associated functions) per implemented record type. Same-file
-    /// inherent impls on a locally-resolving record only; generic
-    /// impls/methods, `self` receivers, and `()`-carrying signatures
-    /// stay unsigned. The first declaration of a duplicate method name
-    /// wins, mirroring the sibling-call tables.
+    /// Index inherent-method signatures per implemented nominal type:
+    /// selfless associated functions (`Type.method(..)`) and receiver
+    /// methods (`value.method(..)`) ride parallel tables. Same-file
+    /// inherent impls on a locally-resolving record or enum only;
+    /// generic impls/methods and explicitly unit-parameterized
+    /// signatures stay unsigned. Tuple and array positions sign through
+    /// the composite sidecars. The first declaration of a duplicate
+    /// method name wins, mirroring the sibling-call tables.
     fn index_assoc_impl_method_signatures(
         &mut self,
         collection: &Phase1PackageScopesCollection,
@@ -67854,20 +67936,15 @@ impl RootDatabase {
         source_graph_packages: &HashSet<PackageId>,
         const_type_aliases: &Arc<HashMap<DefId, ConstConstructorType>>,
     ) -> (
-        HashMap<DefId, HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>>,
-        HashMap<DefId, HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>>,
+        HashMap<DefId, HashMap<String, AssocMethodSignature>>,
+        HashMap<DefId, HashMap<String, AssocMethodSignature>>,
     ) {
         let Ok(primitive_prelude) = self.primitive_prelude.clone() else {
             return (HashMap::new(), HashMap::new());
         };
-        let mut index: HashMap<
-            DefId,
-            HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
-        > = HashMap::new();
-        let mut receiver_index: HashMap<
-            DefId,
-            HashMap<String, (Vec<FunctionDirectType>, FunctionDirectType)>,
-        > = HashMap::new();
+        let mut index: HashMap<DefId, HashMap<String, AssocMethodSignature>> = HashMap::new();
+        let mut receiver_index: HashMap<DefId, HashMap<String, AssocMethodSignature>> =
+            HashMap::new();
         let mut owner_inputs_by_file = HashMap::<FileId, Option<CurrentOwnerInputs>>::new();
         for descriptor in &collection.scopes.top_level_owners {
             if descriptor.kind != TopLevelOwnerKind::Impl
@@ -68014,17 +68091,21 @@ impl RootDatabase {
                     Some(source_graph_packages),
                 )
                 .with_const_aliases(Arc::clone(const_type_aliases));
-                if let Some((name, parameters, output, has_receiver)) =
-                    assoc_fn_signature(&member_hir, &self.symbols, inputs, &type_paths)
-                {
+                if let Some((name, signature, has_receiver)) = assoc_fn_signature(
+                    &member_hir,
+                    &self.symbols,
+                    inputs,
+                    &type_paths,
+                    &collection.target_cfg,
+                ) {
                     if has_receiver {
                         receiver_index
                             .entry(type_def)
                             .or_default()
                             .entry(name)
-                            .or_insert((parameters, output));
+                            .or_insert(signature);
                     } else {
-                        table.entry(name).or_insert((parameters, output));
+                        table.entry(name).or_insert(signature);
                     }
                 }
             }
