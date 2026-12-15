@@ -38275,9 +38275,6 @@ fn str_annotated_array_literal_scalar_init(
     let ExprKind::Array(elements) = init.kind else {
         return Ok(None);
     };
-    if elements.is_empty() {
-        return Ok(None);
-    }
     let Some((element_ty, expected_len)) =
         resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width())
     else {

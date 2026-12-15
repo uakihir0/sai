@@ -45702,6 +45702,18 @@ fn annotated_array_literals_check_in_str_bodies() {
             "exact-equality-and-assignment",
             "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [1, 2]\nlet ys: Array<I32, 2> = [3, 4]\nif xs == ys {\nxs = ys\n}\nvar x: I32 = xs[0]\n\"done\"\n}\n",
         ),
+        (
+            "empty-len",
+            "pub fn f() -> Str {\nlet items: Array<I32, 0> = []\nvar n: USize = items.len()\n\"done\"\n}\n",
+        ),
+        (
+            "empty-iteration",
+            "pub fn f() -> Str {\nvar total: I32 = 0\nlet items: Array<I32, 0> = []\nfor x in items {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "empty-copy-exact-assignment",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 0> = []\nlet ys: Array<I32, 0> = []\nxs = ys\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -45745,6 +45757,12 @@ fn annotated_array_literals_check_in_str_bodies() {
             "ARRAY_LENGTH_MISMATCH",
             "expected array length 2, found 3",
         ),
+        (
+            "empty-literal-length-mismatch",
+            "pub fn f() -> Str {\nlet items: Array<I32, 1> = []\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH",
+            "expected array length 1, found 0",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -45773,15 +45791,6 @@ fn annotated_array_literals_check_in_str_bodies() {
     );
 
     for (output, context) in [
-        (
-            run_check(
-                "pub fn f() -> Str {\nlet items: Array<I32, 0> = []\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "empty array literals remain outside the kernel-backed slice",
-        ),
         (
             run_check(
                 "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
