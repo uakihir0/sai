@@ -47232,3 +47232,53 @@ fn record_constructor_elements_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn record_constructor_bindings_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "unannotated-constructor-binding",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet p = P(x: 1)\n\"done\"\n}\n",
+        ),
+        (
+            "constructor-binding-field-projection",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet p = P(x: 1)\nvar x: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "constructor-binding-copy",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet p = P(x: 1)\nlet q = p\nvar x: I32 = q.x\n\"done\"\n}\n",
+        ),
+        (
+            "nested-constructor-binding",
+            "type P { x: I32 }\npub fn f() -> Str {\nif true {\nlet p = P(x: 1)\nvar x: I32 = p.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "constructor-binding-call-argument",
+            "type P { x: I32 }\nfn take(p: P) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet p = P(x: 1)\nvar ok: Bool = take(p)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "constructor-binding-field-type-mismatch",
+            "type P { x: I32 }\npub fn f() -> Str {\nlet p = P(x: true)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "constructor-binding-missing-field",
+            "type P { x: I32, y: I32 }\npub fn f() -> Str {\nlet p = P(x: 1)\n\"done\"\n}\n",
+            "missing fields `y`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
