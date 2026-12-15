@@ -48765,3 +48765,63 @@ fn nominal_equality_checks_in_str_bodies() {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
+
+#[test]
+fn resolved_literal_variable_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "pin-then-assign-toplevel",
+            "pub fn f() -> Str {\nvar i = 0\nvar x: I32 = i\ni = 1\n\"done\"\n}\n",
+        ),
+        (
+            "pin-then-assign-in-if",
+            "pub fn f(n: I32) -> Str {\nvar i = 0\nif i < n {\ni = 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-carried-mutation",
+            "pub fn f(n: I32) -> Str {\nvar i = 0\nwhile i < n {\ni = 1\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-carried-arithmetic-mutation",
+            "pub fn f(n: I32) -> Str {\nvar i = 0\nwhile i < n {\ni = i + 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-carried-compound-mutation",
+            "pub fn f(n: I32) -> Str {\nvar i = 0\nwhile i < n {\ni += 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "bool-pin-then-assign",
+            "pub fn f() -> Str {\nvar flag = true\nvar x: Bool = flag\nflag = false\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A resolved place range-checks literal right sides exactly like an
+    // annotated place, and a wrong literal kind mismatches.
+    let output = run_check(
+        "pub fn f(n: U8) -> Str {\nvar i = 0\nvar x: U8 = i\nif i < n {\ni = 300\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("LITERAL_OUT_OF_RANGE") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "out-of-range literal assignment should diagnose without a gate: {stdout}"
+    );
+
+    let output = run_check(
+        "pub fn f() -> Str {\nvar i = 0\nvar x: I32 = i\ni = 1.5\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "wrong-kind literal assignment should diagnose without a gate: {stdout}"
+    );
+}
