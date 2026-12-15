@@ -45483,26 +45483,15 @@ fn opaque_array_len_checks_in_str_bodies() {
         "opaque array len keeps its exact USize result: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[0].0\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "tuple-array element indexing still needs the tuple-element slice",
+    for (output, context) in [(
+        run_check(
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[0].0\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "pub fn f(items: Array<Array<I32, 2>, 1>) -> Str {\nvar x: I32 = items[0][0]\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "nested-array element indexing still needs the nested-element slice",
-        ),
-    ] {
+        "tuple-array element indexing still needs the tuple-element slice",
+    )] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
@@ -45826,4 +45815,118 @@ fn annotated_array_literals_check_in_str_bodies() {
     ] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
+}
+
+#[test]
+fn nested_array_iteration_items_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "row-len",
+            "pub fn f(rows: Array<Array<I32, 2>, 2>) -> Str {\nfor row in rows {\nvar n: USize = row.len()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "row-index",
+            "pub fn f(rows: Array<Array<I32, 2>, 2>) -> Str {\nfor row in rows {\nvar x: I32 = row[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "copy-row-index",
+            "pub fn f(rows: Array<Array<I32, 2>, 2>) -> Str {\nfor row in rows {\nlet copy = row\nvar x: I32 = copy[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "row-iteration",
+            "pub fn f(rows: Array<Array<I32, 2>, 2>) -> Str {\nvar total: I32 = 0\nfor row in rows {\nfor x in row {\ntotal += x\n}\n}\n\"done\"\n}\n",
+        ),
+        (
+            "field-row-len-and-index",
+            "type Outer { rows: Array<Array<I32, 2>, 2> }\npub fn f(outer: Outer) -> Str {\nfor row in outer.rows {\nvar n: USize = row.len()\nvar x: I32 = row[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "direct-nested-index",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nvar x: I32 = items[0][1]\n\"done\"\n}\n",
+        ),
+        (
+            "direct-nested-len",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nvar n: USize = items[0].len()\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-row-copy",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nlet row = items[0]\nvar x: I32 = row[1]\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-row-iteration",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nvar total: I32 = 0\nfor x in items[0] {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-row-equality",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nif items[0] == items[1] {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "row-index-type",
+            "pub fn f(rows: Array<Array<I32, 2>, 2>) -> Str {\nfor row in rows {\nvar x: U32 = row[0]\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `I32`",
+        ),
+        (
+            "row-index-index-type",
+            "pub fn f(rows: Array<Array<I32, 2>, 2>) -> Str {\nfor row in rows {\nvar x: I32 = row[true]\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "outer-index-type",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nvar x: I32 = items[true][0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "inner-index-type",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nvar x: I32 = items[0][true]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "len-index-type",
+            "pub fn f(items: Array<Array<I32, 2>, 2>) -> Str {\nvar n: USize = items[true].len()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+
+    let tuple_item = run_check(
+        "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nfor item in items {\nvar x: I32 = item.0\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated_without_syntax_errors(
+        &tuple_item,
+        "tuple iteration items still need tuple-place typing",
+    );
+
+    let indexed_row_assignment = run_check(
+        "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated_without_syntax_errors(
+        &indexed_row_assignment,
+        "whole-row assignment through an indexed place still needs composite place typing",
+    );
 }
