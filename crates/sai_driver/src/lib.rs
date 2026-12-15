@@ -38786,6 +38786,144 @@ fn str_exact_composite_literal_element_diagnostics(
     Ok(Some(diagnostics))
 }
 
+// Validate one branch block of a composite `if` expression. The admitted
+// slice is a tail-only block: statements inside the branch belong to the
+// general statement walker and keep the initializer conservatively gated
+// for now.
+#[allow(clippy::too_many_arguments)]
+fn str_composite_if_branch_block_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    block: &sai_hir::expressions::Block<'_>,
+    expected_shape: &sai_ty::typeck::body::CompositeBindingShape,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if !block.stmts.is_empty() {
+        return Ok(None);
+    }
+    let Some(tail) = block.tail else {
+        return Ok(None);
+    };
+    str_tuple_literal_element_diagnostics(
+        owner,
+        return_ty,
+        tail,
+        expected_shape,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
+// Validate a composite-valued `if` expression branch-wise against the
+// surrounding exact shape. Each branch checks like the initializer it
+// tails, so tuple/array literals keep leaf-wise evidence while copies,
+// projections, constructors, and output calls keep exact-shape evidence.
+#[allow(clippy::too_many_arguments)]
+fn str_composite_if_expression_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expression: &HirExpr<'_>,
+    expected_shape: &sai_ty::typeck::body::CompositeBindingShape,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::If { cond, then, els } = expression.kind else {
+        return Ok(None);
+    };
+    let Some(els) = els else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_condition(
+        owner,
+        cond,
+        locals,
+        str_bindings,
+        inputs,
+        snapshot,
+        symbols,
+        target_cfg,
+        return_ty,
+        type_paths,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(mut then_diagnostics) = str_composite_if_branch_block_diagnostics(
+        owner,
+        return_ty,
+        then,
+        expected_shape,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut then_diagnostics);
+    let else_diagnostics = match els.kind {
+        ExprKind::Block(block) => str_composite_if_branch_block_diagnostics(
+            owner,
+            return_ty,
+            block,
+            expected_shape,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?,
+        ExprKind::If { .. } => str_tuple_literal_element_diagnostics(
+            owner,
+            return_ty,
+            els,
+            expected_shape,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?,
+        _ => None,
+    };
+    let Some(mut else_diagnostics) = else_diagnostics else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut else_diagnostics);
+    Ok(Some(diagnostics))
+}
+
 // Validate one tuple-literal element against its exact composite leaf.
 // Scalar leaves use the same expectation-driven family walk as annotated
 // array elements; tuple leaves recurse so nested scalar tuples keep their
@@ -38807,6 +38945,23 @@ fn str_tuple_literal_element_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if matches!(element.kind, ExprKind::If { .. }) {
+        return str_composite_if_expression_diagnostics(
+            owner,
+            return_ty,
+            element,
+            expected_shape,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
+    }
+
     if let sai_ty::typeck::body::CompositeBindingShape::Tuple(expected_elements) = expected_shape {
         let ExprKind::Tuple(actual_elements) = element.kind else {
             return str_exact_composite_literal_element_diagnostics(
@@ -49078,13 +49233,15 @@ fn str_exact_composite_assignment_diagnostics(
     let rhs_shape =
         if let Some(shape) = str_composite_expression_shape(rhs, locals, inputs, call_signatures) {
             shape
-        } else if matches!(rhs.kind, ExprKind::Tuple(_) | ExprKind::Array(_))
-            && matches!(
-                expected_shape,
-                sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                    | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
-            )
-        {
+        } else if matches!(
+            rhs.kind,
+            ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::If { .. }
+        ) && matches!(
+            expected_shape,
+            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+        ) {
             let Some(mut literal_diagnostics) = str_tuple_literal_element_diagnostics(
                 owner,
                 return_ty,
