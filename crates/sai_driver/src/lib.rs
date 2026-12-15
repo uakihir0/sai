@@ -18796,6 +18796,10 @@ fn check_function_body_primitive_local_block(
                         }) = direct_call_signatures
                             .and_then(|signatures| signatures.get(&init.hir_id))
                         {
+                            composite_initial_bindings.insert(
+                                binding,
+                                sai_ty::typeck::body::CompositeBindingShape::Nominal(*output_def),
+                            );
                             if let Some(record_name) = inputs
                                 .record_type_defs
                                 .borrow()
@@ -38703,7 +38707,7 @@ fn str_exact_composite_literal_element_diagnostics(
         ExprKind::Call { args, base, .. },
     ) = (expected_shape, element.kind)
     {
-        return str_record_constructor_diagnostics(
+        if let Some(constructor_diagnostics) = str_record_constructor_diagnostics(
             owner,
             return_ty,
             element,
@@ -38718,7 +38722,9 @@ fn str_exact_composite_literal_element_diagnostics(
             snapshot,
             target_cfg,
             call_signatures,
-        );
+        )? {
+            return Ok(Some(constructor_diagnostics));
+        }
     }
     let Some(actual_shape) =
         str_composite_expression_shape(element, locals, inputs, call_signatures)
@@ -39131,23 +39137,28 @@ fn str_composite_expression_shape(
             };
             elements.get(index? as usize).cloned()
         }
-        // A direct array-or-tuple-returning call is already an exact
+        // A direct composite-or-record-returning call is already an exact
         // shape at its expression site. Call arguments are validated by
         // the indexed-place walk before any consumer uses the shape.
         ExprKind::Call { base: None, .. } => {
-            let shape = match call_signatures
+            match call_signatures
                 .and_then(|signatures| signatures.get(&expression.hir_id))
                 .map(|signature| &signature.output)
             {
-                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape)) => shape,
-                _ => return None,
-            };
-            matches!(
-                shape,
-                sai_ty::typeck::body::CompositeBindingShape::Array { .. }
-                    | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-            )
-            .then(|| shape.clone())
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape))
+                    if matches!(
+                        shape,
+                        sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                            | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                    ) =>
+                {
+                    Some(shape.clone())
+                }
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Record(def)) => {
+                    Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -39676,7 +39687,7 @@ fn str_indexed_place_index_diagnostics(
                 Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(
                     sai_ty::typeck::body::CompositeBindingShape::Array { .. }
                         | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                ))
+                )) | Some(sai_ty::typeck::body::PrimitiveCallOutput::Record(_))
             );
             if !is_composite_output {
                 return Ok(Some(Vec::new()));
@@ -40394,10 +40405,11 @@ fn str_call_argument_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// Validate a call whose direct signature returns an array or tuple. The
-// composite itself never enters the scalar-family walker; the body scan
-// seeds the binding's exact shape from the signature, while this helper
-// still checks the call exactly like a scalar-returning call.
+// Validate a call whose direct signature returns an array, tuple, or
+// record. The composite itself never enters the scalar-family walker;
+// the body scan seeds the binding's exact shape from the signature,
+// while this helper still checks the call exactly like a scalar-returning
+// call.
 #[allow(clippy::too_many_arguments)]
 fn str_composite_output_call_init(
     owner: &HirOwner<'_>,
@@ -40430,7 +40442,7 @@ fn str_composite_output_call_init(
         sai_ty::typeck::body::PrimitiveCallOutput::Composite(
             sai_ty::typeck::body::CompositeBindingShape::Array { .. }
                 | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-        )
+        ) | sai_ty::typeck::body::PrimitiveCallOutput::Record(_)
     ) {
         return Ok(None);
     }
