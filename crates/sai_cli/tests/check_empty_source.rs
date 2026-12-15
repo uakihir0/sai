@@ -46910,3 +46910,105 @@ fn array_literal_equality_checks_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_literal_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "whole-tuple-literal-assignment",
+            "pub fn f() -> Str {\nvar pair: (I32, Bool) = (0, false)\npair = (1, true)\n\"done\"\n}\n",
+        ),
+        (
+            "whole-tuple-copy-assignment",
+            "pub fn f() -> Str {\nvar target: (I32, Bool) = (0, false)\nlet source: (I32, Bool) = (1, true)\ntarget = source\n\"done\"\n}\n",
+        ),
+        (
+            "whole-array-literal-assignment",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [0, 0]\nxs = [1, 2]\n\"done\"\n}\n",
+        ),
+        (
+            "nested-composite-literal-assignment",
+            "pub fn f() -> Str {\nvar pair: ((I32, Bool), Str) = ((0, false), \"before\")\npair = ((1, true), \"after\")\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-tuple-literal-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0] = (1, true)\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-array-literal-assignment",
+            "pub fn f(var rows: Array<Array<I32, 2>, 1>) -> Str {\nrows[0] = [1, 2]\n\"done\"\n}\n",
+        ),
+        (
+            "conditional-literal-assignment",
+            "pub fn f(flag: Bool) -> Str {\nvar pair: (I32, Bool) = (0, false)\nif flag {\npair = (1, true)\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "tuple-literal-arity-mismatch",
+            "pub fn f() -> Str {\nvar pair: (I32, Bool) = (0, false)\npair = (1,)\n\"done\"\n}\n",
+            "expected tuple of arity 2, found tuple of arity 1",
+        ),
+        (
+            "tuple-literal-element-mismatch",
+            "pub fn f() -> Str {\nvar pair: (I32, Bool) = (0, false)\npair = (true, true)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "tuple-literal-range-mismatch",
+            "pub fn f() -> Str {\nvar pair: (U8, Bool) = (0, false)\npair = (300, true)\n\"done\"\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "array-literal-length-mismatch",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [0, 0]\nxs = [1]\n\"done\"\n}\n",
+            "expected array length 2, found 1",
+        ),
+        (
+            "array-literal-element-mismatch",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [0, 0]\nxs = [1, true]\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "indexed-tuple-literal-element-mismatch",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0] = (true, true)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair: (I32, Bool) = (0, false)\npair = (1, true)\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ASSIGN_TO_IMMUTABLE")
+            && stdout.contains("cannot assign to an immutable place")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "immutable composite assignment should diagnose exactly: {stdout}"
+    );
+
+    assert_check_stays_gated_without_syntax_errors(
+        &run_check(
+            "pub fn f() -> Str {\nvar pair: (I32, Bool) = (0, false)\npair += (1, true)\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
+        ),
+        "composite compound assignment remains outside the assignment slice",
+    );
+}

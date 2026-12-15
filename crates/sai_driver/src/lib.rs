@@ -43496,6 +43496,50 @@ fn check_function_str_local_block(
                 diagnostics.append(&mut projection_diagnostics);
                 continue;
             }
+            // Whole tuple/array places are exact composite values rather
+            // than scalar-family entries. Check them before the scalar
+            // place walk: literal right sides validate leaf-wise against
+            // the place shape, and non-literal composite copies compare
+            // the same exact identity indexed composite assignment uses.
+            if let ExprKind::Path(path) = lhs.kind {
+                if let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) {
+                    if let Some(mut composite_diagnostics) =
+                        str_exact_composite_assignment_diagnostics(
+                            owner,
+                            return_ty,
+                            lhs,
+                            rhs,
+                            locals,
+                            str_bindings,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                    {
+                        if !matches!(
+                            locals.bindings.get(&binding).map(|binding| binding.kind),
+                            Some(BindingKind::Var)
+                                | Some(BindingKind::VarParam)
+                                | Some(BindingKind::Pattern { var: true })
+                        ) {
+                            composite_diagnostics.push(const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                lhs.span,
+                                sai_diagnostics::Code::AssignToImmutable,
+                                "cannot assign to an immutable place".to_owned(),
+                                "assignment target is not mutable",
+                            )?);
+                        }
+                        diagnostics.append(&mut composite_diagnostics);
+                        continue;
+                    }
+                }
+            }
             let place_binding = match lhs.kind {
                 ExprKind::Path(path)
                     if path.root == PathRoot::Plain
@@ -48643,10 +48687,8 @@ fn str_exact_composite_assignment_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    let (Some(expected_shape), Some(rhs_shape)) = (
-        str_composite_expression_shape(lhs, locals, inputs, call_signatures),
-        str_composite_expression_shape(rhs, locals, inputs, call_signatures),
-    ) else {
+    let Some(expected_shape) = str_composite_expression_shape(lhs, locals, inputs, call_signatures)
+    else {
         return Ok(None);
     };
     if !matches!(
@@ -48657,7 +48699,44 @@ fn str_exact_composite_assignment_diagnostics(
     ) {
         return Ok(None);
     }
+    // A composite literal has no scan-side shape of its own, but the
+    // assignment place is exactly the expectation the primitive walker
+    // uses for the literal. Validate it leaf-wise and then treat it as
+    // that shape; arity, element, and integer-range diagnostics returned
+    // by the validator still surface instead of falling back to the gate.
     let mut diagnostics = Vec::new();
+    let rhs_shape =
+        if let Some(shape) = str_composite_expression_shape(rhs, locals, inputs, call_signatures) {
+            shape
+        } else if matches!(rhs.kind, ExprKind::Tuple(_) | ExprKind::Array(_))
+            && matches!(
+                expected_shape,
+                sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                    | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            )
+        {
+            let Some(mut literal_diagnostics) = str_tuple_literal_element_diagnostics(
+                owner,
+                return_ty,
+                rhs,
+                &expected_shape,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut literal_diagnostics);
+            expected_shape.clone()
+        } else {
+            return Ok(None);
+        };
     for operand in [lhs, rhs] {
         let Some(mut operand_index_diagnostics) = str_indexed_place_index_diagnostics(
             owner,
@@ -48831,6 +48910,39 @@ fn str_nested_local_assignment(
     else {
         return Ok(None);
     };
+    if let Some(mut composite_diagnostics) = str_exact_composite_assignment_diagnostics(
+        owner,
+        return_ty,
+        lhs,
+        rhs,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        if !matches!(
+            locals.bindings.get(binding).map(|local| local.kind),
+            Some(BindingKind::Var)
+                | Some(BindingKind::VarParam)
+                | Some(BindingKind::Pattern { var: true })
+        ) {
+            composite_diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                lhs.span,
+                sai_diagnostics::Code::AssignToImmutable,
+                "cannot assign to an immutable place".to_owned(),
+                "assignment target is not mutable",
+            )?);
+        }
+        diagnostics.append(&mut composite_diagnostics);
+        return Ok(Some(diagnostics));
+    }
     if !str_bindings.contains_key(binding) {
         return Ok(None);
     }
