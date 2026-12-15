@@ -8,7 +8,10 @@
 - Building or executing large test binaries directly from `target/` on this
   external volume can stall in macOS policy/dyld checks. For local validation,
   use an internal-disk target dir such as `CARGO_TARGET_DIR=/tmp/sai-target`;
-  test binaries then run without the copy-to-`/tmp` workaround.
+  test binaries then run without the copy-to-`/tmp` workaround. On this machine
+  `/tmp` directories can disappear during long-running sessions, so prefer
+  stable paths under `$HOME/tmp` for long-lived target dirs, source archives,
+  and rebase worktrees.
 
 ## Verification
 
@@ -21,3 +24,23 @@
 - Do not push doc-only commits to a PR branch while its CI is pending — every
   push re-triggers the full three-platform matrix. Pin design-doc findings on
   a separate branch or hold them until after merge.
+- `crates/sai_cli/tests/check_empty_source.rs` is a large repetitive test file
+  that conflicts on almost every stacked PR (branches append test functions at
+  the same tail anchor). Naive union merging corrupts it (unclosed delimiters).
+  The reliable resolution: start from current main's file, extract the branch's
+  complete added test functions (`#\[test\]\nfn name() {` through the next test
+  or EOF) from the branch version, append them to main's content, apply any
+  deliberate deletions separately, then validate the integration shard before
+  pushing.
+- GitHub branch protection is not configured; macOS CI jobs queue for hours
+  while ubuntu/windows finish in ~10-25 minutes. Merging once ubuntu passes is
+  established practice here (windows/macOS cancellations on superseded merge
+  commits are just concurrency effects).
+- Probe programs quickly with a scratch package: `sai.package` containing
+  `package acme:empty @ 0.1.0` / `compiler ^0.1` / `source "src"` /
+  `targets { wasm32-core, wasm32-wasi }` plus a `src/lib.sai`. sai syntax notes:
+  arrays are `Array<I32, 4>` (not `[I32; 4]`), logical operators are the
+  keywords `and`/`or`/`not`, bitwise-not is `~` (not `!`), labels are written
+  `'outer: loop` with a colon, mutable bindings use `var`, records are
+  `type P { x: I32 }` with `P(x: 1)` construction, methods need explicit
+  receivers (`self: borrow Self`).
