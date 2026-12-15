@@ -44169,7 +44169,10 @@ fn str_condition(
         let mut calls_failed = false;
         let mut call_families = [None, None];
         for (index, operand) in [lhs, rhs].into_iter().enumerate() {
-            if !matches!(operand.kind, ExprKind::Call { .. } | ExprKind::Index(..)) {
+            if !matches!(
+                operand.kind,
+                ExprKind::Call { .. } | ExprKind::Index(..) | ExprKind::TupleField { .. }
+            ) {
                 continue;
             }
             let Some((family, mut diagnostics)) = str_expr_family(
@@ -58470,6 +58473,18 @@ fn homogeneous_operand_constraint_binop(operator: BinOp) -> bool {
     )
 }
 
+/// Operators whose two operands must agree even though the result does
+/// not itself carry the operand type. Equality and ordering comparisons
+/// therefore propagate peer constraints (`pair.0 == typed`) but never
+/// propagate their `Bool` result backwards.
+fn peer_operand_constraint_binop(operator: BinOp) -> bool {
+    homogeneous_operand_constraint_binop(operator)
+        || matches!(
+            operator,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        )
+}
+
 /// A use-site constraint for a numeric hole in one inferred composite
 /// literal. `Whole` applies an exact composite shape at the projected
 /// path (for example `take_pair(pair)` or `let nested: (I32, Str) =
@@ -58550,6 +58565,52 @@ fn push_numeric_composite_use_constraint(
                     constraints,
                     candidate_bindings,
                     operand,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        ExprKind::Block(block) => {
+            if let Some(tail) = block.tail {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    tail,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        ExprKind::If { then, els, .. } => {
+            if let Some(tail) = then.tail {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    tail,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+            if let Some(els) = els {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    els,
+                    expected,
+                    locals,
+                    inputs,
+                );
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                push_numeric_composite_use_constraint(
+                    constraints,
+                    candidate_bindings,
+                    arm.body,
                     expected,
                     locals,
                     inputs,
@@ -58676,7 +58737,7 @@ fn collect_numeric_composite_use_constraints(
     let mut constraints = Vec::new();
     visit_expression_tree(body, &mut |expression| {
         if let ExprKind::Binary(operator, left, right) = expression.kind
-            && homogeneous_operand_constraint_binop(operator)
+            && peer_operand_constraint_binop(operator)
         {
             for (operand, peer) in [(left, right), (right, left)] {
                 if let Some(primitive) = scan_exact_primitive_expression_type(

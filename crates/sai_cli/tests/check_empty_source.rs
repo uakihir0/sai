@@ -47886,6 +47886,32 @@ fn arithmetic_numeric_composite_constraints_check_in_str_bodies() {
             "tuple-leaf-arithmetic-peer",
             "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar typed: I32 = 2\nvar n = pair.0 + typed\npair.1\n}\n",
         ),
+        (
+            "tuple-leaf-comparison-peer",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar typed: I32 = 2\nif pair.0 == typed {\n\"same\"\n} else {\npair.1\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
+
+#[test]
+fn control_flow_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-if-annotation",
+            "pub fn f(c: Bool) -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = if c {\npair.0\n} else {\n2\n}\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-match-annotation",
+            "pub fn f(c: Bool) -> Str {\nlet pair = (1.0, \"x\")\nvar n: F32 = match c {\ntrue => pair.0,\nfalse => 2.0,\n}\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-block-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = {\npair.0\n}\npair.1\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
