@@ -18442,6 +18442,19 @@ fn check_function_body_primitive_local_block(
                                 unit_variants.insert(normalized_variant);
                             }
                         }
+                        // Key the declared variant count for every enum,
+                        // not only those a constructor pattern mentions:
+                        // wildcard- and binding-only matches otherwise
+                        // have no way to recognize the scrutinee's type
+                        // as an enum at all.
+                        if let Some(def) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(normalized_enum.as_str()).copied())
+                        {
+                            enum_variant_counts.insert(def, variant_order.len());
+                        }
                         enum_variant_order.insert(normalized_enum.clone(), variant_order);
                         enum_unit_variants.insert(normalized_enum.clone(), unit_variants);
                         if !tuple_variants.is_empty() {
@@ -43732,6 +43745,1001 @@ fn str_match_lit_scrutinee_diagnostics(
 // UNREACHABLE_PATTERN, and a missing catch-all reports
 // NON_EXHAUSTIVE_MATCH. Anything the bounded walk cannot type gates.
 #[allow(clippy::too_many_arguments)]
+// Map a constructor leaf to the scalar/`Str` binding entry the `Str`
+// match walker can represent. Nominal and composite payloads stay
+// unseeded: the kernel still checks the pattern, while uses of those
+// payloads conservatively gate until exact composite pattern bindings
+// are represented in this map.
+fn str_constructor_leaf_local_entry(
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+) -> Option<StrLocalEntry> {
+    match leaf {
+        sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
+            str_prim_family_name(*primitive).map(|family| StrLocalEntry {
+                family,
+                literal: None,
+            })
+        }
+        sai_ty::typeck::body::ConstructorFieldType::Str => Some(StrLocalEntry {
+            family: "`Str`",
+            literal: None,
+        }),
+        sai_ty::typeck::body::ConstructorFieldType::Record(_)
+        | sai_ty::typeck::body::ConstructorFieldType::Unit
+        | sai_ty::typeck::body::ConstructorFieldType::Array { .. }
+        | sai_ty::typeck::body::ConstructorFieldType::Tuple(_) => None,
+    }
+}
+
+// Seed payload bindings introduced by one payload subpattern. Literal
+// and wildcard payloads bind nothing; nested composite patterns are
+// checked by the kernel but do not yet seed the scalar walk.
+fn str_seed_enum_payload_pattern(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    arm_bindings: &mut StrLocalBindings,
+) {
+    match pattern.kind {
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub,
+            ..
+        } => {
+            if let Some(entry) = str_constructor_leaf_local_entry(leaf) {
+                arm_bindings.insert(binding, entry);
+            }
+            if let Some(sub) = sub {
+                str_seed_enum_payload_pattern(sub, leaf, arm_bindings);
+            }
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                str_seed_enum_payload_pattern(alternative, leaf, arm_bindings);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Seed every scalar payload binding an enum pattern introduces. The
+// kernel owns constructor resolution, arity, exhaustiveness, and
+// reachability; this mirror only needs the bindings to type guards and
+// arm bodies. Unsupported or mismatched patterns therefore skip seeding
+// rather than forcing the whole body behind the stage gate.
+fn str_seed_enum_pattern_payloads(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    enum_def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    arm_bindings: &mut StrLocalBindings,
+) {
+    match pattern.kind {
+        PatKind::Ctor { args, .. } => {
+            let Some(site) = inputs
+                .enum_pattern_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+            else {
+                return;
+            };
+            if site.def != enum_def {
+                return;
+            }
+            let Some(args) = args else {
+                return;
+            };
+            if let Some(record) = site.record.as_ref() {
+                for (position, argument) in args.iter().enumerate() {
+                    let field = argument
+                        .name
+                        .and_then(|name| {
+                            record
+                                .iter()
+                                .find(|(field_name, _)| *field_name == name.sym)
+                        })
+                        .or_else(|| record.get(position));
+                    let Some((_, leaf)) = field else {
+                        continue;
+                    };
+                    str_seed_enum_payload_pattern(argument.pat, leaf, arm_bindings);
+                }
+            } else {
+                for (argument, leaf) in args.iter().zip(site.payload.iter()) {
+                    str_seed_enum_payload_pattern(argument.pat, leaf, arm_bindings);
+                }
+            }
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                str_seed_enum_pattern_payloads(alternative, enum_def, inputs, arm_bindings);
+            }
+        }
+        PatKind::Binding { sub: Some(sub), .. } => {
+            str_seed_enum_pattern_payloads(sub, enum_def, inputs, arm_bindings);
+        }
+        _ => {}
+    }
+}
+
+// Exact enum scrutinee detection for `match` expressions. Variant
+// counts are published for every enum the scan can exhaustively reason
+// about, which also distinguishes enums from record nominal shapes.
+fn str_enum_match_scrutinee_def(
+    scrutinee: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_hir::DefId> {
+    let sai_ty::typeck::body::CompositeBindingShape::Nominal(def) =
+        str_composite_expression_shape(scrutinee, locals, inputs, call_signatures)?
+    else {
+        return None;
+    };
+    // The shape is only an enum when the pattern scan keyed at least one
+    // constructor of this type: records and other nominals keep the
+    // scalar match walker's conservative gate.
+    inputs
+        .enum_variant_counts
+        .borrow()
+        .as_ref()
+        .is_some_and(|counts| counts.contains_key(&def))
+        .then_some(def)
+}
+
+// Validate one literal payload pattern against its constructor leaf.
+// The scan's admission already keeps this to scalar-shaped payloads;
+// unsupported compound shapes return `false` and therefore keep the
+// whole match conservatively gated.
+fn str_validate_enum_payload_pattern(
+    owner: &HirOwner<'_>,
+    pattern: &sai_hir::patterns::Pat<'_>,
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<bool, OwnerControlFlowResolutionError> {
+    match pattern.kind {
+        PatKind::Binding { sub: Some(sub), .. } => str_validate_enum_payload_pattern(
+            owner,
+            sub,
+            leaf,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            diagnostics,
+        ),
+        PatKind::Wild | PatKind::Binding { .. } => Ok(true),
+        PatKind::Lit(literal) => match leaf {
+            sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
+                if str_scalar_family_name(literal).is_none() {
+                    return Ok(false);
+                }
+                match sai_ty::typeck::literal::check_primitive_literal(
+                    *primitive,
+                    literal,
+                    symbols,
+                    target_cfg.pointer_width(),
+                ) {
+                    sai_ty::typeck::literal::PrimitiveLiteralResult::Match => {}
+                    sai_ty::typeck::literal::PrimitiveLiteralResult::TypeMismatch => {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            pattern.span,
+                            sai_diagnostics::Code::TypeMismatch,
+                            format!(
+                                "expected `{}`, found {}",
+                                const_primitive_name(*primitive),
+                                str_pattern_literal_name(literal)
+                                    .expect("scalar literal names itself"),
+                            ),
+                            "type mismatch",
+                        )?);
+                    }
+                    sai_ty::typeck::literal::PrimitiveLiteralResult::OutOfRange => {
+                        let label = if matches!(literal, Lit::Int { .. }) {
+                            "integer"
+                        } else {
+                            "floating-point"
+                        };
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            pattern.span,
+                            sai_diagnostics::Code::LiteralOutOfRange,
+                            format!(
+                                "{label} literal is out of range for `{}`",
+                                const_primitive_name(*primitive),
+                            ),
+                            "literal out of range",
+                        )?);
+                    }
+                }
+                Ok(true)
+            }
+            // Literal payload patterns only check against primitive
+            // positions in the kernel; every other leaf gates.
+            _ => Ok(false),
+        },
+        PatKind::Or(alternatives) => {
+            let mut supported = true;
+            for alternative in alternatives {
+                supported &= str_validate_enum_payload_pattern(
+                    owner,
+                    alternative,
+                    leaf,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    diagnostics,
+                )?;
+            }
+            Ok(supported)
+        }
+        _ => Ok(false),
+    }
+}
+
+// The leaf type each binding in an enum constructor pattern receives.
+// Or-pattern consistency compares these maps by source symbol because
+// each alternative allocates a distinct `BindingId` for the same name.
+fn str_enum_ctor_pattern_binding_types(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    inputs: &CurrentOwnerInputs,
+) -> Option<HashMap<sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType>> {
+    let PatKind::Ctor { args, .. } = pattern.kind else {
+        return None;
+    };
+    let site = inputs
+        .enum_pattern_sites
+        .borrow()
+        .as_ref()?
+        .get(&pattern.hir_id)
+        .cloned()?;
+    let mut bindings = HashMap::new();
+    let mut collect = |pattern: &sai_hir::patterns::Pat<'_>,
+                       leaf: &sai_ty::typeck::body::ConstructorFieldType,
+                       bindings: &mut HashMap<
+        sai_hir::Symbol,
+        sai_ty::typeck::body::ConstructorFieldType,
+    >| {
+        if let PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            name,
+            ..
+        } = pattern.kind
+        {
+            bindings.insert(name.sym, leaf.clone());
+        }
+    };
+    if let Some(args) = args {
+        if let Some(record) = site.record.as_ref() {
+            for (position, argument) in args.iter().enumerate() {
+                let field = argument
+                    .name
+                    .and_then(|name| {
+                        record
+                            .iter()
+                            .find(|(field_name, _)| *field_name == name.sym)
+                    })
+                    .or_else(|| record.get(position));
+                if let Some((_, leaf)) = field {
+                    collect(argument.pat, leaf, &mut bindings);
+                }
+            }
+        } else {
+            for (argument, leaf) in args.iter().zip(site.payload.iter()) {
+                collect(argument.pat, leaf, &mut bindings);
+            }
+        }
+    }
+    Some(bindings)
+}
+
+// Validate the constructor structure of one enum pattern. Recognized
+// errors are reported and the walker continues into the arm body for
+// recovery; shapes outside the scan's bounded pattern slice return
+// `false` so the body remains conservatively gated instead of being
+// accepted silently.
+#[allow(clippy::too_many_arguments)]
+fn str_validate_enum_pattern(
+    owner: &HirOwner<'_>,
+    pattern: &sai_hir::patterns::Pat<'_>,
+    enum_def: sai_hir::DefId,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<bool, OwnerControlFlowResolutionError> {
+    match pattern.kind {
+        PatKind::Wild | PatKind::Binding { sub: None, .. } => Ok(true),
+        PatKind::Binding { sub: Some(sub), .. } => str_validate_enum_pattern(
+            owner,
+            sub,
+            enum_def,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            diagnostics,
+        ),
+        PatKind::Or(alternatives) => {
+            if alternatives.is_empty() {
+                return Ok(false);
+            }
+            let mut supported = true;
+            let mut binding_types = None;
+            let mut bindings_mismatch = false;
+            for alternative in alternatives {
+                if !matches!(alternative.kind, PatKind::Ctor { .. }) {
+                    supported = false;
+                    continue;
+                }
+                supported &= str_validate_enum_pattern(
+                    owner,
+                    alternative,
+                    enum_def,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    diagnostics,
+                )?;
+                let Some(alternative_types) =
+                    str_enum_ctor_pattern_binding_types(alternative, inputs)
+                else {
+                    supported = false;
+                    continue;
+                };
+                match &binding_types {
+                    None => binding_types = Some(alternative_types),
+                    Some(expected) if *expected == alternative_types => {}
+                    Some(_) => bindings_mismatch = true,
+                }
+            }
+            if bindings_mismatch {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    pattern.span,
+                    sai_diagnostics::Code::OrPatternBindingMismatch,
+                    "or-pattern alternatives bind different names or types".to_owned(),
+                    "or-pattern binding mismatch",
+                )?);
+            }
+            Ok(supported)
+        }
+        PatKind::Ctor {
+            path,
+            args,
+            has_rest,
+        } => {
+            let Some(site) = inputs
+                .enum_pattern_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+            else {
+                return Ok(false);
+            };
+            if site.def != enum_def {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    pattern.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected `{}`, found `{}`",
+                        composite_assignment_shape_display(
+                            &sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+                            inputs,
+                        ),
+                        composite_assignment_shape_display(
+                            &sai_ty::typeck::body::CompositeBindingShape::Nominal(site.def),
+                            inputs,
+                        ),
+                    ),
+                    "type mismatch",
+                )?);
+                return Ok(true);
+            }
+            if site.variant == usize::MAX {
+                let type_name = composite_assignment_shape_display(
+                    &sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+                    inputs,
+                );
+                let variant_name = path
+                    .segments
+                    .last()
+                    .and_then(|segment| symbols.resolve(segment.name.sym).ok())
+                    .map(|name| {
+                        sai_syntax::normalize_identifier(
+                            name.strip_prefix("r#").unwrap_or(name.as_ref()),
+                        )
+                    })
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    pattern.span,
+                    sai_diagnostics::Code::UnknownVariant,
+                    format!("`{type_name}` has no variant `{variant_name}`"),
+                    "unknown variant",
+                )?);
+                return Ok(true);
+            }
+            let payload_len = site.payload.len();
+            let arg_count = args.map(|args| args.len()).unwrap_or(0);
+            let arity_wrong = if site.record.is_some() {
+                args.is_none() && payload_len != 0
+            } else if args.is_none() {
+                payload_len != 0
+            } else if has_rest {
+                arg_count > payload_len
+            } else {
+                arg_count != payload_len
+            };
+            // `E.V()` on a unit variant is an arity error per spec even
+            // though the zero/zero arithmetic above cannot see it.
+            let unit_with_parens =
+                site.record.is_none() && payload_len == 0 && args.is_some() && !has_rest;
+            if arity_wrong || unit_with_parens {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    pattern.span,
+                    sai_diagnostics::Code::PatternArityMismatch,
+                    format!(
+                        "tuple pattern has {arg_count} element(s) but the type has arity {payload_len}"
+                    ),
+                    "pattern arity mismatch",
+                )?);
+            }
+            let Some(args) = args else {
+                return Ok(true);
+            };
+            let mut supported = true;
+            if let Some(record) = site.record.as_ref() {
+                for (position, argument) in args.iter().enumerate() {
+                    let field = argument
+                        .name
+                        .and_then(|name| {
+                            record
+                                .iter()
+                                .find(|(field_name, _)| *field_name == name.sym)
+                        })
+                        .or_else(|| record.get(position));
+                    let Some((_, leaf)) = field else {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            argument.pat.span,
+                            sai_diagnostics::Code::UnknownField,
+                            "unknown field".to_owned(),
+                            "unknown field",
+                        )?);
+                        continue;
+                    };
+                    supported &= str_validate_enum_payload_pattern(
+                        owner,
+                        argument.pat,
+                        leaf,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        diagnostics,
+                    )?;
+                }
+            } else {
+                for (position, argument) in args.iter().enumerate() {
+                    if argument.name.is_some() {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            argument.pat.span,
+                            sai_diagnostics::Code::UnknownField,
+                            "unknown field".to_owned(),
+                            "unknown field",
+                        )?);
+                        continue;
+                    }
+                    let Some(leaf) = site.payload.get(position) else {
+                        continue;
+                    };
+                    supported &= str_validate_enum_payload_pattern(
+                        owner,
+                        argument.pat,
+                        leaf,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        diagnostics,
+                    )?;
+                }
+            }
+            Ok(supported)
+        }
+        _ => Ok(false),
+    }
+}
+
+// One constructor pattern's coverage contribution, mirrored from the
+// kernel's enum match checker: literal payload positions constrain the
+// covered domain, except that a single bool-literal position whose
+// sibling positions all cover recovers coverage across arms through
+// the match's bool marks.
+struct StrEnumCtorCoverage {
+    variant: usize,
+    covers: bool,
+    bool_mark: Option<(usize, bool)>,
+}
+
+// Analyze one constructor pattern. `None` means the pattern contributes
+// no coverage (missing site, wrong enum, unknown variant); the `Err`
+// case marks shapes the kernel gates — several literal positions,
+// literals in record-shaped constructors, and literals or nested
+// sub-patterns against non-primitive leaves — so the whole match keeps
+// the conservative gate instead of risking a wrong exhaustiveness
+// verdict.
+fn str_enum_ctor_coverage(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    enum_def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+) -> Result<Option<StrEnumCtorCoverage>, ()> {
+    let PatKind::Ctor { args, .. } = pattern.kind else {
+        return Ok(None);
+    };
+    let Some(site) = inputs
+        .enum_pattern_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+    else {
+        return Ok(None);
+    };
+    if site.def != enum_def || site.variant == usize::MAX {
+        return Ok(None);
+    }
+    let mut literal_positions = 0usize;
+    let mut lit_checks: Vec<(usize, Lit<'_>)> = Vec::new();
+    if let Some(args) = args {
+        for (index, argument) in args.iter().enumerate() {
+            let leaf = if let Some(record) = site.record.as_ref() {
+                argument
+                    .name
+                    .and_then(|name| {
+                        record
+                            .iter()
+                            .find(|(field_name, _)| *field_name == name.sym)
+                    })
+                    .or_else(|| record.get(index))
+                    .map(|(_, leaf)| leaf)
+            } else {
+                site.payload.get(index)
+            };
+            let Some(leaf) = leaf else {
+                continue;
+            };
+            match argument.pat.kind {
+                PatKind::Wild => {}
+                PatKind::Lit(literal) => {
+                    // Literal payload patterns in record-shaped
+                    // constructors would need name-keyed bool coverage
+                    // recovery — gate like the kernel.
+                    if site.record.is_some() {
+                        return Err(());
+                    }
+                    literal_positions += 1;
+                    if literal_positions > 1 {
+                        return Err(());
+                    }
+                    if !matches!(
+                        leaf,
+                        sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                    ) {
+                        return Err(());
+                    }
+                    lit_checks.push((index, literal));
+                }
+                PatKind::Binding { sub, .. } => {
+                    if let Some(sub) = sub {
+                        match sub.kind {
+                            PatKind::Wild => {}
+                            PatKind::Lit(literal) => {
+                                if site.record.is_some() {
+                                    return Err(());
+                                }
+                                literal_positions += 1;
+                                if literal_positions > 1 {
+                                    return Err(());
+                                }
+                                if !matches!(
+                                    leaf,
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                                ) {
+                                    return Err(());
+                                }
+                                lit_checks.push((index, literal));
+                            }
+                            PatKind::Or(subs)
+                                if !subs.is_empty()
+                                    && subs.iter().all(|s| matches!(s.kind, PatKind::Lit(_))) =>
+                            {
+                                // Or-alternatives of literals constrain
+                                // coverage like the kernel, but only
+                                // in-place and `x @ lit` positions feed
+                                // the bool recovery marks.
+                                if site.record.is_some() {
+                                    return Err(());
+                                }
+                                literal_positions += 1;
+                                if literal_positions > 1 {
+                                    return Err(());
+                                }
+                                if !matches!(
+                                    leaf,
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                                ) {
+                                    return Err(());
+                                }
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+    let covers = literal_positions == 0;
+    let bool_mark = if lit_checks.len() == 1 {
+        let (lit_index, literal) = lit_checks[0];
+        let others_cover = args.map(|args| {
+            args.iter().enumerate().all(|(index, argument)| {
+                index == lit_index
+                    || matches!(
+                        argument.pat.kind,
+                        PatKind::Wild
+                            | PatKind::Binding {
+                                mode: sai_hir::patterns::BindingMode::Value,
+                                sub: None,
+                                ..
+                            }
+                    )
+                    || matches!(
+                        argument.pat.kind,
+                        PatKind::Binding {
+                            mode: sai_hir::patterns::BindingMode::Value,
+                            sub: Some(sub),
+                            ..
+                        } if matches!(sub.kind, PatKind::Wild)
+                    )
+            })
+        });
+        if others_cover.unwrap_or(false)
+            && site.payload.get(lit_index).is_some_and(|leaf| {
+                *leaf
+                    == sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                        sai_resolve::prelude::PrimTy::Bool,
+                    )
+            })
+        {
+            match literal {
+                Lit::Bool(value) => Some((lit_index, value)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(Some(StrEnumCtorCoverage {
+        variant: site.variant,
+        covers,
+        bool_mark,
+    }))
+}
+
+// Collect an arm pattern's covering variants and bool-literal marks.
+// Or-alternatives and binding sub-patterns recurse; coverage inside an
+// or-pattern never feeds the bool recovery exactly like the kernel.
+fn str_enum_collect_arm_coverage(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    enum_def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    in_or: bool,
+    variants: &mut HashSet<usize>,
+    bool_marks: &mut Vec<(usize, usize, bool)>,
+) -> Result<(), ()> {
+    match pattern.kind {
+        PatKind::Ctor { .. } => {
+            let Some(coverage) = str_enum_ctor_coverage(pattern, enum_def, inputs)? else {
+                return Ok(());
+            };
+            if coverage.covers {
+                variants.insert(coverage.variant);
+            }
+            if !in_or && let Some((position, value)) = coverage.bool_mark {
+                bool_marks.push((coverage.variant, position, value));
+            }
+            Ok(())
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                str_enum_collect_arm_coverage(
+                    alternative,
+                    enum_def,
+                    inputs,
+                    true,
+                    variants,
+                    bool_marks,
+                )?;
+            }
+            Ok(())
+        }
+        PatKind::Binding { sub: Some(sub), .. } => {
+            str_enum_collect_arm_coverage(sub, enum_def, inputs, in_or, variants, bool_marks)
+        }
+        _ => Ok(()),
+    }
+}
+
+// Validate every enum arm pattern once and compute variant-domain
+// coverage. The driver needs this mirror because a pure `-> Str` body
+// can otherwise complete without the primitive kernel ever consuming
+// the scan's pattern facts.
+fn str_enum_match_pattern_diagnostics(
+    owner: &HirOwner<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    enum_def: sai_hir::DefId,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let mut diagnostics = Vec::new();
+    let mut covered = HashSet::new();
+    let mut catch_all = false;
+    let mut bool_lit_marks: HashMap<(usize, usize), [bool; 2]> = HashMap::new();
+    for arm in arms {
+        let mut arm_variants = HashSet::new();
+        let mut arm_bool_marks = Vec::new();
+        if str_enum_collect_arm_coverage(
+            &arm.pat,
+            enum_def,
+            inputs,
+            false,
+            &mut arm_variants,
+            &mut arm_bool_marks,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        if (catch_all
+            || !arm_variants.is_empty()
+                && arm.guard.is_none()
+                && arm_variants.iter().all(|variant| covered.contains(variant)))
+            && !arm.synthesized
+        {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.pat.span,
+                sai_diagnostics::Code::UnreachablePattern,
+                "arm can never match".to_owned(),
+                "unreachable pattern",
+            )?);
+        }
+        if !str_validate_enum_pattern(
+            owner,
+            &arm.pat,
+            enum_def,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            &mut diagnostics,
+        )? {
+            return Ok(None);
+        }
+        if arm.guard.is_none() {
+            covered.extend(arm_variants);
+            catch_all |= str_pat_is_catch_all(&arm.pat.kind);
+            for (variant, position, value) in arm_bool_marks {
+                let marks = bool_lit_marks.entry((variant, position)).or_default();
+                if value {
+                    marks[1] = true;
+                } else {
+                    marks[0] = true;
+                }
+            }
+        }
+    }
+    // Both boolean literals in the same payload position across the
+    // unguarded arms cover the variant's whole domain — cross-position
+    // recovery is the decision-tree analysis the kernel deliberately
+    // does not perform either.
+    for ((variant, _position), marks) in &bool_lit_marks {
+        if marks[0] && marks[1] {
+            covered.insert(*variant);
+        }
+    }
+    if !catch_all
+        && inputs
+            .enum_variant_counts
+            .borrow()
+            .as_ref()
+            .and_then(|counts| counts.get(&enum_def))
+            .is_some_and(|count| covered.len() < *count)
+    {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            scrutinee.span,
+            sai_diagnostics::Code::NonExhaustiveMatch,
+            "match does not cover every value".to_owned(),
+            "non-exhaustive match",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
+// Validate an enum `match` in value position. Pattern structure,
+// exhaustiveness, reachability, and payload consistency belong to the
+// primitive kernel — it already receives the scan's exact enum pattern
+// sites. This mirror validates the scrutinee interior, seeds scalar
+// payload bindings for guards and arm bodies, and joins the arm value
+// families exactly like the scalar match walker.
+#[allow(clippy::too_many_arguments)]
+fn str_enum_match_family(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    expected: Option<sai_resolve::prelude::PrimTy>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
+    let Some(enum_def) = str_enum_match_scrutinee_def(scrutinee, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut diagnostics = str_exact_composite_literal_element_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        &sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    .unwrap_or_default();
+    let Some(mut pattern_diagnostics) = str_enum_match_pattern_diagnostics(
+        owner, scrutinee, arms, enum_def, symbols, inputs, snapshot, target_cfg,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut pattern_diagnostics);
+    let mut family: Option<&'static str> = expected.and_then(str_prim_family_name);
+    let mut arm_families = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        str_seed_enum_pattern_payloads(&arm.pat, enum_def, inputs, &mut arm_bindings);
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        let Some((arm_family, mut arm_diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            arm.body,
+            locals,
+            &arm_bindings,
+            expected,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut arm_diagnostics);
+        arm_families.push((Some(arm_family), Some(arm.body), arm.body.span));
+    }
+    if arms.iter().any(|arm| {
+        arm.synthesized && matches!(arm.body.kind, ExprKind::Tuple(elements) if elements.is_empty())
+    }) {
+        return Ok(Some(("`()`", diagnostics)));
+    }
+    str_fold_literal_contributions(
+        owner,
+        &mut arm_families,
+        locals,
+        str_bindings,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        &mut diagnostics,
+    )?;
+    for (arm_family, _, span) in arm_families {
+        let Some(arm_family) = arm_family else {
+            continue;
+        };
+        if arm_family == "`!`" {
+            continue;
+        }
+        match family {
+            Some(first) if first != arm_family => diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected {first}, found {arm_family}"),
+                "type mismatch",
+            )?),
+            None => family = Some(arm_family),
+            _ => {}
+        }
+    }
+    Ok(Some((family.unwrap_or("`!`"), diagnostics)))
+}
+
 fn str_match_family(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -43750,6 +44758,23 @@ fn str_match_family(
 
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
+    if let Some(enum_match) = str_enum_match_family(
+        owner,
+        return_ty,
+        scrutinee,
+        arms,
+        locals,
+        str_bindings,
+        expected,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        return Ok(Some(enum_match));
+    }
     let mut diagnostics = Vec::new();
     // The scrutinee walks like the checker's: locals and literals first,
     // then the general expression walk so calls and operand trees resolve.
@@ -48488,6 +49513,188 @@ fn str_unit_output_call_statement(
     Ok(None)
 }
 
+// Validate a statement-position enum `match` in a `Str` body. The
+// kernel owns constructor coverage and pattern diagnostics; this mirror
+// validates the scrutinee, seeds scalar payload bindings, and walks arm
+// bodies with the same unit/discarding rules as the scalar statement
+// matcher.
+#[allow(clippy::too_many_arguments)]
+fn str_enum_match_statement(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    expected: Option<sai_resolve::prelude::PrimTy>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    break_ctx: bool,
+    frame: StrStmtLoopFrame,
+    frame_label: Option<sai_hir::Symbol>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(enum_def) = str_enum_match_scrutinee_def(scrutinee, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut diagnostics = str_exact_composite_literal_element_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        &sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    .unwrap_or_default();
+    let Some(mut pattern_diagnostics) = str_enum_match_pattern_diagnostics(
+        owner, scrutinee, arms, enum_def, symbols, inputs, snapshot, target_cfg,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut pattern_diagnostics);
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        str_seed_enum_pattern_payloads(&arm.pat, enum_def, inputs, &mut arm_bindings);
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        let body_diagnostics = match arm.body.kind {
+            ExprKind::Block(block) => str_stmt_block_unit(
+                owner,
+                return_ty,
+                block,
+                locals,
+                &arm_bindings,
+                expected,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                frame_label,
+                call_signatures,
+            )?,
+            _ if arm.synthesized => match arm.body.kind {
+                ExprKind::Tuple(elements) if elements.is_empty() => Some(Vec::new()),
+                ExprKind::Break {
+                    label: None,
+                    value: None,
+                } => Some(Vec::new()),
+                ExprKind::If { .. } | ExprKind::Match { .. } => str_stmt_expr_unit(
+                    owner,
+                    return_ty,
+                    arm.body,
+                    locals,
+                    &arm_bindings,
+                    expected,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    break_ctx,
+                    frame,
+                    frame_label,
+                    call_signatures,
+                )?,
+                _ => None,
+            },
+            ExprKind::Return(_)
+            | ExprKind::Break { .. }
+            | ExprKind::Continue { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Loop { .. } => str_stmt_expr_unit(
+                owner,
+                return_ty,
+                arm.body,
+                locals,
+                &arm_bindings,
+                expected,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                frame_label,
+                call_signatures,
+            )?,
+            ExprKind::Lit(literal) if matches!(literal, Lit::Int { .. } | Lit::Float { .. }) => {
+                let primitive = if matches!(literal, Lit::Int { .. }) {
+                    sai_resolve::prelude::PrimTy::I64
+                } else {
+                    sai_resolve::prelude::PrimTy::F64
+                };
+                check_const_literal_against_type(
+                    owner.id,
+                    ConstLiteralType::Primitive(primitive),
+                    arm.body,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                )?
+            }
+            _ => match str_expr_family(
+                owner,
+                return_ty,
+                arm.body,
+                locals,
+                &arm_bindings,
+                None,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                Some((_, expr_diagnostics)) => Some(expr_diagnostics),
+                None => None,
+            },
+        };
+        let Some(mut body_diagnostics) = body_diagnostics else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut body_diagnostics);
+    }
+    Ok(Some(diagnostics))
+}
+
 // Statement-position expressions inside a `Str` body admit unit-shaped
 // control flow and emit the checker's recoverable diagnostics:
 // `str_condition`/`str_assert_msg` condition and message mismatches,
@@ -48998,6 +50205,26 @@ fn str_stmt_expr_unit(
                 MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
             ) {
                 return Ok(None);
+            }
+            if let Some(diagnostics) = str_enum_match_statement(
+                owner,
+                return_ty,
+                scrutinee,
+                arms,
+                locals,
+                str_bindings,
+                expected,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                frame_label,
+                call_signatures,
+            )? {
+                return Ok(Some(diagnostics));
             }
             let mut scrutinee_diagnostics = Vec::new();
             // The scrutinee walks like the value-position matcher's:
@@ -54304,6 +55531,122 @@ fn str_pattern_literal_name(literal: Lit<'_>) -> Option<&'static str> {
 // Non-`Normal` sources and other pattern kinds gate; a non-`Str`
 // literal pattern mirrors the checker's `expected Str, found <lit>`
 // diagnostic.
+// Validate an enum `match` whose result must be `Str`. The kernel owns
+// constructor pattern resolution and coverage; this mirror validates the
+// scrutinee interior, seeds scalar payload bindings, checks guards, and
+// applies the ordinary `Str` tail walk to every arm body.
+#[allow(clippy::too_many_arguments)]
+fn check_function_str_enum_match(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    source: MatchSource,
+    str_bindings: &StrLocalBindings,
+    locals: &LocalResolution,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    break_ctx: bool,
+    frame: StrStmtLoopFrame,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if !matches!(
+        source,
+        MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+    ) {
+        return Ok(None);
+    }
+    let Some(enum_def) = str_enum_match_scrutinee_def(scrutinee, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut diagnostics = str_exact_composite_literal_element_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        &sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    .unwrap_or_default();
+    let Some(mut pattern_diagnostics) = str_enum_match_pattern_diagnostics(
+        owner, scrutinee, arms, enum_def, symbols, inputs, snapshot, target_cfg,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut pattern_diagnostics);
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        str_seed_enum_pattern_payloads(&arm.pat, enum_def, inputs, &mut arm_bindings);
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        if arm.synthesized
+            && matches!(arm.body.kind, ExprKind::Tuple(elements) if elements.is_empty())
+        {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.body.span,
+                sai_diagnostics::Code::TypeMismatch,
+                "expected `Str`, found `()`".to_owned(),
+                "type mismatch",
+            )?);
+            continue;
+        }
+        let Some(mut arm_diagnostics) = check_function_str_tail(
+            owner,
+            return_ty,
+            arm.body,
+            locals,
+            &arm_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            break_ctx,
+            frame,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut arm_diagnostics);
+    }
+    Ok(Some(diagnostics))
+}
+
 fn check_function_str_match(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -54322,6 +55665,25 @@ fn check_function_str_match(
 
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if let Some(diagnostics) = check_function_str_enum_match(
+        owner,
+        return_ty,
+        scrutinee,
+        arms,
+        source,
+        str_bindings,
+        locals,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        break_ctx,
+        frame,
+        call_signatures,
+    )? {
+        return Ok(Some(diagnostics));
+    }
     let mut diagnostics = Vec::new();
     // The scrutinee walks like the checker's: locals and literals first,
     // then the general expression walk so calls and operand trees resolve.

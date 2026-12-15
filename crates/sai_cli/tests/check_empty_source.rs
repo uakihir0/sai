@@ -48592,3 +48592,103 @@ fn default_numeric_composites_check_in_str_bodies() {
         "an explicit use constraint should still win over the default: {stdout}"
     );
 }
+
+#[test]
+fn enum_matches_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "unit-enum-tail",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A => \"a\",\nE.B => \"b\",\n}\n}\n",
+        ),
+        (
+            "payload-tail",
+            "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) => if x == 1 {\n\"one\"\n} else {\n\"other\"\n},\nE.B => \"b\",\n}\n}\n",
+        ),
+        (
+            "scalar-initializer",
+            "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nvar n: I32 = match e {\nE.A(x) => x,\nE.B => 0,\n}\n\"done\"\n}\n",
+        ),
+        (
+            "constructor-scrutinee",
+            "enum E { A(I32), B }\npub fn f() -> Str {\nmatch E.A(1) {\nE.A(x) => if x == 1 {\n\"one\"\n} else {\n\"other\"\n},\nE.B => \"b\",\n}\n}\n",
+        ),
+        (
+            "statement-position",
+            "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) => {},\nE.B => {},\n}\n\"done\"\n}\n",
+        ),
+        (
+            "wildcard-only",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nx => \"a\",\n}\n}\n",
+        ),
+        (
+            "or-pattern",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A | E.B => \"x\",\n}\n}\n",
+        ),
+        (
+            "or-pattern-payload-binding",
+            "enum E { A(I32), B(I32) }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) | E.B(x) => if x == 1 {\n\"one\"\n} else {\n\"other\"\n},\n}\n}\n",
+        ),
+        (
+            "bool-payload-domain",
+            "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(true) => \"t\",\nE.A(false) => \"f\",\nE.B => \"b\",\n}\n}\n",
+        ),
+        (
+            "bool-at-binding-domain",
+            "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x @ true) => \"t\",\nE.A(x @ false) => \"f\",\nE.B => \"b\",\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "non-exhaustive",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A => \"a\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "payload-use-mismatch",
+            "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) => if x {\n\"bad\"\n} else {\n\"other\"\n},\nE.B => \"b\",\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "constructor-payload-mismatch",
+            "enum E { A(I32), B }\npub fn f() -> Str {\nmatch E.A(true) {\nE.A(x) => \"a\",\nE.B => \"b\",\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "arm-type-mismatch",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A => \"a\",\nE.B => 1,\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "unit-variant-with-parens",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A() => \"a\",\nE.B => \"b\",\n}\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "guarded-arm-not-exhaustive",
+            "enum E { A, B }\npub fn f(e: E, n: I32) -> Str {\nmatch e {\nE.A if n == 1 => \"a\",\nE.B => \"b\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "single-bool-literal-not-exhaustive",
+            "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(true) => \"t\",\nE.B => \"b\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "int-literal-payload-not-exhaustive",
+            "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(1) => \"one\",\nE.B => \"b\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose {expected} without a gate: {stdout}"
+        );
+    }
+}
