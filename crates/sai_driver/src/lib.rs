@@ -38093,7 +38093,7 @@ fn str_array_base_element_family(
                     },
                 )
             }),
-        ExprKind::Index(..) | ExprKind::Call { base: None, .. } => {
+        ExprKind::Index(..) | ExprKind::TupleField { .. } | ExprKind::Call { base: None, .. } => {
             str_array_expression_shape(base, locals, inputs, call_signatures).and_then(|shape| {
                 let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
                     return None;
@@ -38391,6 +38391,65 @@ fn str_annotated_array_literal_scalar_init(
     Ok(Some((diagnostics, array_family)))
 }
 
+// Validate a composite expression used as one tuple-literal element.
+// Tuple literals themselves are handled leaf-wise by the recursive
+// caller; paths, projections, and direct composite-output calls already
+// carry exact shapes scan-side. Their interior indices and call arguments
+// still validate before comparing shape identity.
+#[allow(clippy::too_many_arguments)]
+fn str_exact_composite_literal_element_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    element: &HirExpr<'_>,
+    expected_shape: &sai_ty::typeck::body::CompositeBindingShape,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(actual_shape) =
+        str_composite_expression_shape(element, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        element,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if &actual_shape != expected_shape {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            element.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!(
+                "expected `{}`, found `{}`",
+                composite_assignment_shape_display(expected_shape, inputs),
+                composite_assignment_shape_display(&actual_shape, inputs)
+            ),
+            "type mismatch",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 // Validate one tuple-literal element against its exact composite leaf.
 // Scalar leaves use the same expectation-driven family walk as annotated
 // array elements; tuple leaves recurse so nested scalar tuples keep their
@@ -38413,7 +38472,20 @@ fn str_tuple_literal_element_diagnostics(
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     if let sai_ty::typeck::body::CompositeBindingShape::Tuple(expected_elements) = expected_shape {
         let ExprKind::Tuple(actual_elements) = element.kind else {
-            return Ok(None);
+            return str_exact_composite_literal_element_diagnostics(
+                owner,
+                return_ty,
+                element,
+                expected_shape,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            );
         };
         let mut diagnostics = Vec::new();
         if actual_elements.len() != expected_elements.len() {
@@ -38470,7 +38542,26 @@ fn str_tuple_literal_element_diagnostics(
             None,
             sai_ty::typeck::body::ConstructorFieldType::Str,
         ),
-        _ => return Ok(None),
+        sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+        | sai_ty::typeck::body::CompositeBindingShape::Nominal(_) => {
+            return str_exact_composite_literal_element_diagnostics(
+                owner,
+                return_ty,
+                element,
+                expected_shape,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            );
+        }
+        // Tuple expectations return before this match — literal elements
+        // recursively there, expressions through the composite helper.
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(_) => return Ok(None),
     };
     let mut diagnostics = Vec::new();
     if let ExprKind::Lit(literal) = element.kind
