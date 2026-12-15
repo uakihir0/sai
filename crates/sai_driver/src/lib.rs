@@ -38786,10 +38786,11 @@ fn str_exact_composite_literal_element_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// Validate one branch block of a composite `if` expression. The admitted
-// slice is a tail-only block: statements inside the branch belong to the
-// general statement walker and keep the initializer conservatively gated
-// for now.
+// Validate one branch block of a composite `if` expression. Purely local
+// `let`, assert, and assignment statements validate through the ordinary
+// statement walk; their bindings remain visible to the branch tail, while
+// literal defaulting stays open until that tail applies the composite
+// shape's constraints.
 #[allow(clippy::too_many_arguments)]
 fn str_composite_if_branch_block_diagnostics(
     owner: &HirOwner<'_>,
@@ -38805,26 +38806,82 @@ fn str_composite_if_branch_block_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    if !block.stmts.is_empty() {
+    // Purely local statements join the branch walk. Expression
+    // statements can hide control-flow or loop-frame facts this
+    // expression walker does not carry, so they remain outside the
+    // admitted slice.
+    if !block.stmts.iter().all(|stmt| {
+        matches!(
+            stmt.kind,
+            sai_hir::expressions::StmtKind::Let { .. }
+                | sai_hir::expressions::StmtKind::Assert { .. }
+                | sai_hir::expressions::StmtKind::Assign { .. }
+                | sai_hir::expressions::StmtKind::AssignOp { .. }
+        )
+    }) {
         return Ok(None);
+    }
+    let carried = str_seed_cells(str_bindings);
+    let mut branch_bindings = str_bindings.clone();
+    let mut diagnostics = Vec::new();
+    if !block.stmts.is_empty() {
+        let Some((mut statement_diagnostics, tail_bindings)) = str_stmt_block_unit_with_bindings(
+            owner,
+            return_ty,
+            block,
+            locals,
+            str_bindings,
+            None,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            false,
+            StrStmtLoopFrame::Loop,
+            None,
+            false,
+            false,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut statement_diagnostics);
+        branch_bindings = tail_bindings;
     }
     let Some(tail) = block.tail else {
         return Ok(None);
     };
-    str_tuple_literal_element_diagnostics(
+    let Some(mut tail_diagnostics) = str_tuple_literal_element_diagnostics(
         owner,
         return_ty,
         tail,
         expected_shape,
         locals,
-        str_bindings,
+        &branch_bindings,
         type_paths,
         symbols,
         inputs,
         snapshot,
         target_cfg,
         call_signatures,
-    )
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut tail_diagnostics);
+    let mut defaulted = str_default_unresolved_literals(
+        owner,
+        &carried,
+        &branch_bindings,
+        inputs,
+        snapshot,
+        symbols,
+        target_cfg,
+    );
+    diagnostics.append(&mut defaulted);
+    Ok(Some(diagnostics))
 }
 
 // Validate a composite-valued `if` expression branch-wise against the
@@ -49863,7 +49920,7 @@ fn str_nested_local_compound_assignment(
 // statement expression; the tail must be absent or itself a unit
 // expression (the `while` desugaring's `else { break }`). Recoverable
 // diagnostics flow through like the checker's statement walk.
-fn str_stmt_block_unit(
+fn str_stmt_block_unit_with_bindings(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     block: &sai_hir::expressions::Block<'_>,
@@ -49878,9 +49935,10 @@ fn str_stmt_block_unit(
     break_ctx: bool,
     frame: StrStmtLoopFrame,
     frame_label: Option<Symbol>,
-
+    validate_tail: bool,
+    default_literals: bool,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
-) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+) -> Result<Option<(Vec<Diagnostic>, StrLocalBindings)>, OwnerControlFlowResolutionError> {
     if block.safety != sai_hir::Safety::Safe {
         return Ok(None);
     }
@@ -50444,7 +50502,7 @@ fn str_stmt_block_unit(
             _ => return Ok(None),
         }
     }
-    if let Some(tail) = block.tail {
+    if validate_tail && let Some(tail) = block.tail {
         let Some(mut tail_diagnostics) = str_stmt_expr_unit(
             owner,
             return_ty,
@@ -50467,17 +50525,65 @@ fn str_stmt_block_unit(
         };
         diagnostics.append(&mut tail_diagnostics);
     }
-    let mut defaulted = str_default_unresolved_literals(
+    if default_literals {
+        let mut defaulted = str_default_unresolved_literals(
+            owner,
+            &carried,
+            &inner_bindings,
+            inputs,
+            snapshot,
+            symbols,
+            target_cfg,
+        );
+        diagnostics.append(&mut defaulted);
+    }
+    Ok(Some((diagnostics, inner_bindings)))
+}
+
+// The ordinary statement-block interface: unit tails validate and
+// unresolved block-local literals default at the block boundary, while
+// the bindings remain scoped inside the block. Composite branch blocks
+// use the `_with_bindings` form so their tail can read branch locals
+// before those literals default.
+#[allow(clippy::too_many_arguments)]
+fn str_stmt_block_unit(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    block: &sai_hir::expressions::Block<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    expected: Option<sai_resolve::prelude::PrimTy>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    break_ctx: bool,
+    frame: StrStmtLoopFrame,
+    frame_label: Option<Symbol>,
+
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    Ok(str_stmt_block_unit_with_bindings(
         owner,
-        &carried,
-        &inner_bindings,
+        return_ty,
+        block,
+        locals,
+        str_bindings,
+        expected,
+        type_paths,
+        symbols,
         inputs,
         snapshot,
-        symbols,
         target_cfg,
-    );
-    diagnostics.append(&mut defaulted);
-    Ok(Some(diagnostics))
+        break_ctx,
+        frame,
+        frame_label,
+        true,
+        true,
+        call_signatures,
+    )?
+    .map(|(diagnostics, _)| diagnostics))
 }
 
 // One level of a `Str`-yielding `loop` body: statements follow the `Str`
