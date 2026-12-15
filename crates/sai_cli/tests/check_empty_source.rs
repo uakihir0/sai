@@ -47866,3 +47866,29 @@ fn use_constrained_numeric_composite_literals_check_in_str_bodies() {
         "a constrained tuple literal should keep its range diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn arithmetic_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-arithmetic-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = pair.0 + 1\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-negation-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = -pair.0\npair.1\n}\n",
+        ),
+        (
+            "array-element-compound-assignment",
+            "pub fn f() -> Str {\nvar n: I32 = 0\nlet values = [1, 2]\nn += values[1]\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-leaf-arithmetic-peer",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar typed: I32 = 2\nvar n = pair.0 + typed\npair.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
