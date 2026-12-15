@@ -48197,3 +48197,42 @@ fn range_numeric_composite_constraints_check_in_str_bodies() {
         "a range-constrained numeric leaf should keep its range diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn copy_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-copy-backward",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nlet copy = pair\nvar n: I32 = copy.0\npair.1\n}\n",
+        ),
+        (
+            "tuple-copy-chain-backward",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nlet copy = pair\nlet second = copy\nvar n: I32 = second.0\npair.1\n}\n",
+        ),
+        (
+            "array-copy-backward",
+            "pub fn f() -> Str {\nlet values = [1, 2]\nlet copy = values\nvar n: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-copy-forward",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nlet copy = pair\nvar n: I32 = pair.0\ncopy.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair = (256, \"x\")\nlet copy = pair\nvar n: U8 = copy.0\npair.1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a copy-constrained numeric leaf should keep its range diagnostic: {stdout}"
+    );
+}
