@@ -46660,3 +46660,55 @@ fn direct_tuple_output_calls_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_tuple_literal_elements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "bound-nested-tuple-element",
+            "pub fn f() -> Str {\nlet inner: (Bool, Str) = (true, \"text\")\nlet pair: (I32, (Bool, Str)) = (1, inner)\nvar flag: Bool = pair.1.0\n\"done\"\n}\n",
+        ),
+        (
+            "array-element-path",
+            "pub fn f() -> Str {\nlet xs: Array<I32, 2> = [1, 2]\nlet pair: (Array<I32, 2>, Bool) = (xs, true)\nvar x: I32 = pair.0[0]\n\"done\"\n}\n",
+        ),
+        (
+            "direct-tuple-output-element",
+            "fn make() -> (Bool, Str) {\n(true, \"text\")\n}\npub fn f() -> Str {\nlet pair: (I32, (Bool, Str)) = (1, make())\nvar flag: Bool = pair.1.0\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "array-element-length-mismatch",
+            "pub fn f() -> Str {\nlet xs: Array<I32, 3> = [1, 2, 3]\nlet pair: (Array<I32, 2>, Bool) = (xs, true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `Array<I32, 2>`, found `Array<I32, 3>`",
+        ),
+        (
+            "tuple-element-shape-mismatch",
+            "fn make() -> (Bool, Str, I32) {\n(true, \"text\", 1)\n}\npub fn f() -> Str {\nlet pair: (I32, (Bool, Str)) = (1, make())\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `(Bool, Str)`, found `(Bool, Str, I32)`",
+        ),
+        (
+            "direct-element-call-argument-mismatch",
+            "fn make(x: I32) -> (Bool, Str) {\n(true, \"text\")\n}\npub fn f() -> Str {\nlet pair: (I32, (Bool, Str)) = (1, make(true))\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
