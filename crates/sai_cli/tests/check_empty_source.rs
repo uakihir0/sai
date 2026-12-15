@@ -46523,3 +46523,62 @@ fn annotated_tuple_literals_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn scalar_composite_equality_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-parameter-equality-condition",
+            "pub fn f(a: (I32, Bool), b: (I32, Bool)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "tuple-parameter-inequality-value",
+            "pub fn f(a: (I32, Bool), b: (I32, Bool)) -> Str {\nvar same: Bool = a != b\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-equality",
+            "pub fn f(a: ((I32, Bool), Str), b: ((I32, Bool), Str)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "tuple-with-array-element-equality",
+            "pub fn f(a: (Array<I32, 2>, Bool), b: (Array<I32, 2>, Bool)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "array-of-scalar-tuples-equality",
+            "pub fn f(a: Array<(I32, Bool), 2>, b: Array<(I32, Bool), 2>) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "annotated-tuple-literal-equality",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nlet copy = pair\nif pair == copy {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source) in [
+        (
+            "tuple-arity-mismatch",
+            "pub fn f(a: (I32, Bool), b: (I32, Bool, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "tuple-element-mismatch",
+            "pub fn f(a: (I32, Bool), b: (I32, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "nominal-element-still-gated",
+            "type P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "composite-literal-operand-still-gated",
+            "pub fn f(a: (I32, Bool)) -> Str {\nif a == (1, true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert!(
+            !output.status.success(),
+            "{label} should stay outside the scalar composite equality slice"
+        );
+    }
+}
