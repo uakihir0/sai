@@ -48177,6 +48177,95 @@ fn str_array_for_loop(
     Ok(Some(diagnostics))
 }
 
+// Validate a discarded unit-output call statement. The scalar family
+// walker has no value to mirror for `()`, but statement position only
+// needs the callee, receiver, and argument interiors checked.
+#[allow(clippy::too_many_arguments)]
+fn str_unit_output_call_statement(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expr: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Call {
+        callee,
+        args,
+        base: None,
+        ..
+    } = expr.kind
+    else {
+        return Ok(None);
+    };
+    if let Some(signature) = call_signatures.and_then(|signatures| signatures.get(&expr.hir_id)) {
+        if !matches!(
+            signature.output,
+            sai_ty::typeck::body::PrimitiveCallOutput::Unit
+        ) {
+            return Ok(None);
+        }
+        let Some(parameters) = signature
+            .parameters
+            .iter()
+            .map(str_direct_call_parameter_shape)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        return str_call_argument_diagnostics(
+            owner,
+            return_ty,
+            expr,
+            callee,
+            args,
+            &parameters,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
+    }
+    if let Some((parameters, FunctionDirectType::Unit, receiver_def)) =
+        str_nominal_receiver_method_signature(
+            expr,
+            callee,
+            locals,
+            inputs,
+            symbols,
+            call_signatures,
+        )
+    {
+        return str_nominal_method_call_diagnostics(
+            owner,
+            return_ty,
+            expr,
+            callee,
+            args,
+            &parameters,
+            receiver_def,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
+    }
+    Ok(None)
+}
+
 // Statement-position expressions inside a `Str` body admit unit-shaped
 // control flow and emit the checker's recoverable diagnostics:
 // `str_condition`/`str_assert_msg` condition and message mismatches,
@@ -48475,6 +48564,21 @@ fn str_stmt_expr_unit(
         // a resolved direct call), so a `()` or any other output family
         // is admitted.
         ExprKind::Call { base: None, .. } => {
+            if let Some(diagnostics) = str_unit_output_call_statement(
+                owner,
+                return_ty,
+                expr,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                return Ok(Some(diagnostics));
+            }
             let Some((_, diagnostics)) = str_expr_family(
                 owner,
                 return_ty,
