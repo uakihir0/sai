@@ -43956,6 +43956,49 @@ fn str_condition(
         )?);
         return Ok(Some(operand_diagnostics));
     }
+    // A composite value in condition position can never coerce to
+    // `Bool` — Sai has no truthiness coercion — so exact composite
+    // evidence is a certain mismatch rather than a whole-body gate.
+    // Validate projection indices and composite-output call interiors
+    // before rendering the mismatch, just like other exact-shape uses.
+    if let Some(shape) = str_composite_expression_shape(cond, locals, inputs, call_signatures)
+        && matches!(
+            shape,
+            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+        )
+    {
+        let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+            owner,
+            return_ty,
+            cond,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            cond.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!(
+                "expected `Bool`, found `{}`",
+                composite_assignment_shape_display(&shape, inputs)
+            ),
+            "type mismatch",
+        )?);
+        return Ok(Some(diagnostics));
+    }
     // A literal or `Str`-leaf condition in a `Bool` slot is the checker's
     // `expected Bool` mismatch — recoverable like the comparison-operand
     // case; every other shape stays gated.

@@ -47564,3 +47564,31 @@ fn composite_match_expressions_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_conditions_report_type_mismatch_in_str_bodies() {
+    for (label, source, message) in [
+        (
+            "tuple-condition",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nif pair {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+            "expected `Bool`, found `(I32, Bool)`",
+        ),
+        (
+            "array-while-condition",
+            "pub fn f() -> Str {\nlet xs: Array<I32, 2> = [1, 2]\nwhile xs {\nbreak\n}\n\"done\"\n}\n",
+            "expected `Bool`, found `Array<I32, 2>`",
+        ),
+        (
+            "nominal-match-guard",
+            "type P { x: I32 }\npub fn f(n: I32) -> Str {\nlet p: P = P(x: 1)\nlet pair: (I32, Bool) = match n {\nvalue if p => (1, true),\n_ => (2, false),\n}\n\"done\"\n}\n",
+            "expected `Bool`, found `P`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
