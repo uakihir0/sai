@@ -47645,3 +47645,34 @@ fn composite_values_at_scalar_expectations_report_mismatch_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_diverging_branches_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "annotated-if-return-branch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nreturn \"done\"\n} else {\n(1, true)\n}\n\"done\"\n}\n",
+        ),
+        (
+            "match-return-arm",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = match c {\ntrue => return \"done\",\nfalse => (1, true),\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\nreturn 1\n} else {\n(1, true)\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("expected `Str`, found an integer literal")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a bad diverging return should keep its scalar diagnostic: {stdout}"
+    );
+}
