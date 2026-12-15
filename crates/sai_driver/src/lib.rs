@@ -39946,20 +39946,31 @@ fn str_condition_operand_family(
     }
 }
 
-// The scalar-family mirror of one direct-call parameter. Composite and
-// record parameters stay unrepresentable here exactly like the value
-// walk's family mirror: admitting them by name would erase the type
-// identity the kernel checks leaf-wise.
-fn str_direct_call_parameter_mirror(
+// One direct-call parameter as the `Str` walker can validate it.
+// Scalar parameters use the family mirror; composite parameters keep
+// their exact shape so literals, paths, and projections validate
+// leaf-wise. Record parameters still need constructor-specific identity
+// validation and stay unrepresentable in this slice.
+enum StrCallParameter {
+    Scalar(&'static str, Option<sai_resolve::prelude::PrimTy>),
+    Composite(sai_ty::typeck::body::CompositeBindingShape),
+}
+
+fn str_direct_call_parameter_shape(
     parameter: &sai_ty::typeck::body::PrimitiveCallParameter,
-) -> Option<(&'static str, Option<sai_resolve::prelude::PrimTy>)> {
+) -> Option<StrCallParameter> {
     match parameter {
         sai_ty::typeck::body::PrimitiveCallParameter::Primitive(primitive) => {
-            str_prim_family_name(*primitive).map(|family| (family, Some(*primitive)))
+            str_prim_family_name(*primitive)
+                .map(|family| StrCallParameter::Scalar(family, Some(*primitive)))
         }
-        sai_ty::typeck::body::PrimitiveCallParameter::Str => Some(("`Str`", None)),
-        sai_ty::typeck::body::PrimitiveCallParameter::Composite(_)
-        | sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => None,
+        sai_ty::typeck::body::PrimitiveCallParameter::Str => {
+            Some(StrCallParameter::Scalar("`Str`", None))
+        }
+        sai_ty::typeck::body::PrimitiveCallParameter::Composite(shape) => {
+            Some(StrCallParameter::Composite(shape.clone()))
+        }
+        sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => None,
     }
 }
 
@@ -39975,7 +39986,7 @@ fn str_call_argument_diagnostics(
     call: &HirExpr<'_>,
     callee: &HirExpr<'_>,
     args: &[sai_hir::expressions::Arg<'_>],
-    parameters: &[(&'static str, Option<sai_resolve::prelude::PrimTy>)],
+    parameters: &[StrCallParameter],
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     type_paths: Option<&TypeOwnerPathResolution>,
@@ -40036,37 +40047,61 @@ fn str_call_argument_diagnostics(
                 "named argument is not allowed in a function call",
             )?);
         }
-        let Some((parameter_family, expected)) = parameters.get(index) else {
+        let Some(parameter) = parameters.get(index) else {
             continue;
         };
-        let Some((family, mut arg_diagnostics)) = str_expr_family(
-            owner,
-            return_ty,
-            argument.expr,
-            locals,
-            str_bindings,
-            *expected,
-            type_paths,
-            symbols,
-            inputs,
-            snapshot,
-            target_cfg,
-            call_signatures,
-        )?
-        else {
-            return Ok(None);
-        };
-        diagnostics.append(&mut arg_diagnostics);
-        if family != *parameter_family && family != "`!`" {
-            diagnostics.push(const_literal_diagnostic(
-                owner.id,
-                inputs,
-                snapshot,
-                argument.expr.span,
-                sai_diagnostics::Code::TypeMismatch,
-                format!("expected {parameter_family}, found {family}"),
-                "type mismatch",
-            )?);
+        match parameter {
+            StrCallParameter::Scalar(parameter_family, expected) => {
+                let Some((family, mut arg_diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    argument.expr,
+                    locals,
+                    str_bindings,
+                    *expected,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut arg_diagnostics);
+                if family != *parameter_family && family != "`!`" {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        argument.expr.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        format!("expected {parameter_family}, found {family}"),
+                        "type mismatch",
+                    )?);
+                }
+            }
+            StrCallParameter::Composite(shape) => {
+                let Some(mut arg_diagnostics) = str_tuple_literal_element_diagnostics(
+                    owner,
+                    return_ty,
+                    argument.expr,
+                    shape,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut arg_diagnostics);
+            }
         }
     }
     Ok(Some(diagnostics))
@@ -40115,7 +40150,7 @@ fn str_composite_output_call_init(
     let Some(parameters) = signature
         .parameters
         .iter()
-        .map(str_direct_call_parameter_mirror)
+        .map(str_direct_call_parameter_shape)
         .collect::<Option<Vec<_>>>()
     else {
         return Ok(None);
@@ -41316,7 +41351,7 @@ fn str_expr_family(
                 let Some(parameters) = signature
                     .parameters
                     .iter()
-                    .map(str_direct_call_parameter_mirror)
+                    .map(str_direct_call_parameter_shape)
                     .collect::<Option<Vec<_>>>()
                 else {
                     return Ok(None);
@@ -41350,7 +41385,9 @@ fn str_expr_family(
                         signature
                             .parameters
                             .iter()
-                            .map(|family| (*family, str_family_prim(family)))
+                            .map(|family| {
+                                StrCallParameter::Scalar(*family, str_family_prim(family))
+                            })
                             .collect(),
                         signature.output,
                     )
