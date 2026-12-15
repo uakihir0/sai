@@ -47779,3 +47779,42 @@ fn inferred_concrete_composite_literals_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn anchored_numeric_array_literals_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "annotated-integer-anchor-first",
+            "pub fn f() -> Str {\nvar x: I32 = 1\nlet values = [x, 2]\nvar y: I32 = values[1]\n\"done\"\n}\n",
+        ),
+        (
+            "annotated-integer-anchor-later",
+            "pub fn f() -> Str {\nvar x: I32 = 2\nlet values = [1, x]\nvar y: I32 = values[0]\n\"done\"\n}\n",
+        ),
+        (
+            "annotated-float-anchor-later",
+            "pub fn f() -> Str {\nvar x: F32 = 2.0\nlet values = [1.0, x]\nvar y: F32 = values[0]\n\"done\"\n}\n",
+        ),
+        (
+            "call-output-anchor-later",
+            "fn make() -> I32 {\n2\n}\npub fn f() -> Str {\nlet x = make()\nlet values = [1, x]\nvar y: I32 = values[0]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nvar x: U8 = 1\nlet values = [x, 256]\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "an anchored numeric array should keep its range diagnostic: {stdout}"
+    );
+}
