@@ -47077,3 +47077,56 @@ fn composite_call_arguments_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn nominal_composite_equality_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "derived-record-tuple-element",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "derived-record-array-element",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: Array<P, 2>, b: Array<P, 2>) -> Str {\nif a != b {\n\"different\"\n} else {\n\"same\"\n}\n}\n",
+        ),
+        (
+            "nested-derived-record-element",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: ((P, I32), Bool), b: ((P, I32), Bool)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "tuple-literal-with-nominal-element",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(p: P, a: (P, I32)) -> Str {\nif a == (p, 1) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "value-position-nominal-composite-equality",
+            "@derive(PartialEq)\ntype P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Str {\nvar same: Bool = a == b\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (output, context) in [
+        (
+            run_check(
+                "type P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "a record without PartialEq evidence remains gated",
+        ),
+        (
+            run_check(
+                "@derive(PartialEq)\ntype P { x: I32 }\ntype Q { x: I32 }\npub fn f(a: (P, I32), b: (Q, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "different nominal element types remain gated",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}

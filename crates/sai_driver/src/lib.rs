@@ -23847,6 +23847,11 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(composite_initial_bindings.clone())
     };
+    *inputs.partial_eq_nominals.borrow_mut() = if partial_eq_nominals.is_empty() {
+        None
+    } else {
+        Some(partial_eq_nominals.clone())
+    };
     *inputs.tuple_field_projections.borrow_mut() = if merged_tuple_field_projections.is_empty() {
         None
     } else {
@@ -38916,23 +38921,30 @@ fn str_tuple_projection_element_shape(
 }
 
 // Structural equality is implemented for composite shapes whose leaves
-// the primitive walker already compares without nominal `PartialEq`
-// resolution: primitives and `Str`, recursively through tuples and
-// arrays. Nominal leaves need implementation evidence and stay outside
-// this exact-type slice.
-fn str_composite_shape_has_scalar_equality(
+// the primitive walker can compare. Primitives and `Str` admit
+// recursively through tuples and arrays; nominal leaves are comparable
+// only when this body witnessed `PartialEq` evidence for their
+// definition — derivation evidence is conditional on generic leaves,
+// so the scan-owned set is the exact fact rather than the declaration
+// name alone.
+fn str_composite_shape_has_equality(
     shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
 ) -> bool {
     match shape {
         sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
         | sai_ty::typeck::body::CompositeBindingShape::Str => true,
-        sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) => {
-            elements.iter().all(str_composite_shape_has_scalar_equality)
-        }
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) => elements
+            .iter()
+            .all(|element| str_composite_shape_has_equality(element, inputs)),
         sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } => {
-            str_composite_shape_has_scalar_equality(elem)
+            str_composite_shape_has_equality(elem, inputs)
         }
-        sai_ty::typeck::body::CompositeBindingShape::Nominal(_) => false,
+        sai_ty::typeck::body::CompositeBindingShape::Nominal(def) => inputs
+            .partial_eq_nominals
+            .borrow()
+            .as_ref()
+            .is_some_and(|nominals| nominals.contains(def)),
     }
 }
 
@@ -39030,8 +39042,8 @@ fn str_exact_scalar_composite_equality_diagnostics(
         sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
             | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
     ) || left_shape != right_shape
-        || !str_composite_shape_has_scalar_equality(&left_shape)
-        || !str_composite_shape_has_scalar_equality(&right_shape)
+        || !str_composite_shape_has_equality(&left_shape, inputs)
+        || !str_composite_shape_has_equality(&right_shape, inputs)
     {
         return Ok(None);
     }
@@ -56237,6 +56249,11 @@ struct CurrentOwnerInputs {
     composite_binding_shapes: std::cell::RefCell<
         Option<HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>>,
     >,
+    // Nominal definitions for which this body witnessed `PartialEq`
+    // evidence while scanning equality-reachable values. The primitive
+    // kernel receives the same set directly; the `Str` walker reads it
+    // here when deciding whether exact composite equality is admissible.
+    partial_eq_nominals: std::cell::RefCell<Option<HashSet<DefId>>>,
     tuple_field_projections:
         std::cell::RefCell<Option<HashMap<HirId, Vec<sai_ty::typeck::body::ConstructorFieldType>>>>,
     array_filled_sites: std::cell::RefCell<
@@ -64073,6 +64090,7 @@ impl RootDatabase {
             nominal_field_projections: std::cell::RefCell::new(None),
             array_field_projections: std::cell::RefCell::new(None),
             composite_binding_shapes: std::cell::RefCell::new(None),
+            partial_eq_nominals: std::cell::RefCell::new(None),
             tuple_field_projections: std::cell::RefCell::new(None),
             array_filled_sites: std::cell::RefCell::new(None),
             record_type_defs: std::cell::RefCell::new(None),
