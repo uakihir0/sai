@@ -45023,6 +45023,10 @@ fn scalar_array_indexing_checks_in_str_bodies() {
             "str-array-tail",
             "pub fn f(names: Array<Str, 2>) -> Str {\nnames[0]\n}\n",
         ),
+        (
+            "unannotated-inferred-indexed-read",
+            "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -45124,18 +45128,6 @@ fn scalar_array_indexing_checks_in_str_bodies() {
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "a compound element assignment should range-check its literal: {stdout}"
     );
-
-    for (output, context) in [(
-        run_check(
-            "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
-            "",
-            &[],
-            &[],
-        ),
-        "unannotated primitive array literals do not publish their element shape yet",
-    )] {
-        assert_check_stays_gated_without_syntax_errors(&output, context);
-    }
 }
 
 #[test]
@@ -45833,26 +45825,15 @@ fn annotated_array_literals_check_in_str_bodies() {
         "length and element diagnostics should both surface: {stdout}"
     );
 
-    for (output, context) in [
-        (
-            run_check(
-                "pub fn f() -> Str {\nlet items = [1, 2]\nvar x: I32 = items[0]\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "unannotated numeric array literals still need element type inference",
+    for (output, context) in [(
+        run_check(
+            "pub fn f() -> Str {\nlet items: Array<I32, 2> = 1\n\"done\"\n}\n",
+            "",
+            &[],
+            &[],
         ),
-        (
-            run_check(
-                "pub fn f() -> Str {\nlet items: Array<I32, 2> = 1\n\"done\"\n}\n",
-                "",
-                &[],
-                &[],
-            ),
-            "non-literal initializers never fall through an array annotation as scalars",
-        ),
-    ] {
+        "non-literal initializers never fall through an array annotation as scalars",
+    )] {
         assert_check_stays_gated_without_syntax_errors(&output, context);
     }
 }
@@ -47816,5 +47797,72 @@ fn anchored_numeric_array_literals_check_in_str_bodies() {
         stdout.contains("integer literal is out of range for `U8`")
             && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "an anchored numeric array should keep its range diagnostic: {stdout}"
+    );
+}
+
+#[test]
+fn use_constrained_numeric_composite_literals_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-scalar-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = pair.0\npair.1\n}\n",
+        ),
+        (
+            "nested-tuple-leaf-scalar-annotation",
+            "pub fn f() -> Str {\nlet pair = (true, (1, \"x\"))\nvar n: I32 = pair.1.0\npair.1.1\n}\n",
+        ),
+        (
+            "tuple-leaf-float-annotation",
+            "pub fn f() -> Str {\nlet pair = (1.0, \"x\")\nvar n: F32 = pair.0\npair.1\n}\n",
+        ),
+        (
+            "whole-tuple-annotation",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar typed: (I32, Str) = pair\ntyped.1\n}\n",
+        ),
+        (
+            "whole-tuple-call-parameter",
+            "fn take(pair: (I32, Str)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet pair = (1, \"x\")\nvar ok: Bool = take(pair)\npair.1\n}\n",
+        ),
+        (
+            "tuple-leaf-call-parameter",
+            "fn take(value: I32) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet pair = (1, \"x\")\nvar ok: Bool = take(pair.0)\npair.1\n}\n",
+        ),
+        (
+            "array-element-assignment",
+            "pub fn f() -> Str {\nvar n: I32 = 0\nlet values = [1, 2]\nn = values[0]\n\"done\"\n}\n",
+        ),
+        (
+            "whole-array-call-parameter",
+            "fn take(values: Array<I32, 2>) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet values = [1, 2]\nvar ok: Bool = take(values)\n\"done\"\n}\n",
+        ),
+        (
+            "array-element-call-parameter",
+            "fn take(value: I32) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet values = [1, 2]\nvar ok: Bool = take(values[0])\n\"done\"\n}\n",
+        ),
+        (
+            "nested-whole-tuple-annotation",
+            "pub fn f() -> Str {\nlet pair = (true, (1, \"x\"))\nvar nested: (I32, Str) = pair.1\npair.1.1\n}\n",
+        ),
+        (
+            "constrained-tuple-copy",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nvar n: I32 = pair.0\nlet copy = pair\ncopy.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair = (256, \"x\")\nvar n: U8 = pair.0\npair.1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a constrained tuple literal should keep its range diagnostic: {stdout}"
     );
 }
