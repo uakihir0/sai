@@ -21921,6 +21921,7 @@ fn check_function_body_primitive_local_block(
                             inputs,
                             &composite_initial_bindings,
                             &merged_array_field_projections,
+                            direct_call_signatures,
                         )
                         .and_then(|shape| {
                             let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
@@ -22014,6 +22015,7 @@ fn check_function_body_primitive_local_block(
                                     inputs,
                                     &composite_initial_bindings,
                                     &merged_array_field_projections,
+                                    direct_call_signatures,
                                 )
                                 .and_then(|shape| {
                                     let sai_ty::typeck::body::CompositeBindingShape::Array {
@@ -22110,6 +22112,7 @@ fn check_function_body_primitive_local_block(
                                 inputs,
                                 &composite_initial_bindings,
                                 &merged_array_field_projections,
+                                direct_call_signatures,
                             ) else {
                                 return;
                             };
@@ -35916,11 +35919,27 @@ fn index_str_method_call_sites(
                 .is_some_and(|binding| array_receivers.is_some_and(|arrays| arrays.contains(&binding))));
         let indexed_array_receiver = is_len
             && matches!(base.kind, ExprKind::Index(..))
-            && str_array_expression_shape(base, locals, inputs).is_some();
+            && str_array_expression_shape(base, locals, inputs, Some(&*calls)).is_some();
+        // A direct array-returning call is already signed in the map
+        // this scan is augmenting, so `make().len()` needs no binding
+        // or projection indirection. The value walk validates the
+        // receiver call's own arguments through its projection-chain
+        // validation hook.
+        let direct_call_array_receiver = is_len
+            && matches!(base.kind, ExprKind::Call { base: None, .. })
+            && calls.get(&base.hir_id).is_some_and(|signature| {
+                matches!(
+                    signature.output,
+                    sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+                        sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                    )
+                )
+            });
         let array_len_receiver = is_len
             && (array_field_method_receiver_is_array(base, inputs)
                 || path_array_receiver
-                || indexed_array_receiver);
+                || indexed_array_receiver
+                || direct_call_array_receiver);
         if str_method_call_receiver_is_str(base, receivers, locals, inputs)
             || str_indexed_method_receiver_is_str(
                 base,
@@ -38057,25 +38076,30 @@ fn str_array_base_element_family(
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<&'static str> {
     match base.kind {
         ExprKind::Path(_) => str_binding_entry(base, locals, str_bindings, inputs)
             .and_then(|entry| str_array_family_element(entry.family))
             .or_else(|| {
-                str_array_expression_shape(base, locals, inputs).and_then(|shape| {
-                    let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape
-                    else {
-                        return None;
-                    };
-                    str_composite_shape_scalar_family(elem.as_ref())
-                })
+                str_array_expression_shape(base, locals, inputs, call_signatures).and_then(
+                    |shape| {
+                        let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape
+                        else {
+                            return None;
+                        };
+                        str_composite_shape_scalar_family(elem.as_ref())
+                    },
+                )
             }),
-        ExprKind::Index(..) => str_array_expression_shape(base, locals, inputs).and_then(|shape| {
-            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
-                return None;
-            };
-            str_composite_shape_scalar_family(elem.as_ref())
-        }),
+        ExprKind::Index(..) | ExprKind::Call { base: None, .. } => {
+            str_array_expression_shape(base, locals, inputs, call_signatures).and_then(|shape| {
+                let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
+                    return None;
+                };
+                str_composite_shape_scalar_family(elem.as_ref())
+            })
+        }
         ExprKind::Field { .. } => inputs
             .array_field_projections
             .borrow()
@@ -38107,7 +38131,7 @@ fn str_array_copy_family(
     ) {
         return None;
     }
-    str_array_base_element_family(init, locals, str_bindings, inputs)
+    str_array_base_element_family(init, locals, str_bindings, inputs, None)
         .and_then(str_array_family_for_element)
 }
 
@@ -38374,6 +38398,7 @@ fn str_composite_expression_shape(
     expression: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
     match expression.kind {
         ExprKind::Path(path) => {
@@ -38426,7 +38451,7 @@ fn str_composite_expression_shape(
         // tuple elements; scalar elements project as primitive/`Str` too.
         ExprKind::Index(base, _) => {
             let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
-                str_composite_expression_shape(base, locals, inputs)?
+                str_composite_expression_shape(base, locals, inputs, call_signatures)?
             else {
                 return None;
             };
@@ -38434,11 +38459,28 @@ fn str_composite_expression_shape(
         }
         ExprKind::TupleField { base, index } => {
             let sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) =
-                str_composite_expression_shape(base, locals, inputs)?
+                str_composite_expression_shape(base, locals, inputs, call_signatures)?
             else {
                 return None;
             };
             elements.get(index? as usize).cloned()
+        }
+        // A direct array-returning call is already an exact
+        // shape at its expression site. Call arguments are validated by
+        // the indexed-place walk before any consumer uses the shape.
+        ExprKind::Call { base: None, .. } => {
+            let shape = match call_signatures
+                .and_then(|signatures| signatures.get(&expression.hir_id))
+                .map(|signature| &signature.output)
+            {
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape)) => shape,
+                _ => return None,
+            };
+            matches!(
+                shape,
+                sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            )
+            .then(|| shape.clone())
         }
         _ => None,
     }
@@ -38452,8 +38494,9 @@ fn str_array_expression_shape(
     expression: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
-    str_composite_expression_shape(expression, locals, inputs).filter(|shape| {
+    str_composite_expression_shape(expression, locals, inputs, call_signatures).filter(|shape| {
         matches!(
             shape,
             sai_ty::typeck::body::CompositeBindingShape::Array { .. }
@@ -38470,12 +38513,13 @@ fn str_tuple_projection_element_shape(
     expression: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<Option<sai_ty::typeck::body::CompositeBindingShape>> {
     let ExprKind::TupleField { base, index } = expression.kind else {
         return None;
     };
     let sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) =
-        str_composite_expression_shape(base, locals, inputs)?
+        str_composite_expression_shape(base, locals, inputs, call_signatures)?
     else {
         return None;
     };
@@ -38518,8 +38562,8 @@ fn str_exact_array_equality_diagnostics(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     let (Some(left_shape), Some(right_shape)) = (
-        str_array_expression_shape(lhs, locals, inputs),
-        str_array_expression_shape(rhs, locals, inputs),
+        str_array_expression_shape(lhs, locals, inputs, call_signatures),
+        str_array_expression_shape(rhs, locals, inputs, call_signatures),
     ) else {
         return Ok(None);
     };
@@ -38877,6 +38921,32 @@ fn str_indexed_place_index_diagnostics(
             }
             Ok(Some(diagnostics))
         }
+        ExprKind::Call { base: None, .. } => {
+            let is_array_output = matches!(
+                call_signatures
+                    .and_then(|signatures| signatures.get(&expr.hir_id))
+                    .map(|signature| &signature.output),
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+                    sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                ))
+            );
+            if !is_array_output {
+                return Ok(Some(Vec::new()));
+            }
+            str_array_output_call_init(
+                owner,
+                return_ty,
+                expr,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )
+        }
         _ => Ok(Some(Vec::new())),
     }
 }
@@ -38911,7 +38981,7 @@ fn str_array_element_leaf_family(
     let ExprKind::Index(base, _) = place.kind else {
         return None;
     };
-    str_array_base_element_family(base, locals, str_bindings, inputs)
+    str_array_base_element_family(base, locals, str_bindings, inputs, None)
 }
 
 // A scalar projection place (`snapshot.count` or `snapshot.values[0]`)
@@ -39646,7 +39716,8 @@ fn str_expr_family(
         // checker's unit type).
         ExprKind::Tuple(elements) if elements.is_empty() => Ok(Some(("`()`", Vec::new()))),
         ExprKind::TupleField { .. } => {
-            let Some(projected_shape) = str_tuple_projection_element_shape(expr, locals, inputs)
+            let Some(projected_shape) =
+                str_tuple_projection_element_shape(expr, locals, inputs, call_signatures)
             else {
                 return Ok(None);
             };
@@ -39687,8 +39758,13 @@ fn str_expr_family(
             Ok(Some((family, diagnostics)))
         }
         ExprKind::Index(base, index)
-            if let Some(element_family) =
-                str_array_base_element_family(base, locals, str_bindings, inputs) =>
+            if let Some(element_family) = str_array_base_element_family(
+                base,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+            ) =>
         {
             let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
                 owner,
@@ -44583,14 +44659,16 @@ fn check_function_str_local_block(
         // family: the scan's exact composite shape keys projection and
         // element-agnostic operations, while scalar uses stay gated.
         if ty.is_none()
-            && str_composite_expression_shape(init, locals, inputs).is_some_and(|shape| {
-                matches!(
-                    shape,
-                    sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                        | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
-                        | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
-                )
-            })
+            && str_composite_expression_shape(init, locals, inputs, call_signatures).is_some_and(
+                |shape| {
+                    matches!(
+                        shape,
+                        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                            | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                    )
+                },
+            )
         {
             let PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -45675,8 +45753,9 @@ fn str_array_iterable_element_family(
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<&'static str> {
-    str_array_base_element_family(iterable, locals, str_bindings, inputs)
+    str_array_base_element_family(iterable, locals, str_bindings, inputs, call_signatures)
 }
 
 // Whether an array iterable has exact scan shape even though its
@@ -45688,8 +45767,9 @@ fn str_array_iterable_has_exact_shape(
     iterable: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> bool {
-    str_array_expression_shape(iterable, locals, inputs).is_some()
+    str_array_expression_shape(iterable, locals, inputs, call_signatures).is_some()
 }
 
 // A statement-position array `for` loop in a `-> Str` body. Like the
@@ -45716,9 +45796,10 @@ fn str_array_for_loop(
     let Some(iterable) = str_for_loop_iterable(scrutinee) else {
         return Ok(None);
     };
-    let element_family = str_array_iterable_element_family(iterable, locals, str_bindings, inputs);
-    let exact_opaque_shape =
-        element_family.is_none() && str_array_iterable_has_exact_shape(iterable, locals, inputs);
+    let element_family =
+        str_array_iterable_element_family(iterable, locals, str_bindings, inputs, call_signatures);
+    let exact_opaque_shape = element_family.is_none()
+        && str_array_iterable_has_exact_shape(iterable, locals, inputs, call_signatures);
     if element_family.is_none() && !exact_opaque_shape {
         return Ok(None);
     }
@@ -48065,8 +48146,8 @@ fn str_exact_composite_assignment_diagnostics(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     let (Some(expected_shape), Some(rhs_shape)) = (
-        str_composite_expression_shape(lhs, locals, inputs),
-        str_composite_expression_shape(rhs, locals, inputs),
+        str_composite_expression_shape(lhs, locals, inputs, call_signatures),
+        str_composite_expression_shape(rhs, locals, inputs, call_signatures),
     ) else {
         return Ok(None);
     };
@@ -48927,14 +49008,15 @@ fn str_stmt_block_unit(
                 // projections and element-agnostic operations can use it;
                 // scalar uses of the copy remain gated.
                 if ty.is_none()
-                    && str_composite_expression_shape(init, locals, inputs).is_some_and(|shape| {
-                        matches!(
-                            shape,
-                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
-                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
-                        )
-                    })
+                    && str_composite_expression_shape(init, locals, inputs, call_signatures)
+                        .is_some_and(|shape| {
+                            matches!(
+                                shape,
+                                sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                    | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                    | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                            )
+                        })
                 {
                     let PatKind::Binding {
                         mode:
@@ -49537,14 +49619,15 @@ fn str_loop_level_block(
                 // projections and element-agnostic operations can use it;
                 // scalar uses of the copy remain gated.
                 if ty.is_none()
-                    && str_composite_expression_shape(init, locals, inputs).is_some_and(|shape| {
-                        matches!(
-                            shape,
-                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
-                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
-                        )
-                    })
+                    && str_composite_expression_shape(init, locals, inputs, call_signatures)
+                        .is_some_and(|shape| {
+                            matches!(
+                                shape,
+                                sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                    | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                    | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                            )
+                        })
                 {
                     let PatKind::Binding {
                         mode:
@@ -51398,7 +51481,8 @@ fn check_function_str_tail(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     if let ExprKind::Index(base, _) = tail.kind
-        && str_array_base_element_family(base, locals, str_bindings, inputs).is_some()
+        && str_array_base_element_family(base, locals, str_bindings, inputs, call_signatures)
+            .is_some()
     {
         let Some((family, mut diagnostics)) = str_expr_family(
             owner,
@@ -55695,6 +55779,7 @@ fn composite_shape_of_projection_expression(
         HirId,
         (sai_ty::typeck::body::ConstructorFieldType, usize),
     >,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
     match expression.kind {
         ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs)
@@ -55715,6 +55800,7 @@ fn composite_shape_of_projection_expression(
                     inputs,
                     composite_initial_bindings,
                     merged_array_field_projections,
+                    direct_call_signatures,
                 )?
             else {
                 return None;
@@ -55729,11 +55815,26 @@ fn composite_shape_of_projection_expression(
                     inputs,
                     composite_initial_bindings,
                     merged_array_field_projections,
+                    direct_call_signatures,
                 )?
             else {
                 return None;
             };
             elements.get(index? as usize).cloned()
+        }
+        ExprKind::Call { base: None, .. } => {
+            let shape = match direct_call_signatures
+                .and_then(|signatures| signatures.get(&expression.hir_id))
+                .map(|signature| &signature.output)
+            {
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape)) => shape,
+                _ => return None,
+            };
+            matches!(
+                shape,
+                sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            )
+            .then(|| shape.clone())
         }
         _ => None,
     }
@@ -55757,6 +55858,7 @@ fn composite_shape_of_array_expression(
         HirId,
         (sai_ty::typeck::body::ConstructorFieldType, usize),
     >,
+    direct_call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
     composite_shape_of_projection_expression(
         expression,
@@ -55764,6 +55866,7 @@ fn composite_shape_of_array_expression(
         inputs,
         composite_initial_bindings,
         merged_array_field_projections,
+        direct_call_signatures,
     )
     .filter(|shape| {
         matches!(

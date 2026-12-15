@@ -46277,3 +46277,103 @@ fn indexed_composite_assignments_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn direct_array_output_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "direct-scalar-index",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nvar x: I32 = make()[0]\n\"done\"\n}\n",
+        ),
+        (
+            "direct-str-element-tail",
+            "fn make() -> Array<Str, 2> {\n[\"a\", \"b\"]\n}\npub fn f() -> Str {\nmake()[0]\n}\n",
+        ),
+        (
+            "direct-call-len",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nvar n: USize = make().len()\n\"done\"\n}\n",
+        ),
+        (
+            "direct-indexed-row-len",
+            "fn make_rows() -> Array<Array<I32, 2>, 1> {\n[[1, 2]]\n}\npub fn f() -> Str {\nvar n: USize = make_rows()[0].len()\n\"done\"\n}\n",
+        ),
+        (
+            "direct-call-iteration",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nvar total: I32 = 0\nfor x in make() {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "direct-tuple-iteration-projection",
+            "fn make_pairs() -> Array<(I32, Bool), 1> {\n[(1, true)]\n}\npub fn f() -> Str {\nfor pair in make_pairs() {\nvar x: I32 = pair.0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "direct-nominal-iteration",
+            "type P { x: I32 }\nfn make() -> Array<P, 1> {\n[P(x: 1)]\n}\npub fn f() -> Str {\nfor item in make() {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "direct-row-assignment",
+            "fn make_row() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f(var rows: Array<Array<I32, 2>, 1>) -> Str {\nrows[0] = make_row()\n\"done\"\n}\n",
+        ),
+        (
+            "direct-call-exact-equality",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nif make() == make() {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "direct-call-whole-assignment",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nvar xs: Array<I32, 2> = [0, 0]\nxs = make()\n\"done\"\n}\n",
+        ),
+        (
+            "direct-row-copy-index",
+            "fn make_rows() -> Array<Array<I32, 2>, 1> {\n[[1, 2]]\n}\npub fn f() -> Str {\nlet row = make_rows()[0]\nvar x: I32 = row[0]\n\"done\"\n}\n",
+        ),
+        (
+            "direct-tuple-copy-projection",
+            "fn make_pairs() -> Array<(I32, Bool), 1> {\n[(1, true)]\n}\npub fn f() -> Str {\nlet pair = make_pairs()[0]\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "direct-call-argument-type-mismatch",
+            "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nvar x: I32 = make(true)[0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "direct-call-arity-mismatch",
+            "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nfor x in make() {\n}\n\"done\"\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+            "function expects 1 argument but found 0",
+        ),
+        (
+            "direct-len-argument-type-mismatch",
+            "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nvar n: USize = make(true).len()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "direct-call-index-type-mismatch",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nvar x: I32 = make()[true]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "direct-row-length-mismatch",
+            "fn make_row() -> Array<I32, 3> {\n[1, 2, 3]\n}\npub fn f(var rows: Array<Array<I32, 2>, 1>) -> Str {\nrows[0] = make_row()\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH",
+            "expected array length 2, found 3",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
