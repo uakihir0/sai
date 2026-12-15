@@ -48692,3 +48692,76 @@ fn enum_matches_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn nominal_equality_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "if-equality",
+            "@derive(PartialEq)\nenum E { A, B }\npub fn f(e: E) -> Str {\nif e == E.A {\n\"a\"\n} else {\"other\"\n}\n}\n",
+        ),
+        (
+            "if-inequality",
+            "@derive(PartialEq)\nenum E { A, B }\npub fn f(e: E) -> Str {\nif e != E.A {\n\"not-a\"\n} else {\"a\"\n}\n}\n",
+        ),
+        (
+            "two-values",
+            "@derive(PartialEq)\nenum E { A, B }\npub fn f(e: E, g: E) -> Str {\nif e == g {\n\"same\"\n} else {\"different\"\n}\n}\n",
+        ),
+        (
+            "let-initializer",
+            "@derive(PartialEq)\nenum E { A, B }\npub fn f(e: E) -> Str {\nlet same = e == E.A\n\"done\"\n}\n",
+        ),
+        (
+            "match-guard",
+            "@derive(PartialEq)\nenum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nx if x == E.A => \"a\",\n_ => \"other\",\n}\n}\n",
+        ),
+        (
+            "constructor-comparison",
+            "@derive(PartialEq)\nenum E { A(I32), B }\npub fn f(e: E) -> Str {\nif e == E.A(1) {\n\"a\"\n} else {\"other\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The constructor operand validates its interior: a wrong payload
+    // type is the constructor's `TYPE_MISMATCH`, not a swallowed gate.
+    let output = run_check(
+        "@derive(PartialEq)\nenum E { A(I32), B }\npub fn f(e: E) -> Str {\nif e == E.A(true) {\n\"a\"\n} else {\"other\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TYPE_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "constructor payload mismatch should diagnose without a gate: {stdout}"
+    );
+
+    // Evidence-free and mismatched nominal comparisons stay gated
+    // exactly like the kernel's unsupported paths.
+    for (output, context) in [
+        (
+            run_check(
+                "enum E { A, B }\npub fn f(e: E) -> Str {\nif e == E.A {\n\"a\"\n} else {\"other\"\n}\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "an enum without derived PartialEq has no equality evidence",
+        ),
+        (
+            run_check(
+                "@derive(PartialEq)\nenum E { A, B }\n@derive(PartialEq)\nenum F { A, B }\npub fn f(e: E, g: F) -> Str {\nif e == g {\n\"a\"\n} else {\"other\"\n}\n}\n",
+                "",
+                &[],
+                &[],
+            ),
+            "mismatched nominal types stay conservative",
+        ),
+    ] {
+        assert_check_stays_gated_without_syntax_errors(&output, context);
+    }
+}

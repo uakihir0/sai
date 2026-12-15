@@ -40603,10 +40603,16 @@ fn str_exact_scalar_composite_equality_diagnostics(
     let (Some(left_shape), Some(right_shape)) = (left_shape, right_shape) else {
         return Ok(None);
     };
+    // Nominal operands compare by the same `PartialEq` evidence the
+    // kernel requires: same-definition operands of a type whose
+    // derivation the scan validated — fieldless enum comparisons are
+    // discriminant comparisons. Mismatched or evidence-free nominals
+    // keep gating like the kernel's unsupported paths.
     if !matches!(
         left_shape,
         sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
             | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
     ) || left_shape != right_shape
         || !str_composite_shape_has_equality(&left_shape, inputs)
         || !str_composite_shape_has_equality(&right_shape, inputs)
@@ -40614,6 +40620,30 @@ fn str_exact_scalar_composite_equality_diagnostics(
         return Ok(None);
     }
     let mut diagnostics = literal_diagnostics;
+    // Constructor operands validate their interiors against the
+    // declared payload leaves exactly like enum-match scrutinees do:
+    // `e == E.A(true)` reports the constructor's type mismatch rather
+    // than admitting the comparison wholesale.
+    if let sai_ty::typeck::body::CompositeBindingShape::Nominal(def) = left_shape {
+        for operand in [lhs, rhs] {
+            let mut interior = str_exact_composite_literal_element_diagnostics(
+                owner,
+                return_ty,
+                operand,
+                &sai_ty::typeck::body::CompositeBindingShape::Nominal(def),
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            .unwrap_or_default();
+            diagnostics.append(&mut interior);
+        }
+    }
     for operand in [lhs, rhs] {
         let Some(mut operand_index_diagnostics) = str_indexed_place_index_diagnostics(
             owner,
@@ -43855,8 +43885,26 @@ fn str_seed_enum_pattern_payloads(
                 str_seed_enum_pattern_payloads(alternative, enum_def, inputs, arm_bindings);
             }
         }
-        PatKind::Binding { sub: Some(sub), .. } => {
-            str_seed_enum_pattern_payloads(sub, enum_def, inputs, arm_bindings);
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub,
+            ..
+        } => {
+            // A binding in outer position binds the whole enum value —
+            // `x` and the `x` of `x @ E.A(..)` alike. Keying its nominal
+            // shape in the shared composite table lets equality and
+            // projection operands resolve it exactly like a parameter;
+            // the binding id is unique to this arm, so the fact cannot
+            // leak into another scope.
+            if let Some(shapes) = inputs.composite_binding_shapes.borrow_mut().as_mut() {
+                shapes.entry(binding).or_insert(
+                    sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+                );
+            }
+            if let Some(sub) = sub {
+                str_seed_enum_pattern_payloads(sub, enum_def, inputs, arm_bindings);
+            }
         }
         _ => {}
     }
