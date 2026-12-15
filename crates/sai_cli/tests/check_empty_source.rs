@@ -48616,6 +48616,18 @@ fn enum_matches_check_in_str_bodies() {
             "statement-position",
             "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) => {},\nE.B => {},\n}\n\"done\"\n}\n",
         ),
+        (
+            "wildcard-only",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nx => \"a\",\n}\n}\n",
+        ),
+        (
+            "or-pattern",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A | E.B => \"x\",\n}\n}\n",
+        ),
+        (
+            "or-pattern-payload-binding",
+            "enum E { A(I32), B(I32) }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) | E.B(x) => if x == 1 {\n\"one\"\n} else {\n\"other\"\n},\n}\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48642,6 +48654,16 @@ fn enum_matches_check_in_str_bodies() {
             "arm-type-mismatch",
             "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A => \"a\",\nE.B => 1,\n}\n}\n",
             "TYPE_MISMATCH",
+        ),
+        (
+            "unit-variant-with-parens",
+            "enum E { A, B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A() => \"a\",\nE.B => \"b\",\n}\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "guarded-arm-not-exhaustive",
+            "enum E { A, B }\npub fn f(e: E, n: I32) -> Str {\nmatch e {\nE.A if n == 1 => \"a\",\nE.B => \"b\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);

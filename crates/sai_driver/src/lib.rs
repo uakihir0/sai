@@ -18442,6 +18442,19 @@ fn check_function_body_primitive_local_block(
                                 unit_variants.insert(normalized_variant);
                             }
                         }
+                        // Key the declared variant count for every enum,
+                        // not only those a constructor pattern mentions:
+                        // wildcard- and binding-only matches otherwise
+                        // have no way to recognize the scrutinee's type
+                        // as an enum at all.
+                        if let Some(def) = inputs
+                            .record_type_defs
+                            .borrow()
+                            .as_ref()
+                            .and_then(|defs| defs.get(normalized_enum.as_str()).copied())
+                        {
+                            enum_variant_counts.insert(def, variant_order.len());
+                        }
                         enum_variant_order.insert(normalized_enum.clone(), variant_order);
                         enum_unit_variants.insert(normalized_enum.clone(), unit_variants);
                         if !tuple_variants.is_empty() {
@@ -44192,7 +44205,11 @@ fn str_validate_enum_pattern(
             } else {
                 arg_count != payload_len
             };
-            if arity_wrong {
+            // `E.V()` on a unit variant is an arity error per spec even
+            // though the zero/zero arithmetic above cannot see it.
+            let unit_with_parens =
+                site.record.is_none() && payload_len == 0 && args.is_some() && !has_rest;
+            if arity_wrong || unit_with_parens {
                 diagnostics.push(const_literal_diagnostic(
                     owner.id,
                     inputs,
