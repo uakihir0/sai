@@ -46377,3 +46377,73 @@ fn direct_array_output_calls_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn tuple_projection_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "indexed-tuple-field-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0].0 = 2\n\"done\"\n}\n",
+        ),
+        (
+            "copied-tuple-field-assignment",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar pair = items[0]\npair.0 = 2\n\"done\"\n}\n",
+        ),
+        (
+            "bool-tuple-field-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0].1 = false\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-field-compound-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0].0 += 1\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-field-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>, flag: Bool) -> Str {\nif flag {\nitems[0].0 = 2\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-tuple-field-assignment",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nloop {\nitems[0].0 = 2\nbreak \"done\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "immutable-tuple-field-assignment",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nitems[0].0 = 2\n\"done\"\n}\n",
+            "ASSIGN_TO_IMMUTABLE",
+            "cannot assign to an immutable place",
+        ),
+        (
+            "tuple-field-literal-mismatch",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[0].0 = true\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "tuple-field-path-mismatch",
+            "pub fn f(var items: Array<(I32, Bool), 2>, value: U32) -> Str {\nitems[0].0 = value\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `U32`",
+        ),
+        (
+            "tuple-place-index-mismatch",
+            "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[true].0 = 2\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}

@@ -38988,7 +38988,7 @@ fn str_array_element_leaf_family(
 // in a `-> Str` body. The scan keys the leaf family exactly as it does
 // for reads; this wrapper validates index operands anywhere in the
 // projection chain and applies the root binding's mutability rule.
-// Nominal fields and tuple places stay outside this first slice.
+// Nominal fields and non-scalar tuple leaves stay outside this slice.
 #[allow(clippy::too_many_arguments)]
 fn str_scalar_projection_place(
     owner: &HirOwner<'_>,
@@ -39006,6 +39006,11 @@ fn str_scalar_projection_place(
     let Some(family) = (match place.kind {
         ExprKind::Field { .. } => str_self_field_projected_family(place, inputs),
         ExprKind::Index(..) => str_array_element_leaf_family(place, locals, str_bindings, inputs),
+        ExprKind::TupleField { .. } => {
+            str_tuple_projection_element_shape(place, locals, inputs, call_signatures)
+                .and_then(|shape| shape)
+                .and_then(|shape| str_composite_shape_scalar_family(&shape))
+        }
         _ => None,
     }) else {
         return Ok(None);
