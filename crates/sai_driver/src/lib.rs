@@ -22516,6 +22516,9 @@ fn check_function_body_primitive_local_block(
                         {
                             nominal_binding_record_names.insert(*binding, record_name);
                         }
+                        composite_initial_bindings
+                            .entry(*binding)
+                            .or_insert(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
                         nominal_inferred_inits.insert(*init_id, def);
                         // `{ if .. }` wrappers: the kernel unwraps
                         // block initializers recursively and consults
@@ -23864,6 +23867,23 @@ fn check_function_body_primitive_local_block(
         None
     } else {
         Some(enum_variant_counts.clone())
+    };
+    // Publish receiver-method call signatures signed by the fixpoint.
+    // The local augmented map starts as a clone of the direct-call map,
+    // so filter those entries back out and expose only receiver-call
+    // additions; exact nominal outputs otherwise remain invisible to the
+    // separate `-> Str` walker.
+    let receiver_only_signatures: HashMap<_, _> = receiver_augmented_signatures
+        .iter()
+        .filter(|(hir_id, _)| {
+            direct_call_signatures.is_none_or(|signatures| !signatures.contains_key(*hir_id))
+        })
+        .map(|(hir_id, signature)| (*hir_id, signature.clone()))
+        .collect();
+    *inputs.receiver_call_signatures.borrow_mut() = if receiver_only_signatures.is_empty() {
+        None
+    } else {
+        Some(receiver_only_signatures)
     };
     // Publish the merged `Str` projections so admission — which
     // consults the inputs side-channel — accepts record `Str` field
@@ -40158,7 +40178,7 @@ fn str_composite_expression_shape(
             if let Some(shape) = str_constructor_expression_shape(expression, inputs) {
                 return Some(shape);
             }
-            match call_signatures
+            let direct_shape = match call_signatures
                 .and_then(|signatures| signatures.get(&expression.hir_id))
                 .map(|signature| &signature.output)
             {
@@ -40173,6 +40193,21 @@ fn str_composite_expression_shape(
                 }
                 Some(sai_ty::typeck::body::PrimitiveCallOutput::Record(def)) => {
                     Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+                }
+                _ => None,
+            };
+            if direct_shape.is_some() {
+                return direct_shape;
+            }
+            match inputs
+                .receiver_call_signatures
+                .borrow()
+                .as_ref()
+                .and_then(|signatures| signatures.get(&expression.hir_id))
+                .map(|signature| signature.output.clone())
+            {
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Record(def)) => {
+                    Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
                 }
                 _ => None,
             }
@@ -40705,7 +40740,17 @@ fn str_indexed_place_index_diagnostics(
                     sai_ty::typeck::body::CompositeBindingShape::Array { .. }
                         | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
                 )) | Some(sai_ty::typeck::body::PrimitiveCallOutput::Record(_))
-            );
+            ) || inputs
+                .receiver_call_signatures
+                .borrow()
+                .as_ref()
+                .and_then(|signatures| signatures.get(&expr.hir_id))
+                .is_some_and(|signature| {
+                    matches!(
+                        signature.output,
+                        sai_ty::typeck::body::PrimitiveCallOutput::Record(_)
+                    )
+                });
             if !is_composite_output {
                 return Ok(Some(Vec::new()));
             }
@@ -41469,57 +41514,84 @@ fn str_composite_output_call_init(
     else {
         return Ok(None);
     };
-    let Some(signature) = call_signatures.and_then(|signatures| signatures.get(&init.hir_id))
-    else {
-        return Ok(None);
-    };
-    if !matches!(
-        signature.output,
-        sai_ty::typeck::body::PrimitiveCallOutput::Composite(
-            sai_ty::typeck::body::CompositeBindingShape::Array { .. }
-                | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
-        ) | sai_ty::typeck::body::PrimitiveCallOutput::Record(_)
-    ) {
-        return Ok(None);
+    if let Some(signature) = call_signatures.and_then(|signatures| signatures.get(&init.hir_id)) {
+        if !matches!(
+            signature.output,
+            sai_ty::typeck::body::PrimitiveCallOutput::Composite(
+                sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                    | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            ) | sai_ty::typeck::body::PrimitiveCallOutput::Record(_)
+        ) {
+            return Ok(None);
+        }
+        let Some(parameters) = signature
+            .parameters
+            .iter()
+            .map(str_direct_call_parameter_shape)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        return str_call_argument_diagnostics(
+            owner,
+            return_ty,
+            init,
+            callee,
+            args,
+            &parameters,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
     }
-    let Some(parameters) = signature
-        .parameters
-        .iter()
-        .map(str_direct_call_parameter_shape)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    str_call_argument_diagnostics(
-        owner,
-        return_ty,
-        init,
-        callee,
-        args,
-        &parameters,
-        locals,
-        str_bindings,
-        type_paths,
-        symbols,
-        inputs,
-        snapshot,
-        target_cfg,
-        call_signatures,
-    )
+    if let Some((parameters, FunctionDirectType::Record(_), receiver_def)) =
+        str_nominal_receiver_method_signature(
+            init,
+            callee,
+            locals,
+            inputs,
+            symbols,
+            call_signatures,
+        )
+    {
+        return str_nominal_method_call_diagnostics(
+            owner,
+            return_ty,
+            init,
+            callee,
+            args,
+            &parameters,
+            receiver_def,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
+    }
+    Ok(None)
 }
 
-// A nominal receiver-method call (`point.get()`), resolved through the
-// scan's exact nominal shape and the impl signature index. The scalar
-// mirror can consume primitive and `Str` outputs directly; nominal and
-// unit outputs stay with the composite/statement admissions.
-fn str_nominal_receiver_method_call(
+// A nominal receiver-method signature (`point.get()`), resolved through
+// the scan's exact nominal shape and the impl signature index. Keeping
+// the output as `FunctionDirectType` lets scalar and composite admissions
+// accept precisely the output kinds they can represent.
+fn str_nominal_receiver_method_signature(
     expression: &HirExpr<'_>,
     callee: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
     symbols: &Interner,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
-) -> Option<(Vec<StrCallParameter>, &'static str, sai_hir::DefId)> {
+) -> Option<(Vec<StrCallParameter>, FunctionDirectType, sai_hir::DefId)> {
     if !matches!(expression.kind, ExprKind::Call { base: None, .. }) {
         return None;
     }
@@ -41561,12 +41633,99 @@ fn str_nominal_receiver_method_call(
             FunctionDirectType::Unit => None,
         })
         .collect::<Option<Vec<_>>>()?;
+    Some((parameters, output, receiver_def))
+}
+
+// The scalar-output fragment of a nominal receiver-method call. Nominal
+// outputs bind through composite initializer admission instead, and unit
+// outputs have no value to mirror.
+fn str_nominal_receiver_method_call(
+    expression: &HirExpr<'_>,
+    callee: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<(Vec<StrCallParameter>, &'static str, sai_hir::DefId)> {
+    let (parameters, output, receiver_def) = str_nominal_receiver_method_signature(
+        expression,
+        callee,
+        locals,
+        inputs,
+        symbols,
+        call_signatures,
+    )?;
     let output = match output {
         FunctionDirectType::Primitive(primitive) => str_prim_family_name(primitive)?,
         FunctionDirectType::Str => "`Str`",
         FunctionDirectType::Record(_) | FunctionDirectType::Unit => return None,
     };
     Some((parameters, output, receiver_def))
+}
+
+// Validate a nominal receiver method call: the receiver expression must
+// produce the exact impl nominal (constructor receivers validate their
+// payload here), after which arguments follow the ordinary mirrored-call
+// rules.
+#[allow(clippy::too_many_arguments)]
+fn str_nominal_method_call_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    call: &HirExpr<'_>,
+    callee: &HirExpr<'_>,
+    args: &[sai_hir::expressions::Arg<'_>],
+    parameters: &[StrCallParameter],
+    receiver_def: sai_hir::DefId,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Field { base, .. } = callee.kind else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_exact_composite_literal_element_diagnostics(
+        owner,
+        return_ty,
+        base,
+        &sai_ty::typeck::body::CompositeBindingShape::Nominal(receiver_def),
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(mut call_diagnostics) = str_call_argument_diagnostics(
+        owner,
+        return_ty,
+        call,
+        callee,
+        args,
+        parameters,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut call_diagnostics);
+    Ok(Some(diagnostics))
 }
 
 // The family a value-position expression produces, with its own
@@ -42804,51 +42963,45 @@ fn str_expr_family(
             }) else {
                 return Ok(None);
             };
-            let mut diagnostics = Vec::new();
-            if let Some(receiver_def) = nominal_receiver_def {
-                let ExprKind::Field { base, .. } = callee.kind else {
-                    return Ok(None);
-                };
-                let Some(mut receiver_diagnostics) =
-                    str_exact_composite_literal_element_diagnostics(
-                        owner,
-                        return_ty,
-                        base,
-                        &sai_ty::typeck::body::CompositeBindingShape::Nominal(receiver_def),
-                        locals,
-                        str_bindings,
-                        type_paths,
-                        symbols,
-                        inputs,
-                        snapshot,
-                        target_cfg,
-                        call_signatures,
-                    )?
-                else {
-                    return Ok(None);
-                };
-                diagnostics.append(&mut receiver_diagnostics);
-            }
-            let Some(mut call_diagnostics) = str_call_argument_diagnostics(
-                owner,
-                return_ty,
-                expr,
-                callee,
-                args,
-                &parameters,
-                locals,
-                str_bindings,
-                type_paths,
-                symbols,
-                inputs,
-                snapshot,
-                target_cfg,
-                call_signatures,
-            )?
-            else {
+            let diagnostics = if let Some(receiver_def) = nominal_receiver_def {
+                str_nominal_method_call_diagnostics(
+                    owner,
+                    return_ty,
+                    expr,
+                    callee,
+                    args,
+                    &parameters,
+                    receiver_def,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+            } else {
+                str_call_argument_diagnostics(
+                    owner,
+                    return_ty,
+                    expr,
+                    callee,
+                    args,
+                    &parameters,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+            };
+            let Some(diagnostics) = diagnostics else {
                 return Ok(None);
             };
-            diagnostics.append(&mut call_diagnostics);
             Ok(Some((result_family, diagnostics)))
         }
         ExprKind::Block(block) => str_block_family(
@@ -58186,6 +58339,12 @@ struct CurrentOwnerInputs {
     array_filled_sites: std::cell::RefCell<
         Option<HashMap<HirId, (sai_ty::typeck::body::ConstructorFieldType, usize)>>,
     >,
+    // Receiver-method call signatures signed while scanning the body,
+    // keyed by the call expression's `HirId`. Unlike the per-record
+    // receiver-method index below, these are call-site facts the `Str`
+    // walker uses for exact nominal outputs and chained receivers.
+    receiver_call_signatures:
+        std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>>,
     // Receiver-method signatures per record (`n.get(..)` — IR-1273),
     // indexed like the assoc-function table but for methods with a
     // leading `self` receiver. Set per owner where the direct-call
@@ -67189,6 +67348,7 @@ impl RootDatabase {
             body_call_output_instantiations: std::cell::RefCell::new(None),
             body_call_signature_instantiations: std::cell::RefCell::new(None),
             enum_unit_variant_sites: std::cell::RefCell::new(None),
+            receiver_call_signatures: std::cell::RefCell::new(None),
             receiver_method_signatures: std::cell::RefCell::new(None),
             foreign_record_scans: std::cell::RefCell::new(None),
             qualified_constructor_sites: std::cell::RefCell::new(None),

@@ -48359,3 +48359,55 @@ fn nominal_method_calls_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn nominal_record_output_methods_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "record-output-binding",
+            "type P { x: I32 }\nimpl P {\npub fn dup(self: borrow Self) -> P { P(x: self.x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet copy = point.dup()\n\"done\"\n}\n",
+        ),
+        (
+            "record-output-argument",
+            "type P { x: I32 }\nimpl P {\npub fn rebuilt(self: borrow Self, x: I32) -> P { P(x: x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet copy = point.rebuilt(2)\n\"done\"\n}\n",
+        ),
+        (
+            "record-output-chain",
+            "type P { x: I32 }\nimpl P {\npub fn dup(self: borrow Self) -> P { P(x: self.x) }\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar n: I32 = point.dup().get()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "output-assignment-mismatch",
+            "type P { x: I32 }\ntype Q { x: I32 }\nimpl P {\npub fn dup(self: borrow Self) -> P { P(x: self.x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nvar copy: Q = point.dup()\n\"done\"\n}\n",
+            "expected `Q`, found `P`",
+        ),
+        (
+            "argument-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn rebuilt(self: borrow Self, x: I32) -> P { P(x: x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet copy = point.rebuilt(true)\n\"done\"\n}\n",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "chain-receiver-mismatch",
+            "type P { x: I32 }\nimpl P {\npub fn dup(self: borrow Self) -> P { P(x: self.x) }\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f() -> Str {\nvar n: I32 = P(x: true).dup().get()\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "output-copy-assignment-mismatch",
+            "type P { x: I32 }\ntype Q { x: I32 }\nimpl P {\npub fn dup(self: borrow Self) -> P { P(x: self.x) }\n}\npub fn f() -> Str {\nlet point = P(x: 1)\nlet copy = point.dup()\nvar q: Q = copy\n\"done\"\n}\n",
+            "expected `Q`, found `P`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+}
