@@ -17170,6 +17170,30 @@ fn check_function_body_primitive_local_block(
         }
     }
 
+    // Exact concrete binding facts used only for inferring unannotated
+    // composite literals. This table deliberately stays separate from
+    // `composite_initial_bindings`: primitive leaves must not become
+    // trusted composite kernel seeds, but they do determine the exact
+    // leaf type of `(flag, name)` when `flag` and `name` are already
+    // concrete.
+    let mut concrete_inferred_binding_shapes: HashMap<
+        sai_hir::BindingId,
+        sai_ty::typeck::body::CompositeBindingShape,
+    > = HashMap::new();
+    for (binding, primitive) in &initial_bindings {
+        concrete_inferred_binding_shapes.insert(
+            *binding,
+            sai_ty::typeck::body::CompositeBindingShape::Primitive(*primitive),
+        );
+    }
+    for binding in &str_admissions.locals {
+        concrete_inferred_binding_shapes
+            .insert(*binding, sai_ty::typeck::body::CompositeBindingShape::Str);
+    }
+    for (binding, shape) in &composite_initial_bindings {
+        concrete_inferred_binding_shapes.insert(*binding, shape.clone());
+    }
+
     // The return type's generic instantiation seeds before the scan:
     // construction and pattern sites substitute param payload leaves
     // through the table, so `-> MyOpt<I32> { MyOpt.Some(1) }` needs it
@@ -18566,6 +18590,11 @@ fn check_function_body_primitive_local_block(
             // once the scan names them, so they seed inside the
             // fixpoint like projection copies do.
             let mut structural_copy_inits: Vec<(HirId, sai_hir::BindingId)> = Vec::new();
+            // Unannotated concrete literals, copies, and tuple/array
+            // literals whose leaves are concrete without numeric
+            // inference (`let pair = (true, "x")`) seed their exact
+            // shape inside the scan fixpoint.
+            let mut concrete_inference_inits: HashMap<HirId, sai_hir::BindingId> = HashMap::new();
             // `let j = i` copy edges — re-propagated inside the scan
             // fixpoint because a projection copy can seed the source
             // only after this initial walk has already run.
@@ -18660,6 +18689,18 @@ fn check_function_body_primitive_local_block(
                     if matches!(init.kind, ExprKind::Call { .. }) {
                         structural_copy_inits.push((init.hir_id, binding));
                     }
+                    if ty.is_none()
+                        && matches!(
+                            init.kind,
+                            ExprKind::Lit(Lit::Bool(_) | Lit::Byte(_) | Lit::Char(_) | Lit::Str(_))
+                                | ExprKind::FormatString(_)
+                                | ExprKind::Path(_)
+                                | ExprKind::Tuple(_)
+                                | ExprKind::Array(_)
+                        )
+                    {
+                        concrete_inference_inits.insert(init.hir_id, binding);
+                    }
                     if let Some(ty) = ty {
                         if let Some(def) =
                             record_annotation_type_def(ty, type_paths, symbols, inputs)
@@ -18724,6 +18765,7 @@ fn check_function_body_primitive_local_block(
                         if let Some(shape) = resolve_composite_binding_shape(
                             *ty, type_paths, symbols, inputs, target_cfg,
                         ) {
+                            concrete_inferred_binding_shapes.insert(binding, shape.clone());
                             if !matches!(
                                 shape,
                                 sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
@@ -21501,6 +21543,7 @@ fn check_function_body_primitive_local_block(
                         + nominal_binding_record_names.len()
                         + binding_instantiations.len()
                         + composite_initial_bindings.len()
+                        + concrete_inferred_binding_shapes.len()
                         + receiver_augmented_signatures.len();
                     visit_block_expressions(body_block, &mut |expression| {
                         let ExprKind::Field { base, name, .. } = expression.kind else {
@@ -22473,6 +22516,54 @@ fn check_function_body_primitive_local_block(
                             spine = None;
                         }
                     }
+                    // Concrete-only literals and copies infer without
+                    // numeric literal variables. Paths look through the
+                    // scan-local exact-type table, so `(flag, name)`
+                    // infers once `flag` and `name` are concrete; the
+                    // fixpoint count includes that table so independent
+                    // hash-order misses retry on the next pass.
+                    // Exact composite seeds are valid leaf facts too:
+                    // array-output copies, tuple-output calls, and record
+                    // constructor copies can all appear inside a later
+                    // composite literal (`let nested = (pair, true)`).
+                    for (binding, shape) in &composite_initial_bindings {
+                        if !concrete_inferred_binding_shapes.contains_key(binding) {
+                            concrete_inferred_binding_shapes.insert(*binding, shape.clone());
+                        }
+                    }
+                    let constructor_tables = ConcreteInferenceConstructorTables {
+                        record_sites: &constructor_sites,
+                        enum_unit_sites: &enum_variant_sites,
+                        enum_tuple_sites: &enum_tuple_variant_sites,
+                        enum_record_sites: &enum_record_variant_sites,
+                    };
+                    for (init_id, binding) in &concrete_inference_inits {
+                        if concrete_inferred_binding_shapes.contains_key(binding) {
+                            continue;
+                        }
+                        let Some(init_expr) = expr_by_hir_id(body_block, *init_id) else {
+                            continue;
+                        };
+                        let Some(shape) = concrete_literal_composite_shape(
+                            init_expr,
+                            locals,
+                            inputs,
+                            &concrete_inferred_binding_shapes,
+                            direct_call_signatures,
+                            &constructor_tables,
+                        ) else {
+                            continue;
+                        };
+                        concrete_inferred_binding_shapes.insert(*binding, shape.clone());
+                        if matches!(
+                            shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                        ) {
+                            composite_initial_bindings.insert(*binding, shape);
+                        }
+                    }
                     // Copies of copies propagate here — a projection
                     // copy seeds its source binding inside this loop,
                     // after the initial one-pass walk already ran.
@@ -22509,6 +22600,7 @@ fn check_function_body_primitive_local_block(
                         + nominal_binding_record_names.len()
                         + binding_instantiations.len()
                         + composite_initial_bindings.len()
+                        + concrete_inferred_binding_shapes.len()
                         + receiver_augmented_signatures.len();
                     if entries_after == entries_before {
                         break;
@@ -38702,6 +38794,162 @@ fn str_exact_composite_literal_element_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if let sai_ty::typeck::body::CompositeBindingShape::Nominal(expected_def) = expected_shape
+        && matches!(element.kind, ExprKind::Path(_) | ExprKind::Field { .. })
+        && let Some(actual_def) = inputs
+            .enum_unit_variant_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&element.hir_id).copied())
+    {
+        if actual_def == *expected_def {
+            return Ok(Some(Vec::new()));
+        }
+        return Ok(Some(vec![const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            element.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!(
+                "expected `{}`, found `{}`",
+                composite_assignment_shape_display(expected_shape, inputs),
+                composite_assignment_shape_display(
+                    &sai_ty::typeck::body::CompositeBindingShape::Nominal(actual_def),
+                    inputs,
+                )
+            ),
+            "type mismatch",
+        )?]));
+    }
+    if let (
+        sai_ty::typeck::body::CompositeBindingShape::Nominal(expected_def),
+        ExprKind::Call { args, .. },
+    ) = (expected_shape, element.kind)
+    {
+        if let Some((actual_def, payload)) = inputs
+            .enum_tuple_variant_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&element.hir_id).cloned())
+        {
+            if actual_def != *expected_def {
+                return Ok(Some(vec![const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    element.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected `{}`, found `{}`",
+                        composite_assignment_shape_display(expected_shape, inputs),
+                        composite_assignment_shape_display(
+                            &sai_ty::typeck::body::CompositeBindingShape::Nominal(actual_def),
+                            inputs,
+                        )
+                    ),
+                    "type mismatch",
+                )?]));
+            }
+            // Owner resolution already diagnoses tuple-variant arity
+            // and named-argument shape errors. The mirror validates the
+            // positional leaves that are present so type errors do not
+            // disappear behind those structural errors.
+            let mut diagnostics = Vec::new();
+            for (argument, expected) in args.iter().zip(payload.iter()) {
+                if argument.name.is_some() {
+                    continue;
+                }
+                let Some(mut argument_diagnostics) = str_constructor_leaf_diagnostics(
+                    owner,
+                    return_ty,
+                    argument.expr,
+                    expected,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut argument_diagnostics);
+            }
+            return Ok(Some(diagnostics));
+        }
+        if let Some((actual_def, site_fields)) = inputs
+            .enum_record_variant_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&element.hir_id).cloned())
+        {
+            if actual_def != *expected_def {
+                return Ok(Some(vec![const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    element.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected `{}`, found `{}`",
+                        composite_assignment_shape_display(expected_shape, inputs),
+                        composite_assignment_shape_display(
+                            &sai_ty::typeck::body::CompositeBindingShape::Nominal(actual_def),
+                            inputs,
+                        )
+                    ),
+                    "type mismatch",
+                )?]));
+            }
+            let mut diagnostics = Vec::new();
+            for argument in args {
+                let field_sym = if let Some(name) = argument.name {
+                    Some(name.sym)
+                } else if let ExprKind::Path(path) = argument.expr.kind {
+                    if path.root == PathRoot::Plain
+                        && path.segments.len() == 1
+                        && path.segments[0].args.is_none()
+                    {
+                        Some(path.segments[0].name.sym)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some(field_sym) = field_sym else {
+                    continue;
+                };
+                let Some((_, expected)) = site_fields.iter().find(|(name, _)| *name == field_sym)
+                else {
+                    continue;
+                };
+                let Some(mut argument_diagnostics) = str_constructor_leaf_diagnostics(
+                    owner,
+                    return_ty,
+                    argument.expr,
+                    expected,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut argument_diagnostics);
+            }
+            return Ok(Some(diagnostics));
+        }
+    }
     if let (
         sai_ty::typeck::body::CompositeBindingShape::Nominal(expected_def),
         ExprKind::Call { args, base, .. },
@@ -39561,6 +39809,69 @@ fn str_annotated_composite_init(
         shape,
         sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
             | sai_ty::typeck::body::CompositeBindingShape::Str
+    ) {
+        return Ok(None);
+    }
+    str_tuple_literal_element_diagnostics(
+        owner,
+        return_ty,
+        init,
+        &shape,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
+// An unannotated concrete composite literal infers its exact shape in
+// the scan (`let pair = (true, "x")`). Validate the literal against
+// that recovery shape here; numeric-literal composites remain outside
+// this slice because their element types are constraint-dependent.
+#[allow(clippy::too_many_arguments)]
+fn str_inferred_composite_literal_init(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    ty: Option<&Ty<'_>>,
+    pat: &sai_hir::patterns::Pat<'_>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if ty.is_some() || !matches!(init.kind, ExprKind::Tuple(_) | ExprKind::Array(_)) {
+        return Ok(None);
+    }
+    let PatKind::Binding {
+        mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+        binding,
+        sub: None,
+        ..
+    } = pat.kind
+    else {
+        return Ok(None);
+    };
+    let Some(shape) = inputs
+        .composite_binding_shapes
+        .borrow()
+        .as_ref()
+        .and_then(|shapes| shapes.get(&binding).cloned())
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        shape,
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
     ) {
         return Ok(None);
     }
@@ -46201,6 +46512,24 @@ fn check_function_str_local_block(
             diagnostics.append(&mut constructor_diagnostics);
             continue;
         }
+        if let Some(mut inferred_diagnostics) = str_inferred_composite_literal_init(
+            owner,
+            return_ty,
+            ty,
+            pat,
+            init,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )? {
+            diagnostics.append(&mut inferred_diagnostics);
+            continue;
+        }
         // Composite values cannot join the scalar family walk, but copying
         // one is still exact. Admit the copy statement without seeding a
         // family: the scan's exact composite shape keys projection and
@@ -50804,6 +51133,24 @@ fn str_stmt_block_unit_with_bindings(
                     diagnostics.append(&mut constructor_diagnostics);
                     continue;
                 }
+                if let Some(mut inferred_diagnostics) = str_inferred_composite_literal_init(
+                    owner,
+                    return_ty,
+                    ty,
+                    pat,
+                    init,
+                    locals,
+                    &inner_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    diagnostics.append(&mut inferred_diagnostics);
+                    continue;
+                }
                 // Composite copies are exact even though they seed no
                 // scalar family. Admit the statement so scan-keyed exact
                 // projections and element-agnostic operations can use it;
@@ -51561,6 +51908,24 @@ fn str_loop_level_block(
                         return Ok(None);
                     };
                     diagnostics.append(&mut constructor_diagnostics);
+                    continue;
+                }
+                if let Some(mut inferred_diagnostics) = str_inferred_composite_literal_init(
+                    owner,
+                    return_ty,
+                    ty,
+                    pat,
+                    init,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    diagnostics.append(&mut inferred_diagnostics);
                     continue;
                 }
                 // Composite copies are exact even though they seed no
@@ -57734,6 +58099,166 @@ fn constructor_leaf_composite_shape(
             Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes))
         }
         sai_ty::typeck::body::ConstructorFieldType::Unit => None,
+    }
+}
+
+/// Constructor-site tables used by concrete composite inference. A
+/// constructor's nominal output is exact even when one of its arguments
+/// is still being diagnosed; unsupported constructor shapes simply have
+/// no site and keep the composite literal gated.
+struct ConcreteInferenceConstructorTables<'a> {
+    record_sites: &'a HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>,
+    enum_unit_sites: &'a HashMap<HirId, sai_hir::DefId>,
+    enum_tuple_sites: &'a HashMap<
+        HirId,
+        (
+            sai_hir::DefId,
+            Vec<sai_ty::typeck::body::ConstructorFieldType>,
+        ),
+    >,
+    enum_record_sites: &'a HashMap<
+        HirId,
+        (
+            sai_hir::DefId,
+            Vec<(sai_hir::Symbol, sai_ty::typeck::body::ConstructorFieldType)>,
+        ),
+    >,
+}
+
+/// The exact composite shape of an unannotated concrete expression
+/// whose leaves are already concrete without numeric literal inference.
+/// Integer and floating-point literals stay unknown here: their type is
+/// constraint-dependent, and seeding a default before those constraints
+/// are mirrored would be unsound. Paths read through the scan-local exact
+/// binding table, so concrete copies and annotated scalars can serve as
+/// composite literal leaves. For an array whose later elements are
+/// inconsistent, the first concrete leaf is still a sound recovery
+/// expectation — the element-wise validator reports the mismatch.
+fn concrete_literal_composite_shape(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    binding_shapes: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    constructor_tables: &ConcreteInferenceConstructorTables<'_>,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    match expression.kind {
+        ExprKind::Lit(Lit::Bool(_)) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                sai_resolve::prelude::PrimTy::Bool,
+            ))
+        }
+        ExprKind::Lit(Lit::Byte(_)) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                sai_resolve::prelude::PrimTy::Byte,
+            ))
+        }
+        ExprKind::Lit(Lit::Char(_)) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                sai_resolve::prelude::PrimTy::Char,
+            ))
+        }
+        ExprKind::Lit(Lit::Str(_)) | ExprKind::FormatString(_) => {
+            Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+        }
+        ExprKind::Path(path) => {
+            if let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) {
+                binding_shapes.get(&binding).cloned()
+            } else {
+                constructor_tables
+                    .enum_unit_sites
+                    .get(&expression.hir_id)
+                    .map(|def| sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+            }
+        }
+        ExprKind::Field { .. } => constructor_tables
+            .enum_unit_sites
+            .get(&expression.hir_id)
+            .map(|def| sai_ty::typeck::body::CompositeBindingShape::Nominal(*def)),
+        ExprKind::Call { .. } => {
+            let constructed_def = constructor_tables
+                .record_sites
+                .get(&expression.hir_id)
+                .map(|site| site.def)
+                .or_else(|| {
+                    constructor_tables
+                        .enum_tuple_sites
+                        .get(&expression.hir_id)
+                        .map(|(def, _)| *def)
+                })
+                .or_else(|| {
+                    constructor_tables
+                        .enum_record_sites
+                        .get(&expression.hir_id)
+                        .map(|(def, _)| *def)
+                });
+            if let Some(def) = constructed_def {
+                Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def))
+            } else {
+                call_signatures
+                    .and_then(|signatures| signatures.get(&expression.hir_id))
+                    .and_then(|signature| match &signature.output {
+                        sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive) => Some(
+                            sai_ty::typeck::body::CompositeBindingShape::Primitive(*primitive),
+                        ),
+                        sai_ty::typeck::body::PrimitiveCallOutput::Str => {
+                            Some(sai_ty::typeck::body::CompositeBindingShape::Str)
+                        }
+                        sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => {
+                            Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def))
+                        }
+                        sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape) => {
+                            Some(shape.clone())
+                        }
+                        sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
+                    })
+            }
+        }
+        ExprKind::Tuple(elements) if !elements.is_empty() => {
+            let elements = elements
+                .iter()
+                .map(|element| {
+                    concrete_literal_composite_shape(
+                        element,
+                        locals,
+                        inputs,
+                        binding_shapes,
+                        call_signatures,
+                        constructor_tables,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements))
+        }
+        ExprKind::Array(elements) if !elements.is_empty() => {
+            let elem = concrete_literal_composite_shape(
+                &elements[0],
+                locals,
+                inputs,
+                binding_shapes,
+                call_signatures,
+                constructor_tables,
+            )?;
+            for element in &elements[1..] {
+                if concrete_literal_composite_shape(
+                    element,
+                    locals,
+                    inputs,
+                    binding_shapes,
+                    call_signatures,
+                    constructor_tables,
+                )
+                .is_none()
+                {
+                    return None;
+                }
+            }
+            Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: Box::new(elem),
+                len: elements.len(),
+            })
+        }
+        _ => None,
     }
 }
 
