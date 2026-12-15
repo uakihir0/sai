@@ -48158,3 +48158,42 @@ fn nominal_constructor_assignments_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn range_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "range-start-peer",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nlet end: I32 = 2\nfor i in pair.0..end {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "range-end-peer",
+            "pub fn f() -> Str {\nlet pair = (2, \"x\")\nlet start: I32 = 1\nfor i in start..pair.0 {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "inclusive-range-peer",
+            "pub fn f() -> Str {\nlet pair = (2, \"x\")\nlet start: I32 = 1\nfor i in start..=pair.0 {\n}\n\"done\"\n}\n",
+        ),
+        (
+            "arithmetic-range-peer",
+            "pub fn f() -> Str {\nlet pair = (0, \"x\")\nlet end: I32 = 2\nfor i in pair.0 + 1..end {\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair = (256, \"x\")\nlet end: U8 = 2\nfor i in pair.0..end {\n}\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a range-constrained numeric leaf should keep its range diagnostic: {stdout}"
+    );
+}
