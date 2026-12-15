@@ -38896,10 +38896,65 @@ fn str_exact_scalar_composite_equality_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    let (Some(left_shape), Some(right_shape)) = (
-        str_composite_expression_shape(lhs, locals, inputs, call_signatures),
-        str_composite_expression_shape(rhs, locals, inputs, call_signatures),
-    ) else {
+    let mut left_shape = str_composite_expression_shape(lhs, locals, inputs, call_signatures);
+    let mut right_shape = str_composite_expression_shape(rhs, locals, inputs, call_signatures);
+    // A tuple literal has no scan-side shape of its own, but the other
+    // operand's exact tuple shape is the expectation the literal would
+    // infer against in the primitive walker. Validate it leaf-wise and
+    // then treat the pair as that shape; mismatch diagnostics returned by
+    // the validator still surface instead of falling back to the gate.
+    let mut literal_diagnostics = Vec::new();
+    if left_shape.is_none() && matches!(lhs.kind, ExprKind::Tuple(_)) {
+        if let Some(expected @ sai_ty::typeck::body::CompositeBindingShape::Tuple(_)) =
+            right_shape.as_ref()
+        {
+            let Some(mut element_diagnostics) = str_tuple_literal_element_diagnostics(
+                owner,
+                return_ty,
+                lhs,
+                expected,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            literal_diagnostics.append(&mut element_diagnostics);
+            left_shape = Some(expected.clone());
+        }
+    }
+    if right_shape.is_none() && matches!(rhs.kind, ExprKind::Tuple(_)) {
+        if let Some(expected @ sai_ty::typeck::body::CompositeBindingShape::Tuple(_)) =
+            left_shape.as_ref()
+        {
+            let Some(mut element_diagnostics) = str_tuple_literal_element_diagnostics(
+                owner,
+                return_ty,
+                rhs,
+                expected,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            literal_diagnostics.append(&mut element_diagnostics);
+            right_shape = Some(expected.clone());
+        }
+    }
+    let (Some(left_shape), Some(right_shape)) = (left_shape, right_shape) else {
         return Ok(None);
     };
     if !matches!(
@@ -38912,7 +38967,7 @@ fn str_exact_scalar_composite_equality_diagnostics(
     {
         return Ok(None);
     }
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = literal_diagnostics;
     for operand in [lhs, rhs] {
         let Some(mut operand_index_diagnostics) = str_indexed_place_index_diagnostics(
             owner,

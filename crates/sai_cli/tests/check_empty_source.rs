@@ -46615,10 +46615,6 @@ fn scalar_composite_equality_checks_in_str_bodies() {
             "nominal-element-still-gated",
             "type P { x: I32 }\npub fn f(a: (P, I32), b: (P, I32)) -> Str {\nif a == b {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
         ),
-        (
-            "composite-literal-operand-still-gated",
-            "pub fn f(a: (I32, Bool)) -> Str {\nif a == (1, true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
-        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         assert!(
@@ -46793,6 +46789,53 @@ fn nominal_tuple_elements_check_in_str_bodies() {
             stdout.contains(code)
                 && stdout.contains(message)
                 && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn tuple_literal_equality_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "right-tuple-literal-condition",
+            "pub fn f(a: (I32, Bool)) -> Str {\nif a == (1, true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "left-tuple-literal-value",
+            "pub fn f(a: (I32, Bool)) -> Str {\nvar same: Bool = (1, true) == a\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-literal",
+            "pub fn f(a: ((I32, Bool), Str)) -> Str {\nif ((1, true), \"text\") == a {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "tuple-literal-arity-mismatch",
+            "pub fn f(a: (I32, Bool)) -> Str {\nif a == (1,) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "expected tuple of arity 2, found tuple of arity 1",
+        ),
+        (
+            "tuple-literal-element-mismatch",
+            "pub fn f(a: (I32, Bool)) -> Str {\nif a == (true, true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "tuple-literal-range-mismatch",
+            "pub fn f(a: (U8, Bool)) -> Str {\nif a == (300, true) {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
             "{label} should report {message}: {stdout}"
         );
     }
