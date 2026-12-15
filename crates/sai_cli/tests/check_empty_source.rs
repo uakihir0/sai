@@ -46061,3 +46061,79 @@ fn indexed_composite_copies_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn array_output_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "unused-call-result",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nlet xs = make()\n\"done\"\n}\n",
+        ),
+        (
+            "bound-call-index",
+            "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nlet xs = make(1)\nvar x: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+        (
+            "call-result-copy-index",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nlet xs = make()\nlet copy = xs\nvar x: I32 = copy[0]\n\"done\"\n}\n",
+        ),
+        (
+            "bound-call-len",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nlet xs = make()\nvar n: USize = xs.len()\n\"done\"\n}\n",
+        ),
+        (
+            "bound-call-iteration",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nvar total: I32 = 0\nlet xs = make()\nfor x in xs {\ntotal += x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-call-result-copy",
+            "fn make() -> Array<(I32, Bool), 2> {\n[(1, true), (2, false)]\n}\npub fn f() -> Str {\nlet xs = make()\nlet pair = xs[0]\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-call-index",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f(flag: Bool) -> Str {\nif flag {\nlet xs = make()\nvar x: I32 = xs[0]\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-block-call-iteration",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f(items: Array<I32, 1>) -> Str {\nvar total: I32 = 0\nfor item in items {\nlet xs = make()\nfor x in xs {\ntotal += x\n}\n}\n\"done\"\n}\n",
+        ),
+        (
+            "record-element-call-iteration",
+            "type P { x: I32 }\nfn make() -> Array<P, 1> {\n[P(x: 1)]\n}\npub fn f() -> Str {\nlet xs = make()\nfor item in xs {\nvar x: I32 = item.x\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "call-argument-type-mismatch",
+            "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nlet xs = make(true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "call-arity-mismatch",
+            "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nlet xs = make()\n\"done\"\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+            "function expects 1 argument but found 0",
+        ),
+        (
+            "call-result-element-type-mismatch",
+            "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nlet xs = make()\nvar x: U32 = xs[0]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
