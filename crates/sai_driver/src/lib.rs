@@ -18579,11 +18579,12 @@ fn check_function_body_primitive_local_block(
             // so the seeding happens inside the scan fixpoint through
             // this initializer-hir-id → binding index.
             let mut projection_copy_inits: HashMap<HirId, sai_hir::BindingId> = HashMap::new();
-            // Index initializers additionally copy the element shape of
-            // an exact composite array (`let row = rows[0]`). They scan
-            // separately so bodies without indexed composite copies do
-            // not pay for another whole-body expression walk.
-            let mut indexed_projection_copy_inits: HashMap<HirId, sai_hir::BindingId> =
+            // Projection initializers additionally copy the exact shape of
+            // a composite array element or tuple element (`let row =
+            // rows[0]`, `let nested = pair.1`). They scan separately so
+            // bodies without composite projection copies do not pay for
+            // another whole-body expression walk.
+            let mut projection_shape_copy_inits: HashMap<HirId, sai_hir::BindingId> =
                 HashMap::new();
             // `let n = if c { N(..) } else { N(..) }` — structural
             // initializers infer their record type from their leaves
@@ -18599,6 +18600,13 @@ fn check_function_body_primitive_local_block(
             // fixpoint because a projection copy can seed the source
             // only after this initial walk has already run.
             let mut copy_edges: Vec<(sai_hir::BindingId, sai_hir::BindingId)> = Vec::new();
+            // Unannotated projection copies (`let leaf = pair.0`) carry
+            // numeric use constraints back to the projected source leaf.
+            let mut numeric_projection_copy_edges: Vec<(
+                sai_hir::BindingId,
+                sai_hir::BindingId,
+                Vec<CompositeAccessStep>,
+            )> = Vec::new();
             let mut seed_let_binding = |pat: &sai_hir::patterns::Pat<'_>,
                                         ty: Option<&Ty<'_>>,
                                         init: &HirExpr<'_>| {
@@ -18606,8 +18614,8 @@ fn check_function_body_primitive_local_block(
                     if matches!(init.kind, ExprKind::Field { .. } | ExprKind::Index(..)) {
                         projection_copy_inits.insert(init.hir_id, binding);
                     }
-                    if matches!(init.kind, ExprKind::Index(..)) {
-                        indexed_projection_copy_inits.insert(init.hir_id, binding);
+                    if matches!(init.kind, ExprKind::Index(..) | ExprKind::TupleField { .. }) {
+                        projection_shape_copy_inits.insert(init.hir_id, binding);
                     }
                     // `let z = make()` — the call output's instantiation
                     // seeds the binding exactly like an annotation would:
@@ -18754,6 +18762,12 @@ fn check_function_body_primitive_local_block(
                                 nominal_binding_record_names.insert(binding, record_name);
                             }
                         }
+                    }
+                    if ty.is_none()
+                        && let Some((source, path)) = composite_access_path(init, locals, inputs)
+                        && !path.is_empty()
+                    {
+                        numeric_projection_copy_edges.push((binding, source, path));
                     }
                     // Composite array shapes reach bindings three ways:
                     // an annotation spells the array type exactly like a
@@ -22201,21 +22215,22 @@ fn check_function_body_primitive_local_block(
                         };
                         nominal_binding_record_names.insert(item_binding, record_name);
                     });
-                    // `let row = rows[0]` / `let pair = items[0]` — an
-                    // indexed composite value copies its exact element
-                    // shape into the binding. The projection-copy table
-                    // already keys index initializers for nominal copies;
-                    // seeding them here lets tuple rows project `.0` and
-                    // nested rows iterate without erasing the value to an
-                    // opaque whole-array copy. Primitive and `Str` elements
-                    // already type through the scalar index walker.
-                    if !indexed_projection_copy_inits.is_empty() {
+                    // `let row = rows[0]` / `let nested = pair.1` — a
+                    // composite projection copies its exact element shape
+                    // into the binding. Seeding it here lets tuple rows
+                    // project `.0`, nested tuples project again, and array
+                    // rows iterate without erasing the value to an opaque
+                    // whole-composite copy. Primitive and `Str` elements
+                    // already type through the scalar projection walker.
+                    if !projection_shape_copy_inits.is_empty() {
                         visit_block_expressions(body_block, &mut |expression| {
-                            if !matches!(expression.kind, ExprKind::Index(..)) {
+                            if !matches!(
+                                expression.kind,
+                                ExprKind::Index(..) | ExprKind::TupleField { .. }
+                            ) {
                                 return;
                             }
-                            let Some(binding) =
-                                indexed_projection_copy_inits.get(&expression.hir_id)
+                            let Some(binding) = projection_shape_copy_inits.get(&expression.hir_id)
                             else {
                                 return;
                             };
@@ -22559,6 +22574,7 @@ fn check_function_body_primitive_local_block(
                             &composite_initial_bindings,
                             &constructor_tables,
                             &copy_edges,
+                            &numeric_projection_copy_edges,
                         )
                     };
                     for (init_id, binding) in &concrete_inference_inits {
@@ -58673,16 +58689,12 @@ enum NumericCompositeConstraint {
 
 fn push_numeric_composite_use_constraint(
     constraints: &mut Vec<NumericCompositeConstraint>,
-    candidate_bindings: &HashSet<sai_hir::BindingId>,
     expression: &HirExpr<'_>,
     expected: &sai_ty::typeck::body::CompositeBindingShape,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
 ) {
     if let Some((binding, path)) = composite_access_path(expression, locals, inputs) {
-        if !candidate_bindings.contains(&binding) {
-            return;
-        }
         match expected {
             shape @ (sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
             | sai_ty::typeck::body::CompositeBindingShape::Array { .. }) => {
@@ -58692,9 +58704,7 @@ fn push_numeric_composite_use_constraint(
                     shape: shape.clone(),
                 });
             }
-            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive)
-                if !path.is_empty() =>
-            {
+            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
                 constraints.push(NumericCompositeConstraint::Leaf {
                     binding,
                     path,
@@ -58718,7 +58728,6 @@ fn push_numeric_composite_use_constraint(
             for (expected_element, element) in expected_elements.iter().zip(elements.iter()) {
                 push_numeric_composite_use_constraint(
                     constraints,
-                    candidate_bindings,
                     element,
                     expected_element,
                     locals,
@@ -58737,7 +58746,6 @@ fn push_numeric_composite_use_constraint(
             for element in elements {
                 push_numeric_composite_use_constraint(
                     constraints,
-                    candidate_bindings,
                     element,
                     expected_element,
                     locals,
@@ -58754,43 +58762,21 @@ fn push_numeric_composite_use_constraint(
     match expression.kind {
         ExprKind::Block(block) => {
             if let Some(tail) = block.tail {
-                push_numeric_composite_use_constraint(
-                    constraints,
-                    candidate_bindings,
-                    tail,
-                    expected,
-                    locals,
-                    inputs,
-                );
+                push_numeric_composite_use_constraint(constraints, tail, expected, locals, inputs);
             }
         }
         ExprKind::If { then, els, .. } => {
             if let Some(tail) = then.tail {
-                push_numeric_composite_use_constraint(
-                    constraints,
-                    candidate_bindings,
-                    tail,
-                    expected,
-                    locals,
-                    inputs,
-                );
+                push_numeric_composite_use_constraint(constraints, tail, expected, locals, inputs);
             }
             if let Some(els) = els {
-                push_numeric_composite_use_constraint(
-                    constraints,
-                    candidate_bindings,
-                    els,
-                    expected,
-                    locals,
-                    inputs,
-                );
+                push_numeric_composite_use_constraint(constraints, els, expected, locals, inputs);
             }
         }
         ExprKind::Match { arms, .. } => {
             for arm in arms {
                 push_numeric_composite_use_constraint(
                     constraints,
-                    candidate_bindings,
                     arm.body,
                     expected,
                     locals,
@@ -58812,14 +58798,7 @@ fn push_numeric_composite_use_constraint(
     };
     match expression.kind {
         ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => {
-            push_numeric_composite_use_constraint(
-                constraints,
-                candidate_bindings,
-                operand,
-                expected,
-                locals,
-                inputs,
-            );
+            push_numeric_composite_use_constraint(constraints, operand, expected, locals, inputs);
         }
         ExprKind::Binary(operator, left, right)
             if homogeneous_operand_constraint_binop(operator) =>
@@ -58827,7 +58806,6 @@ fn push_numeric_composite_use_constraint(
             for operand in [left, right] {
                 push_numeric_composite_use_constraint(
                     constraints,
-                    candidate_bindings,
                     operand,
                     expected,
                     locals,
@@ -59008,7 +58986,6 @@ fn constructor_argument_leaf<'a>(
 
 fn push_constructor_leaf_numeric_constraint(
     constraints: &mut Vec<NumericCompositeConstraint>,
-    candidate_bindings: &HashSet<sai_hir::BindingId>,
     expression: &HirExpr<'_>,
     leaf: &sai_ty::typeck::body::ConstructorFieldType,
     locals: &LocalResolution,
@@ -59017,14 +58994,7 @@ fn push_constructor_leaf_numeric_constraint(
     let Some(expected) = constructor_leaf_composite_shape(leaf) else {
         return;
     };
-    push_numeric_composite_use_constraint(
-        constraints,
-        candidate_bindings,
-        expression,
-        &expected,
-        locals,
-        inputs,
-    );
+    push_numeric_composite_use_constraint(constraints, expression, &expected, locals, inputs);
 }
 
 // Copy initializers preserve the exact type of their source, so numeric
@@ -59060,20 +59030,17 @@ fn numeric_composite_copy_aliases(
 fn retarget_numeric_composite_constraint(
     constraint: &NumericCompositeConstraint,
     binding: sai_hir::BindingId,
+    retargeted_path: Vec<CompositeAccessStep>,
 ) -> NumericCompositeConstraint {
     match constraint {
-        NumericCompositeConstraint::Whole { path, shape, .. } => {
-            NumericCompositeConstraint::Whole {
-                binding,
-                path: path.clone(),
-                shape: shape.clone(),
-            }
-        }
-        NumericCompositeConstraint::Leaf {
-            path, primitive, ..
-        } => NumericCompositeConstraint::Leaf {
+        NumericCompositeConstraint::Whole { shape, .. } => NumericCompositeConstraint::Whole {
             binding,
-            path: path.clone(),
+            path: retargeted_path,
+            shape: shape.clone(),
+        },
+        NumericCompositeConstraint::Leaf { primitive, .. } => NumericCompositeConstraint::Leaf {
+            binding,
+            path: retargeted_path,
             primitive: *primitive,
         },
     }
@@ -59093,7 +59060,58 @@ fn expand_numeric_composite_copy_constraints(
         expanded.push(constraint.clone());
         for alias in numeric_composite_copy_aliases(binding, copy_edges) {
             if alias != binding && candidate_bindings.contains(&alias) {
-                expanded.push(retarget_numeric_composite_constraint(&constraint, alias));
+                let path = match &constraint {
+                    NumericCompositeConstraint::Whole { path, .. }
+                    | NumericCompositeConstraint::Leaf { path, .. } => path.clone(),
+                };
+                expanded.push(retarget_numeric_composite_constraint(
+                    &constraint,
+                    alias,
+                    path,
+                ));
+            }
+        }
+    }
+    expanded
+}
+
+// A projection copy fixes the type at one path inside its source
+// composite. Retarget constraints from the copy back through that path;
+// chained copies (`let nested = pair.1; let leaf = nested.0`) concatenate
+// their tuple/array steps until they reach the original composite.
+fn expand_numeric_composite_projection_constraints(
+    constraints: Vec<NumericCompositeConstraint>,
+    projection_copy_edges: &[(
+        sai_hir::BindingId,
+        sai_hir::BindingId,
+        Vec<CompositeAccessStep>,
+    )],
+) -> Vec<NumericCompositeConstraint> {
+    let mut expanded = Vec::with_capacity(constraints.len());
+    for constraint in constraints {
+        let (binding, path) = match &constraint {
+            NumericCompositeConstraint::Whole { binding, path, .. }
+            | NumericCompositeConstraint::Leaf { binding, path, .. } => (*binding, path.clone()),
+        };
+        expanded.push(constraint.clone());
+        let mut current_binding = binding;
+        let mut retargeted_path = path;
+        let mut seen = HashSet::from([binding]);
+        while let Some((_, source, source_path)) = projection_copy_edges
+            .iter()
+            .find(|(target, _, _)| *target == current_binding)
+        {
+            let mut next_path = source_path.clone();
+            next_path.extend(retargeted_path);
+            retargeted_path = next_path;
+            current_binding = *source;
+            expanded.push(retarget_numeric_composite_constraint(
+                &constraint,
+                current_binding,
+                retargeted_path.clone(),
+            ));
+            if !seen.insert(current_binding) {
+                break;
             }
         }
     }
@@ -59122,6 +59140,11 @@ fn collect_numeric_composite_use_constraints(
     composite_bindings: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
     constructor_tables: &ConcreteInferenceConstructorTables<'_>,
     copy_edges: &[(sai_hir::BindingId, sai_hir::BindingId)],
+    projection_copy_edges: &[(
+        sai_hir::BindingId,
+        sai_hir::BindingId,
+        Vec<CompositeAccessStep>,
+    )],
 ) -> Vec<NumericCompositeConstraint> {
     let mut constraints = Vec::new();
     visit_expression_tree(body, &mut |expression| {
@@ -59132,7 +59155,6 @@ fn collect_numeric_composite_use_constraints(
         if let ExprKind::Index(_, index) = expression.kind {
             push_numeric_composite_use_constraint(
                 &mut constraints,
-                candidate_bindings,
                 index,
                 &sai_ty::typeck::body::CompositeBindingShape::Primitive(
                     sai_resolve::prelude::PrimTy::USize,
@@ -59158,7 +59180,6 @@ fn collect_numeric_composite_use_constraints(
                 {
                     push_numeric_composite_use_constraint(
                         &mut constraints,
-                        candidate_bindings,
                         operand,
                         &sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive),
                         locals,
@@ -59181,7 +59202,6 @@ fn collect_numeric_composite_use_constraints(
                 ) {
                     push_numeric_composite_use_constraint(
                         &mut constraints,
-                        candidate_bindings,
                         operand,
                         &sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive),
                         locals,
@@ -59207,7 +59227,6 @@ fn collect_numeric_composite_use_constraints(
                     if let Some(expected) = expected {
                         push_numeric_composite_use_constraint(
                             &mut constraints,
-                            candidate_bindings,
                             argument.expr,
                             &expected,
                             locals,
@@ -59221,7 +59240,6 @@ fn collect_numeric_composite_use_constraints(
                     if let Some(leaf) = constructor_argument_leaf(argument, &site.fields) {
                         push_constructor_leaf_numeric_constraint(
                             &mut constraints,
-                            candidate_bindings,
                             argument.expr,
                             leaf,
                             locals,
@@ -59236,7 +59254,6 @@ fn collect_numeric_composite_use_constraints(
                     if argument.name.is_none() {
                         push_constructor_leaf_numeric_constraint(
                             &mut constraints,
-                            candidate_bindings,
                             argument.expr,
                             leaf,
                             locals,
@@ -59251,7 +59268,6 @@ fn collect_numeric_composite_use_constraints(
                     if let Some(leaf) = constructor_argument_leaf(argument, fields) {
                         push_constructor_leaf_numeric_constraint(
                             &mut constraints,
-                            candidate_bindings,
                             argument.expr,
                             leaf,
                             locals,
@@ -59282,7 +59298,6 @@ fn collect_numeric_composite_use_constraints(
                         ) {
                             push_numeric_composite_use_constraint(
                                 &mut constraints,
-                                candidate_bindings,
                                 init,
                                 &shape,
                                 locals,
@@ -59317,7 +59332,6 @@ fn collect_numeric_composite_use_constraints(
                     ) {
                         push_numeric_composite_use_constraint(
                             &mut constraints,
-                            candidate_bindings,
                             rhs,
                             &expected,
                             locals,
@@ -59363,7 +59377,9 @@ fn collect_numeric_composite_use_constraints(
             }
         }
     });
-    expand_numeric_composite_copy_constraints(constraints, candidate_bindings, copy_edges)
+    let constraints =
+        expand_numeric_composite_copy_constraints(constraints, candidate_bindings, copy_edges);
+    expand_numeric_composite_projection_constraints(constraints, projection_copy_edges)
 }
 
 fn partial_composite_shape_at_path_mut<'a>(

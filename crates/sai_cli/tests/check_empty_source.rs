@@ -48236,3 +48236,42 @@ fn copy_numeric_composite_constraints_check_in_str_bodies() {
         "a copy-constrained numeric leaf should keep its range diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn projection_copy_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-leaf-copy",
+            "pub fn f() -> Str {\nlet pair = (1, \"x\")\nlet leaf = pair.0\nvar n: I32 = leaf\npair.1\n}\n",
+        ),
+        (
+            "nested-tuple-leaf-copy",
+            "pub fn f() -> Str {\nlet pair = (true, (1, \"x\"))\nlet leaf = pair.1.0\nvar n: I32 = leaf\npair.1.1\n}\n",
+        ),
+        (
+            "array-element-copy",
+            "pub fn f() -> Str {\nlet values = [1, 2]\nlet leaf = values[0]\nvar n: I32 = leaf\n\"done\"\n}\n",
+        ),
+        (
+            "projection-chain-copy",
+            "pub fn f() -> Str {\nlet pair = (true, (1, \"x\"))\nlet nested = pair.1\nlet leaf = nested.0\nvar n: I32 = leaf\npair.1.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    let output = run_check(
+        "pub fn f() -> Str {\nlet pair = (256, \"x\")\nlet leaf = pair.0\nvar n: U8 = leaf\npair.1\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("integer literal is out of range for `U8`")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "a projection-copy-constrained numeric leaf should keep its range diagnostic: {stdout}"
+    );
+}
