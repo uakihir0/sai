@@ -47332,3 +47332,70 @@ fn record_output_calls_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn composite_if_initializers_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "annotated-tuple-if-initializer",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\n(1, true)\n} else {\n(2, false)\n}\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "annotated-array-if-initializer",
+            "pub fn f(c: Bool) -> Str {\nlet xs: Array<I32, 2> = if c {\n[1, 2]\n} else {\n[3, 4]\n}\nvar x: I32 = xs[0]\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-if-initializer",
+            "pub fn f(c: Bool) -> Str {\nlet pair: ((I32, Bool), Str) = if c {\n((1, true), \"a\")\n} else {\n((2, false), \"b\")\n}\nvar x: I32 = pair.0.0\n\"done\"\n}\n",
+        ),
+        (
+            "else-if-composite-initializer",
+            "pub fn f(c: Bool, d: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\n(1, true)\n} else if d {\n(2, false)\n} else {\n(3, true)\n}\n\"done\"\n}\n",
+        ),
+        (
+            "composite-if-call-argument",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f(c: Bool) -> Str {\nvar ok: Bool = take(if c {\n(1, true)\n} else {\n(2, false)\n})\n\"done\"\n}\n",
+        ),
+        (
+            "composite-if-assignment",
+            "pub fn f(c: Bool) -> Str {\nvar pair: (I32, Bool) = (0, false)\npair = if c {\n(1, true)\n} else {\n(2, false)\n}\n\"done\"\n}\n",
+        ),
+        (
+            "record-if-initializer",
+            "type P { x: I32 }\npub fn f(c: Bool) -> Str {\nlet p: P = if c {\nP(x: 1)\n} else {\nP(x: 2)\n}\nvar x: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "record-if-assignment",
+            "type P { x: I32 }\npub fn f(c: Bool) -> Str {\nvar p: P = P(x: 0)\np = if c {\nP(x: 1)\n} else {\nP(x: 2)\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "if-branch-element-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\n(1, true)\n} else {\n(true, false)\n}\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "if-branch-arity-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = if c {\n(1, true)\n} else {\n(2,)\n}\n\"done\"\n}\n",
+            "expected tuple of arity 2, found tuple of arity 1",
+        ),
+        (
+            "if-branch-range-mismatch",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (U8, Bool) = if c {\n(1, true)\n} else {\n(300, false)\n}\n\"done\"\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
