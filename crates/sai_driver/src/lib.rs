@@ -58888,6 +58888,22 @@ fn collect_numeric_composite_use_constraints(
 ) -> Vec<NumericCompositeConstraint> {
     let mut constraints = Vec::new();
     visit_expression_tree(body, &mut |expression| {
+        // Built-in indexing unifies an unresolved integer index with
+        // `USize` (spec 6.7.1). The recursive constraint walker also
+        // propagates that expectation through arithmetic and control-flow
+        // index expressions.
+        if let ExprKind::Index(_, index) = expression.kind {
+            push_numeric_composite_use_constraint(
+                &mut constraints,
+                candidate_bindings,
+                index,
+                &sai_ty::typeck::body::CompositeBindingShape::Primitive(
+                    sai_resolve::prelude::PrimTy::USize,
+                ),
+                locals,
+                inputs,
+            );
+        }
         if let ExprKind::Binary(operator, left, right) = expression.kind
             && peer_operand_constraint_binop(operator)
         {

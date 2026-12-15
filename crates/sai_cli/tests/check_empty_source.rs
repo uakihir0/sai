@@ -48051,3 +48051,25 @@ fn constructor_numeric_composite_constraints_check_in_str_bodies() {
         "a constructor-constrained numeric leaf should keep its range diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn index_numeric_composite_constraints_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-index",
+            "pub fn f() -> Str {\nlet pair = (0, \"x\")\nlet values = [\"a\", \"b\"]\nlet value = values[pair.0]\nvalue\n}\n",
+        ),
+        (
+            "arithmetic-index",
+            "pub fn f() -> Str {\nlet pair = (0, \"x\")\nlet values = [\"a\", \"b\"]\nlet value = values[pair.0 + 1]\nvalue\n}\n",
+        ),
+        (
+            "nested-tuple-index",
+            "pub fn f() -> Str {\nlet nested = (\"outer\", (0, \"x\"))\nlet values = [\"a\", \"b\"]\nlet value = values[nested.1.0]\nvalue\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+}
