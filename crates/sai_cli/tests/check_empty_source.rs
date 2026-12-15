@@ -47012,3 +47012,68 @@ fn composite_literal_assignments_check_in_str_bodies() {
         "composite compound assignment remains outside the assignment slice",
     );
 }
+
+#[test]
+fn composite_call_arguments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "tuple-literal-argument",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take((1, true))\n\"done\"\n}\n",
+        ),
+        (
+            "array-literal-argument",
+            "fn take(xs: Array<I32, 2>) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take([1, 2])\n\"done\"\n}\n",
+        ),
+        (
+            "nested-composite-literal-argument",
+            "fn take(pair: ((I32, Bool), Array<Str, 2>)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take(((1, true), [\"a\", \"b\"]))\n\"done\"\n}\n",
+        ),
+        (
+            "exact-path-argument",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nvar ok: Bool = take(pair)\n\"done\"\n}\n",
+        ),
+        (
+            "composite-output-call-argument",
+            "fn choose(pair: (I32, Bool)) -> (I32, Bool) {\npair\n}\npub fn f() -> Str {\nlet pair = choose((1, true))\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "tuple-argument-arity-mismatch",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take((1,))\n\"done\"\n}\n",
+            "expected tuple of arity 2, found tuple of arity 1",
+        ),
+        (
+            "tuple-argument-element-mismatch",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take((true, true))\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "array-argument-length-mismatch",
+            "fn take(xs: Array<I32, 2>) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take([1])\n\"done\"\n}\n",
+            "expected array length 2, found 1",
+        ),
+        (
+            "array-argument-range-mismatch",
+            "fn take(xs: Array<U8, 2>) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take([300, 2])\n\"done\"\n}\n",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "path-argument-shape-mismatch",
+            "fn take(pair: (I32, Bool)) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet pair: (U32, Bool) = (1, true)\nvar ok: Bool = take(pair)\n\"done\"\n}\n",
+            "expected `(I32, Bool)`, found `(U32, Bool)`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
