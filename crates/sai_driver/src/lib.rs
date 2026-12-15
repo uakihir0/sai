@@ -17215,6 +17215,7 @@ fn check_function_body_primitive_local_block(
     let mut driver_diagnostics: Vec<Diagnostic> = Vec::new();
     let mut constructor_sites: HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> =
         HashMap::new();
+    let mut constructor_diagnostic_sites: HashMap<HirId, Vec<Diagnostic>> = HashMap::new();
     let mut constructor_record_names: HashMap<HirId, String> = HashMap::new();
     // Enum declarations: normalized enum name → unit variant names.
     // Payload-carrying variants stay unconstructible in this slice.
@@ -19453,7 +19454,12 @@ fn check_function_body_primitive_local_block(
                     // Structural validation (spec 6.18.1): duplicates,
                     // unknown names, missing fields, and unnamed
                     // non-punning arguments diagnose; the site still
-                    // enters the kernel map so initializers check.
+                    // enters the kernel map so initializers check. The
+                    // contiguous range is also keyed for the `Str` walker:
+                    // primitive checking appends `driver_diagnostics`
+                    // itself, but constructor leaves validated by the
+                    // exact-composite walker otherwise lose these facts.
+                    let constructor_diagnostic_start = driver_diagnostics.len();
                     let mut seen: HashSet<sai_hir::Symbol> = HashSet::new();
                     let mut initialized: HashSet<sai_hir::Symbol> = HashSet::new();
                     let mut duplicate_spans = Vec::new();
@@ -19702,6 +19708,12 @@ fn check_function_body_primitive_local_block(
                             fields: site_fields,
                         },
                     );
+                    let constructor_diagnostics =
+                        driver_diagnostics[constructor_diagnostic_start..].to_vec();
+                    if !constructor_diagnostics.is_empty() {
+                        constructor_diagnostic_sites
+                            .insert(expression.hir_id, constructor_diagnostics);
+                    }
                     constructor_record_names.insert(expression.hir_id, normalized_type.to_string());
                 });
             }
@@ -23887,6 +23899,12 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(constructor_sites.clone())
     };
+    *inputs.record_constructor_diagnostic_sites.borrow_mut() =
+        if constructor_diagnostic_sites.is_empty() {
+            None
+        } else {
+            Some(constructor_diagnostic_sites.clone())
+        };
     let unknown_self_fields = Some(&merged_unknown_fields);
     let self_field_projections = Some(&merged_fields);
     let str_self_field_projections = Some(&merged_str_fields);
@@ -38429,6 +38447,168 @@ fn str_annotated_array_literal_scalar_init(
     Ok(Some((diagnostics, array_family)))
 }
 
+// Validate one record-constructor field against its scan-resolved leaf
+// type. `constructor_leaf_composite_shape` keeps primitive, `Str`,
+// nested nominal, tuple, and array identities exact, so the ordinary
+// composite-element validator can recurse through them. Unit fields are
+// still outside the scalar/composite value slice and stay gated.
+#[allow(clippy::too_many_arguments)]
+fn str_constructor_leaf_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expression: &HirExpr<'_>,
+    expected: &sai_ty::typeck::body::ConstructorFieldType,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if matches!(expected, sai_ty::typeck::body::ConstructorFieldType::Unit) {
+        return Ok(None);
+    }
+    let Some(shape) = constructor_leaf_composite_shape(expected) else {
+        return Ok(None);
+    };
+    str_tuple_literal_element_diagnostics(
+        owner,
+        return_ty,
+        expression,
+        &shape,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
+// Validate a record constructor whose exact nominal type is known from
+// the surrounding composite leaf. The scan table has already resolved
+// the constructor identity and field types; this walk checks every
+// present known field leaf-wise. Unknown, duplicate, or missing fields
+// are structural constructor facts diagnosed by the scan rather than
+// value-family facts this walk should invent.
+#[allow(clippy::too_many_arguments)]
+fn str_record_constructor_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expression: &HirExpr<'_>,
+    args: &[sai_hir::expressions::Arg<'_>],
+    base: Option<&HirExpr<'_>>,
+    expected_def: sai_hir::DefId,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(site) = inputs
+        .record_constructor_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&expression.hir_id).cloned())
+    else {
+        return Ok(None);
+    };
+    if site.def != expected_def {
+        let expected_name = composite_assignment_shape_display(
+            &sai_ty::typeck::body::CompositeBindingShape::Nominal(expected_def),
+            inputs,
+        );
+        let found_name = composite_assignment_shape_display(
+            &sai_ty::typeck::body::CompositeBindingShape::Nominal(site.def),
+            inputs,
+        );
+        return Ok(Some(vec![const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            expression.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected `{expected_name}`, found `{found_name}`"),
+            "type mismatch",
+        )?]));
+    }
+    let mut diagnostics = inputs
+        .record_constructor_diagnostic_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&expression.hir_id).cloned())
+        .unwrap_or_default();
+    if let Some(base) = base {
+        let expected_base_shape = sai_ty::typeck::body::CompositeBindingShape::Nominal(site.def);
+        let Some(mut base_diagnostics) = str_exact_composite_literal_element_diagnostics(
+            owner,
+            return_ty,
+            base,
+            &expected_base_shape,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut base_diagnostics);
+    }
+    for argument in args {
+        let field_sym = if let Some(name) = argument.name {
+            Some(name.sym)
+        } else if let ExprKind::Path(path) = argument.expr.kind {
+            if path.root == PathRoot::Plain
+                && path.segments.len() == 1
+                && path.segments[0].args.is_none()
+            {
+                Some(path.segments[0].name.sym)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(field_sym) = field_sym else {
+            continue;
+        };
+        let Some((_, expected)) = site.fields.iter().find(|(name, _)| *name == field_sym) else {
+            continue;
+        };
+        let Some(mut field_diagnostics) = str_constructor_leaf_diagnostics(
+            owner,
+            return_ty,
+            argument.expr,
+            expected,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut field_diagnostics);
+    }
+    Ok(Some(diagnostics))
+}
+
 // Validate a composite expression used as one tuple-literal element.
 // Tuple literals themselves are handled leaf-wise by the recursive
 // caller; paths, projections, and direct composite-output calls already
@@ -38449,6 +38629,28 @@ fn str_exact_composite_literal_element_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if let (
+        sai_ty::typeck::body::CompositeBindingShape::Nominal(expected_def),
+        ExprKind::Call { args, base, .. },
+    ) = (expected_shape, element.kind)
+    {
+        return str_record_constructor_diagnostics(
+            owner,
+            return_ty,
+            element,
+            args,
+            base,
+            *expected_def,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
+    }
     let Some(actual_shape) =
         str_composite_expression_shape(element, locals, inputs, call_signatures)
     else {
@@ -38512,8 +38714,9 @@ fn str_exact_composite_literal_element_diagnostics(
 // Validate one tuple-literal element against its exact composite leaf.
 // Scalar leaves use the same expectation-driven family walk as annotated
 // array elements; tuple leaves recurse so nested scalar tuples keep their
-// positions and arity diagnostics. Nominal and array leaves still need
-// constructor-specific validation and stay gated here.
+// positions and arity diagnostics. Nominal leaves validate constructor
+// calls field-wise, while exact non-constructor nominal and array values
+// compare their scan-projected shapes.
 #[allow(clippy::too_many_arguments)]
 fn str_tuple_literal_element_diagnostics(
     owner: &HirOwner<'_>,
@@ -38734,13 +38937,13 @@ fn str_tuple_literal_element_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// An annotated tuple literal binds no scalar family, but the scan seeds
-// its exact composite shape. Validate the initializer here because the
-// primitive scan delegates admitted `-> Str` owners to this walker;
-// projections, copies, equality, and assignment then use the scan-keyed
-// shape without falling back to the scalar initializer gate.
+// An annotated composite initializer binds no scalar family, but the
+// scan seeds its exact composite shape. Validate the initializer here
+// because the primitive scan delegates admitted `-> Str` owners to this
+// walker; projections, copies, equality, and assignment then use the
+// scan-keyed shape without falling back to the scalar initializer gate.
 #[allow(clippy::too_many_arguments)]
-fn str_annotated_tuple_literal_init(
+fn str_annotated_composite_init(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     ty: Option<&Ty<'_>>,
@@ -38757,14 +38960,15 @@ fn str_annotated_tuple_literal_init(
     let Some(ty) = ty else {
         return Ok(None);
     };
-    if !matches!(init.kind, ExprKind::Tuple(_)) {
-        return Ok(None);
-    }
     let Some(shape) = resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg)
     else {
         return Ok(None);
     };
-    if !matches!(shape, sai_ty::typeck::body::CompositeBindingShape::Tuple(_)) {
+    if matches!(
+        shape,
+        sai_ty::typeck::body::CompositeBindingShape::Primitive(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Str
+    ) {
         return Ok(None);
     }
     str_tuple_literal_element_diagnostics(
@@ -39961,8 +40165,8 @@ fn str_condition_operand_family(
 // One direct-call parameter as the `Str` walker can validate it.
 // Scalar parameters use the family mirror; composite parameters keep
 // their exact shape so literals, paths, and projections validate
-// leaf-wise. Record parameters still need constructor-specific identity
-// validation and stay unrepresentable in this slice.
+// leaf-wise. Record parameters keep their nominal identity so constructor
+// arguments validate field-wise through the scan's constructor table.
 enum StrCallParameter {
     Scalar(&'static str, Option<sai_resolve::prelude::PrimTy>),
     Composite(sai_ty::typeck::body::CompositeBindingShape),
@@ -39982,7 +40186,9 @@ fn str_direct_call_parameter_shape(
         sai_ty::typeck::body::PrimitiveCallParameter::Composite(shape) => {
             Some(StrCallParameter::Composite(shape.clone()))
         }
-        sai_ty::typeck::body::PrimitiveCallParameter::Record(_) => None,
+        sai_ty::typeck::body::PrimitiveCallParameter::Record(def) => Some(
+            StrCallParameter::Composite(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def)),
+        ),
     }
 }
 
@@ -45024,9 +45230,17 @@ fn check_function_str_local_block(
                     };
                     (Some(name), Some(primitive))
                 }
-                _ if resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width())
-                    .is_some()
-                    || matches!(ty.kind, TyKind::Tuple(elements) if !elements.is_empty()) =>
+                _ if resolve_composite_binding_shape(
+                    *ty, type_paths, symbols, inputs, target_cfg,
+                )
+                .is_some_and(|shape| {
+                    matches!(
+                        shape,
+                        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                            | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                    )
+                }) =>
                 {
                     (None, None)
                 }
@@ -45103,11 +45317,6 @@ fn check_function_str_local_block(
                 },
             );
             continue;
-        }
-        if ty.is_some_and(|ty| {
-            resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
-        }) {
-            return Ok(None);
         }
         if ty.is_none()
             && let Some((mut filled_diagnostics, array_family)) = str_array_filled_scalar_init(
@@ -45217,10 +45426,10 @@ fn check_function_str_local_block(
             diagnostics.append(&mut call_diagnostics);
             continue;
         }
-        // Annotated tuple literals validate against the exact shape their
+        // Annotated composite initializers validate against the exact shape their
         // annotation already seeds scan-side; the binding itself joins no
         // scalar family.
-        if let Some(mut tuple_diagnostics) = str_annotated_tuple_literal_init(
+        if let Some(mut tuple_diagnostics) = str_annotated_composite_init(
             owner,
             return_ty,
             ty,
@@ -45244,6 +45453,11 @@ fn check_function_str_local_block(
             };
             diagnostics.append(&mut tuple_diagnostics);
             continue;
+        }
+        if ty.is_some_and(|ty| {
+            resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
+        }) {
+            return Ok(None);
         }
         // Composite values cannot join the scalar family walk, but copying
         // one is still exact. Admit the copy statement without seeding a
@@ -49496,13 +49710,17 @@ fn str_stmt_block_unit(
                                 };
                                 (Some(name), Some(primitive))
                             }
-                            _ if resolve_const_array_type(
-                                *ty,
-                                type_paths,
-                                target_cfg.pointer_width(),
+                            _ if resolve_composite_binding_shape(
+                                *ty, type_paths, symbols, inputs, target_cfg,
                             )
-                            .is_some()
-                                || matches!(ty.kind, TyKind::Tuple(elements) if !elements.is_empty()) =>
+                            .is_some_and(|shape| {
+                                matches!(
+                                    shape,
+                                    sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                        | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                        | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                                )
+                            }) =>
                             {
                                 (None, None)
                             }
@@ -49546,11 +49764,6 @@ fn str_stmt_block_unit(
                         },
                     );
                     continue;
-                }
-                if ty.is_some_and(|ty| {
-                    resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
-                }) {
-                    return Ok(None);
                 }
                 if ty.is_none()
                     && let Some((mut filled_diagnostics, array_family)) =
@@ -49663,10 +49876,10 @@ fn str_stmt_block_unit(
                     diagnostics.append(&mut call_diagnostics);
                     continue;
                 }
-                // Annotated tuple literals validate against the exact shape their
+                // Annotated composite initializers validate against the exact shape their
                 // annotation already seeds scan-side; the binding itself joins no
                 // scalar family.
-                if let Some(mut tuple_diagnostics) = str_annotated_tuple_literal_init(
+                if let Some(mut tuple_diagnostics) = str_annotated_composite_init(
                     owner,
                     return_ty,
                     ty,
@@ -49691,6 +49904,11 @@ fn str_stmt_block_unit(
                     };
                     diagnostics.append(&mut tuple_diagnostics);
                     continue;
+                }
+                if ty.is_some_and(|ty| {
+                    resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
+                }) {
+                    return Ok(None);
                 }
                 // Composite copies are exact even though they seed no
                 // scalar family. Admit the statement so scan-keyed exact
@@ -50137,13 +50355,17 @@ fn str_loop_level_block(
                                 };
                                 (Some(name), Some(primitive))
                             }
-                            _ if resolve_const_array_type(
-                                *ty,
-                                type_paths,
-                                target_cfg.pointer_width(),
+                            _ if resolve_composite_binding_shape(
+                                *ty, type_paths, symbols, inputs, target_cfg,
                             )
-                            .is_some()
-                                || matches!(ty.kind, TyKind::Tuple(elements) if !elements.is_empty()) =>
+                            .is_some_and(|shape| {
+                                matches!(
+                                    shape,
+                                    sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                        | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                        | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                                )
+                            }) =>
                             {
                                 (None, None)
                             }
@@ -50187,11 +50409,6 @@ fn str_loop_level_block(
                         },
                     );
                     continue;
-                }
-                if ty.is_some_and(|ty| {
-                    resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
-                }) {
-                    return Ok(None);
                 }
                 if ty.is_none()
                     && let Some((mut filled_diagnostics, array_family)) =
@@ -50304,10 +50521,10 @@ fn str_loop_level_block(
                     diagnostics.append(&mut call_diagnostics);
                     continue;
                 }
-                // Annotated tuple literals validate against the exact shape their
+                // Annotated composite initializers validate against the exact shape their
                 // annotation already seeds scan-side; the binding itself joins no
                 // scalar family.
-                if let Some(mut tuple_diagnostics) = str_annotated_tuple_literal_init(
+                if let Some(mut tuple_diagnostics) = str_annotated_composite_init(
                     owner,
                     return_ty,
                     ty,
@@ -50332,6 +50549,11 @@ fn str_loop_level_block(
                     };
                     diagnostics.append(&mut tuple_diagnostics);
                     continue;
+                }
+                if ty.is_some_and(|ty| {
+                    resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width()).is_some()
+                }) {
+                    return Ok(None);
                 }
                 // Composite copies are exact even though they seed no
                 // scalar family. Admit the statement so scan-keyed exact
@@ -56166,6 +56388,12 @@ struct CurrentOwnerInputs {
     const_path_sites: std::cell::RefCell<Option<HashMap<HirId, FunctionDirectType>>>,
     record_constructor_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite>>>,
+    // Structural diagnostics produced while scanning a constructor.
+    // Primitive checking already appends the scan-wide diagnostic vector;
+    // the `Str` walker needs the per-site copy when it owns constructor
+    // leaf validation.
+    record_constructor_diagnostic_sites:
+        std::cell::RefCell<Option<HashMap<HirId, Vec<Diagnostic>>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
     // Whether this inputs instance's module scope binds `Str`. Module
     // bindings shadow the prelude, so constructor scans must not treat that
@@ -64083,6 +64311,7 @@ impl RootDatabase {
             str_self_method_calls: std::cell::RefCell::new(None),
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
+            record_constructor_diagnostic_sites: std::cell::RefCell::new(None),
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
             enum_record_variant_sites: std::cell::RefCell::new(None),
             enum_pattern_sites: std::cell::RefCell::new(None),
