@@ -42920,6 +42920,23 @@ fn check_function_str_local_block(
         // immutable place reports ASSIGN_TO_IMMUTABLE while the right
         // side still checks against the place family.
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
+            if let Some(mut array_diagnostics) = str_indexed_array_projection_assignment(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut array_diagnostics);
+                continue;
+            }
             if let Some(mut projection_diagnostics) = str_projection_assignment(
                 owner,
                 return_ty,
@@ -48067,6 +48084,71 @@ fn str_exact_array_assignment_diagnostics(
     Ok(Some(diagnostics))
 }
 
+// A whole-array assignment whose left side is reached through indexing,
+// such as `rows[0] = row`. The exact-shape assignment checker validates
+// both projection chains and compares length plus element identity; this
+// wrapper adds the root binding's mutability rule, mirroring scalar
+// projection assignment.
+#[allow(clippy::too_many_arguments)]
+fn str_indexed_array_projection_assignment(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    lhs: &HirExpr<'_>,
+    rhs: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if !matches!(lhs.kind, ExprKind::Index(..)) {
+        return Ok(None);
+    }
+    let Some(root_binding) = str_projection_place_root_binding(lhs, locals, inputs) else {
+        return Ok(None);
+    };
+    let Some(mut diagnostics) = str_exact_array_assignment_diagnostics(
+        owner,
+        return_ty,
+        lhs,
+        rhs,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        locals
+            .bindings
+            .get(&root_binding)
+            .map(|binding| binding.kind),
+        Some(BindingKind::Var)
+            | Some(BindingKind::VarParam)
+            | Some(BindingKind::Pattern { var: true })
+    ) {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            lhs.span,
+            sai_diagnostics::Code::AssignToImmutable,
+            "cannot assign to an immutable place".to_owned(),
+            "assignment target is not mutable",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 // `place = e` inside a nested statement block mirrors the concrete
 // parts of the top-level walk. Literal right sides still join unresolved
 // literal-variable places as constraint sites; their numeric merges and
@@ -48929,6 +49011,23 @@ fn str_stmt_block_unit(
                 );
             }
             sai_hir::expressions::StmtKind::Assign { lhs, rhs } => {
+                if let Some(mut array_diagnostics) = str_indexed_array_projection_assignment(
+                    owner,
+                    return_ty,
+                    lhs,
+                    rhs,
+                    locals,
+                    &inner_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    diagnostics.append(&mut array_diagnostics);
+                    continue;
+                }
                 let Some(mut assignment_diagnostics) = str_nested_local_assignment(
                     owner,
                     return_ty,
@@ -49061,6 +49160,23 @@ fn str_loop_level_block(
     let mut any_break = false;
     for stmt in block.stmts {
         if let sai_hir::expressions::StmtKind::Assign { lhs, rhs } = stmt.kind {
+            if let Some(mut array_diagnostics) = str_indexed_array_projection_assignment(
+                owner,
+                return_ty,
+                lhs,
+                rhs,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                diagnostics.append(&mut array_diagnostics);
+                continue;
+            }
             if let Some(mut assignment_diagnostics) = str_projection_assignment(
                 owner,
                 return_ty,
