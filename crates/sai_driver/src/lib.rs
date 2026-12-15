@@ -40817,6 +40817,25 @@ fn str_call_argument_diagnostics(
         };
         match parameter {
             StrCallParameter::Scalar(parameter_family, expected) => {
+                if let Some(mut mismatch_diagnostics) =
+                    str_composite_scalar_expectation_diagnostics(
+                        owner,
+                        return_ty,
+                        argument.expr,
+                        parameter_family,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                {
+                    diagnostics.append(&mut mismatch_diagnostics);
+                    continue;
+                }
                 let Some((family, mut arg_diagnostics)) = str_expr_family(
                     owner,
                     return_ty,
@@ -44605,6 +44624,25 @@ fn check_function_str_local_block(
                         )?);
                     }
                 } else {
+                    if let Some(mut mismatch_diagnostics) =
+                        str_composite_scalar_expectation_diagnostics(
+                            owner,
+                            return_ty,
+                            rhs,
+                            expected_family,
+                            locals,
+                            str_bindings,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                    {
+                        diagnostics.append(&mut mismatch_diagnostics);
+                        continue;
+                    }
                     let expected_prim = str_family_prim(expected_family);
                     let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
                         owner,
@@ -46043,6 +46081,42 @@ fn check_function_str_local_block(
                 return Ok(None);
             };
             diagnostics.append(&mut tuple_diagnostics);
+            continue;
+        }
+        if ty.is_some()
+            && let Some(pinned_family) = pinned
+            && let Some(mut mismatch_diagnostics) = str_composite_scalar_expectation_diagnostics(
+                owner,
+                return_ty,
+                init,
+                pinned_family,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+        {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut mismatch_diagnostics);
+            str_bindings.insert(
+                binding,
+                StrLocalEntry {
+                    family: pinned_family,
+                    literal: None,
+                },
+            );
             continue;
         }
         if ty.is_some_and(|ty| {
@@ -49546,6 +49620,68 @@ fn composite_assignment_shape_display(
     }
 }
 
+// Exact composite evidence at a scalar expectation is a certain type
+// mismatch: Sai never coerces a tuple, array, or nominal value to a
+// primitive or `Str`. Validate projection indices and composite-output
+// call interiors first, then render the composite shape exactly.
+#[allow(clippy::too_many_arguments)]
+fn str_composite_scalar_expectation_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expression: &HirExpr<'_>,
+    expected_family: &'static str,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(shape) = str_composite_expression_shape(expression, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        shape,
+        sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+            | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+            | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+    ) {
+        return Ok(None);
+    }
+    let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+        owner,
+        return_ty,
+        expression,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.push(const_literal_diagnostic(
+        owner.id,
+        inputs,
+        snapshot,
+        expression.span,
+        sai_diagnostics::Code::TypeMismatch,
+        format!(
+            "expected {expected_family}, found `{}`",
+            composite_assignment_shape_display(&shape, inputs)
+        ),
+        "type mismatch",
+    )?);
+    Ok(Some(diagnostics))
+}
+
 // Exact-composite assignment validation shared by the top-level and
 // nested `-> Str` walkers. Unlike the length-erasing family marker, the
 // scan's composite shape proves full array, tuple, and nominal identity.
@@ -49916,6 +50052,23 @@ fn str_nested_local_assignment(
             call_signatures,
         )? {
             diagnostics.append(&mut array_diagnostics);
+            return Ok(Some(diagnostics));
+        }
+        if let Some(mut mismatch_diagnostics) = str_composite_scalar_expectation_diagnostics(
+            owner,
+            return_ty,
+            rhs,
+            entry.family,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )? {
+            diagnostics.append(&mut mismatch_diagnostics);
             return Ok(Some(diagnostics));
         }
         let expected_prim = str_family_prim(entry.family);
@@ -50527,6 +50680,44 @@ fn str_stmt_block_unit_with_bindings(
                         return Ok(None);
                     };
                     diagnostics.append(&mut tuple_diagnostics);
+                    continue;
+                }
+                if ty.is_some()
+                    && let Some(pinned_family) = pinned
+                    && let Some(mut mismatch_diagnostics) =
+                        str_composite_scalar_expectation_diagnostics(
+                            owner,
+                            return_ty,
+                            init,
+                            pinned_family,
+                            locals,
+                            &inner_bindings,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        binding,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut mismatch_diagnostics);
+                    inner_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: pinned_family,
+                            literal: None,
+                        },
+                    );
                     continue;
                 }
                 if ty.is_some_and(|ty| {
@@ -51248,6 +51439,44 @@ fn str_loop_level_block(
                         return Ok(None);
                     };
                     diagnostics.append(&mut tuple_diagnostics);
+                    continue;
+                }
+                if ty.is_some()
+                    && let Some(pinned_family) = pinned
+                    && let Some(mut mismatch_diagnostics) =
+                        str_composite_scalar_expectation_diagnostics(
+                            owner,
+                            return_ty,
+                            init,
+                            pinned_family,
+                            locals,
+                            str_bindings,
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        binding,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut mismatch_diagnostics);
+                    str_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: pinned_family,
+                            literal: None,
+                        },
+                    );
                     continue;
                 }
                 if ty.is_some_and(|ty| {
@@ -53239,6 +53468,22 @@ fn check_function_str_tail(
             )?);
         }
         return Ok(Some(diagnostics));
+    }
+    if let Some(mismatch_diagnostics) = str_composite_scalar_expectation_diagnostics(
+        owner,
+        return_ty,
+        tail,
+        "`Str`",
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        return Ok(Some(mismatch_diagnostics));
     }
     if let Some(family) = str_binding_family(tail, locals, str_bindings, inputs) {
         if family == "`Str`" || family == "`!`" {

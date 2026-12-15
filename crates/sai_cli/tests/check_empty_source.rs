@@ -40396,7 +40396,7 @@ fn str_array_element_return_positions_report_index_mismatches() {
         (
             "bare-array-return",
             "pub fn read(items: Array<Str, 2>) -> Str {\n    items\n}\n",
-            "expected `Str`, found `Array<Str>`",
+            "expected `Str`, found `Array<Str, 2>`",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
@@ -47582,6 +47582,59 @@ fn composite_conditions_report_type_mismatch_in_str_bodies() {
             "nominal-match-guard",
             "type P { x: I32 }\npub fn f(n: I32) -> Str {\nlet p: P = P(x: 1)\nlet pair: (I32, Bool) = match n {\nvalue if p => (1, true),\n_ => (2, false),\n}\n\"done\"\n}\n",
             "expected `Bool`, found `P`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn composite_values_at_scalar_expectations_report_mismatch_in_str_bodies() {
+    for (label, source, message) in [
+        (
+            "str-annotated-tuple-copy",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nlet s: Str = pair\n\"done\"\n}\n",
+            "expected `Str`, found `(I32, Bool)`",
+        ),
+        (
+            "primitive-annotated-tuple-copy",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nlet n: I32 = pair\n\"done\"\n}\n",
+            "expected `I32`, found `(I32, Bool)`",
+        ),
+        (
+            "str-annotated-record-copy",
+            "type Point { x: I32 }\npub fn f() -> Str {\nlet p = Point(x: 1)\nlet s: Str = p\n\"done\"\n}\n",
+            "expected `Str`, found `Point`",
+        ),
+        (
+            "str-call-argument",
+            "fn take(s: Str) -> Bool {\ntrue\n}\npub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nvar ok: Bool = take(pair)\n\"done\"\n}\n",
+            "expected `Str`, found `(I32, Bool)`",
+        ),
+        (
+            "str-tail",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\npair\n}\n",
+            "expected `Str`, found `(I32, Bool)`",
+        ),
+        (
+            "str-assignment",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nvar s: Str = \"a\"\ns = pair\n\"done\"\n}\n",
+            "expected `Str`, found `(I32, Bool)`",
+        ),
+        (
+            "nested-str-annotated-array-copy",
+            "pub fn f(c: Bool) -> Str {\nlet xs: Array<I32, 2> = [1, 2]\nif c {\nlet s: Str = xs\n}\n\"done\"\n}\n",
+            "expected `Str`, found `Array<I32, 2>`",
+        ),
+        (
+            "nested-str-assignment",
+            "pub fn f(c: Bool) -> Str {\nlet pair: (I32, Bool) = (1, true)\nvar s: Str = \"a\"\nif c {\ns = pair\n}\n\"done\"\n}\n",
+            "expected `Str`, found `(I32, Bool)`",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
