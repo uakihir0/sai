@@ -22542,18 +22542,22 @@ fn check_function_body_primitive_local_block(
                         .values()
                         .copied()
                         .collect::<HashSet<_>>();
-                    let numeric_constraints = collect_numeric_composite_use_constraints(
-                        &body.value,
-                        &numeric_candidate_bindings,
-                        locals,
-                        inputs,
-                        type_paths,
-                        symbols,
-                        target_cfg,
-                        direct_call_signatures,
-                        &concrete_inferred_binding_shapes,
-                        &composite_initial_bindings,
-                    );
+                    let numeric_constraints = if numeric_candidate_bindings.is_empty() {
+                        Vec::new()
+                    } else {
+                        collect_numeric_composite_use_constraints(
+                            &body.value,
+                            &numeric_candidate_bindings,
+                            locals,
+                            inputs,
+                            type_paths,
+                            symbols,
+                            target_cfg,
+                            direct_call_signatures,
+                            &concrete_inferred_binding_shapes,
+                            &composite_initial_bindings,
+                        )
+                    };
                     for (init_id, binding) in &concrete_inference_inits {
                         if concrete_inferred_binding_shapes.contains_key(binding) {
                             continue;
