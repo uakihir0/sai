@@ -54616,6 +54616,42 @@ fn str_loop_level_expr(
         // this loop without contributing to it — the kernel validates
         // the label, and the named frame's own walk collects it.
         ExprKind::Break { .. } | ExprKind::Continue { .. } => Ok(Some((false, false, Vec::new()))),
+        // `return` exits the function rather than the loop, so it never
+        // contributes to the loop's β — but its value still checks
+        // against the function's return type exactly like the statement
+        // walker's `return` arm: `loop { return "x" }` is a diverging
+        // loop the kernel accepts, not an unsupported shape.
+        ExprKind::Return(value) => match value {
+            Some(value) => Ok(check_function_str_tail(
+                owner,
+                return_ty,
+                value,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                false,
+                StrStmtLoopFrame::Loop,
+                call_signatures,
+            )?
+            .map(|diagnostics| (false, false, diagnostics))),
+            None => Ok(Some((
+                false,
+                false,
+                vec![const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    expr.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    "expected `Str`, found `()`".to_owned(),
+                    "type mismatch",
+                )?],
+            ))),
+        },
         // `if let`/`while let`/`match` at loop level: arm bodies walk
         // like `if` branch blocks so their `break` values feed the
         // loop's β (`let m = loop { if let x = n { break x + 1 } }`).

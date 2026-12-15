@@ -48980,3 +48980,55 @@ fn nested_literal_variable_assignments_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn return_statements_check_inside_str_body_loops() {
+    for (label, source) in [
+        (
+            "loop-tail-return",
+            "pub fn f() -> Str {\nloop {\nreturn \"x\"\n}\n}\n",
+        ),
+        (
+            "return-inside-if",
+            "pub fn f() -> Str {\nloop {\nif true {\nreturn \"x\"\n}\n}\n}\n",
+        ),
+        (
+            "counter-with-early-return",
+            "pub fn f() -> Str {\nvar i = 0\nloop {\nif i > 10 {\nreturn \"big\"\n}\ni = i + 1\n}\n}\n",
+        ),
+        (
+            "nested-loops",
+            "pub fn f() -> Str {\nloop {\nloop {\nreturn \"deep\"\n}\n}\n}\n",
+        ),
+        (
+            "return-in-match-arms",
+            "pub fn f(n: I32) -> Str {\nloop {\nmatch n {\n1 => {\nreturn \"one\"\n},\n_ => {\nreturn \"other\"\n},\n}\n}\n}\n",
+        ),
+        (
+            "return-in-for-loop",
+            "pub fn f() -> Str {\nvar xs = [1, 2, 3]\nfor x in xs {\nif x == 2 {\nreturn \"two\"\n}\n}\n\"none\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // The return value still checks against the function's return type —
+    // a wrong value type and a bare `return` are the kernel's mismatches,
+    // not gates.
+    for (label, source) in [
+        (
+            "wrong-value-type",
+            "pub fn f() -> Str {\nloop {\nreturn 42\n}\n}\n",
+        ),
+        ("bare-return", "pub fn f() -> Str {\nloop {\nreturn\n}\n}\n"),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("TYPE_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose TYPE_MISMATCH without a gate: {stdout}"
+        );
+    }
+}
