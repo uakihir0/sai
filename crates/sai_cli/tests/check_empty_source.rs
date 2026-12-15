@@ -48112,3 +48112,49 @@ fn enum_constructor_bindings_check_in_str_bodies() {
         "a payload mismatch should diagnose without a gate: {stdout}"
     );
 }
+
+#[test]
+fn nominal_constructor_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "record-constructor-assignment",
+            "type P { x: I32 }\npub fn f() -> Str {\nvar value = P(x: 1)\nvalue = P(x: 2)\n\"done\"\n}\n",
+        ),
+        (
+            "enum-tuple-constructor-assignment",
+            "enum E { V(I32), W }\npub fn f() -> Str {\nvar value = E.V(1)\nvalue = E.V(2)\n\"done\"\n}\n",
+        ),
+        (
+            "enum-unit-constructor-assignment",
+            "enum E { V(I32), W }\npub fn f() -> Str {\nvar value = E.V(1)\nvalue = E.W\n\"done\"\n}\n",
+        ),
+        (
+            "enum-record-constructor-assignment",
+            "enum E { V(x: I32), W }\npub fn f() -> Str {\nvar value = E.V(x: 1)\nvalue = E.V(x: 2)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "payload-mismatch",
+            "enum E { V(I32), W }\npub fn f() -> Str {\nvar value = E.V(1)\nvalue = E.V(true)\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "wrong-enum-constructor",
+            "enum E { V(I32), W }\nenum F { V(I32), W }\npub fn f() -> Str {\nvar value = E.V(1)\nvalue = F.W\n\"done\"\n}\n",
+            "expected `E`, found `F`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+}

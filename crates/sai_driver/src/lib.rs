@@ -40006,6 +40006,53 @@ fn str_inferred_composite_literal_init(
     )
 }
 
+// The exact nominal shape of a constructor expression keyed by the
+// scan's constructor tables. Constructor output identity is exact even
+// when one of its arguments is being diagnosed; consumers that need the
+// argument interiors validate them separately.
+fn str_constructor_expression_shape(
+    expression: &HirExpr<'_>,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    if matches!(expression.kind, ExprKind::Path(_) | ExprKind::Field { .. })
+        && let Some(def) = inputs
+            .enum_unit_variant_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&expression.hir_id).copied())
+    {
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+    }
+    if !matches!(expression.kind, ExprKind::Call { .. }) {
+        return None;
+    }
+    if let Some(def) = inputs
+        .record_constructor_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&expression.hir_id).map(|site| site.def))
+    {
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+    }
+    if let Some(def) = inputs
+        .enum_tuple_variant_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&expression.hir_id).map(|(def, _)| *def))
+    {
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+    }
+    if let Some(def) = inputs
+        .enum_record_variant_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&expression.hir_id).map(|(def, _)| *def))
+    {
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+    }
+    None
+}
+
 // The scan-projected exact composite shape of a path or projection.
 // Unlike the scalar family markers this retains nominal identity, tuple
 // arity, array element identity, and array length. Index operands are
@@ -40018,15 +40065,20 @@ fn str_composite_expression_shape(
 ) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
     match expression.kind {
         ExprKind::Path(path) => {
-            let binding = resolved_plain_local_path_binding(path, locals, inputs)?;
-            inputs
-                .composite_binding_shapes
-                .borrow()
-                .as_ref()?
-                .get(&binding)
-                .cloned()
+            if let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs) {
+                return inputs
+                    .composite_binding_shapes
+                    .borrow()
+                    .as_ref()?
+                    .get(&binding)
+                    .cloned();
+            }
+            str_constructor_expression_shape(expression, inputs)
         }
         ExprKind::Field { .. } => {
+            if let Some(shape) = str_constructor_expression_shape(expression, inputs) {
+                return Some(shape);
+            }
             if let Some((elem, len)) = inputs
                 .array_field_projections
                 .borrow()
@@ -40085,6 +40137,9 @@ fn str_composite_expression_shape(
         // shape at its expression site. Call arguments are validated by
         // the indexed-place walk before any consumer uses the shape.
         ExprKind::Call { base: None, .. } => {
+            if let Some(shape) = str_constructor_expression_shape(expression, inputs) {
+                return Some(shape);
+            }
             match call_signatures
                 .and_then(|signatures| signatures.get(&expression.hir_id))
                 .map(|signature| &signature.output)
@@ -50221,6 +50276,27 @@ fn str_exact_composite_assignment_diagnostics(
     let mut diagnostics = Vec::new();
     let rhs_shape =
         if let Some(shape) = str_composite_expression_shape(rhs, locals, inputs, call_signatures) {
+            if shape == expected_shape && str_constructor_expression_shape(rhs, inputs).is_some() {
+                let Some(mut constructor_diagnostics) =
+                    str_exact_composite_literal_element_diagnostics(
+                        owner,
+                        return_ty,
+                        rhs,
+                        &expected_shape,
+                        locals,
+                        str_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut constructor_diagnostics);
+            }
             shape
         } else if matches!(
             rhs.kind,
