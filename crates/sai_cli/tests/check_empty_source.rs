@@ -47282,3 +47282,53 @@ fn record_constructor_bindings_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn record_output_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "unannotated-record-output-binding",
+            "type P { x: I32 }\nfn make() -> P {\nP(x: 1)\n}\npub fn f() -> Str {\nlet p = make()\nvar x: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "annotated-record-output-binding",
+            "type P { x: I32 }\nfn make() -> P {\nP(x: 1)\n}\npub fn f() -> Str {\nlet p: P = make()\nvar x: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "record-output-copy",
+            "type P { x: I32 }\nfn make() -> P {\nP(x: 1)\n}\npub fn f() -> Str {\nlet p = make()\nlet q = p\nvar x: I32 = q.x\n\"done\"\n}\n",
+        ),
+        (
+            "record-output-arguments",
+            "type P { x: I32 }\nfn make(x: I32) -> P {\nP(x: x)\n}\npub fn f() -> Str {\nlet p = make(1)\nvar x: I32 = p.x\n\"done\"\n}\n",
+        ),
+        (
+            "record-output-call-argument",
+            "type P { x: I32 }\nfn make() -> P {\nP(x: 1)\n}\nfn take(p: P) -> Bool {\ntrue\n}\npub fn f() -> Str {\nvar ok: Bool = take(make())\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, message) in [
+        (
+            "record-output-argument-type-mismatch",
+            "type P { x: I32 }\nfn make(x: I32) -> P {\nP(x: x)\n}\npub fn f() -> Str {\nlet p = make(true)\n\"done\"\n}\n",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "record-output-shape-mismatch",
+            "type P { x: I32 }\ntype Q { x: I32 }\nfn make() -> Q {\nQ(x: 1)\n}\npub fn f() -> Str {\nlet p: P = make()\n\"done\"\n}\n",
+            "expected `P`, found `Q`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
