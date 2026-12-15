@@ -38390,6 +38390,188 @@ fn str_annotated_array_literal_scalar_init(
     Ok(Some((diagnostics, array_family)))
 }
 
+// Validate one tuple-literal element against its exact composite leaf.
+// Scalar leaves use the same expectation-driven family walk as annotated
+// array elements; tuple leaves recurse so nested scalar tuples keep their
+// positions and arity diagnostics. Nominal and array leaves still need
+// constructor-specific validation and stay gated here.
+#[allow(clippy::too_many_arguments)]
+fn str_tuple_literal_element_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    element: &HirExpr<'_>,
+    expected_shape: &sai_ty::typeck::body::CompositeBindingShape,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if let sai_ty::typeck::body::CompositeBindingShape::Tuple(expected_elements) = expected_shape {
+        let ExprKind::Tuple(actual_elements) = element.kind else {
+            return Ok(None);
+        };
+        let mut diagnostics = Vec::new();
+        if actual_elements.len() != expected_elements.len() {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                element.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!(
+                    "expected tuple of arity {}, found tuple of arity {}",
+                    expected_elements.len(),
+                    actual_elements.len()
+                ),
+                "type mismatch",
+            )?);
+        }
+        for (actual, expected) in actual_elements.iter().zip(expected_elements) {
+            let Some(mut element_diagnostics) = str_tuple_literal_element_diagnostics(
+                owner,
+                return_ty,
+                actual,
+                expected,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut element_diagnostics);
+        }
+        return Ok(Some(diagnostics));
+    }
+
+    let (element_family, expected_primitive, element_leaf) = match expected_shape {
+        sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
+            let Some(family) = str_prim_family_name(*primitive) else {
+                return Ok(None);
+            };
+            (
+                family,
+                Some(*primitive),
+                sai_ty::typeck::body::ConstructorFieldType::Primitive(*primitive),
+            )
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Str => (
+            "`Str`",
+            None,
+            sai_ty::typeck::body::ConstructorFieldType::Str,
+        ),
+        _ => return Ok(None),
+    };
+    let mut diagnostics = Vec::new();
+    if let ExprKind::Lit(literal) = element.kind
+        && let Some(found) = str_constructor_literal_type_mismatch(
+            &element_leaf,
+            literal,
+            symbols,
+            target_cfg.pointer_width(),
+        )
+    {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            element.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {element_family}, found {found}"),
+            "type mismatch",
+        )?);
+        return Ok(Some(diagnostics));
+    }
+    let Some((family, mut element_diagnostics)) = str_expr_family(
+        owner,
+        return_ty,
+        element,
+        locals,
+        str_bindings,
+        expected_primitive,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut element_diagnostics);
+    if family != element_family && family != "`!`" {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            element.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {element_family}, found {family}"),
+            "type mismatch",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
+// An annotated tuple literal binds no scalar family, but the scan seeds
+// its exact composite shape. Validate the initializer here because the
+// primitive scan delegates admitted `-> Str` owners to this walker;
+// projections, copies, equality, and assignment then use the scan-keyed
+// shape without falling back to the scalar initializer gate.
+#[allow(clippy::too_many_arguments)]
+fn str_annotated_tuple_literal_init(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    ty: Option<&Ty<'_>>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some(ty) = ty else {
+        return Ok(None);
+    };
+    if !matches!(init.kind, ExprKind::Tuple(_)) {
+        return Ok(None);
+    }
+    let Some(shape) = resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg)
+    else {
+        return Ok(None);
+    };
+    if !matches!(shape, sai_ty::typeck::body::CompositeBindingShape::Tuple(_)) {
+        return Ok(None);
+    }
+    str_tuple_literal_element_diagnostics(
+        owner,
+        return_ty,
+        init,
+        &shape,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )
+}
+
 // The scan-projected exact composite shape of a path or projection.
 // Unlike the scalar family markers this retains nominal identity, tuple
 // arity, array element identity, and array length. Index operands are
@@ -44468,7 +44650,8 @@ fn check_function_str_local_block(
                     (Some(name), Some(primitive))
                 }
                 _ if resolve_const_array_type(*ty, type_paths, target_cfg.pointer_width())
-                    .is_some() =>
+                    .is_some()
+                    || matches!(ty.kind, TyKind::Tuple(elements) if !elements.is_empty()) =>
                 {
                     (None, None)
                 }
@@ -44657,6 +44840,34 @@ fn check_function_str_local_block(
                 return Ok(None);
             };
             diagnostics.append(&mut call_diagnostics);
+            continue;
+        }
+        // Annotated tuple literals validate against the exact shape their
+        // annotation already seeds scan-side; the binding itself joins no
+        // scalar family.
+        if let Some(mut tuple_diagnostics) = str_annotated_tuple_literal_init(
+            owner,
+            return_ty,
+            ty,
+            init,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )? {
+            let PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                sub: None,
+                ..
+            } = pat.kind
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut tuple_diagnostics);
             continue;
         }
         // Composite values cannot join the scalar family walk, but copying
@@ -48847,7 +49058,8 @@ fn str_stmt_block_unit(
                                 type_paths,
                                 target_cfg.pointer_width(),
                             )
-                            .is_some() =>
+                            .is_some()
+                                || matches!(ty.kind, TyKind::Tuple(elements) if !elements.is_empty()) =>
                             {
                                 (None, None)
                             }
@@ -49006,6 +49218,35 @@ fn str_stmt_block_unit(
                         return Ok(None);
                     };
                     diagnostics.append(&mut call_diagnostics);
+                    continue;
+                }
+                // Annotated tuple literals validate against the exact shape their
+                // annotation already seeds scan-side; the binding itself joins no
+                // scalar family.
+                if let Some(mut tuple_diagnostics) = str_annotated_tuple_literal_init(
+                    owner,
+                    return_ty,
+                    ty,
+                    init,
+                    locals,
+                    &inner_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut tuple_diagnostics);
                     continue;
                 }
                 // Composite copies are exact even though they seed no
@@ -49458,7 +49699,8 @@ fn str_loop_level_block(
                                 type_paths,
                                 target_cfg.pointer_width(),
                             )
-                            .is_some() =>
+                            .is_some()
+                                || matches!(ty.kind, TyKind::Tuple(elements) if !elements.is_empty()) =>
                             {
                                 (None, None)
                             }
@@ -49617,6 +49859,35 @@ fn str_loop_level_block(
                         return Ok(None);
                     };
                     diagnostics.append(&mut call_diagnostics);
+                    continue;
+                }
+                // Annotated tuple literals validate against the exact shape their
+                // annotation already seeds scan-side; the binding itself joins no
+                // scalar family.
+                if let Some(mut tuple_diagnostics) = str_annotated_tuple_literal_init(
+                    owner,
+                    return_ty,
+                    ty,
+                    init,
+                    locals,
+                    str_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )? {
+                    let PatKind::Binding {
+                        mode:
+                            sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                        sub: None,
+                        ..
+                    } = pat.kind
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut tuple_diagnostics);
                     continue;
                 }
                 // Composite copies are exact even though they seed no

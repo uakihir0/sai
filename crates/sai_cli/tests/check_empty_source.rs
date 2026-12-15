@@ -42909,6 +42909,10 @@ fn tuple_projection_method_receivers_check() {
             "pub fn read(t: (I32, Bool)) -> I32 {\n    t.0.abs().signum()\n}\n",
         ),
         (
+            "expression-tuple-elements",
+            "pub fn f(flag: Bool) -> Str {\nlet pair: (I32, Bool) = (1 + 1, flag)\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
             "nested-tuple-projection",
             "pub fn read(t: ((I32, Bool), U8)) -> I32 {\n    t.0.0.abs()\n}\n",
         ),
@@ -46435,6 +46439,78 @@ fn tuple_projection_assignments_check_in_str_bodies() {
             "pub fn f(var items: Array<(I32, Bool), 2>) -> Str {\nitems[true].0 = 2\n\"done\"\n}\n",
             "TYPE_MISMATCH",
             "expected `USize`, found a Bool literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn annotated_tuple_literals_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "scalar-tuple-projection",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-condition-and-copy",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1, true)\nlet copy = pair\nif copy.1 {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+        ),
+        (
+            "nested-tuple-projection",
+            "pub fn f() -> Str {\nlet pair: (I32, (Bool, Str)) = (1, (true, \"text\"))\nvar flag: Bool = pair.1.0\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-tuple-literal",
+            "pub fn f(flag: Bool) -> Str {\nif flag {\nlet pair: (I32, Bool) = (1, true)\nvar x: I32 = pair.0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-tuple-literal",
+            "pub fn f() -> Str {\nloop {\nlet pair: (I32, Bool) = (1, true)\nvar x: I32 = pair.0\nbreak \"done\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "tuple-arity-mismatch",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (1,)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected tuple of arity 2, found tuple of arity 1",
+        ),
+        (
+            "tuple-element-literal-mismatch",
+            "pub fn f() -> Str {\nlet pair: (I32, Bool) = (true, true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "tuple-element-path-mismatch",
+            "pub fn f(value: U32) -> Str {\nlet pair: (I32, Bool) = (value, true)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found `U32`",
+        ),
+        (
+            "tuple-element-range-mismatch",
+            "pub fn f() -> Str {\nlet pair: (U8, Bool) = (300, true)\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+            "integer literal is out of range for `U8`",
+        ),
+        (
+            "nested-tuple-element-mismatch",
+            "pub fn f() -> Str {\nlet pair: (I32, (Bool, Str)) = (1, (true, 2))\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `Str`, found an integer literal",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
