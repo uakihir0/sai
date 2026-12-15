@@ -52463,38 +52463,174 @@ fn str_nested_local_assignment(
         .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
     let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
     if let Some(seed) = place_seed.as_ref().filter(|_| place_resolved.is_none()) {
-        // A literal right side joins an unresolved literal
-        // variable as another constraint site — its range
-        // checks when the variable resolves. Once resolved,
-        // the place is simply its concrete type and falls
-        // through to the ordinary scalar walk below, exactly
-        // like the top-level assignment walk.
-        let ExprKind::Lit(literal) = rhs.kind else {
+        // An unresolved literal-variable place follows the top-level
+        // assignment walk's merge matrix: a literal right side joins as
+        // another constraint site, an unresolved literal-variable right
+        // side merges (same kind) or mismatches (different kinds), a
+        // resolved right side pins the place when the literal kind
+        // accepts it, and any other concrete right side resolves the
+        // place through the expression walk — so `if c { i = i + 1 }`
+        // and loop-carried accumulators like `sum = sum + x` infer
+        // exactly like their top-level counterparts.
+        if let ExprKind::Lit(literal) = rhs.kind {
+            if str_seed_same_kind(seed.literal, literal) {
+                let Some(static_literal) = str_static_literal(literal) else {
+                    return Ok(None);
+                };
+                str_seed_root(seed)
+                    .sites
+                    .borrow_mut()
+                    .push((static_literal, rhs.span));
+            } else {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    rhs.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    format!(
+                        "expected {}, found {}",
+                        str_seed_default_family(seed.literal),
+                        str_lit_kind_word(literal)
+                    ),
+                    "type mismatch",
+                )?);
+            }
+            return Ok(Some(diagnostics));
+        }
+        let rhs_seed = if let ExprKind::Path(_) = rhs.kind {
+            str_binding_entry(rhs, locals, str_bindings, inputs)
+                .and_then(|rhs_entry| rhs_entry.literal.clone())
+                .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }))
+        } else {
+            None
+        };
+        if let Some(rhs_seed) = rhs_seed {
+            let rhs_resolved = str_seed_resolved(&rhs_seed);
+            let mut mismatch = None;
+            match rhs_resolved {
+                None => {
+                    if !std::rc::Rc::ptr_eq(
+                        &str_seed_root(seed).resolved,
+                        &str_seed_root(&rhs_seed).resolved,
+                    ) {
+                        if str_seed_same_kind(seed.literal, rhs_seed.literal) {
+                            str_seed_merge(seed, &rhs_seed);
+                        } else {
+                            mismatch = Some(format!(
+                                "expected {}, found {}",
+                                str_seed_default_family(seed.literal),
+                                str_lit_kind_word(rhs_seed.literal)
+                            ));
+                        }
+                    }
+                }
+                Some(found) => {
+                    if str_seed_accepts_family(seed.literal, found) {
+                        str_seed_resolve(
+                            owner,
+                            seed,
+                            found,
+                            &mut diagnostics,
+                            inputs,
+                            snapshot,
+                            symbols,
+                            target_cfg,
+                        )?;
+                    } else {
+                        mismatch = Some(format!(
+                            "expected {found}, found {}",
+                            str_lit_kind_word(seed.literal)
+                        ));
+                    }
+                }
+            }
+            if let Some(message) = mismatch {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    rhs.span,
+                    sai_diagnostics::Code::TypeMismatch,
+                    message,
+                    "type mismatch",
+                )?);
+            }
+            return Ok(Some(diagnostics));
+        }
+        let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            rhs,
+            locals,
+            str_bindings,
+            None,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
             return Ok(None);
         };
-        if str_seed_same_kind(seed.literal, literal) {
-            let Some(static_literal) = str_static_literal(literal) else {
-                return Ok(None);
-            };
-            str_seed_root(seed)
-                .sites
-                .borrow_mut()
-                .push((static_literal, rhs.span));
-        } else {
-            diagnostics.push(const_literal_diagnostic(
-                owner.id,
-                inputs,
-                snapshot,
-                rhs.span,
-                sai_diagnostics::Code::TypeMismatch,
-                format!(
-                    "expected {}, found {}",
-                    str_seed_default_family(seed.literal),
-                    str_lit_kind_word(literal)
-                ),
-                "type mismatch",
-            )?);
+        diagnostics.append(&mut rhs_diagnostics);
+        if rhs_family != "`!`" {
+            match str_family_prim(rhs_family) {
+                Some(rhs_prim) => {
+                    match sai_ty::typeck::literal::check_primitive_literal(
+                        rhs_prim,
+                        seed.literal,
+                        symbols,
+                        target_cfg.pointer_width(),
+                    ) {
+                        sai_ty::typeck::literal::PrimitiveLiteralResult::Match
+                        | sai_ty::typeck::literal::PrimitiveLiteralResult::OutOfRange => {
+                            str_seed_resolve(
+                                owner,
+                                seed,
+                                rhs_family,
+                                &mut diagnostics,
+                                inputs,
+                                snapshot,
+                                symbols,
+                                target_cfg,
+                            )?;
+                        }
+                        sai_ty::typeck::literal::PrimitiveLiteralResult::TypeMismatch => {
+                            diagnostics.push(const_literal_diagnostic(
+                                owner.id,
+                                inputs,
+                                snapshot,
+                                rhs.span,
+                                sai_diagnostics::Code::TypeMismatch,
+                                format!(
+                                    "expected {rhs_family}, found {}",
+                                    str_lit_kind_word(seed.literal)
+                                ),
+                                "type mismatch",
+                            )?);
+                        }
+                    }
+                }
+                None => {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        rhs.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        format!(
+                            "expected {rhs_family}, found {}",
+                            str_lit_kind_word(seed.literal)
+                        ),
+                        "type mismatch",
+                    )?);
+                }
+            }
         }
+        return Ok(Some(diagnostics));
     } else {
         // Concrete-family places check any value-producing
         // right side through the same family machinery the

@@ -48909,3 +48909,74 @@ fn arithmetic_comparison_operands_check_in_str_conditions() {
         );
     }
 }
+
+#[test]
+fn nested_literal_variable_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "self-referential-arithmetic",
+            "pub fn f(c: Bool) -> Str {\nvar i = 0\nif c {\ni = i + 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "concrete-arithmetic-right-side",
+            "pub fn f(c: Bool, j: I32) -> Str {\nvar i = 0\nif c {\ni = j + 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-carried-counter",
+            "pub fn f() -> Str {\nvar i = 0\nloop {\ni = i + 1\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "for-loop-accumulator",
+            "pub fn f() -> Str {\nvar sum = 0\nvar xs = [1, 2, 3]\nfor x in xs {\nsum = sum + x\n}\n\"done\"\n}\n",
+        ),
+        (
+            "merge-unresolved-variables",
+            "pub fn f(c: Bool) -> Str {\nvar a = 1\nvar b = 2\nif c {\na = b\n}\n\"done\"\n}\n",
+        ),
+        (
+            "pin-from-resolved-variable",
+            "pub fn f(c: Bool) -> Str {\nvar a = 1\nvar b = 2\nvar pin: I8 = b\nif c {\na = b\n}\n\"done\"\n}\n",
+        ),
+        (
+            "float-variable-reassignment",
+            "pub fn f(c: Bool) -> Str {\nvar x = 1.5\nif c {\nx = 2.5\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Diagnostics match the primitive kernel: literal-kind mismatches on
+    // both merge and concrete right sides, and out-of-range constraint
+    // sites recorded inside nested blocks.
+    for (label, source, code) in [
+        (
+            "merge-kind-mismatch",
+            "pub fn f(c: Bool) -> Str {\nvar a = 1\nvar fl = 1.5\nif c {\na = fl\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "bool-right-side-mismatch",
+            "pub fn f(c: Bool) -> Str {\nvar a = 1\nif c {\na = true\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "int-variable-into-float-place",
+            "pub fn f(c: Bool) -> Str {\nvar x = 1.5\nvar n = 1\nif c {\nx = n\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "out-of-range-site-in-block",
+            "pub fn f(c: Bool) -> Str {\nvar a = 1\nif c {\na = 300\n}\nvar pin: I8 = a\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose {code} without a gate: {stdout}"
+        );
+    }
+}
