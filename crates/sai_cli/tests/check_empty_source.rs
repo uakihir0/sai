@@ -45895,17 +45895,6 @@ fn nested_array_iteration_items_check_in_str_bodies() {
             "{label} should report {message}: {stdout}"
         );
     }
-
-    let indexed_row_assignment = run_check(
-        "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    assert_check_stays_gated_without_syntax_errors(
-        &indexed_row_assignment,
-        "whole-row assignment through an indexed place still needs composite place typing",
-    );
 }
 
 #[test]
@@ -46125,6 +46114,82 @@ fn array_output_calls_check_in_str_bodies() {
             "fn make() -> Array<I32, 2> {\n[1, 2]\n}\npub fn f() -> Str {\nlet xs = make()\nvar x: U32 = xs[0]\n\"done\"\n}\n",
             "TYPE_MISMATCH",
             "expected `U32`, found `I32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn indexed_array_assignments_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "direct-row-assignment",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
+        ),
+        (
+            "copied-row-assignment",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>) -> Str {\nlet row = items[1]\nitems[0] = row\n\"done\"\n}\n",
+        ),
+        (
+            "row-to-row-assignment",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>) -> Str {\nitems[0] = items[1]\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-row-assignment",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>, flag: Bool) -> Str {\nif flag {\nitems[0] = row\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-row-assignment",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nloop {\nitems[0] = row\nbreak \"done\"\n}\n}\n",
+        ),
+        (
+            "record-field-row-assignment",
+            "type Outer { rows: Array<Array<I32, 2>, 2> }\npub fn f(var outer: Outer, row: Array<I32, 2>) -> Str {\nouter.rows[0] = row\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "immutable-row-assignment",
+            "pub fn f(items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
+            "ASSIGN_TO_IMMUTABLE",
+            "cannot assign to an immutable place",
+        ),
+        (
+            "row-length-mismatch",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 3>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
+            "ARRAY_LENGTH_MISMATCH",
+            "expected array length 2, found 3",
+        ),
+        (
+            "row-element-mismatch",
+            "pub fn f(var items: Array<Array<U32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `I32`",
+        ),
+        (
+            "lhs-index-type-mismatch",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[true] = row\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "rhs-index-type-mismatch",
+            "pub fn f(var items: Array<Array<I32, 2>, 2>) -> Str {\nitems[0] = items[true]\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
