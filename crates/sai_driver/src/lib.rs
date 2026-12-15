@@ -8930,6 +8930,13 @@ fn check_function_body_shape_dispatch(
                         inputs,
                         target_cfg,
                     )
+                    || str_tuple_parameter_type_is_exact(
+                        *parameter.ty,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        target_cfg,
+                    )
                 {
                     families.push(None);
                 } else {
@@ -9066,10 +9073,18 @@ fn check_function_body_shape_dispatch(
             inputs,
             target_cfg,
         );
+        let exact_tuple_parameter = str_tuple_parameter_type_is_exact(
+            *parameter.ty,
+            type_paths,
+            symbols,
+            inputs,
+            target_cfg,
+        );
         if (parameter_family.is_some()
             || nominal_parameter
             || str_array_parameter
-            || opaque_array_parameter)
+            || opaque_array_parameter
+            || exact_tuple_parameter)
             && matches!(
                 sig.ret.and_then(|ty| {
                     resolve_function_direct_type(*ty, type_paths, symbols, inputs)
@@ -9339,18 +9354,24 @@ fn check_function_body_shape_dispatch(
         let second_opaque_array = str_array_parameter_type_is_opaque_array(
             *second.ty, type_paths, symbols, inputs, target_cfg,
         );
+        let first_exact_tuple =
+            str_tuple_parameter_type_is_exact(*first.ty, type_paths, symbols, inputs, target_cfg);
+        let second_exact_tuple =
+            str_tuple_parameter_type_is_exact(*second.ty, type_paths, symbols, inputs, target_cfg);
         let first_admits = first_family.is_some()
             || resolve_record_type_def(*first.ty, type_paths).is_some()
             || resolve_generic_record_instantiation(*first.ty, type_paths, symbols, inputs)
                 .is_some()
             || first_str_array
-            || first_opaque_array;
+            || first_opaque_array
+            || first_exact_tuple;
         let second_admits = second_family.is_some()
             || resolve_record_type_def(*second.ty, type_paths).is_some()
             || resolve_generic_record_instantiation(*second.ty, type_paths, symbols, inputs)
                 .is_some()
             || second_str_array
-            || second_opaque_array;
+            || second_opaque_array
+            || second_exact_tuple;
         if first_admits
             && second_admits
             && matches!(
@@ -37920,6 +37941,22 @@ fn str_array_parameter_type_families(
     str_array_family_for_element(element).map(|array| (array, element))
 }
 
+// Tuple parameters admit without a scalar family: their exact composite
+// shape is already scan-seeded, and tuple projections value-type leaves
+// through that shape rather than through the scalar binding table.
+fn str_tuple_parameter_type_is_exact(
+    ty: Ty<'_>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    target_cfg: &TargetCfg,
+) -> bool {
+    matches!(
+        resolve_composite_binding_shape(ty, type_paths, symbols, inputs, target_cfg),
+        Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(_))
+    )
+}
+
 // Whether a parameter is an array whose element type cannot join the
 // scalar-array family walk. Such a parameter admits into the `-> Str`
 // walk as an opaque value — unlike `Array<Str>` it seeds no family —
@@ -37947,6 +37984,19 @@ fn str_array_parameter_type_is_opaque_array(
     )
 }
 
+// The scalar family of a composite leaf the `Str` walker can value-type.
+fn str_composite_shape_scalar_family(
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+) -> Option<&'static str> {
+    match shape {
+        sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
+            str_prim_family_name(*primitive)
+        }
+        sai_ty::typeck::body::CompositeBindingShape::Str => Some("`Str`"),
+        _ => None,
+    }
+}
+
 // The scalar element family of an array base: either a local carrying
 // an element-aware array family marker, or an array-typed record-field
 // projection whose primitive/`Str` leaf the scan resolved in the
@@ -37957,29 +38007,24 @@ fn str_array_base_element_family(
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
 ) -> Option<&'static str> {
-    fn scalar_element_family(
-        shape: sai_ty::typeck::body::CompositeBindingShape,
-    ) -> Option<&'static str> {
-        let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
-            return None;
-        };
-        match elem.as_ref() {
-            sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
-                str_prim_family_name(*primitive)
-            }
-            sai_ty::typeck::body::CompositeBindingShape::Str => Some("`Str`"),
-            _ => None,
-        }
-    }
     match base.kind {
         ExprKind::Path(_) => str_binding_entry(base, locals, str_bindings, inputs)
             .and_then(|entry| str_array_family_element(entry.family))
             .or_else(|| {
-                str_array_expression_shape(base, locals, inputs).and_then(scalar_element_family)
+                str_array_expression_shape(base, locals, inputs).and_then(|shape| {
+                    let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape
+                    else {
+                        return None;
+                    };
+                    str_composite_shape_scalar_family(elem.as_ref())
+                })
             }),
-        ExprKind::Index(..) => {
-            str_array_expression_shape(base, locals, inputs).and_then(scalar_element_family)
-        }
+        ExprKind::Index(..) => str_array_expression_shape(base, locals, inputs).and_then(|shape| {
+            let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } = shape else {
+                return None;
+            };
+            str_composite_shape_scalar_family(elem.as_ref())
+        }),
         ExprKind::Field { .. } => inputs
             .array_field_projections
             .borrow()
@@ -38273,11 +38318,11 @@ fn str_annotated_array_literal_scalar_init(
     Ok(Some((diagnostics, array_family)))
 }
 
-// The scan-projected exact array shape of a path or field/index projection.
-// Unlike the scalar-array family marker this retains the element identity
-// and length; the `Str` walker uses it only for operations that do not
-// need to represent the array as a scalar family.
-fn str_array_expression_shape(
+// The scan-projected exact composite shape of a path or projection.
+// Unlike the scalar family markers this retains nominal identity, tuple
+// arity, array element identity, and array length. Index operands are
+// validated separately by the caller's indexed-place walk.
+fn str_composite_expression_shape(
     expression: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
@@ -38293,37 +38338,100 @@ fn str_array_expression_shape(
                 .cloned()
         }
         ExprKind::Field { .. } => {
-            let (elem, len) = inputs
+            if let Some((elem, len)) = inputs
                 .array_field_projections
                 .borrow()
-                .as_ref()?
-                .get(&expression.hir_id)
-                .cloned()?;
-            Some(sai_ty::typeck::body::CompositeBindingShape::Array {
-                elem: Box::new(constructor_leaf_composite_shape(&elem)?),
-                len,
-            })
+                .as_ref()
+                .and_then(|fields| fields.get(&expression.hir_id).cloned())
+            {
+                return Some(sai_ty::typeck::body::CompositeBindingShape::Array {
+                    elem: Box::new(constructor_leaf_composite_shape(&elem)?),
+                    len,
+                });
+            }
+            if let Some(leaves) = inputs
+                .tuple_field_projections
+                .borrow()
+                .as_ref()
+                .and_then(|fields| fields.get(&expression.hir_id).cloned())
+            {
+                let elements: Option<Vec<_>> = leaves
+                    .iter()
+                    .map(constructor_leaf_composite_shape)
+                    .collect();
+                return Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(
+                    elements?,
+                ));
+            }
+            if let Some(def) = inputs
+                .nominal_field_projections
+                .borrow()
+                .as_ref()
+                .and_then(|fields| fields.get(&expression.hir_id).copied())
+            {
+                return Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def));
+            }
+            None
         }
-        // Indexing a nested array projects the element shape exactly:
-        // `items[0]` is the inner array when `items` is
-        // `Array<Array<T, N>, M>`. The index operands themselves are
-        // validated by the caller's indexed-place walk.
+        // Indexing an array projects its element shape exactly. When the
+        // element is itself composite this enables nested array rows and
+        // tuple elements; scalar elements project as primitive/`Str` too.
         ExprKind::Index(base, _) => {
             let sai_ty::typeck::body::CompositeBindingShape::Array { elem, .. } =
-                str_array_expression_shape(base, locals, inputs)?
+                str_composite_expression_shape(base, locals, inputs)?
             else {
                 return None;
             };
             Some(elem.as_ref().clone())
         }
+        ExprKind::TupleField { base, index } => {
+            let sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) =
+                str_composite_expression_shape(base, locals, inputs)?
+            else {
+                return None;
+            };
+            elements.get(index? as usize).cloned()
+        }
         _ => None,
     }
-    .filter(|shape| {
+}
+
+// The scan-projected exact array shape of a path or field/index projection.
+// Unlike the scalar-array family marker this retains the element identity
+// and length; the `Str` walker uses it only for operations that do not
+// need to represent the array as a scalar family.
+fn str_array_expression_shape(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    str_composite_expression_shape(expression, locals, inputs).filter(|shape| {
         matches!(
             shape,
             sai_ty::typeck::body::CompositeBindingShape::Array { .. }
         )
     })
+}
+
+// The element shape of a tuple projection whose base has exact composite
+// shape. The outer `None` means the place is outside this exact-shape
+// slice; `Some(None)` means the base is a tuple but the written index is
+// outside its arity, which the value walker diagnoses as
+// TUPLE_INDEX_OUT_OF_RANGE.
+fn str_tuple_projection_element_shape(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+) -> Option<Option<sai_ty::typeck::body::CompositeBindingShape>> {
+    let ExprKind::TupleField { base, index } = expression.kind else {
+        return None;
+    };
+    let sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) =
+        str_composite_expression_shape(base, locals, inputs)?
+    else {
+        return None;
+    };
+    Some(elements.get(index? as usize).cloned())
 }
 
 // Equality is implemented for arrays whose leaf the primitive walker
@@ -38658,19 +38766,21 @@ fn str_indexed_place_index_diagnostics(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     match expr.kind {
-        ExprKind::Field { base, .. } => str_indexed_place_index_diagnostics(
-            owner,
-            return_ty,
-            base,
-            locals,
-            str_bindings,
-            type_paths,
-            symbols,
-            inputs,
-            snapshot,
-            target_cfg,
-            call_signatures,
-        ),
+        ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => {
+            str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                base,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )
+        }
         ExprKind::Index(base, index) => {
             let mut diagnostics = match str_indexed_place_index_diagnostics(
                 owner,
@@ -39296,6 +39406,47 @@ fn str_expr_family(
         // `()` arm or operand compares against the join like the
         // checker's unit type).
         ExprKind::Tuple(elements) if elements.is_empty() => Ok(Some(("`()`", Vec::new()))),
+        ExprKind::TupleField { .. } => {
+            let Some(projected_shape) = str_tuple_projection_element_shape(expr, locals, inputs)
+            else {
+                return Ok(None);
+            };
+            let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
+                owner,
+                return_ty,
+                expr,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(shape) = projected_shape else {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    expr.span,
+                    sai_diagnostics::Code::TupleIndexOutOfRange,
+                    "tuple index out of range".to_owned(),
+                    "tuple index out of range",
+                )?);
+                // The kernel recovers the projection as an error type;
+                // `!` is the walker's bottom-like family and prevents a
+                // secondary mismatch against the use site.
+                return Ok(Some(("`!`", diagnostics)));
+            };
+            let Some(family) = str_composite_shape_scalar_family(&shape) else {
+                return Ok(None);
+            };
+            Ok(Some((family, diagnostics)))
+        }
         ExprKind::Index(base, index)
             if let Some(element_family) =
                 str_array_base_element_family(base, locals, str_bindings, inputs) =>
@@ -44226,12 +44377,20 @@ fn check_function_str_local_block(
             );
             continue;
         }
-        // Nominal-element arrays cannot join the scalar-array family
-        // walk, but copying one is still exact. Admit the copy statement
-        // without seeding a family: element-agnostic call sites keyed by
-        // the scan (notably `len`) can use the copy, while scalar uses
-        // stay conservatively gated.
-        if ty.is_none() && str_array_expression_shape(init, locals, inputs).is_some() {
+        // Composite values cannot join the scalar family walk, but copying
+        // one is still exact. Admit the copy statement without seeding a
+        // family: the scan's exact composite shape keys projection and
+        // element-agnostic operations, while scalar uses stay gated.
+        if ty.is_none()
+            && str_composite_expression_shape(init, locals, inputs).is_some_and(|shape| {
+                matches!(
+                    shape,
+                    sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                        | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                        | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                )
+            })
+        {
             let PatKind::Binding {
                 mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
                 sub: None,
@@ -44377,6 +44536,7 @@ fn check_function_str_local_block(
             ExprKind::Unary(_, _)
                 | ExprKind::Binary(_, _, _)
                 | ExprKind::Index(..)
+                | ExprKind::TupleField { .. }
                 | ExprKind::Call { base: None, .. }
         ) && let Some((family, mut init_diagnostics)) = str_expr_family(
             owner,
@@ -48394,11 +48554,20 @@ fn str_stmt_block_unit(
                     );
                     continue;
                 }
-                // Opaque (nominal-element) array copies are exact even
-                // though they seed no scalar family. Admit the statement
-                // so scan-keyed element-agnostic operations can use it;
+                // Composite copies are exact even though they seed no
+                // scalar family. Admit the statement so scan-keyed exact
+                // projections and element-agnostic operations can use it;
                 // scalar uses of the copy remain gated.
-                if ty.is_none() && str_array_expression_shape(init, locals, inputs).is_some() {
+                if ty.is_none()
+                    && str_composite_expression_shape(init, locals, inputs).is_some_and(|shape| {
+                        matches!(
+                            shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                        )
+                    })
+                {
                     let PatKind::Binding {
                         mode:
                             sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -48487,6 +48656,7 @@ fn str_stmt_block_unit(
                             | ExprKind::Unary(_, _)
                             | ExprKind::Binary(_, _, _)
                             | ExprKind::Index(..)
+                            | ExprKind::TupleField { .. }
                             | ExprKind::Call { base: None, .. }
                     ) =>
                     {
@@ -48930,11 +49100,20 @@ fn str_loop_level_block(
                     );
                     continue;
                 }
-                // Opaque (nominal-element) array copies are exact even
-                // though they seed no scalar family. Admit the statement
-                // so scan-keyed element-agnostic operations can use it;
+                // Composite copies are exact even though they seed no
+                // scalar family. Admit the statement so scan-keyed exact
+                // projections and element-agnostic operations can use it;
                 // scalar uses of the copy remain gated.
-                if ty.is_none() && str_array_expression_shape(init, locals, inputs).is_some() {
+                if ty.is_none()
+                    && str_composite_expression_shape(init, locals, inputs).is_some_and(|shape| {
+                        matches!(
+                            shape,
+                            sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                                | sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                | sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                        )
+                    })
+                {
                     let PatKind::Binding {
                         mode:
                             sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -49023,6 +49202,7 @@ fn str_loop_level_block(
                             | ExprKind::Unary(_, _)
                             | ExprKind::Binary(_, _, _)
                             | ExprKind::Index(..)
+                            | ExprKind::TupleField { .. }
                             | ExprKind::Call { base: None, .. }
                     ) =>
                     {
@@ -50788,6 +50968,37 @@ fn check_function_str_tail(
     if let ExprKind::Index(base, _) = tail.kind
         && str_array_base_element_family(base, locals, str_bindings, inputs).is_some()
     {
+        let Some((family, mut diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            tail,
+            locals,
+            str_bindings,
+            None,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        if family != "`Str`" && family != "`!`" {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                tail.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected `Str`, found {family}"),
+                "type mismatch",
+            )?);
+        }
+        return Ok(Some(diagnostics));
+    }
+    if let ExprKind::TupleField { .. } = tail.kind {
         let Some((family, mut diagnostics)) = str_expr_family(
             owner,
             return_ty,

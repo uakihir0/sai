@@ -45482,18 +45482,6 @@ fn opaque_array_len_checks_in_str_bodies() {
         stdout.contains("TYPE_MISMATCH") && stdout.contains("expected `U32`, found `USize`"),
         "opaque array len keeps its exact USize result: {stdout}"
     );
-
-    for (output, context) in [(
-        run_check(
-            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[0].0\n\"done\"\n}\n",
-            "",
-            &[],
-            &[],
-        ),
-        "tuple-array element indexing still needs the tuple-element slice",
-    )] {
-        assert_check_stays_gated_without_syntax_errors(&output, context);
-    }
 }
 
 #[test]
@@ -45908,17 +45896,6 @@ fn nested_array_iteration_items_check_in_str_bodies() {
         );
     }
 
-    let tuple_item = run_check(
-        "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nfor item in items {\nvar x: I32 = item.0\n}\n\"done\"\n}\n",
-        "",
-        &[],
-        &[],
-    );
-    assert_check_stays_gated_without_syntax_errors(
-        &tuple_item,
-        "tuple iteration items still need tuple-place typing",
-    );
-
     let indexed_row_assignment = run_check(
         "pub fn f(var items: Array<Array<I32, 2>, 2>, row: Array<I32, 2>) -> Str {\nitems[0] = row\n\"done\"\n}\n",
         "",
@@ -45929,4 +45906,108 @@ fn nested_array_iteration_items_check_in_str_bodies() {
         &indexed_row_assignment,
         "whole-row assignment through an indexed place still needs composite place typing",
     );
+}
+
+#[test]
+fn tuple_array_element_projections_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "direct-first-projection",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[0].0\n\"done\"\n}\n",
+        ),
+        (
+            "direct-second-condition",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nif items[0].1 {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+        ),
+        (
+            "iteration-item-projection",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nfor item in items {\nvar x: I32 = item.0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "str-element-tail",
+            "pub fn f(items: Array<(Str, I32), 2>) -> Str {\nitems[0].0\n}\n",
+        ),
+        (
+            "arithmetic-element",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar total: I32 = 0\ntotal += items[0].0\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-projection",
+            "pub fn f(items: Array<((I32, Bool), U8), 2>) -> Str {\nvar x: I32 = items[0].0.0\n\"done\"\n}\n",
+        ),
+        (
+            "unannotated-element-copy",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nlet x = items[0].0\nvar y: I32 = x\n\"done\"\n}\n",
+        ),
+        (
+            "record-tuple-field-projection",
+            "type R { pair: (I32, Bool) }\npub fn f(r: R) -> Str {\nvar x: I32 = r.pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-parameter-projection",
+            "pub fn f(pair: (I32, Bool)) -> Str {\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "copied-tuple-parameter-projection",
+            "pub fn f(pair: (I32, Bool)) -> Str {\nlet copy = pair\nif copy.1 {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+        ),
+        (
+            "two-parameter-tuple-projection",
+            "pub fn f(pair: (I32, Bool), flag: Bool) -> Str {\nif flag {\nvar x: I32 = pair.0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "multi-parameter-tuple-projection",
+            "pub fn f(pair: (I32, Bool), flag: Bool, name: Str) -> Str {\nif flag {\nvar x: I32 = pair.0\n}\nname\n}\n",
+        ),
+        (
+            "copied-iteration-item-projection",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nfor item in items {\nlet copy = item\nvar x: I32 = copy.0\n}\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "projection-type-mismatch",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: U32 = items[0].0\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `I32`",
+        ),
+        (
+            "tuple-index-out-of-range",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[0].2\n\"done\"\n}\n",
+            "TUPLE_INDEX_OUT_OF_RANGE",
+            "tuple index out of range",
+        ),
+        (
+            "array-index-type-mismatch",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nvar x: I32 = items[true].0\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `USize`, found a Bool literal",
+        ),
+        (
+            "integer-tail-mismatch",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nitems[0].0\n}\n",
+            "TYPE_MISMATCH",
+            "expected `Str`, found `I32`",
+        ),
+        (
+            "iteration-tuple-index-out-of-range",
+            "pub fn f(items: Array<(I32, Bool), 2>) -> Str {\nfor item in items {\nvar x: I32 = item.2\n}\n\"done\"\n}\n",
+            "TUPLE_INDEX_OUT_OF_RANGE",
+            "tuple index out of range",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
+        );
+    }
 }
