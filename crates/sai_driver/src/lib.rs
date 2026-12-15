@@ -45881,33 +45881,58 @@ fn str_condition(
         // array index validates against `USize` before joining the compare.
         let mut calls_failed = false;
         let mut call_families = [None, None];
-        for (index, operand) in [lhs, rhs].into_iter().enumerate() {
-            if !matches!(
-                operand.kind,
-                ExprKind::Call { .. } | ExprKind::Index(..) | ExprKind::TupleField { .. }
-            ) {
-                continue;
+        // Non-binary operands evaluate first: their interior checking can
+        // resolve a literal variable the other operand reads, and a
+        // concrete operand family becomes the arithmetic pin for a binary
+        // other side — `i + 1 < n` pins the literal variable inside the
+        // arithmetic to `I32` exactly like the checker's comparison
+        // unification, so the folded families compare equal.
+        for phase in [false, true] {
+            for (index, operand) in [lhs, rhs].into_iter().enumerate() {
+                if matches!(operand.kind, ExprKind::Binary(..)) != phase {
+                    continue;
+                }
+                if !matches!(
+                    operand.kind,
+                    ExprKind::Call { .. }
+                        | ExprKind::Index(..)
+                        | ExprKind::TupleField { .. }
+                        | ExprKind::Binary(..)
+                ) {
+                    continue;
+                }
+                let other = [rhs, lhs][index];
+                let expectation = if phase {
+                    call_families[1 - index]
+                        .or_else(|| {
+                            str_condition_operand_family(other, locals, str_bindings, inputs)
+                        })
+                        .filter(|family| !matches!(other.kind, ExprKind::Lit(_)))
+                        .and_then(str_family_prim)
+                } else {
+                    None
+                };
+                let Some((family, mut diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    operand,
+                    locals,
+                    str_bindings,
+                    expectation,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+                else {
+                    calls_failed = true;
+                    continue;
+                };
+                operand_diagnostics.append(&mut diagnostics);
+                call_families[index] = Some(family);
             }
-            let Some((family, mut diagnostics)) = str_expr_family(
-                owner,
-                return_ty,
-                operand,
-                locals,
-                str_bindings,
-                None,
-                type_paths,
-                symbols,
-                inputs,
-                snapshot,
-                target_cfg,
-                call_signatures,
-            )?
-            else {
-                calls_failed = true;
-                continue;
-            };
-            operand_diagnostics.append(&mut diagnostics);
-            call_families[index] = Some(family);
         }
         if calls_failed {
             return Ok(None);
