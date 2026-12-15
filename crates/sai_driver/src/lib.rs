@@ -43816,6 +43816,7 @@ fn str_constructor_leaf_local_entry(
 fn str_seed_enum_payload_pattern(
     pattern: &sai_hir::patterns::Pat<'_>,
     leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    inputs: &CurrentOwnerInputs,
     arm_bindings: &mut StrLocalBindings,
 ) {
     match pattern.kind {
@@ -43828,13 +43829,25 @@ fn str_seed_enum_payload_pattern(
             if let Some(entry) = str_constructor_leaf_local_entry(leaf) {
                 arm_bindings.insert(binding, entry);
             }
+            // A nominal payload — enum or record — has no scalar family,
+            // but keying its exact composite shape lets the destructured
+            // binding match, compare, and project like a parameter of
+            // the same type. The binding id is unique to this pattern,
+            // so the fact cannot leak into another scope.
+            if let sai_ty::typeck::body::ConstructorFieldType::Record(def) = leaf
+                && let Some(shapes) = inputs.composite_binding_shapes.borrow_mut().as_mut()
+            {
+                shapes
+                    .entry(binding)
+                    .or_insert(sai_ty::typeck::body::CompositeBindingShape::Nominal(*def));
+            }
             if let Some(sub) = sub {
-                str_seed_enum_payload_pattern(sub, leaf, arm_bindings);
+                str_seed_enum_payload_pattern(sub, leaf, inputs, arm_bindings);
             }
         }
         PatKind::Or(alternatives) => {
             for alternative in alternatives {
-                str_seed_enum_payload_pattern(alternative, leaf, arm_bindings);
+                str_seed_enum_payload_pattern(alternative, leaf, inputs, arm_bindings);
             }
         }
         _ => {}
@@ -43881,11 +43894,11 @@ fn str_seed_enum_pattern_payloads(
                     let Some((_, leaf)) = field else {
                         continue;
                     };
-                    str_seed_enum_payload_pattern(argument.pat, leaf, arm_bindings);
+                    str_seed_enum_payload_pattern(argument.pat, leaf, inputs, arm_bindings);
                 }
             } else {
                 for (argument, leaf) in args.iter().zip(site.payload.iter()) {
-                    str_seed_enum_payload_pattern(argument.pat, leaf, arm_bindings);
+                    str_seed_enum_payload_pattern(argument.pat, leaf, inputs, arm_bindings);
                 }
             }
         }
@@ -47974,6 +47987,38 @@ fn check_function_str_local_block(
             }
             continue;
         }
+        if let sai_hir::expressions::StmtKind::Let {
+            pat,
+            ty,
+            init,
+            els: Some(else_block),
+        } = stmt.kind
+        {
+            let Some(mut let_else_diagnostics) = str_let_else_statement(
+                owner,
+                return_ty,
+                pat,
+                ty,
+                init,
+                else_block,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                None,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut let_else_diagnostics);
+            continue;
+        }
         let sai_hir::expressions::StmtKind::Let {
             pat,
             ty,
@@ -47983,6 +48028,46 @@ fn check_function_str_local_block(
         else {
             return Ok(None);
         };
+        if matches!(pat.kind, PatKind::Ctor { .. }) {
+            let Some(mut ctor_diagnostics) = str_plain_let_constructor_statement(
+                owner,
+                pat,
+                ty,
+                init,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut ctor_diagnostics);
+            continue;
+        }
+        if let PatKind::Tuple(patterns) = pat.kind {
+            let Some(mut tuple_diagnostics) = str_tuple_let_statement(
+                owner,
+                pat,
+                patterns,
+                ty,
+                init,
+                locals,
+                str_bindings,
+                inputs,
+                snapshot,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut tuple_diagnostics);
+            continue;
+        }
         // `Str` and scalar-primitive annotations pin the binding's
         // family; a primitive also becomes the initializer's expected
         // type (`let n: I8 = 200` checks `200` against `I8`).
@@ -49602,6 +49687,508 @@ fn str_unit_output_call_statement(
 // bodies with the same unit/discarding rules as the scalar statement
 // matcher.
 #[allow(clippy::too_many_arguments)]
+// Seed one tuple-destructuring element pattern from its exact composite
+// shape. Scalar leaves key the binding's family; nominal, tuple, and
+// array leaves key the exact composite shape table so copies, equality,
+// and projections resolve the destructured binding like any other
+// composite local. Nested tuple patterns recurse — anything else stays
+// unseeded, and uses of such bindings gate through the ordinary missing
+// resolution paths.
+fn str_seed_tuple_pattern_element(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+    str_bindings: &mut StrLocalBindings,
+) -> bool {
+    match pattern.kind {
+        PatKind::Wild => true,
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub: None,
+            ..
+        } => {
+            match shape {
+                sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive) => {
+                    let Some(family) = str_prim_family_name(*primitive) else {
+                        return false;
+                    };
+                    str_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family,
+                            literal: None,
+                        },
+                    );
+                }
+                sai_ty::typeck::body::CompositeBindingShape::Str => {
+                    str_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: "`Str`",
+                            literal: None,
+                        },
+                    );
+                }
+                sai_ty::typeck::body::CompositeBindingShape::Nominal(_)
+                | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
+                | sai_ty::typeck::body::CompositeBindingShape::Array { .. } => {
+                    if let Some(shapes) = inputs.composite_binding_shapes.borrow_mut().as_mut() {
+                        shapes.entry(binding).or_insert(shape.clone());
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        PatKind::Tuple(nested) => {
+            let sai_ty::typeck::body::CompositeBindingShape::Tuple(elements) = shape else {
+                return false;
+            };
+            if nested.len() != elements.len() {
+                return false;
+            }
+            for (pattern, element) in nested.iter().zip(elements.iter()) {
+                if !str_seed_tuple_pattern_element(pattern, element, inputs, str_bindings) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// One `let (a, b) = init` tuple destructuring in a `Str` body (spec
+// 6.21.2). The initializer's exact composite shape must be a tuple —
+// anything else stays gated rather than risking a partial mismatch
+// diagnostic the kernel would word differently. An arity mismatch
+// diagnoses PATTERN_ARITY_MISMATCH like the kernel and recovers the
+// shared prefix; element patterns seed scalar families or exact
+// composite shapes so destructured bindings check like any other local.
+// Annotated destructurings stay gated for their own slice.
+fn str_tuple_let_statement(
+    owner: &HirOwner<'_>,
+    pat: &sai_hir::patterns::Pat<'_>,
+    patterns: &[sai_hir::patterns::Pat<'_>],
+    ty: Option<&Ty<'_>>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &mut StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if ty.is_some() {
+        return Ok(None);
+    }
+    let Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements)) =
+        str_composite_expression_shape(init, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    let mut diagnostics = Vec::new();
+    if elements.len() != patterns.len() {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            pat.span,
+            sai_diagnostics::Code::PatternArityMismatch,
+            format!(
+                "expected {} elements, found {}",
+                elements.len(),
+                patterns.len()
+            ),
+            "pattern arity mismatch",
+        )?);
+    }
+    for (pattern, element) in patterns.iter().zip(elements.iter()) {
+        if !str_seed_tuple_pattern_element(pattern, element, inputs, str_bindings) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(diagnostics))
+}
+
+// One `let Constructor(..) = init` statement in a `Str` body — enum
+// constructor patterns in plain `let` (spec 6.12.1). A constructor over a
+// multi-variant enum is refutable: the kernel diagnoses
+// REFUTABLE_PATTERN_IN_LET and recovers, never validating the
+// initializer, and this mirror does the same except that payload
+// bindings seed their real types — the scan's payload facts hold
+// regardless of refutability, so uses after the statement check instead
+// of cascading. A constructor over the only variant of its enum is
+// irrefutable and destructures like the kernel's record path: the
+// scrutinee must type as the same enum, an annotation must name it, and
+// payload bindings install permanently. Record constructors and other
+// pattern shapes stay gated for their own slices.
+#[allow(clippy::too_many_arguments)]
+fn str_plain_let_constructor_statement(
+    owner: &HirOwner<'_>,
+    pat: &sai_hir::patterns::Pat<'_>,
+    ty: Option<&Ty<'_>>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &mut StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let PatKind::Ctor { .. } = pat.kind else {
+        return Ok(None);
+    };
+    let Some(site) = inputs
+        .enum_pattern_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&pat.hir_id).cloned())
+    else {
+        return Ok(None);
+    };
+    // Record destructuring sites carry the `usize::MAX` marker — that
+    // slice is separate.
+    if site.variant == usize::MAX {
+        return Ok(None);
+    }
+    let variant_count = inputs
+        .enum_variant_counts
+        .borrow()
+        .as_ref()
+        .and_then(|counts| counts.get(&site.def).copied());
+    let mut diagnostics = Vec::new();
+    match variant_count {
+        Some(1) => {}
+        Some(_) => {
+            // Refutable — diagnose and recover like the kernel. The
+            // initializer is deliberately unchecked: the constructor
+            // can never match every value of its type, so the shape of
+            // the scrutinee no longer matters to the continuing body.
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                pat.span,
+                sai_diagnostics::Code::RefutablePatternInLet,
+                "refutable pattern in let".to_owned(),
+                "refutable pattern",
+            )?);
+            str_seed_enum_pattern_payloads(pat, site.def, inputs, str_bindings);
+            return Ok(Some(diagnostics));
+        }
+        None => return Ok(None),
+    }
+    // Single-variant irrefutable destructuring: an annotation must name
+    // the same enum, and the scrutinee must type as it.
+    if let Some(ty) = ty {
+        let annotated =
+            resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg);
+        if !matches!(
+            annotated,
+            Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def)) if def == site.def
+        ) {
+            return Ok(None);
+        }
+    }
+    let Some(enum_def) = str_enum_match_scrutinee_def(init, locals, inputs, call_signatures) else {
+        return Ok(None);
+    };
+    if enum_def != site.def {
+        return Ok(None);
+    }
+    str_seed_enum_pattern_payloads(pat, enum_def, inputs, str_bindings);
+    Ok(Some(diagnostics))
+}
+
+// Divergence scan for a `let`-`else` block, mirroring the kernel's
+// staging: a direct `return` statement or tail diverges outright; without
+// one, control-flow expressions (`if`/`loop`/`match`) make divergence
+// undecidable and gate, nested `let`-`else` statements gate (their inner
+// divergence is conditional), and nested blocks may only contain returns
+// and recursively clean blocks. A `return`/`break`/`continue` leaf in a
+// clean position diverges. `None` gates, `Some(false)` diagnoses
+// LET_ELSE_NOT_DIVERGING.
+fn str_let_else_divergence(block: &sai_hir::expressions::Block<'_>) -> Option<bool> {
+    let mut diverges = false;
+    for stmt in block.stmts {
+        if let sai_hir::expressions::StmtKind::Expr(expression) = stmt.kind
+            && matches!(expression.kind, ExprKind::Return(_))
+        {
+            diverges = true;
+        }
+    }
+    if let Some(tail) = block.tail
+        && matches!(tail.kind, ExprKind::Return(_))
+    {
+        diverges = true;
+    }
+    if diverges {
+        return Some(true);
+    }
+    let mut has_control_flow = false;
+    let mut has_diverging_leaf = false;
+    visit_block_expressions(block, &mut |expression| match expression.kind {
+        ExprKind::If { .. } | ExprKind::Loop { .. } | ExprKind::Match { .. } => {
+            has_control_flow = true;
+        }
+        ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => {
+            has_diverging_leaf = true;
+        }
+        _ => {}
+    });
+    fn nested_block_clean(block: &sai_hir::expressions::Block<'_>) -> bool {
+        for stmt in block.stmts {
+            match stmt.kind {
+                sai_hir::expressions::StmtKind::Let { els: Some(_), .. } => return false,
+                sai_hir::expressions::StmtKind::Expr(expression) => match expression.kind {
+                    ExprKind::Return(_) => {}
+                    ExprKind::Block(inner) => {
+                        if !nested_block_clean(inner) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        match block.tail {
+            None => true,
+            Some(tail) => match tail.kind {
+                ExprKind::Return(_) => true,
+                ExprKind::Block(inner) => nested_block_clean(inner),
+                _ => false,
+            },
+        }
+    }
+    let mut has_nested_let_else = false;
+    let mut has_unclean_nested_block = false;
+    fn scan_transparent(
+        expression: &HirExpr<'_>,
+        has_nested_let_else: &mut bool,
+        has_unclean_nested_block: &mut bool,
+    ) {
+        let ExprKind::Block(block) = expression.kind else {
+            return;
+        };
+        for stmt in block.stmts {
+            if matches!(
+                stmt.kind,
+                sai_hir::expressions::StmtKind::Let { els: Some(_), .. }
+            ) {
+                *has_nested_let_else = true;
+            }
+            if let sai_hir::expressions::StmtKind::Expr(inner) = stmt.kind {
+                scan_transparent(inner, has_nested_let_else, has_unclean_nested_block);
+            }
+        }
+        if let Some(tail) = block.tail {
+            scan_transparent(tail, has_nested_let_else, has_unclean_nested_block);
+        }
+        if !nested_block_clean(block) {
+            *has_unclean_nested_block = true;
+        }
+    }
+    for stmt in block.stmts {
+        if matches!(
+            stmt.kind,
+            sai_hir::expressions::StmtKind::Let { els: Some(_), .. }
+        ) {
+            has_nested_let_else = true;
+        }
+        if let sai_hir::expressions::StmtKind::Expr(expression) = stmt.kind {
+            scan_transparent(
+                expression,
+                &mut has_nested_let_else,
+                &mut has_unclean_nested_block,
+            );
+        }
+    }
+    if let Some(tail) = block.tail {
+        scan_transparent(
+            tail,
+            &mut has_nested_let_else,
+            &mut has_unclean_nested_block,
+        );
+    }
+    if has_control_flow || has_nested_let_else || has_unclean_nested_block {
+        return None;
+    }
+    Some(has_diverging_leaf)
+}
+
+// One `let Pattern = init else block` statement in a `Str` body. The
+// constructor pattern resolves through the scan's enum pattern sites
+// exactly like a single match arm: the scrutinee must type as the same
+// enum, arity mismatches diagnose, a constructor over the only variant
+// of its enum is irrefutable (diagnosed, not rejected), and payload
+// bindings install in the continuing scope since the pattern matched on
+// every path that reaches the next statement. Plain binding and wildcard
+// patterns are always irrefutable and diagnose like the kernel; other
+// non-constructor shapes stay gated. The else block must diverge —
+// control flow inside it makes divergence undecidable and gates
+// conservatively, matching the kernel's staging.
+#[allow(clippy::too_many_arguments)]
+fn str_let_else_statement(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    pat: &sai_hir::patterns::Pat<'_>,
+    ty: Option<&Ty<'_>>,
+    init: &HirExpr<'_>,
+    else_block: &sai_hir::expressions::Block<'_>,
+    locals: &LocalResolution,
+    str_bindings: &mut StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    break_ctx: bool,
+    frame: StrStmtLoopFrame,
+    frame_label: Option<Symbol>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if else_block.safety != sai_hir::Safety::Safe {
+        return Ok(None);
+    }
+    let mut diagnostics = Vec::new();
+    let irrefutable_pattern =
+        matches!(pat.kind, PatKind::Binding { sub: None, .. } | PatKind::Wild);
+    if irrefutable_pattern {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            pat.span,
+            sai_diagnostics::Code::LetElseIrrefutable,
+            "irrefutable pattern in let-else".to_owned(),
+            "irrefutable let-else pattern",
+        )?);
+    } else if !matches!(pat.kind, PatKind::Ctor { .. }) {
+        return Ok(None);
+    }
+
+    let mut ctor_site = None;
+    if let PatKind::Ctor { args, .. } = pat.kind {
+        let Some(site) = inputs
+            .enum_pattern_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&pat.hir_id).cloned())
+        else {
+            return Ok(None);
+        };
+        if site.variant == usize::MAX {
+            return Ok(None);
+        }
+        let Some(enum_def) = str_enum_match_scrutinee_def(init, locals, inputs, call_signatures)
+        else {
+            return Ok(None);
+        };
+        if enum_def != site.def {
+            return Ok(None);
+        }
+        // A constructor over the only variant of its enum cannot fail to
+        // match — the spec diagnoses instead of rejecting.
+        if inputs
+            .enum_variant_counts
+            .borrow()
+            .as_ref()
+            .is_some_and(|counts| counts.get(&site.def).is_some_and(|count| *count == 1))
+        {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                pat.span,
+                sai_diagnostics::Code::LetElseIrrefutable,
+                "irrefutable pattern in let-else".to_owned(),
+                "irrefutable let-else pattern",
+            )?);
+        }
+        // An annotation must name the same enum; anything else gates
+        // conservatively like the kernel's staging.
+        if let Some(ty) = ty {
+            let annotated =
+                resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg);
+            if !matches!(
+                annotated,
+                Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def)) if def == site.def
+            ) {
+                return Ok(None);
+            }
+        }
+        let arg_count = args.map(|args| args.len()).unwrap_or(0);
+        if site.record.is_none() && arg_count != site.payload.len() {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                pat.span,
+                sai_diagnostics::Code::PatternArityMismatch,
+                format!(
+                    "expected {} payload arguments, found {}",
+                    site.payload.len(),
+                    arg_count
+                ),
+                "pattern arity mismatch",
+            )?);
+        }
+        ctor_site = Some((enum_def, site));
+    }
+
+    let Some(diverges) = str_let_else_divergence(else_block) else {
+        return Ok(None);
+    };
+    if !diverges {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            pat.span,
+            sai_diagnostics::Code::LetElseNotDiverging,
+            "the else block of let-else does not diverge".to_owned(),
+            "non-diverging let-else",
+        )?);
+    }
+    // The else block's statements check like any unit block: returns
+    // validate against `Str` through the shared nested-return machinery,
+    // and `break`/`continue` validate against the enclosing frame.
+    let Some(mut else_diagnostics) = str_stmt_block_unit(
+        owner,
+        return_ty,
+        else_block,
+        locals,
+        str_bindings,
+        None,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        break_ctx,
+        frame,
+        frame_label,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut else_diagnostics);
+    // Payload bindings install permanently — the pattern matched on the
+    // path where execution continues. The seeding helper keys scalar
+    // families in the binding table and nominal shapes in the shared
+    // composite table exactly like match-arm payloads.
+    if let Some((enum_def, _)) = ctor_site {
+        str_seed_enum_pattern_payloads(pat, enum_def, inputs, str_bindings);
+    }
+    Ok(Some(diagnostics))
+}
+
 fn str_enum_match_statement(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -53089,8 +53676,78 @@ fn str_stmt_block_unit_with_bindings(
                 pat,
                 ty,
                 init,
+                els: Some(else_block),
+            } => {
+                let Some(mut let_else_diagnostics) = str_let_else_statement(
+                    owner,
+                    return_ty,
+                    pat,
+                    ty,
+                    init,
+                    else_block,
+                    locals,
+                    &mut inner_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    break_ctx,
+                    frame,
+                    frame_label,
+                    call_signatures,
+                )?
+                else {
+                    return Ok(None);
+                };
+                diagnostics.append(&mut let_else_diagnostics);
+            }
+            sai_hir::expressions::StmtKind::Let {
+                pat,
+                ty,
+                init,
                 els: None,
             } => {
+                if matches!(pat.kind, PatKind::Ctor { .. }) {
+                    let Some(mut ctor_diagnostics) = str_plain_let_constructor_statement(
+                        owner,
+                        pat,
+                        ty,
+                        init,
+                        locals,
+                        &mut inner_bindings,
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut ctor_diagnostics);
+                    continue;
+                }
+                if let PatKind::Tuple(patterns) = pat.kind {
+                    let Some(mut tuple_diagnostics) = str_tuple_let_statement(
+                        owner,
+                        pat,
+                        patterns,
+                        ty,
+                        init,
+                        locals,
+                        &mut inner_bindings,
+                        inputs,
+                        snapshot,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut tuple_diagnostics);
+                    continue;
+                }
                 // `Str` and scalar-primitive annotations pin the binding's
                 // family; a primitive also becomes the initializer's
                 // expected type.
