@@ -43963,23 +43963,8 @@ fn str_validate_enum_payload_pattern(
                 }
                 Ok(true)
             }
-            sai_ty::typeck::body::ConstructorFieldType::Str => {
-                if !matches!(literal, Lit::Str(_)) {
-                    let Some(found) = str_pattern_literal_name(literal) else {
-                        return Ok(false);
-                    };
-                    diagnostics.push(const_literal_diagnostic(
-                        owner.id,
-                        inputs,
-                        snapshot,
-                        pattern.span,
-                        sai_diagnostics::Code::TypeMismatch,
-                        format!("expected `Str`, found {found}"),
-                        "type mismatch",
-                    )?);
-                }
-                Ok(true)
-            }
+            // Literal payload patterns only check against primitive
+            // positions in the kernel; every other leaf gates.
             _ => Ok(false),
         },
         PatKind::Or(alternatives) => {
@@ -44294,86 +44279,225 @@ fn str_validate_enum_pattern(
     }
 }
 
-// Whether one payload subpattern matches every value of its leaf type.
-// Bindings and wildcards are irrefutable; literals and compound patterns
-// narrow the covered payload domain.
-fn str_enum_payload_pattern_is_irrefutable(pattern: &sai_hir::patterns::Pat<'_>) -> bool {
-    match pattern.kind {
-        PatKind::Wild | PatKind::Binding { sub: None, .. } => true,
-        PatKind::Binding { sub: Some(sub), .. } => str_enum_payload_pattern_is_irrefutable(sub),
-        PatKind::Or(alternatives) => alternatives
-            .iter()
-            .any(|alternative| str_enum_payload_pattern_is_irrefutable(alternative)),
-        _ => false,
-    }
+// One constructor pattern's coverage contribution, mirrored from the
+// kernel's enum match checker: literal payload positions constrain the
+// covered domain, except that a single bool-literal position whose
+// sibling positions all cover recovers coverage across arms through
+// the match's bool marks.
+struct StrEnumCtorCoverage {
+    variant: usize,
+    covers: bool,
+    bool_mark: Option<(usize, bool)>,
 }
 
-// Variants completely covered by one unguarded enum pattern. A
-// constructor with a literal or otherwise refutable payload does not
-// cover its whole variant domain.
-fn str_enum_pattern_covered_variants(
+// Analyze one constructor pattern. `None` means the pattern contributes
+// no coverage (missing site, wrong enum, unknown variant); the `Err`
+// case marks shapes the kernel gates — several literal positions,
+// literals in record-shaped constructors, and literals or nested
+// sub-patterns against non-primitive leaves — so the whole match keeps
+// the conservative gate instead of risking a wrong exhaustiveness
+// verdict.
+fn str_enum_ctor_coverage(
     pattern: &sai_hir::patterns::Pat<'_>,
     enum_def: sai_hir::DefId,
     inputs: &CurrentOwnerInputs,
-    variants: &mut HashSet<usize>,
-) {
-    match pattern.kind {
-        PatKind::Ctor { args, has_rest, .. } => {
-            let Some(site) = inputs
-                .enum_pattern_sites
-                .borrow()
-                .as_ref()
-                .and_then(|sites| sites.get(&pattern.hir_id).cloned())
-            else {
-                return;
-            };
-            if site.def != enum_def || site.variant == usize::MAX {
-                return;
-            }
-            let full_payload = if site.payload.is_empty() {
-                args.map(|args| args.is_empty()).unwrap_or(true)
-            } else if let Some(record) = site.record.as_ref() {
-                let Some(args) = args else {
-                    return;
-                };
-                let rest_covers = has_rest;
-                record.iter().enumerate().all(|(position, (_, _))| {
-                    let covered = args.iter().enumerate().any(|(arg_position, argument)| {
-                        let matches_position = argument
-                            .name
-                            .and_then(|name| {
-                                record
-                                    .iter()
-                                    .position(|(field_name, _)| *field_name == name.sym)
-                            })
-                            .map(|field_position| field_position == position)
-                            .unwrap_or(arg_position == position);
-                        matches_position && str_enum_payload_pattern_is_irrefutable(argument.pat)
-                    });
-                    covered || rest_covers
-                })
+) -> Result<Option<StrEnumCtorCoverage>, ()> {
+    let PatKind::Ctor { args, .. } = pattern.kind else {
+        return Ok(None);
+    };
+    let Some(site) = inputs
+        .enum_pattern_sites
+        .borrow()
+        .as_ref()
+        .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+    else {
+        return Ok(None);
+    };
+    if site.def != enum_def || site.variant == usize::MAX {
+        return Ok(None);
+    }
+    let mut literal_positions = 0usize;
+    let mut lit_checks: Vec<(usize, Lit<'_>)> = Vec::new();
+    if let Some(args) = args {
+        for (index, argument) in args.iter().enumerate() {
+            let leaf = if let Some(record) = site.record.as_ref() {
+                argument
+                    .name
+                    .and_then(|name| {
+                        record
+                            .iter()
+                            .find(|(field_name, _)| *field_name == name.sym)
+                    })
+                    .or_else(|| record.get(index))
+                    .map(|(_, leaf)| leaf)
             } else {
-                let Some(args) = args else {
-                    return;
-                };
-                ((has_rest && args.len() <= site.payload.len()) || args.len() == site.payload.len())
-                    && args
-                        .iter()
-                        .all(|argument| str_enum_payload_pattern_is_irrefutable(argument.pat))
+                site.payload.get(index)
             };
-            if full_payload {
-                variants.insert(site.variant);
+            let Some(leaf) = leaf else {
+                continue;
+            };
+            match argument.pat.kind {
+                PatKind::Wild => {}
+                PatKind::Lit(literal) => {
+                    // Literal payload patterns in record-shaped
+                    // constructors would need name-keyed bool coverage
+                    // recovery — gate like the kernel.
+                    if site.record.is_some() {
+                        return Err(());
+                    }
+                    literal_positions += 1;
+                    if literal_positions > 1 {
+                        return Err(());
+                    }
+                    if !matches!(
+                        leaf,
+                        sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                    ) {
+                        return Err(());
+                    }
+                    lit_checks.push((index, literal));
+                }
+                PatKind::Binding { sub, .. } => {
+                    if let Some(sub) = sub {
+                        match sub.kind {
+                            PatKind::Wild => {}
+                            PatKind::Lit(literal) => {
+                                if site.record.is_some() {
+                                    return Err(());
+                                }
+                                literal_positions += 1;
+                                if literal_positions > 1 {
+                                    return Err(());
+                                }
+                                if !matches!(
+                                    leaf,
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                                ) {
+                                    return Err(());
+                                }
+                                lit_checks.push((index, literal));
+                            }
+                            PatKind::Or(subs)
+                                if !subs.is_empty()
+                                    && subs.iter().all(|s| matches!(s.kind, PatKind::Lit(_))) =>
+                            {
+                                // Or-alternatives of literals constrain
+                                // coverage like the kernel, but only
+                                // in-place and `x @ lit` positions feed
+                                // the bool recovery marks.
+                                if site.record.is_some() {
+                                    return Err(());
+                                }
+                                literal_positions += 1;
+                                if literal_positions > 1 {
+                                    return Err(());
+                                }
+                                if !matches!(
+                                    leaf,
+                                    sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                                ) {
+                                    return Err(());
+                                }
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                _ => return Err(()),
             }
+        }
+    }
+    let covers = literal_positions == 0;
+    let bool_mark = if lit_checks.len() == 1 {
+        let (lit_index, literal) = lit_checks[0];
+        let others_cover = args.map(|args| {
+            args.iter().enumerate().all(|(index, argument)| {
+                index == lit_index
+                    || matches!(
+                        argument.pat.kind,
+                        PatKind::Wild
+                            | PatKind::Binding {
+                                mode: sai_hir::patterns::BindingMode::Value,
+                                sub: None,
+                                ..
+                            }
+                    )
+                    || matches!(
+                        argument.pat.kind,
+                        PatKind::Binding {
+                            mode: sai_hir::patterns::BindingMode::Value,
+                            sub: Some(sub),
+                            ..
+                        } if matches!(sub.kind, PatKind::Wild)
+                    )
+            })
+        });
+        if others_cover.unwrap_or(false)
+            && site.payload.get(lit_index).is_some_and(|leaf| {
+                *leaf
+                    == sai_ty::typeck::body::ConstructorFieldType::Primitive(
+                        sai_resolve::prelude::PrimTy::Bool,
+                    )
+            })
+        {
+            match literal {
+                Lit::Bool(value) => Some((lit_index, value)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(Some(StrEnumCtorCoverage {
+        variant: site.variant,
+        covers,
+        bool_mark,
+    }))
+}
+
+// Collect an arm pattern's covering variants and bool-literal marks.
+// Or-alternatives and binding sub-patterns recurse; coverage inside an
+// or-pattern never feeds the bool recovery exactly like the kernel.
+fn str_enum_collect_arm_coverage(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    enum_def: sai_hir::DefId,
+    inputs: &CurrentOwnerInputs,
+    in_or: bool,
+    variants: &mut HashSet<usize>,
+    bool_marks: &mut Vec<(usize, usize, bool)>,
+) -> Result<(), ()> {
+    match pattern.kind {
+        PatKind::Ctor { .. } => {
+            let Some(coverage) = str_enum_ctor_coverage(pattern, enum_def, inputs)? else {
+                return Ok(());
+            };
+            if coverage.covers {
+                variants.insert(coverage.variant);
+            }
+            if !in_or && let Some((position, value)) = coverage.bool_mark {
+                bool_marks.push((coverage.variant, position, value));
+            }
+            Ok(())
         }
         PatKind::Or(alternatives) => {
             for alternative in alternatives {
-                str_enum_pattern_covered_variants(alternative, enum_def, inputs, variants);
+                str_enum_collect_arm_coverage(
+                    alternative,
+                    enum_def,
+                    inputs,
+                    true,
+                    variants,
+                    bool_marks,
+                )?;
             }
+            Ok(())
         }
         PatKind::Binding { sub: Some(sub), .. } => {
-            str_enum_pattern_covered_variants(sub, enum_def, inputs, variants);
+            str_enum_collect_arm_coverage(sub, enum_def, inputs, in_or, variants, bool_marks)
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -44394,9 +44518,22 @@ fn str_enum_match_pattern_diagnostics(
     let mut diagnostics = Vec::new();
     let mut covered = HashSet::new();
     let mut catch_all = false;
+    let mut bool_lit_marks: HashMap<(usize, usize), [bool; 2]> = HashMap::new();
     for arm in arms {
         let mut arm_variants = HashSet::new();
-        str_enum_pattern_covered_variants(&arm.pat, enum_def, inputs, &mut arm_variants);
+        let mut arm_bool_marks = Vec::new();
+        if str_enum_collect_arm_coverage(
+            &arm.pat,
+            enum_def,
+            inputs,
+            false,
+            &mut arm_variants,
+            &mut arm_bool_marks,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
         if (catch_all
             || !arm_variants.is_empty()
                 && arm.guard.is_none()
@@ -44428,6 +44565,23 @@ fn str_enum_match_pattern_diagnostics(
         if arm.guard.is_none() {
             covered.extend(arm_variants);
             catch_all |= str_pat_is_catch_all(&arm.pat.kind);
+            for (variant, position, value) in arm_bool_marks {
+                let marks = bool_lit_marks.entry((variant, position)).or_default();
+                if value {
+                    marks[1] = true;
+                } else {
+                    marks[0] = true;
+                }
+            }
+        }
+    }
+    // Both boolean literals in the same payload position across the
+    // unguarded arms cover the variant's whole domain — cross-position
+    // recovery is the decision-tree analysis the kernel deliberately
+    // does not perform either.
+    for ((variant, _position), marks) in &bool_lit_marks {
+        if marks[0] && marks[1] {
+            covered.insert(*variant);
         }
     }
     if !catch_all

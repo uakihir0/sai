@@ -48628,6 +48628,14 @@ fn enum_matches_check_in_str_bodies() {
             "or-pattern-payload-binding",
             "enum E { A(I32), B(I32) }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x) | E.B(x) => if x == 1 {\n\"one\"\n} else {\n\"other\"\n},\n}\n}\n",
         ),
+        (
+            "bool-payload-domain",
+            "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(true) => \"t\",\nE.A(false) => \"f\",\nE.B => \"b\",\n}\n}\n",
+        ),
+        (
+            "bool-at-binding-domain",
+            "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x @ true) => \"t\",\nE.A(x @ false) => \"f\",\nE.B => \"b\",\n}\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48663,6 +48671,16 @@ fn enum_matches_check_in_str_bodies() {
         (
             "guarded-arm-not-exhaustive",
             "enum E { A, B }\npub fn f(e: E, n: I32) -> Str {\nmatch e {\nE.A if n == 1 => \"a\",\nE.B => \"b\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "single-bool-literal-not-exhaustive",
+            "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(true) => \"t\",\nE.B => \"b\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "int-literal-payload-not-exhaustive",
+            "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(1) => \"one\",\nE.B => \"b\",\n}\n}\n",
             "NON_EXHAUSTIVE_MATCH",
         ),
     ] {
