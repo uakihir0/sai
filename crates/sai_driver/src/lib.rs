@@ -46590,14 +46590,15 @@ fn check_function_str_local_block(
 
                 if let ExprKind::Lit(literal) = rhs.kind
                     && let Some(seed) = place_seed.as_ref()
+                    && place_resolved.is_none()
                 {
                     // A literal right side joins an unresolved literal
                     // variable as another constraint site — its range
                     // checks when the variable resolves. Once resolved,
-                    // a literal right side is the checker's Err.
-                    if place_resolved.is_some() {
-                        return Ok(None);
-                    }
+                    // the place is simply its concrete type: the literal
+                    // right side falls through to the ordinary scalar
+                    // assignment walk, which range-checks it exactly like
+                    // an annotated place.
                     if str_seed_same_kind(seed.literal, literal) {
                         str_seed_root(seed)
                             .sites
@@ -52436,17 +52437,16 @@ fn str_nested_local_assignment(
         .clone()
         .filter(|seed| matches!(seed.literal, Lit::Int { .. } | Lit::Float { .. }));
     let place_resolved = place_seed.as_ref().and_then(|seed| str_seed_resolved(seed));
-    if let Some(seed) = place_seed.as_ref() {
+    if let Some(seed) = place_seed.as_ref().filter(|_| place_resolved.is_none()) {
         // A literal right side joins an unresolved literal
         // variable as another constraint site — its range
         // checks when the variable resolves. Once resolved,
-        // the numeric recheck stays with the top-level walk.
+        // the place is simply its concrete type and falls
+        // through to the ordinary scalar walk below, exactly
+        // like the top-level assignment walk.
         let ExprKind::Lit(literal) = rhs.kind else {
             return Ok(None);
         };
-        if place_resolved.is_some() {
-            return Ok(None);
-        }
         if str_seed_same_kind(seed.literal, literal) {
             let Some(static_literal) = str_static_literal(literal) else {
                 return Ok(None);
@@ -52517,7 +52517,8 @@ fn str_nested_local_assignment(
             diagnostics.append(&mut mismatch_diagnostics);
             return Ok(Some(diagnostics));
         }
-        let expected_prim = str_family_prim(entry.family);
+        let effective_family = place_resolved.unwrap_or(entry.family);
+        let expected_prim = str_family_prim(effective_family);
         let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
             owner,
             return_ty,
@@ -52536,19 +52537,19 @@ fn str_nested_local_assignment(
             return Ok(None);
         };
         diagnostics.append(&mut rhs_diagnostics);
-        if str_array_family_element(entry.family).is_some()
+        if str_array_family_element(effective_family).is_some()
             || str_array_family_element(rhs_family).is_some()
         {
             return Ok(None);
         }
-        if rhs_family != entry.family && rhs_family != "`!`" {
+        if rhs_family != effective_family && rhs_family != "`!`" {
             diagnostics.push(const_literal_diagnostic(
                 owner.id,
                 inputs,
                 snapshot,
                 rhs.span,
                 sai_diagnostics::Code::TypeMismatch,
-                format!("expected {}, found {rhs_family}", entry.family),
+                format!("expected {}, found {rhs_family}", effective_family),
                 "type mismatch",
             )?);
         }
@@ -99517,7 +99518,7 @@ property "shared"() {}
             "pub fn assign_copy_sites() -> Str {\n    var n = 1\n    n = 300\n    let copy = n\n    let m: I8 = copy\n    \"a\"\n}\n",
             "pub fn assign_merge() -> Str {\n    var a = 1\n    var b = 2\n    a = b\n    let m: I8 = a\n    let k: I8 = b\n    \"a\"\n}\n",
             "pub fn assign_merge_mismatch() -> Str {\n    var a = 1\n    var f = 1.5\n    a = f\n    \"a\"\n}\n",
-            "pub fn assign_resolved_lit_gate() -> Str {\n    var n = 1\n    n = give()\n    n = 300\n    \"a\"\n}\n",
+            "pub fn assign_resolved_lit_range() -> Str {\n    var n = 1\n    n = give()\n    n = 300\n    \"a\"\n}\n",
             "pub fn assign_bool_group() -> Str {\n    var b = true\n    var flag = false\n    b = flag\n    \"a\"\n}\n",
             "pub fn assign_str_reassign() -> Str {\n    var s = \"a\"\n    s = \"b\"\n    \"a\"\n}\n",
             "pub fn assign_shift_merge_range() -> Str {\n    var n = 1\n    var big = 68719476736\n    n = big\n    let s = 1 << n\n    \"a\"\n}\n",
@@ -99650,6 +99651,11 @@ property "shared"() {}
                 Some("integer literal is out of range for `I8`"),
             ),
             (
+                20,
+                sai_diagnostics::Code::LiteralOutOfRange,
+                Some("integer literal is out of range for `I8`"),
+            ),
+            (
                 36,
                 sai_diagnostics::Code::TypeMismatch,
                 Some("expected `I8`, found `I16`"),
@@ -99770,7 +99776,7 @@ property "shared"() {}
                 "operator `%` is not defined for `F64`"
             );
         }
-        for index in [20, 40, 42, 43, 44, 45, 46, 50] {
+        for index in [40, 42, 43, 44, 45, 46, 50] {
             assert!(
                 matches!(
                     resolved.owners()[index]
