@@ -7246,6 +7246,7 @@ fn current_owner_inputs_from_prepared(input: &OwnedPhase1ModuleInput) -> Current
         partial_eq_nominals: std::cell::RefCell::new(None),
         tuple_field_projections: std::cell::RefCell::new(None),
         array_filled_sites: std::cell::RefCell::new(None),
+        receiver_call_signatures: std::cell::RefCell::new(None),
         receiver_method_signatures: std::cell::RefCell::new(None),
         foreign_record_scans: std::cell::RefCell::new(None),
         qualified_constructor_sites: std::cell::RefCell::new(None),
