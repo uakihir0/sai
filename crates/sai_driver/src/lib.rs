@@ -17300,6 +17300,7 @@ fn check_function_body_primitive_local_block(
     let mut constructor_sites: HashMap<HirId, sai_ty::typeck::body::RecordConstructorSite> =
         HashMap::new();
     let mut constructor_diagnostic_sites: HashMap<HirId, Vec<Diagnostic>> = HashMap::new();
+    let mut record_let_diagnostic_sites: HashMap<HirId, Vec<Diagnostic>> = HashMap::new();
     let mut constructor_record_names: HashMap<HirId, String> = HashMap::new();
     // Enum declarations: normalized enum name → unit variant names.
     // Payload-carrying variants stay unconstructible in this slice.
@@ -21442,7 +21443,12 @@ fn check_function_body_primitive_local_block(
                 }
                 // Fields the pattern does not cover must be diagnosed unless
                 // `..` covers them — declaration order follows the record
-                // scan's parse order like construction sites do.
+                // scan's parse order like construction sites do. The
+                // contiguous range from here on is also keyed per pattern
+                // for the `Str` walker, like constructor sites: primitive
+                // checking appends the scan-wide vector itself, but the
+                // walk's record destructuring owns the statement there.
+                let record_let_diagnostic_start = driver_diagnostics.len();
                 if !has_rest {
                     let mut missing_names = Vec::new();
                     for spelling in candidates {
@@ -21512,6 +21518,12 @@ fn check_function_body_primitive_local_block(
                     ) {
                         driver_diagnostics.push(diagnostic);
                     }
+                }
+                if driver_diagnostics.len() > record_let_diagnostic_start {
+                    record_let_diagnostic_sites.insert(
+                        pat.hir_id,
+                        driver_diagnostics[record_let_diagnostic_start..].to_vec(),
+                    );
                 }
                 enum_pattern_sites.insert(
                     pat.hir_id,
@@ -24298,6 +24310,11 @@ fn check_function_body_primitive_local_block(
         } else {
             Some(constructor_diagnostic_sites.clone())
         };
+    *inputs.record_let_diagnostic_sites.borrow_mut() = if record_let_diagnostic_sites.is_empty() {
+        None
+    } else {
+        Some(record_let_diagnostic_sites.clone())
+    };
     let unknown_self_fields = Some(&merged_unknown_fields);
     let self_field_projections = Some(&merged_fields);
     let str_self_field_projections = Some(&merged_str_fields);
@@ -48068,6 +48085,32 @@ fn check_function_str_local_block(
             diagnostics.append(&mut tuple_diagnostics);
             continue;
         }
+        if let PatKind::Slice {
+            before,
+            rest,
+            after,
+        } = pat.kind
+        {
+            let Some(mut slice_diagnostics) = str_slice_let_statement(
+                owner,
+                pat,
+                before,
+                &rest,
+                after,
+                ty,
+                init,
+                locals,
+                str_bindings,
+                inputs,
+                snapshot,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut slice_diagnostics);
+            continue;
+        }
         // `Str` and scalar-primitive annotations pin the binding's
         // family; a primitive also becomes the initializer's expected
         // type (`let n: I8 = 200` checks `200` against `I8`).
@@ -49760,6 +49803,64 @@ fn str_seed_tuple_pattern_element(
     }
 }
 
+// One `let [a, b] = arr` slice destructuring in a `Str` body (spec
+// 6.21.2). The initializer's exact composite shape must be an array —
+// anything else stays gated. Without a rest marker the pattern arity
+// must match the array length exactly; with one the prefix and suffix
+// must fit inside it, and violations diagnose PATTERN_ARITY_MISMATCH
+// like the kernel. Every prefix/suffix element binds the array's
+// element shape through the shared tuple-pattern seeding helper; named
+// rests (`rest @ ..`) stay gated with the length arithmetic they need,
+// and annotated destructurings gate for their own slice.
+fn str_slice_let_statement(
+    owner: &HirOwner<'_>,
+    pat: &sai_hir::patterns::Pat<'_>,
+    before: &[sai_hir::patterns::Pat<'_>],
+    rest: &Option<Option<&sai_hir::patterns::Pat<'_>>>,
+    after: &[sai_hir::patterns::Pat<'_>],
+    ty: Option<&Ty<'_>>,
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &mut StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if matches!(rest, Some(Some(_))) || ty.is_some() {
+        return Ok(None);
+    }
+    let Some(sai_ty::typeck::body::CompositeBindingShape::Array { elem, len }) =
+        str_composite_expression_shape(init, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    let mut diagnostics = Vec::new();
+    let total = before.len() + after.len();
+    let len = len as usize;
+    let arity_bad = if rest.is_some() {
+        total > len
+    } else {
+        total != len
+    };
+    if arity_bad {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            pat.span,
+            sai_diagnostics::Code::PatternArityMismatch,
+            format!("expected {len} elements, found {total}"),
+            "pattern arity mismatch",
+        )?);
+    }
+    for pattern in before.iter().chain(after.iter()) {
+        if !str_seed_tuple_pattern_element(pattern, elem.as_ref(), inputs, str_bindings) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(diagnostics))
+}
+
 // One `let (a, b) = init` tuple destructuring in a `Str` body (spec
 // 6.21.2). The initializer's exact composite shape must be a tuple —
 // anything else stays gated rather than risking a partial mismatch
@@ -49850,10 +49951,46 @@ fn str_plain_let_constructor_statement(
     else {
         return Ok(None);
     };
-    // Record destructuring sites carry the `usize::MAX` marker — that
-    // slice is separate.
+    // Record destructuring sites carry the `usize::MAX` marker. The
+    // record pattern is irrefutable, so the scrutinee must simply type
+    // as the same nominal — the scan already emitted any missing,
+    // duplicate, unknown, or unnamed field diagnostics — and the field
+    // bindings install permanently through the same payload seeding
+    // enum patterns use (the helper resolves record fields by name).
     if site.variant == usize::MAX {
-        return Ok(None);
+        if let Some(ty) = ty {
+            let annotated =
+                resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg);
+            if !matches!(
+                annotated,
+                Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(def)) if def == site.def
+            ) {
+                return Ok(None);
+            }
+        }
+        let Some(sai_ty::typeck::body::CompositeBindingShape::Nominal(init_def)) =
+            str_composite_expression_shape(init, locals, inputs, call_signatures)
+        else {
+            return Ok(None);
+        };
+        if init_def != site.def {
+            return Ok(None);
+        }
+        str_seed_enum_pattern_payloads(pat, site.def, inputs, str_bindings);
+        // Structural diagnostics the scan produced for this pattern —
+        // missing, duplicate, unknown, and unnamed fields — belong to
+        // the statement this walker owns: primitive checking would
+        // append the scan-wide vector itself, so replay the keyed copy
+        // here like constructor sites do.
+        let mut record_diagnostics = inputs
+            .record_let_diagnostic_sites
+            .borrow()
+            .as_ref()
+            .and_then(|sites| sites.get(&pat.hir_id).cloned())
+            .unwrap_or_default();
+        let mut diagnostics = Vec::new();
+        diagnostics.append(&mut record_diagnostics);
+        return Ok(Some(diagnostics));
     }
     let variant_count = inputs
         .enum_variant_counts
@@ -53746,6 +53883,32 @@ fn str_stmt_block_unit_with_bindings(
                         return Ok(None);
                     };
                     diagnostics.append(&mut tuple_diagnostics);
+                    continue;
+                }
+                if let PatKind::Slice {
+                    before,
+                    rest,
+                    after,
+                } = pat.kind
+                {
+                    let Some(mut slice_diagnostics) = str_slice_let_statement(
+                        owner,
+                        pat,
+                        before,
+                        &rest,
+                        after,
+                        ty,
+                        init,
+                        locals,
+                        &mut inner_bindings,
+                        inputs,
+                        snapshot,
+                        call_signatures,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    diagnostics.append(&mut slice_diagnostics);
                     continue;
                 }
                 // `Str` and scalar-primitive annotations pin the binding's
@@ -60846,6 +61009,13 @@ struct CurrentOwnerInputs {
     // leaf validation.
     record_constructor_diagnostic_sites:
         std::cell::RefCell<Option<HashMap<HirId, Vec<Diagnostic>>>>,
+    // Structural diagnostics produced while scanning a record
+    // destructuring pattern in plain `let` — keyed by the pattern's
+    // `HirId` like constructor sites, for the same reason: primitive
+    // checking appends the scan-wide vector itself, while the `Str`
+    // walker owns the statement and would otherwise lose missing,
+    // duplicate, unknown, and unnamed field facts.
+    record_let_diagnostic_sites: std::cell::RefCell<Option<HashMap<HirId, Vec<Diagnostic>>>>,
     record_type_defs: std::cell::RefCell<Option<HashMap<String, DefId>>>,
     // Whether this inputs instance's module scope binds `Str`. Module
     // bindings shadow the prelude, so constructor scans must not treat that
@@ -69969,6 +70139,7 @@ impl RootDatabase {
             const_path_sites: std::cell::RefCell::new(None),
             record_constructor_sites: std::cell::RefCell::new(None),
             record_constructor_diagnostic_sites: std::cell::RefCell::new(None),
+            record_let_diagnostic_sites: std::cell::RefCell::new(None),
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
             enum_record_variant_sites: std::cell::RefCell::new(None),
             enum_pattern_sites: std::cell::RefCell::new(None),

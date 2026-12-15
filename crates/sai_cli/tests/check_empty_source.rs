@@ -49289,3 +49289,165 @@ fn tuple_destructuring_checks_in_str_bodies() {
         "arity mismatch should diagnose without a gate: {stdout}"
     );
 }
+
+#[test]
+fn array_destructuring_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "basic",
+            "pub fn f(xs: Array<I32, 2>) -> Str {\nlet [a, b] = xs\nif a + b > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+        (
+            "rest-marker",
+            "pub fn f(xs: Array<I32, 3>) -> Str {\nlet [a, ..] = xs\n\"done\"\n}\n",
+        ),
+        (
+            "suffix",
+            "pub fn f(xs: Array<I32, 3>) -> Str {\nlet [a, .., z] = xs\n\"done\"\n}\n",
+        ),
+        (
+            "str-elements",
+            "pub fn f(xs: Array<Str, 2>) -> Str {\nlet [a, b] = xs\nb\n}\n",
+        ),
+        (
+            "copy-of-literal-array",
+            "pub fn f() -> Str {\nvar xs = [1, 2]\nlet [a, b] = xs\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-position",
+            "pub fn f(xs: Array<I32, 2>, c: Bool) -> Str {\nif c {\nlet [a, b] = xs\n\"got\"\n} else {\"other\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Arity violations diagnose like the kernel: exact length without a
+    // rest marker, prefix plus suffix fitting inside it with one.
+    for (label, source) in [
+        (
+            "short-without-rest",
+            "pub fn f(xs: Array<I32, 3>) -> Str {\nlet [a, b] = xs\n\"done\"\n}\n",
+        ),
+        (
+            "overflow-with-rest",
+            "pub fn f(xs: Array<I32, 2>) -> Str {\nlet [a, b, c, ..] = xs\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("PATTERN_ARITY_MISMATCH")
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose PATTERN_ARITY_MISMATCH without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn record_destructuring_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "basic",
+            "type P { x: I32, y: I32 }\npub fn f(p: P) -> Str {\nlet P(x: a, y: b) = p\nif a + b > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+        (
+            "str-field",
+            "type P { x: I32, s: Str }\npub fn f(p: P) -> Str {\nlet P(x: a, s: t) = p\nt\n}\n",
+        ),
+        (
+            "shorthand",
+            "type P { x: I32 }\npub fn f(p: P) -> Str {\nlet P(x) = p\n\"done\"\n}\n",
+        ),
+        (
+            "rest-marker",
+            "type P { x: I32, y: I32 }\npub fn f(p: P) -> Str {\nlet P(x: a, ..) = p\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Structural field diagnostics surface for the mirror exactly like
+    // the kernel: missing, unknown, and duplicate fields report rather
+    // than passing silently or gating.
+    for (label, source, code) in [
+        (
+            "missing-field",
+            "type P { x: I32, y: I32 }\npub fn f(p: P) -> Str {\nlet P(x: a) = p\n\"done\"\n}\n",
+            "MISSING_FIELD",
+        ),
+        (
+            "unknown-field",
+            "type P { x: I32 }\npub fn f(p: P) -> Str {\nlet P(z: a) = p\n\"done\"\n}\n",
+            "UNKNOWN_FIELD",
+        ),
+        (
+            "duplicate-field",
+            "type P { x: I32 }\npub fn f(p: P) -> Str {\nlet P(x: a, x: b) = p\n\"done\"\n}\n",
+            "DUPLICATE_FIELD",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose {code} without a gate: {stdout}"
+        );
+    }
+}
+#[test]
+fn destructuring_patterns_check_in_nested_str_positions() {
+    // Destructuring statements walk nested blocks exactly like top-level
+    // ones: loops, match arms, and conditional blocks all seed their
+    // bindings through the same machinery.
+    for (label, source) in [
+        (
+            "slice-in-while",
+            "pub fn f(xs: Array<I32, 2>) -> Str {\nvar i: USize = 0\nwhile i < 1 {\nlet [a, b] = xs\ni = i + 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-in-loop",
+            "pub fn f(t: (I32, Str)) -> Str {\nloop {\nlet (a, b) = t\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "record-in-match-arm",
+            "pub type P {\nx: I32,\n}\npub fn f(p: P, c: Bool) -> Str {\nmatch c {\ntrue => {\nlet P(x: a) = p\n\"got\"\n},\nfalse => \"none\",\n}\n}\n",
+        ),
+        (
+            "slice-in-if",
+            "pub fn f(xs: Array<I32, 2>, c: Bool) -> Str {\nif c {\nlet [a, b] = xs\n\"got\"\n} else {\n\"other\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Nested structural diagnostics diagnose exactly like top-level ones.
+    for (label, source, expected) in [
+        (
+            "slice-arity-in-while",
+            "pub fn f(xs: Array<I32, 2>) -> Str {\nvar i: USize = 0\nwhile i < 1 {\nlet [a, b, wrong] = xs\ni = i + 1\n}\n\"done\"\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "record-missing-in-loop",
+            "pub type P {\nx: I32,\ny: I32,\n}\npub fn f(p: P) -> Str {\nloop {\nlet P(x: a) = p\nbreak\n}\n\"done\"\n}\n",
+            "MISSING_FIELD",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains(expected),
+            "{label} should diagnose {expected}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+}
