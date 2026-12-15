@@ -59065,6 +59065,32 @@ fn collect_numeric_composite_use_constraints(
                 inputs,
             );
         }
+        // Range endpoints share one integer type. As with comparison
+        // operands, an exact endpoint constrains the other endpoint but
+        // the range's own type never propagates backwards.
+        if let ExprKind::Range { start, end, .. } = expression.kind {
+            for (operand, peer) in [(start, end), (end, start)] {
+                if let (Some(operand), Some(peer)) = (operand, peer)
+                    && let Some(primitive) = scan_exact_primitive_expression_type(
+                        peer,
+                        locals,
+                        inputs,
+                        primitive_binding_shapes,
+                        composite_bindings,
+                        call_signatures,
+                    )
+                {
+                    push_numeric_composite_use_constraint(
+                        &mut constraints,
+                        candidate_bindings,
+                        operand,
+                        &sai_ty::typeck::body::CompositeBindingShape::Primitive(primitive),
+                        locals,
+                        inputs,
+                    );
+                }
+            }
+        }
         if let ExprKind::Binary(operator, left, right) = expression.kind
             && peer_operand_constraint_binop(operator)
         {
