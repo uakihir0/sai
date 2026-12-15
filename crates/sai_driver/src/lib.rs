@@ -18761,12 +18761,12 @@ fn check_function_body_primitive_local_block(
                     // the binding too — `var p = make()` projects
                     // `p.x` like a constructed record does.
                     if let ExprKind::Call { .. } = init.kind {
-                        // A call returning an array seeds the binding's
-                        // composite shape exactly like a `.filled`
-                        // construction does — the signature's composite
-                        // output already carries the element identity, so
-                        // `let xs = make_arr()` iterates and indexes
-                        // exactly like an annotated binding.
+                        // A call returning an array or tuple seeds the
+                        // binding's composite shape exactly like an annotated
+                        // composite binding does — the signature's output
+                        // already carries the element identity, so
+                        // `let xs = make_arr()` iterates and indexes and
+                        // `let pair = make_pair()` projects leaf-wise.
                         if let Some(sai_ty::typeck::body::PrimitiveCallSignature {
                             output: sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape),
                             ..
@@ -18776,6 +18776,7 @@ fn check_function_body_primitive_local_block(
                             if matches!(
                                 shape,
                                 sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                                    | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
                             ) && !composite_initial_bindings.contains_key(&binding)
                             {
                                 composite_initial_bindings.insert(binding, shape.clone());
@@ -38647,7 +38648,7 @@ fn str_composite_expression_shape(
             };
             elements.get(index? as usize).cloned()
         }
-        // A direct array-returning call is already an exact
+        // A direct array-or-tuple-returning call is already an exact
         // shape at its expression site. Call arguments are validated by
         // the indexed-place walk before any consumer uses the shape.
         ExprKind::Call { base: None, .. } => {
@@ -38661,6 +38662,7 @@ fn str_composite_expression_shape(
             matches!(
                 shape,
                 sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                    | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
             )
             .then(|| shape.clone())
         }
@@ -39114,18 +39116,19 @@ fn str_indexed_place_index_diagnostics(
             Ok(Some(diagnostics))
         }
         ExprKind::Call { base: None, .. } => {
-            let is_array_output = matches!(
+            let is_composite_output = matches!(
                 call_signatures
                     .and_then(|signatures| signatures.get(&expr.hir_id))
                     .map(|signature| &signature.output),
                 Some(sai_ty::typeck::body::PrimitiveCallOutput::Composite(
                     sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                        | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
                 ))
             );
-            if !is_array_output {
+            if !is_composite_output {
                 return Ok(Some(Vec::new()));
             }
-            str_array_output_call_init(
+            str_composite_output_call_init(
                 owner,
                 return_ty,
                 expr,
@@ -39801,12 +39804,12 @@ fn str_call_argument_diagnostics(
     Ok(Some(diagnostics))
 }
 
-// Validate a call whose direct signature returns an array. The array
-// itself never enters the scalar-family walker; the body scan seeds the
-// binding's exact composite shape from the signature, while this helper
+// Validate a call whose direct signature returns an array or tuple. The
+// composite itself never enters the scalar-family walker; the body scan
+// seeds the binding's exact shape from the signature, while this helper
 // still checks the call exactly like a scalar-returning call.
 #[allow(clippy::too_many_arguments)]
-fn str_array_output_call_init(
+fn str_composite_output_call_init(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
     init: &HirExpr<'_>,
@@ -39836,6 +39839,7 @@ fn str_array_output_call_init(
         signature.output,
         sai_ty::typeck::body::PrimitiveCallOutput::Composite(
             sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
         )
     ) {
         return Ok(None);
@@ -44820,13 +44824,13 @@ fn check_function_str_local_block(
             );
             continue;
         }
-        // A call returning an array produces no scalar family, but the
-        // scan seeds the binding's exact composite output shape. Validate
-        // the call here so indexing, iteration, and copies of the result
-        // use that shape instead of falling back to the family mirror's
-        // composite-output gate.
+        // A call returning an array or tuple produces no scalar family,
+        // but the scan seeds the binding's exact composite output shape.
+        // Validate the call here so projections, iteration, and copies of
+        // the result use that shape instead of falling back to the family
+        // mirror's composite-output gate.
         if ty.is_none()
-            && let Some(mut call_diagnostics) = str_array_output_call_init(
+            && let Some(mut call_diagnostics) = str_composite_output_call_init(
                 owner,
                 return_ty,
                 init,
@@ -49200,11 +49204,11 @@ fn str_stmt_block_unit(
                     );
                     continue;
                 }
-                // An array-returning call seeds no scalar family, but the
-                // scan keys the binding's exact output shape. Validate the
-                // call here exactly like scalar-returning calls.
+                // An array-or-tuple-returning call seeds no scalar family,
+                // but the scan keys the binding's exact output shape.
+                // Validate the call here exactly like scalar-returning calls.
                 if ty.is_none()
-                    && let Some(mut call_diagnostics) = str_array_output_call_init(
+                    && let Some(mut call_diagnostics) = str_composite_output_call_init(
                         owner,
                         return_ty,
                         init,
@@ -49841,11 +49845,11 @@ fn str_loop_level_block(
                     );
                     continue;
                 }
-                // An array-returning call seeds no scalar family, but the
-                // scan keys the binding's exact output shape. Validate the
-                // call here exactly like scalar-returning calls.
+                // An array-or-tuple-returning call seeds no scalar family,
+                // but the scan keys the binding's exact output shape.
+                // Validate the call here exactly like scalar-returning calls.
                 if ty.is_none()
-                    && let Some(mut call_diagnostics) = str_array_output_call_init(
+                    && let Some(mut call_diagnostics) = str_composite_output_call_init(
                         owner,
                         return_ty,
                         init,
@@ -56119,6 +56123,7 @@ fn composite_shape_of_projection_expression(
             matches!(
                 shape,
                 sai_ty::typeck::body::CompositeBindingShape::Array { .. }
+                    | sai_ty::typeck::body::CompositeBindingShape::Tuple(_)
             )
             .then(|| shape.clone())
         }

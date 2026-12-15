@@ -46347,6 +46347,12 @@ fn direct_array_output_calls_check_in_str_bodies() {
             "expected `I32`, found a Bool literal",
         ),
         (
+            "bound-call-argument-type-mismatch",
+            "fn make(x: I32) -> (I32, Bool) {\n(x, true)\n}\npub fn f() -> Str {\nlet pair = make(true)\nvar x: I32 = pair.0\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
             "direct-call-arity-mismatch",
             "fn make(x: I32) -> Array<I32, 2> {\n[x, 2]\n}\npub fn f() -> Str {\nfor x in make() {\n}\n\"done\"\n}\n",
             "WRONG_ARGUMENT_COUNT",
@@ -46579,6 +46585,78 @@ fn scalar_composite_equality_checks_in_str_bodies() {
         assert!(
             !output.status.success(),
             "{label} should stay outside the scalar composite equality slice"
+        );
+    }
+}
+
+#[test]
+fn direct_tuple_output_calls_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "direct-scalar-projection",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nvar x: I32 = make().0\n\"done\"\n}\n",
+        ),
+        (
+            "direct-bool-projection-condition",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nif make().1 {\n\"yes\"\n} else {\n\"no\"\n}\n}\n",
+        ),
+        (
+            "bound-tuple-output-projection",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nlet pair = make()\nvar x: I32 = pair.0\n\"done\"\n}\n",
+        ),
+        (
+            "copied-tuple-output-equality",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nlet pair = make()\nlet copy = pair\nif pair == copy {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "direct-nested-tuple-projection",
+            "fn make() -> (I32, (Bool, Str)) {\n(1, (true, \"text\"))\n}\npub fn f() -> Str {\nvar flag: Bool = make().1.0\n\"done\"\n}\n",
+        ),
+        (
+            "direct-tuple-equality",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nif make() == make() {\n\"same\"\n} else {\n\"different\"\n}\n}\n",
+        ),
+        (
+            "nested-block-direct-projection",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f(flag: Bool) -> Str {\nif flag {\nvar x: I32 = make().0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "loop-direct-projection",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nloop {\nvar x: I32 = make().0\nbreak \"done\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, code, message) in [
+        (
+            "direct-call-argument-type-mismatch",
+            "fn make(x: I32) -> (I32, Bool) {\n(x, true)\n}\npub fn f() -> Str {\nvar x: I32 = make(true).0\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+            "expected `I32`, found a Bool literal",
+        ),
+        (
+            "direct-call-arity-mismatch",
+            "fn make(x: I32) -> (I32, Bool) {\n(x, true)\n}\npub fn f() -> Str {\nvar x: I32 = make().0\n\"done\"\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+            "function expects 1 argument but found 0",
+        ),
+        (
+            "direct-tuple-index-out-of-range",
+            "fn make() -> (I32, Bool) {\n(1, true)\n}\npub fn f() -> Str {\nvar x: I32 = make().2\n\"done\"\n}\n",
+            "TUPLE_INDEX_OUT_OF_RANGE",
+            "tuple index out of range",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code)
+                && stdout.contains(message)
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should report {message}: {stdout}"
         );
     }
 }
