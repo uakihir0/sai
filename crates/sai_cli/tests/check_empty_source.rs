@@ -49451,3 +49451,61 @@ fn destructuring_patterns_check_in_nested_str_positions() {
         );
     }
 }
+#[test]
+fn malformed_conditions_diagnose_instead_of_panicking() {
+    // A condition whose expression is missing entirely — half-typed code
+    // like `if ! {` or `if ; {` — parses to a zero-width error node. The
+    // green-tree builder rejected the then-empty CONDITION wrapper as an
+    // invariant violation, panicking the whole compile instead of
+    // reporting the syntax error. The builder now treats a lone
+    // zero-width error child like it does in `WorldRef`: valid missing
+    // syntax, diagnosed through the ordinary parse errors.
+    for (label, source) in [
+        (
+            "bang-in-if",
+            "pub fn f() -> Str {\nif ! {\n\"a\"\n} else {\n\"b\"\n}\n}\n",
+        ),
+        (
+            "bang-in-while",
+            "pub fn f() -> Str {\nwhile ! {\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "semicolon-condition",
+            "pub fn f() -> Str {\nif ; {\n\"a\"\n} else {\n\"b\"\n}\n}\n",
+        ),
+        (
+            "missing-before-else",
+            "pub fn f() -> Str {\nif else {\n\"b\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_ne!(
+            output.status.code(),
+            Some(101),
+            "{label} must not panic: {stderr}"
+        );
+        assert!(
+            !output.status.success(),
+            "{label} must diagnose the malformed condition: {stdout}"
+        );
+        assert!(
+            stdout.contains("EXPECTED_EXPRESSION"),
+            "{label} should report the missing expression: {stdout}"
+        );
+    }
+
+    // Well-formed conditions still parse and check.
+    let output = run_check(
+        "pub fn f(x: I32) -> Str {\nif x > 0 {\n\"a\"\n} else {\n\"b\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "well-formed conditions still check: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

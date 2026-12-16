@@ -602,6 +602,7 @@ fn empty_node_allowed(frame: &NodeFrame, is_root: bool) -> bool {
             .is_some_and(|node| node.kind() == SyntaxKind::ERROR && node.text_len().raw() == 0);
     frame.kind == SyntaxKind::ERROR
         || (frame.kind == SyntaxKind::WORLD_REF && empty_error_child)
+        || (frame.kind == SyntaxKind::CONDITION && empty_error_child)
         || (frame.kind == SyntaxKind::SOURCE_FILE && is_root)
 }
 
