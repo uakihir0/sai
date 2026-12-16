@@ -49110,3 +49110,182 @@ fn generic_enum_parameters_check_in_str_bodies() {
         );
     }
 }
+
+#[test]
+fn let_else_statements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "option-payload",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v) = x else {\nreturn \"none\"\n}\n\"some\"\n}\n",
+        ),
+        (
+            "payload-use-after",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v) = x else {\nreturn \"none\"\n}\nif v > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+        (
+            "unit-variant",
+            "enum E {\nA,\nB,\n}\npub fn f(e: E) -> Str {\nlet E.A = e else {\nreturn \"not-a\"\n}\n\"is-a\"\n}\n",
+        ),
+        (
+            "nested-block-position",
+            "pub fn f(x: Option<I32>, c: Bool) -> Str {\nif c {\nlet Option.Some(v) = x else {\nreturn \"none\"\n}\n\"nested\"\n} else {\"outer\"\n}\n}\n",
+        ),
+        (
+            "loop-break-divergence",
+            "pub fn f(x: Option<I32>) -> Str {\nvar y = x\nloop {\nlet Option.Some(v) = y else {\nbreak\n}\ny = Option.None\n}\n\"done\"\n}\n",
+        ),
+        (
+            "continue-divergence",
+            "pub fn f(x: Option<I32>) -> Str {\nvar y = x\nwhile true {\nlet Option.Some(v) = y else {\ncontinue\n}\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "bare-prelude-variant",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Some(v) = x else {\nreturn \"none\"\n}\n\"done\"\n}\n",
+        ),
+        (
+            "result-payload",
+            "pub fn f(r: Result<I32, Str>) -> Str {\nlet Result.Ok(v) = r else {\nreturn \"err\"\n}\n\"ok\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // let-else diagnostics mirror the kernel: non-diverging else blocks,
+    // irrefutable patterns, arity mismatches, and mistyped else returns
+    // all report rather than gate.
+    for (label, source, code) in [
+        (
+            "not-diverging",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v) = x else {\nvar q = 1\n}\n\"done\"\n}\n",
+            "LET_ELSE_NOT_DIVERGING",
+        ),
+        (
+            "irrefutable-wildcard",
+            "pub fn f(x: Option<I32>) -> Str {\nlet _ = x else {\nreturn \"none\"\n}\n\"done\"\n}\n",
+            "LET_ELSE_IRREFUTABLE",
+        ),
+        (
+            "irrefutable-single-variant",
+            "enum Only {\nOne(I32),\n}\npub fn f(x: Only) -> Str {\nlet Only.One(v) = x else {\nreturn \"none\"\n}\n\"done\"\n}\n",
+            "LET_ELSE_IRREFUTABLE",
+        ),
+        (
+            "arity-mismatch",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v, w) = x else {\nreturn \"none\"\n}\n\"done\"\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "else-return-type-mismatch",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v) = x else {\nreturn 5\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose {code} without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn plain_let_constructor_patterns_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "single-variant-destructure",
+            "enum Only {\nOne(I32),\n}\npub fn f(x: Only) -> Str {\nlet Only.One(v) = x\nif v > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+        (
+            "str-payload",
+            "enum Wrap {\nText(Str),\n}\npub fn f(x: Wrap) -> Str {\nlet Wrap.Text(t) = x\nt\n}\n",
+        ),
+        (
+            "nested-block-position",
+            "enum Only {\nOne(I32),\n}\npub fn f(x: Only, c: Bool) -> Str {\nif c {\nlet Only.One(v) = x\n\"got\"\n} else {\"other\"\n}\n}\n",
+        ),
+        (
+            "nominal-payload-match",
+            "enum Inner {\nA,\nB,\n}\nenum Outer {\nWrap(Inner),\n}\npub fn f(x: Outer) -> Str {\nlet Outer.Wrap(i) = x\nmatch i {\nInner.A => \"aye\",\nInner.B => \"bee\",\n}\n}\n",
+        ),
+        (
+            "nominal-payload-match-arm",
+            "enum Inner {\nA,\nB,\n}\nenum Outer {\nWrap(Inner),\nEmpty,\n}\npub fn f(x: Outer) -> Str {\nmatch x {\nOuter.Wrap(i) => match i {\nInner.A => \"aye\",\nInner.B => \"bee\",\n},\nOuter.Empty => \"empty\",\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A constructor over a multi-variant enum is refutable: the mirror
+    // diagnoses exactly like the kernel instead of gating, and payload
+    // uses after the statement do not cascade or mask the diagnostic.
+    for (label, source) in [
+        (
+            "refutable-option",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v) = x\n\"done\"\n}\n",
+        ),
+        (
+            "refutable-payload-use",
+            "pub fn f(x: Option<I32>) -> Str {\nlet Option.Some(v) = x\nif v > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("REFUTABLE_PATTERN_IN_LET")
+                && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose REFUTABLE_PATTERN_IN_LET without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn tuple_destructuring_checks_in_str_bodies() {
+    for (label, source) in [
+        (
+            "parameter-tuple",
+            "pub fn f(t: (I32, Str)) -> Str {\nlet (a, b) = t\nb\n}\n",
+        ),
+        (
+            "copy-tuple",
+            "pub fn f() -> Str {\nvar t = (1, \"x\")\nlet (a, b) = t\nb\n}\n",
+        ),
+        (
+            "arithmetic-use",
+            "pub fn f(t: (I32, I32)) -> Str {\nlet (a, b) = t\nif a + b > 0 {\n\"pos\"\n} else {\"neg\"\n}\n}\n",
+        ),
+        (
+            "wildcard-element",
+            "pub fn f(t: (I32, Str)) -> Str {\nlet (a, _) = t\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple",
+            "pub fn f(t: ((I32, I32), Str)) -> Str {\nlet ((a, b), c) = t\nc\n}\n",
+        ),
+        (
+            "nested-block-position",
+            "pub fn f(t: (I32, Str), c: Bool) -> Str {\nif c {\nlet (a, b) = t\nb\n} else {\"other\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // An arity mismatch diagnoses like the kernel instead of gating.
+    let output = run_check(
+        "pub fn f(t: (I32, I32)) -> Str {\nlet (a, b, c) = t\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("PATTERN_ARITY_MISMATCH") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "arity mismatch should diagnose without a gate: {stdout}"
+    );
+}
