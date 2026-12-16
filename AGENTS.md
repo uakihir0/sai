@@ -12,6 +12,12 @@
   `/tmp` directories can disappear during long-running sessions, so prefer
   stable paths under `$HOME/tmp` for long-lived target dirs, source archives,
   and rebase worktrees.
+- Never share one `CARGO_TARGET_DIR` between worktrees on different branches:
+  a validation build in a scratch worktree relinks `debug/sai` in place, so
+  probe programs silently run against the wrong branch's binary and every
+  feature probe reads as a false regression. Give each long-lived worktree
+  its own target dir, and rebuild the probe binary after any validation run
+  that shared one.
 
 ## Verification
 
