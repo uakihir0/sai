@@ -49032,3 +49032,81 @@ fn return_statements_check_inside_str_body_loops() {
         );
     }
 }
+
+#[test]
+fn generic_enum_parameters_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "unused-option-parameter",
+            "pub fn f(x: Option<I32>) -> Str {\n\"done\"\n}\n",
+        ),
+        (
+            "option-match",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => \"some\",\nOption.None => \"none\",\n}\n}\n",
+        ),
+        (
+            "result-match",
+            "pub fn f(r: Result<I32, Str>) -> Str {\nmatch r {\nResult.Ok(v) => \"ok\",\nResult.Err(e) => \"err\",\n}\n}\n",
+        ),
+        (
+            "payload-use-in-arm",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => {\nif v > 0 {\n\"pos\"\n} else {\"neg\"\n}\n},\nOption.None => \"none\",\n}\n}\n",
+        ),
+        (
+            "str-payload-as-arm-result",
+            "pub fn f(r: Result<I32, Str>) -> Str {\nmatch r {\nResult.Ok(v) => \"ok\",\nResult.Err(e) => e,\n}\n}\n",
+        ),
+        (
+            "if-let-option",
+            "pub fn f(x: Option<I32>) -> Str {\nif let Option.Some(v) = x {\n\"some\"\n} else {\"none\"\n}\n}\n",
+        ),
+        (
+            "while-let-option",
+            "pub fn f(x: Option<I32>) -> Str {\nwhile let Option.Some(v) = x {\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "literal-payload-patterns",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(0) => \"zero\",\nOption.Some(v) => \"other\",\nOption.None => \"none\",\n}\n}\n",
+        ),
+        (
+            "user-generic-enum",
+            "enum Option2<T> {\nSome2(T),\nNone2,\n}\npub fn f(x: Option2<I32>) -> Str {\nmatch x {\nOption2.Some2(v) => \"some\",\nOption2.None2 => \"none\",\n}\n}\n",
+        ),
+        (
+            "two-generic-parameters",
+            "pub fn f(x: Option<I32>, y: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => \"some\",\nOption.None => \"none\",\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Match diagnostics on generic parameters mirror the kernel: payload
+    // type mismatches, non-exhaustive matches, and unknown variants all
+    // report rather than gate.
+    for (label, source, code) in [
+        (
+            "payload-type-mismatch",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(true) => \"bad\",\nOption.Some(v) => \"other\",\nOption.None => \"none\",\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "non-exhaustive",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => \"some\",\n}\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "unknown-variant",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Missing => \"bad\",\nOption.None => \"none\",\n}\n}\n",
+            "UNKNOWN_VARIANT",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(code) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose {code} without a gate: {stdout}"
+        );
+    }
+}

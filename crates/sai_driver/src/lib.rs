@@ -8908,7 +8908,7 @@ fn check_function_body_shape_dispatch(
                 if let Some(family) = family {
                     families.push(Some(family));
                 } else if resolve_record_type_def(*parameter.ty, type_paths).is_some()
-                    || resolve_generic_record_instantiation(
+                    || resolve_generic_nominal_instantiation(
                         *parameter.ty,
                         type_paths,
                         symbols,
@@ -9056,7 +9056,7 @@ fn check_function_body_shape_dispatch(
         // return them.
         let nominal_parameter = matches!(parameter_direct, Some(FunctionDirectType::Record(_)))
             || resolve_record_type_def(*parameter.ty, type_paths).is_some()
-            || resolve_generic_record_instantiation(*parameter.ty, type_paths, symbols, inputs)
+            || resolve_generic_nominal_instantiation(*parameter.ty, type_paths, symbols, inputs)
                 .is_some();
         let array_parameter_families = str_array_parameter_type_families(
             *parameter.ty,
@@ -9360,14 +9360,14 @@ fn check_function_body_shape_dispatch(
             str_tuple_parameter_type_is_exact(*second.ty, type_paths, symbols, inputs, target_cfg);
         let first_admits = first_family.is_some()
             || resolve_record_type_def(*first.ty, type_paths).is_some()
-            || resolve_generic_record_instantiation(*first.ty, type_paths, symbols, inputs)
+            || resolve_generic_nominal_instantiation(*first.ty, type_paths, symbols, inputs)
                 .is_some()
             || first_str_array
             || first_opaque_array
             || first_exact_tuple;
         let second_admits = second_family.is_some()
             || resolve_record_type_def(*second.ty, type_paths).is_some()
-            || resolve_generic_record_instantiation(*second.ty, type_paths, symbols, inputs)
+            || resolve_generic_nominal_instantiation(*second.ty, type_paths, symbols, inputs)
                 .is_some()
             || second_str_array
             || second_opaque_array
@@ -17180,6 +17180,15 @@ fn check_function_body_primitive_local_block(
                             .insert(body_parameter.binding, (param_def, param_instantiation));
                     }
                     nominal_initial_bindings.insert(body_parameter.binding, def);
+                    // Keep the nominal identity in the exact composite
+                    // table too, like bare record parameters: enum
+                    // matches resolve the scrutinee's definition through
+                    // it, and tuple/array leaves can carry the parameter
+                    // without erasing it to an opaque scalar.
+                    composite_initial_bindings.insert(
+                        body_parameter.binding,
+                        sai_ty::typeck::body::CompositeBindingShape::Nominal(def),
+                    );
                     if let TyKind::Path(path) = parameter.ty.kind {
                         if path.root == PathRoot::Plain && path.segments.len() == 1 {
                             if let Ok(name) = symbols.resolve(path.segments[0].name.sym) {
