@@ -49509,3 +49509,36 @@ fn malformed_conditions_diagnose_instead_of_panicking() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn deep_arithmetic_chains_check_in_str_bodies() {
+    // Generated arithmetic chains nest binary operators hundreds of levels
+    // deep. The `-> Str` walker threads wide argument lists through layered
+    // helpers, so each level costs close to a hundred kilobytes of debug
+    // frame space — sixteen megabytes of compiler stack overflowed on a
+    // chain this size, crashing the whole check without diagnostics. The
+    // explicit compiler stack must keep generated programs compiling.
+    let terms = " + 1".repeat(300);
+    let output = run_check(
+        &format!("pub fn f() -> Str {{\nvar x = 1{terms}\n\"done\"\n}}\n"),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "a 300-term arithmetic chain should check:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = run_check(
+        &format!("pub fn f() -> I32 {{\nvar x = 1{terms}\nx\n}}\n"),
+        "",
+        &[],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "a 300-term arithmetic chain should check in a primitive body:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
