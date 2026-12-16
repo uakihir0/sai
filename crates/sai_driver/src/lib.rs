@@ -41577,7 +41577,7 @@ fn str_condition_operand_family(
     inputs: &CurrentOwnerInputs,
 ) -> Option<&'static str> {
     match expr.kind {
-        ExprKind::Lit(Lit::Str(_)) => Some("`Str`"),
+        ExprKind::Lit(Lit::Str(_)) | ExprKind::FormatString(_) => Some("`Str`"),
         ExprKind::Lit(literal) => str_scalar_family_name(literal),
         ExprKind::Field { .. } => str_self_field_projected_family(expr, inputs),
         // Array bindings carry only an element fact for indexing, not an
@@ -45754,8 +45754,10 @@ fn str_condition_operand(
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
 ) -> bool {
-    matches!(expr.kind, ExprKind::Lit(Lit::Str(_)))
-        || str_binding_path(expr, locals, str_bindings, inputs)
+    matches!(
+        expr.kind,
+        ExprKind::Lit(Lit::Str(_)) | ExprKind::FormatString(_)
+    ) || str_binding_path(expr, locals, str_bindings, inputs)
         || str_self_field_projected_family(expr, inputs) == Some("`Str`")
 }
 
