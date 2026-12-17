@@ -49819,6 +49819,34 @@ fn primitive_methods_check_in_str_bodies() {
             "multi-step-seeds",
             "pub fn f(x: I32) -> Str {\nvar a = x.abs()\nvar b = a + 1\nvar c = b.signum()\nvar d = c.abs()\n\"done\"\n}\n",
         ),
+        (
+            "if-expression-literal-join",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-literal-first",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\n0\n} else {\nx\n}\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-seeded-receiver",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-float-join",
+            "pub fn f(x: F64, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0.0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "match-expression-seeded-receiver",
+            "pub fn f(input: Option<I32>, fallback: I32) -> Str {\nvar y = match input {\nOption.Some(v) => fallback,\nOption.None => 0,\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "unary-neg-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = -x\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "block-tail-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = {\nx\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -49858,6 +49886,11 @@ fn primitive_methods_check_in_str_bodies() {
             "method-chain-bad-inner-args",
             "enum E { A(I32), B }\nimpl E {\npub fn scale(self: borrow Self, n: I32) -> I32 {\nmatch self {\nE.A(x) => x * n,\nE.B => 0,\n}\n}\n}\npub fn f(e: E, b: Bool) -> Str {\nvar y = e.scale(b).abs()\n\"done\"\n}\n",
             "TYPE_MISMATCH",
+        ),
+        (
+            "if-join-literal-out-of-range",
+            "pub fn f(x: I8, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n300\n}\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
         ),
         (
             "output-type-mismatch",
