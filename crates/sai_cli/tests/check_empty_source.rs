@@ -49867,6 +49867,14 @@ fn primitive_methods_check_in_str_bodies() {
             "copy-seeded-arithmetic-receiver",
             "pub fn f(x: I32) -> Str {\nvar y = x\nvar z = y + 1\nvar w = z.abs()\n\"done\"\n}\n",
         ),
+        (
+            "loop-break-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = loop {\nbreak x\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "loop-conditional-break-seeded-receiver",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = loop {\nif c {\nbreak x\n}\nbreak 0\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
