@@ -36493,6 +36493,7 @@ fn collect_primitive_method_receivers(
         inputs,
         symbols,
         type_paths,
+        str_bindings,
         receivers,
         &mut copies,
         scanned,
@@ -36528,6 +36529,7 @@ fn collect_primitive_method_receiver_level(
     inputs: &CurrentOwnerInputs,
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
+    str_bindings: &StrLocalBindings,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
     scanned: &mut HashSet<HirId>,
@@ -36556,6 +36558,22 @@ fn collect_primitive_method_receiver_level(
     // descent reaches each exactly once and the scanned set keeps the
     // recursion bounded on sharing.
     visit_block_expressions(block, &mut |expression| {
+        // An array `for` loop's item binding receives the iterated
+        // array's element primitive exactly like the walk-time loop
+        // walker seeds it — `for x in xs { x.abs() }` reads `xs`'s
+        // element. Range loops stay out: their item type comes from
+        // the endpoint inference the scan does not mirror.
+        if let ExprKind::Match {
+            scrutinee, arms, ..
+        } = expression.kind
+            && let Some(iterable) = str_for_loop_iterable(scrutinee)
+            && let Some((Some(item_binding), _, _)) = str_for_loop_user_body(arms)
+            && let Some(element_family) =
+                str_array_base_element_family(iterable, locals, str_bindings, inputs, None)
+            && let Some(prim) = str_family_prim(element_family)
+        {
+            receivers.insert(item_binding, prim);
+        }
         let nested = match expression.kind {
             ExprKind::Block(inner)
             | ExprKind::AsyncBlock { block: inner, .. }
@@ -36567,7 +36585,15 @@ fn collect_primitive_method_receiver_level(
         };
         if let Some(inner) = nested {
             collect_primitive_method_receiver_level(
-                inner, locals, inputs, symbols, type_paths, receivers, copies, scanned,
+                inner,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                str_bindings,
+                receivers,
+                copies,
+                scanned,
             );
         }
     });

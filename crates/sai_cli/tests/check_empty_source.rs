@@ -49699,6 +49699,18 @@ fn primitive_methods_check_in_str_bodies() {
             "tuple-field-receiver",
             "pub fn f(t: (I32, I32)) -> Str {\nvar y = t.0.abs()\n\"done\"\n}\n",
         ),
+        (
+            "for-loop-item-receiver",
+            "pub fn f(xs: Array<I32, 3>) -> Str {\nfor x in xs {\nvar y = x.abs()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "for-loop-item-chain",
+            "pub fn f(xs: Array<I32, 3>) -> Str {\nfor x in xs {\nvar y = x.abs().signum()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-for-loop-items",
+            "pub fn f(xss: Array<Array<I32, 2>, 2>) -> Str {\nfor xs in xss {\nfor x in xs {\nvar y = x.abs()\n}\n}\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
