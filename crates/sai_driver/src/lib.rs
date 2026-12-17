@@ -36523,6 +36523,52 @@ fn collect_primitive_method_receivers(
     }
 }
 
+// Seed one destructuring pattern's element bindings from the composite
+// shape the initializer resolves to. Tuple and slice patterns recurse
+// positionally; a leaf binding only registers when the shape bottomed
+// out at a primitive, so `Str` and nominal leaves stay out of the
+// primitive-method receiver overlay.
+fn collect_destructured_receiver_prims(
+    pat: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match (&pat.kind, shape) {
+        (PatKind::Binding { binding, sub, .. }, Shape::Primitive(prim)) => {
+            receivers.insert(*binding, *prim);
+            if let Some(sub) = sub {
+                collect_destructured_receiver_prims(sub, shape, receivers);
+            }
+        }
+        (PatKind::Binding { sub: Some(sub), .. }, _) => {
+            collect_destructured_receiver_prims(sub, shape, receivers);
+        }
+        (PatKind::Tuple(elements), Shape::Tuple(shapes)) if elements.len() == shapes.len() => {
+            for (element, element_shape) in elements.iter().zip(shapes.iter()) {
+                collect_destructured_receiver_prims(element, element_shape, receivers);
+            }
+        }
+        (
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+                ..
+            },
+            Shape::Array { elem, .. },
+        ) => {
+            for element in before.iter().chain(after.iter()) {
+                collect_destructured_receiver_prims(element, elem, receivers);
+            }
+            if let Some(Some(rest)) = rest {
+                collect_destructured_receiver_prims(rest, shape, receivers);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_primitive_method_receiver_level(
     block: &HirBlock<'_>,
     locals: &LocalResolution,
@@ -36538,18 +36584,26 @@ fn collect_primitive_method_receiver_level(
         return;
     }
     for statement in block.stmts {
-        if let StmtKind::Let { pat, ty, init, .. } = statement.kind
-            && let PatKind::Binding { binding, .. } = pat.kind
-        {
-            if let Some(ty) = ty {
-                if let Some(FunctionDirectType::Primitive(prim)) =
-                    resolve_function_direct_type(*ty, type_paths, symbols, inputs)
-                {
-                    receivers.insert(binding, prim);
+        if let StmtKind::Let { pat, ty, init, .. } = statement.kind {
+            if let PatKind::Binding { binding, .. } = pat.kind {
+                if let Some(ty) = ty {
+                    if let Some(FunctionDirectType::Primitive(prim)) =
+                        resolve_function_direct_type(*ty, type_paths, symbols, inputs)
+                    {
+                        receivers.insert(binding, prim);
+                    }
+                } else if let ExprKind::Path(path) = init.kind {
+                    if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
+                        copies.push((binding, source));
+                    }
                 }
-            } else if let ExprKind::Path(path) = init.kind {
-                if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
-                    copies.push((binding, source));
+            } else if ty.is_none() {
+                // Destructuring lets bind the composite's element
+                // primitives positionally — `let (a, b) = pair` reads
+                // the tuple shape exactly like the `pair.0` projection
+                // the receiver resolver already understands.
+                if let Some(shape) = str_composite_expression_shape(init, locals, inputs, None) {
+                    collect_destructured_receiver_prims(pat, &shape, receivers);
                 }
             }
         }
