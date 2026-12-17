@@ -49711,6 +49711,62 @@ fn primitive_methods_check_in_str_bodies() {
             "nested-for-loop-items",
             "pub fn f(xss: Array<Array<I32, 2>, 2>) -> Str {\nfor xs in xss {\nfor x in xs {\nvar y = x.abs()\n}\n}\n\"done\"\n}\n",
         ),
+        (
+            "tuple-destructured-receiver",
+            "pub fn f(p: (I32, I32)) -> Str {\nlet (a, b) = p\nvar y = a.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "mixed-tuple-destructured-float",
+            "pub fn f(p: (I32, F64)) -> Str {\nlet (a, b) = p\nvar y = b.sqrt()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-destructured",
+            "pub fn f(p: ((I32, I32), I32)) -> Str {\nlet ((a, b), c) = p\nvar y = a.abs() + c.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "array-destructured-receiver",
+            "pub fn f(arr: Array<I32, 2>) -> Str {\nlet [a, b] = arr\nvar z = a.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "destructured-copy-chain",
+            "pub fn f(p: (I32, I32)) -> Str {\nlet (a, b) = p\nlet c = a\nvar y = c.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "destructured-chain",
+            "pub fn f(p: (I32, I32)) -> Str {\nlet (a, b) = p\nvar y = a.abs().signum()\n\"done\"\n}\n",
+        ),
+        (
+            "match-payload-receiver",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => {\nvar y = v.abs()\n\"some\"\n},\nOption.None => \"none\",\n}\n}\n",
+        ),
+        (
+            "match-payload-chain",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => {\nvar y = v.abs().signum()\n\"some\"\n},\nOption.None => \"none\",\n}\n}\n",
+        ),
+        (
+            "custom-enum-variant-payloads",
+            "pub enum E {\nA(I32),\nB(F64),\n}\npub fn f(x: E) -> Str {\nmatch x {\nE.A(v) => {\nvar y = v.abs()\n\"int\"\n},\nE.B(f) => {\nvar z = f.sqrt()\n\"float\"\n},\n}\n}\n",
+        ),
+        (
+            "match-guard-payload",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) if v.abs() > 5 => \"big\",\nOption.Some(v) => \"small\",\nOption.None => \"none\",\n}\n}\n",
+        ),
+        (
+            "result-payload-receiver",
+            "pub fn f(x: Result<I32, Str>) -> Str {\nmatch x {\nResult.Ok(v) => {\nvar y = v.abs()\n\"ok\"\n},\nResult.Err(e) => \"err\",\n}\n}\n",
+        ),
+        (
+            "scrutinee-binding-inherits",
+            "pub fn f(x: I32) -> Str {\nmatch x {\nv => {\nvar y = v.abs()\n\"done\"\n},\n}\n}\n",
+        ),
+        (
+            "scrutinee-binding-copy-chain",
+            "pub fn f(x: I32) -> Str {\nlet c = x\nlet d = c\nmatch d {\nv => {\nvar y = v.abs()\n\"done\"\n},\n}\n}\n",
+        ),
+        (
+            "scrutinee-binding-guard",
+            "pub fn f(x: I32) -> Str {\nmatch x {\nv if v.abs() == 5 => \"five\",\n_ => \"other\",\n}\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -49734,6 +49790,16 @@ fn primitive_methods_check_in_str_bodies() {
         (
             "pow-wrong-arg-type",
             "pub fn f(x: I32, b: Bool) -> Str {\nvar y = x.pow(b)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "destructured-output-mismatch",
+            "pub fn f(p: (I32, I32)) -> Str {\nlet (a, b) = p\nvar y: U32 = a.abs()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "match-payload-output-mismatch",
+            "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => {\nvar y: U32 = v.abs()\n\"some\"\n},\nOption.None => \"none\",\n}\n}\n",
             "TYPE_MISMATCH",
         ),
         (

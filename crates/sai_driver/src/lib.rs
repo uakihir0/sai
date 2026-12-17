@@ -36487,6 +36487,7 @@ fn collect_primitive_method_receivers(
     scanned: &mut HashSet<HirId>,
 ) {
     let mut copies = Vec::new();
+    let mut scrutinee_inherits = Vec::new();
     collect_primitive_method_receiver_level(
         block,
         locals,
@@ -36496,13 +36497,16 @@ fn collect_primitive_method_receivers(
         str_bindings,
         receivers,
         &mut copies,
+        &mut scrutinee_inherits,
         scanned,
     );
-    // Copy chains resolve to a fixpoint: `let y = x` sees `x` whether
-    // the source is a parameter, an annotated `let`, or another copy.
+    // Copy chains and scrutinee bindings resolve to a fixpoint: `let
+    // y = x` sees `x` whether the source is a parameter, an annotated
+    // `let`, or another copy, and `match c { v => ... }` reads the
+    // scrutinee binding only after the copy that produced it landed.
     loop {
         let mut progress = false;
-        for (binding, source) in &copies {
+        for (binding, source) in copies.iter().chain(scrutinee_inherits.iter()) {
             if receivers.contains_key(binding) {
                 continue;
             }
@@ -36523,6 +36527,195 @@ fn collect_primitive_method_receivers(
     }
 }
 
+// Seed one destructuring pattern's element bindings from the composite
+// shape the initializer resolves to. Tuple and slice patterns recurse
+// positionally; a leaf binding only registers when the shape bottomed
+// out at a primitive, so `Str` and nominal leaves stay out of the
+// primitive-method receiver overlay.
+fn collect_destructured_receiver_prims(
+    pat: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match (&pat.kind, shape) {
+        (PatKind::Binding { binding, sub, .. }, Shape::Primitive(prim)) => {
+            receivers.insert(*binding, *prim);
+            if let Some(sub) = sub {
+                collect_destructured_receiver_prims(sub, shape, receivers);
+            }
+        }
+        (PatKind::Binding { sub: Some(sub), .. }, _) => {
+            collect_destructured_receiver_prims(sub, shape, receivers);
+        }
+        (PatKind::Tuple(elements), Shape::Tuple(shapes)) if elements.len() == shapes.len() => {
+            for (element, element_shape) in elements.iter().zip(shapes.iter()) {
+                collect_destructured_receiver_prims(element, element_shape, receivers);
+            }
+        }
+        (
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+                ..
+            },
+            Shape::Array { elem, .. },
+        ) => {
+            for element in before.iter().chain(after.iter()) {
+                collect_destructured_receiver_prims(element, elem, receivers);
+            }
+            if let Some(Some(rest)) = rest {
+                collect_destructured_receiver_prims(rest, shape, receivers);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Record one arm pattern's plain bindings as inheriting the scrutinee
+// binding's primitive, resolved later in the copy fixpoint once copy
+// chains leading to the scrutinee have landed.
+fn collect_scrutinee_binding_pattern_inherits(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    source: sai_hir::BindingId,
+    inherits: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
+) {
+    match pattern.kind {
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub: None,
+            ..
+        } => {
+            inherits.push((binding, source));
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_scrutinee_binding_pattern_inherits(alternative, source, inherits);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Seed a plain binding pattern with the scrutinee's primitive —
+// `match x { v => ... }` binds `v` at the scrutinee type, and nested
+// positions (`Some(v)` already carries the leaf) stay with the
+// constructor-path seeding. Tuple and slice subpatterns destructure
+// composite scrutinees the scan does not key here, so only the
+// top-level binding shape registers.
+fn collect_scrutinee_binding_pattern_prims(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    prim: sai_resolve::prelude::PrimTy,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) {
+    match pattern.kind {
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub: None,
+            ..
+        } => {
+            receivers.insert(binding, prim);
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_scrutinee_binding_pattern_prims(alternative, prim, receivers);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Seed primitive method receivers bound by constructor patterns —
+// `match x { Option.Some(v) => v.abs() }` — from the scan-keyed enum
+// pattern sites. The leaf payload types mirror what the arm walk seeds
+// into its live bindings, so primitive payloads index exactly like
+// parameters while nominal and composite leaves stay out of the
+// scalar overlay.
+fn collect_constructor_pattern_receiver_prims(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    inputs: &CurrentOwnerInputs,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) {
+    match pattern.kind {
+        PatKind::Ctor {
+            args: Some(args), ..
+        } => {
+            let Some(site) = inputs
+                .enum_pattern_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+            else {
+                return;
+            };
+            if let Some(record) = site.record.as_ref() {
+                for (position, argument) in args.iter().enumerate() {
+                    let field = argument
+                        .name
+                        .and_then(|name| {
+                            record
+                                .iter()
+                                .find(|(field_name, _)| *field_name == name.sym)
+                        })
+                        .or_else(|| record.get(position));
+                    let Some((_, leaf)) = field else {
+                        continue;
+                    };
+                    collect_payload_pattern_receiver_prims(argument.pat, leaf, inputs, receivers);
+                }
+            } else {
+                for (argument, leaf) in args.iter().zip(site.payload.iter()) {
+                    collect_payload_pattern_receiver_prims(argument.pat, leaf, inputs, receivers);
+                }
+            }
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_constructor_pattern_receiver_prims(alternative, inputs, receivers);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Seed one payload subpattern's primitive bindings from its leaf type,
+// recursing into nested constructor patterns through their own scan
+// sites exactly like the walk-time payload seeding does.
+fn collect_payload_pattern_receiver_prims(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    inputs: &CurrentOwnerInputs,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) {
+    match pattern.kind {
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub,
+            ..
+        } => {
+            if let sai_ty::typeck::body::ConstructorFieldType::Primitive(prim) = leaf {
+                receivers.insert(binding, *prim);
+            }
+            if let Some(sub) = sub {
+                collect_payload_pattern_receiver_prims(sub, leaf, inputs, receivers);
+            }
+        }
+        PatKind::Ctor { .. } => {
+            collect_constructor_pattern_receiver_prims(pattern, inputs, receivers);
+        }
+        PatKind::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_payload_pattern_receiver_prims(alternative, leaf, inputs, receivers);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_primitive_method_receiver_level(
     block: &HirBlock<'_>,
     locals: &LocalResolution,
@@ -36532,24 +36725,33 @@ fn collect_primitive_method_receiver_level(
     str_bindings: &StrLocalBindings,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
+    scrutinee_inherits: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
     scanned: &mut HashSet<HirId>,
 ) {
     if !scanned.insert(block.hir_id) {
         return;
     }
     for statement in block.stmts {
-        if let StmtKind::Let { pat, ty, init, .. } = statement.kind
-            && let PatKind::Binding { binding, .. } = pat.kind
-        {
-            if let Some(ty) = ty {
-                if let Some(FunctionDirectType::Primitive(prim)) =
-                    resolve_function_direct_type(*ty, type_paths, symbols, inputs)
-                {
-                    receivers.insert(binding, prim);
+        if let StmtKind::Let { pat, ty, init, .. } = statement.kind {
+            if let PatKind::Binding { binding, .. } = pat.kind {
+                if let Some(ty) = ty {
+                    if let Some(FunctionDirectType::Primitive(prim)) =
+                        resolve_function_direct_type(*ty, type_paths, symbols, inputs)
+                    {
+                        receivers.insert(binding, prim);
+                    }
+                } else if let ExprKind::Path(path) = init.kind {
+                    if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
+                        copies.push((binding, source));
+                    }
                 }
-            } else if let ExprKind::Path(path) = init.kind {
-                if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
-                    copies.push((binding, source));
+            } else if ty.is_none() {
+                // Destructuring lets bind the composite's element
+                // primitives positionally — `let (a, b) = pair` reads
+                // the tuple shape exactly like the `pair.0` projection
+                // the receiver resolver already understands.
+                if let Some(shape) = str_composite_expression_shape(init, locals, inputs, None) {
+                    collect_destructured_receiver_prims(pat, &shape, receivers);
                 }
             }
         }
@@ -36566,13 +36768,58 @@ fn collect_primitive_method_receiver_level(
         if let ExprKind::Match {
             scrutinee, arms, ..
         } = expression.kind
-            && let Some(iterable) = str_for_loop_iterable(scrutinee)
-            && let Some((Some(item_binding), _, _)) = str_for_loop_user_body(arms)
-            && let Some(element_family) =
-                str_array_base_element_family(iterable, locals, str_bindings, inputs, None)
-            && let Some(prim) = str_family_prim(element_family)
         {
-            receivers.insert(item_binding, prim);
+            if let Some(iterable) = str_for_loop_iterable(scrutinee)
+                && let Some((Some(item_binding), _, _)) = str_for_loop_user_body(arms)
+                && let Some(element_family) =
+                    str_array_base_element_family(iterable, locals, str_bindings, inputs, None)
+                && let Some(prim) = str_family_prim(element_family)
+            {
+                receivers.insert(item_binding, prim);
+            }
+            // Constructor-pattern payload bindings carry the scan-keyed
+            // leaf types — `Option.Some(v) => v.abs()` reads the same
+            // payload primitive the arm walk seeds live. Binding ids
+            // are unique to their arm, so the overlay fact cannot leak
+            // into a sibling scope.
+            // A plain binding pattern inherits the scrutinee's
+            // primitive — `match x { v => v.abs() }` — exactly like the
+            // walk-time arm seeding. The receiver resolver already
+            // understands paths, projections, indexes, and chains, so
+            // the scrutinee reads through the same overlay.
+            let scrutinee_path_binding = match scrutinee.kind {
+                ExprKind::Path(path) => resolved_plain_local_path_binding(path, locals, inputs),
+                _ => None,
+            };
+            let scrutinee_prim = if scrutinee_path_binding.is_none() {
+                primitive_method_receiver_prim(
+                    scrutinee,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    receivers,
+                    &HashMap::new(),
+                )
+            } else {
+                None
+            };
+            for arm in arms.iter() {
+                collect_constructor_pattern_receiver_prims(arm.pat, inputs, receivers);
+                if let Some(prim) = scrutinee_prim {
+                    collect_scrutinee_binding_pattern_prims(arm.pat, prim, receivers);
+                }
+                if let Some(source) = scrutinee_path_binding {
+                    collect_scrutinee_binding_pattern_inherits(arm.pat, source, scrutinee_inherits);
+                    if let Some(prim) = receivers.get(&source).copied().or_else(|| {
+                        str_bindings
+                            .get(&source)
+                            .filter(|entry| entry.literal.is_none())
+                            .and_then(|entry| str_family_prim(entry.family))
+                    }) {
+                        collect_scrutinee_binding_pattern_prims(arm.pat, prim, receivers);
+                    }
+                }
+            }
         }
         let nested = match expression.kind {
             ExprKind::Block(inner)
@@ -36593,6 +36840,7 @@ fn collect_primitive_method_receiver_level(
                 str_bindings,
                 receivers,
                 copies,
+                scrutinee_inherits,
                 scanned,
             );
         }
