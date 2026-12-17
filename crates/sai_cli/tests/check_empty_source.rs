@@ -49767,6 +49767,86 @@ fn primitive_methods_check_in_str_bodies() {
             "scrutinee-binding-guard",
             "pub fn f(x: I32) -> Str {\nmatch x {\nv if v.abs() == 5 => \"five\",\n_ => \"other\",\n}\n}\n",
         ),
+        (
+            "enum-method-primitive-chain",
+            "enum E { A(I32), B }\nimpl E {\npub fn value(self: borrow Self) -> I32 {\nmatch self {\nE.A(x) => x,\nE.B => 0,\n}\n}\n}\npub fn f(e: E) -> Str {\nvar y = e.value().abs()\n\"done\"\n}\n",
+        ),
+        (
+            "record-method-primitive-chain",
+            "type Counter { count: I32 }\nimpl Counter {\npub fn current(self: borrow Self) -> I32 {\nself.count\n}\n}\npub fn f(c: Counter) -> Str {\nvar y = c.current().abs()\n\"done\"\n}\n",
+        ),
+        (
+            "method-chain-of-chain",
+            "enum E { A(I32), B }\nimpl E {\npub fn value(self: borrow Self) -> I32 {\nmatch self {\nE.A(x) => x,\nE.B => 0,\n}\n}\n}\npub fn f(e: E) -> Str {\nvar y = e.value().abs().signum()\n\"done\"\n}\n",
+        ),
+        (
+            "method-chain-with-args",
+            "enum E { A(I32), B }\nimpl E {\npub fn scale(self: borrow Self, n: I32) -> I32 {\nmatch self {\nE.A(x) => x * n,\nE.B => 0,\n}\n}\n}\npub fn f(e: E) -> Str {\nvar y = e.scale(2).abs()\n\"done\"\n}\n",
+        ),
+        (
+            "open-seed-compound-method-in-if",
+            "pub fn f(v: I32) -> Str {\nvar total = 0\nif true {\ntotal += v.abs()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "open-seed-compound-arith-in-if",
+            "pub fn f(v: I32) -> Str {\nvar total = 0\nif true {\ntotal += v + 1\n}\n\"done\"\n}\n",
+        ),
+        (
+            "open-seed-compound-method-in-arm",
+            "pub fn f(input: Option<I32>) -> Str {\nvar total = 0\nmatch input {\nOption.Some(v) => {\ntotal += v.pow(2)\n},\nOption.None => {}\n}\n\"done\"\n}\n",
+        ),
+        (
+            "open-seed-compound-float-method",
+            "pub fn f(v: F64) -> Str {\nvar total = 0.0\nif true {\ntotal += v.sqrt()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "method-call-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs()\nvar z = y.signum()\n\"done\"\n}\n",
+        ),
+        (
+            "arith-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = x + 1\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "direct-call-seeded-receiver",
+            "pub fn g(x: I32) -> I32 {\nx\n}\npub fn f(x: I32) -> Str {\nvar y = g(x)\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "chain-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs().signum()\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "multi-step-seeds",
+            "pub fn f(x: I32) -> Str {\nvar a = x.abs()\nvar b = a + 1\nvar c = b.signum()\nvar d = c.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-literal-join",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-literal-first",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\n0\n} else {\nx\n}\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-seeded-receiver",
+            "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-float-join",
+            "pub fn f(x: F64, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0.0\n}\n\"done\"\n}\n",
+        ),
+        (
+            "match-expression-seeded-receiver",
+            "pub fn f(input: Option<I32>, fallback: I32) -> Str {\nvar y = match input {\nOption.Some(v) => fallback,\nOption.None => 0,\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "unary-neg-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = -x\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "block-tail-seeded-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = {\nx\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -49801,6 +49881,16 @@ fn primitive_methods_check_in_str_bodies() {
             "match-payload-output-mismatch",
             "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => {\nvar y: U32 = v.abs()\n\"some\"\n},\nOption.None => \"none\",\n}\n}\n",
             "TYPE_MISMATCH",
+        ),
+        (
+            "method-chain-bad-inner-args",
+            "enum E { A(I32), B }\nimpl E {\npub fn scale(self: borrow Self, n: I32) -> I32 {\nmatch self {\nE.A(x) => x * n,\nE.B => 0,\n}\n}\n}\npub fn f(e: E, b: Bool) -> Str {\nvar y = e.scale(b).abs()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "if-join-literal-out-of-range",
+            "pub fn f(x: I8, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n300\n}\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
         ),
         (
             "output-type-mismatch",

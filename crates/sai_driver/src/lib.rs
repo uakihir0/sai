@@ -35918,6 +35918,7 @@ fn str_method_call_signatures(
         symbols,
         type_paths,
         str_bindings,
+        call_signatures,
         &mut primitive_receivers,
         &mut primitive_scanned,
     );
@@ -36483,6 +36484,7 @@ fn collect_primitive_method_receivers(
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
     str_bindings: &StrLocalBindings,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -36495,6 +36497,7 @@ fn collect_primitive_method_receivers(
         symbols,
         type_paths,
         str_bindings,
+        call_signatures,
         receivers,
         &mut copies,
         &mut scrutinee_inherits,
@@ -36628,6 +36631,319 @@ fn collect_scrutinee_binding_pattern_prims(
     }
 }
 
+// Whether a method receiver position is itself a call link worth
+// recursing into — chained calls resolve through their own output
+// tables rather than the binding overlay.
+fn init_chain_receiver(base: &HirExpr<'_>) -> bool {
+    matches!(base.kind, ExprKind::Call { base: None, .. })
+}
+
+// Resolve a let initializer's definite primitive output at scan time:
+// signed direct and primitive-method calls key their output tables,
+// user-defined method calls read the nominal method index, and
+// arithmetic on overlay-known operands carries the operand primitive.
+// Anything flow-dependent — literal-seeded arithmetic, comparisons,
+// composite projections — stays out of the overlay exactly like the
+// scan's own scalar-inference boundaries.
+fn primitive_method_init_prim(
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    match init.kind {
+        ExprKind::Call {
+            callee, base: None, ..
+        } => {
+            if let Some(signature) = call_signatures.and_then(|calls| calls.get(&init.hir_id))
+                && let sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim) = signature.output
+            {
+                return Some(prim);
+            }
+            if let Some((_, output, _)) = str_nominal_receiver_method_signature(
+                init,
+                callee,
+                locals,
+                inputs,
+                symbols,
+                call_signatures,
+            ) && let sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim) = output
+            {
+                return Some(prim);
+            }
+            let ExprKind::Field {
+                base,
+                name,
+                args: None,
+            } = callee.kind
+            else {
+                return None;
+            };
+            // The receiver resolves through the overlay for paths and
+            // projections, while a chained-call receiver — `x.abs()`
+            // in `var y = x.abs().signum()` — carries its own definite
+            // method-table output.
+            let receiver_prim = if matches!(init_chain_receiver(base), true) {
+                primitive_method_init_prim(
+                    base,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                )?
+            } else {
+                primitive_method_receiver_prim(
+                    base,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    &HashMap::new(),
+                )?
+            };
+            let resolved = symbols.resolve(name.sym).ok()?;
+            let method = sai_syntax::normalize_identifier(resolved.as_ref());
+            let (_, output) = sai_ty::typeck::body::primitive_inherent_method_signature(
+                receiver_prim,
+                method.as_str(),
+            )?;
+            Some(output)
+        }
+        ExprKind::Binary(op, left, right)
+            if matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::WrapAdd
+                    | BinOp::WrapSub
+                    | BinOp::WrapMul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+            ) =>
+        {
+            let operand_prim = |operand: &HirExpr<'_>| {
+                primitive_method_receiver_prim(
+                    operand,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    &HashMap::new(),
+                )
+            };
+            // Numeric literals unify with the typed operand, so `x + 1`
+            // carries `x`'s primitive exactly like the kernel's integer
+            // inference. Two literals stay out — their type is the
+            // scan's own default-inference domain.
+            match (operand_prim(left), operand_prim(right)) {
+                (Some(left_prim), Some(right_prim)) if left_prim == right_prim => Some(left_prim),
+                (Some(prim), None) if matches!(right.kind, ExprKind::Lit(_)) => Some(prim),
+                (None, Some(prim)) if matches!(left.kind, ExprKind::Lit(_)) => Some(prim),
+                _ => None,
+            }
+        }
+        ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::TupleField { .. } => {
+            // Plain paths and projections resolve through the same
+            // overlay the receiver walker uses — copies have not
+            // necessarily landed yet, but parameters and annotated
+            // bindings key directly.
+            primitive_method_receiver_prim(
+                init,
+                locals,
+                str_bindings,
+                inputs,
+                symbols,
+                receivers,
+                &HashMap::new(),
+            )
+        }
+        ExprKind::Block(block) => primitive_method_branch_prim(
+            block,
+            locals,
+            str_bindings,
+            inputs,
+            symbols,
+            receivers,
+            call_signatures,
+        )
+        .and_then(|outcome| match outcome {
+            PrimitiveMethodBranch::Prim(prim) => Some(prim),
+            PrimitiveMethodBranch::OpenLiteral => None,
+        }),
+        ExprKind::Unary(UnOp::Neg | UnOp::BitNot, operand) => primitive_method_receiver_prim(
+            operand,
+            locals,
+            str_bindings,
+            inputs,
+            symbols,
+            receivers,
+            &HashMap::new(),
+        ),
+        ExprKind::If { then, els, .. } => {
+            // Branch outcomes join exactly like the kernel's literal
+            // unification: typed branches must agree and numeric
+            // literals stay open. A branch the scan cannot type keeps
+            // the seed out of the overlay rather than guessing.
+            let els = els?;
+            let else_outcome = match els.kind {
+                ExprKind::Block(block) => primitive_method_branch_prim(
+                    block,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ),
+                _ => primitive_method_branch_outcome(
+                    els,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ),
+            };
+            primitive_method_branch_join([
+                primitive_method_branch_prim(
+                    then,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ),
+                else_outcome,
+            ])
+        }
+        ExprKind::Match { arms, .. } => {
+            if arms.is_empty() {
+                return None;
+            }
+            primitive_method_branch_join(arms.iter().map(|arm| match arm.body.kind {
+                ExprKind::Block(block) => primitive_method_branch_prim(
+                    block,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ),
+                _ => primitive_method_branch_outcome(
+                    arm.body,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ),
+            }))
+        }
+        _ => None,
+    }
+}
+
+// One branch outcome in a scan-time join: a definite primitive, an
+// open numeric literal that unifies with whatever the other branches
+// carry, or nothing the overlay can represent.
+#[derive(Clone, Copy, PartialEq)]
+enum PrimitiveMethodBranch {
+    Prim(sai_resolve::prelude::PrimTy),
+    OpenLiteral,
+}
+
+// Join branch outcomes exactly like the kernel's literal unification:
+// one typed branch pins the join, several typed branches must agree,
+// and all-literal joins stay with the scan's own default inference.
+fn primitive_method_branch_join(
+    outcomes: impl IntoIterator<Item = Option<PrimitiveMethodBranch>>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    let mut pinned = None;
+    for outcome in outcomes {
+        match outcome? {
+            PrimitiveMethodBranch::OpenLiteral => {}
+            PrimitiveMethodBranch::Prim(prim) => match pinned {
+                None => pinned = Some(prim),
+                Some(existing) if existing == prim => {}
+                _ => return None,
+            },
+        }
+    }
+    pinned
+}
+
+// Resolve one branch tail expression: definite primitives key
+// directly, integer and float literals stay open for the join.
+#[allow(clippy::too_many_arguments)]
+fn primitive_method_branch_outcome(
+    expression: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<PrimitiveMethodBranch> {
+    if let ExprKind::Lit(literal) = expression.kind
+        && matches!(literal, Lit::Int { .. } | Lit::Float { .. })
+    {
+        return Some(PrimitiveMethodBranch::OpenLiteral);
+    }
+    primitive_method_init_prim(
+        expression,
+        locals,
+        str_bindings,
+        inputs,
+        symbols,
+        receivers,
+        call_signatures,
+    )
+    .map(PrimitiveMethodBranch::Prim)
+}
+
+// Resolve one branch block's tail expression primitive — branches
+// with their own statements stay out of the scan-time overlay, since
+// their bindings never indexed here.
+#[allow(clippy::too_many_arguments)]
+fn primitive_method_branch_prim(
+    block: &HirBlock<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<PrimitiveMethodBranch> {
+    if !block.stmts.is_empty() {
+        return None;
+    }
+    let tail = block.tail?;
+    primitive_method_branch_outcome(
+        tail,
+        locals,
+        str_bindings,
+        inputs,
+        symbols,
+        receivers,
+        call_signatures,
+    )
+}
+
 // Seed primitive method receivers bound by constructor patterns —
 // `match x { Option.Some(v) => v.abs() }` — from the scan-keyed enum
 // pattern sites. The leaf payload types mirror what the arm walk seeds
@@ -36723,6 +37039,7 @@ fn collect_primitive_method_receiver_level(
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
     str_bindings: &StrLocalBindings,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
     scrutinee_inherits: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
@@ -36744,6 +37061,16 @@ fn collect_primitive_method_receiver_level(
                     if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
                         copies.push((binding, source));
                     }
+                } else if let Some(prim) = primitive_method_init_prim(
+                    init,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ) {
+                    receivers.insert(binding, prim);
                 }
             } else if ty.is_none() {
                 // Destructuring lets bind the composite's element
@@ -36797,6 +37124,7 @@ fn collect_primitive_method_receiver_level(
                     locals,
                     str_bindings,
                     inputs,
+                    symbols,
                     receivers,
                     &HashMap::new(),
                 )
@@ -36838,6 +37166,7 @@ fn collect_primitive_method_receiver_level(
                 symbols,
                 type_paths,
                 str_bindings,
+                call_signatures,
                 receivers,
                 copies,
                 scrutinee_inherits,
@@ -36901,6 +37230,7 @@ fn index_primitive_method_call_sites(
                 locals,
                 str_bindings,
                 inputs,
+                symbols,
                 primitive_receivers,
                 calls,
             ) else {
@@ -36946,6 +37276,7 @@ fn primitive_method_receiver_prim(
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
     primitive_receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     calls: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
 ) -> Option<sai_resolve::prelude::PrimTy> {
@@ -36981,10 +37312,29 @@ fn primitive_method_receiver_prim(
                 _ => None,
             }
         }
-        ExprKind::Call { base: None, .. } => {
+        ExprKind::Call {
+            callee, base: None, ..
+        } => {
             match calls.get(&base.hir_id).map(|signature| &signature.output) {
                 Some(sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim)) => Some(*prim),
-                _ => None,
+                _ => {
+                    // A user-defined method call — `e.value().abs()` —
+                    // keys its output through the scan's nominal method
+                    // table exactly like the walk-time nominal call
+                    // validation does.
+                    str_nominal_receiver_method_signature(
+                        base,
+                        callee,
+                        locals,
+                        inputs,
+                        symbols,
+                        Some(calls),
+                    )
+                    .and_then(|(_, output, _)| match output {
+                        sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim) => Some(prim),
+                        _ => None,
+                    })
+                }
             }
         }
         _ => None,
@@ -42571,6 +42921,38 @@ fn str_nominal_method_call_diagnostics(
 // stay `None` — a scalar `match` initializer needs pattern checking the
 // `Str` walk cannot produce, so it gates.
 #[allow(clippy::too_many_arguments)]
+// The tail expression of a branch block that is exactly one bare
+// numeric literal — anything with statements or a computed tail is a
+// concrete branch, not an open literal.
+fn str_bare_numeric_literal_tail<'hir>(
+    block: &sai_hir::expressions::Block<'hir>,
+) -> Option<&'hir HirExpr<'hir>> {
+    if !block.stmts.is_empty() {
+        return None;
+    }
+    let tail = block.tail?;
+    if matches!(
+        tail.kind,
+        ExprKind::Lit(Lit::Int { .. }) | ExprKind::Lit(Lit::Float { .. })
+    ) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+// The same bare-literal detection for an else expression, which may
+// wrap its block one level deep.
+fn str_bare_numeric_literal_tail_expr<'hir>(
+    expr: &'hir HirExpr<'hir>,
+) -> Option<&'hir HirExpr<'hir>> {
+    match expr.kind {
+        ExprKind::Block(block) => str_bare_numeric_literal_tail(block),
+        ExprKind::Lit(Lit::Int { .. }) | ExprKind::Lit(Lit::Float { .. }) => Some(expr),
+        _ => None,
+    }
+}
+
 fn str_expr_family(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -43701,15 +44083,77 @@ fn str_expr_family(
             // A diverging branch yields `!`, which unifies with the other
             // branch's family — only a concrete disagreement reports.
             } else if then_family != else_family && then_family != "`!`" && else_family != "`!`" {
-                diagnostics.push(const_literal_diagnostic(
-                    owner.id,
-                    inputs,
-                    snapshot,
-                    els.span,
-                    sai_diagnostics::Code::TypeMismatch,
-                    format!("expected {then_family}, found {else_family}"),
-                    "type mismatch",
-                )?);
+                // An open numeric literal branch unifies with a concrete
+                // numeric branch exactly like the kernel: `if c { x }
+                // else { 0 }` with `x: I32` joins at `I32`, and the
+                // literal re-evaluates under that primitive so range
+                // errors report like the pinned path. Only a bare
+                // literal branch reconciles — a computed `I64` tail is
+                // a genuine disagreement.
+                let mut mismatch = true;
+                let mut joined_family = then_family;
+                for (literal_tail, typed_family) in [
+                    (str_bare_numeric_literal_tail(then), else_family),
+                    (str_bare_numeric_literal_tail_expr(els), then_family),
+                ] {
+                    if !mismatch {
+                        break;
+                    }
+                    let Some(tail) = literal_tail else {
+                        continue;
+                    };
+                    let Some(typed_prim) = str_family_prim(typed_family) else {
+                        continue;
+                    };
+                    let literal_compatible = match tail.kind {
+                        ExprKind::Lit(Lit::Int { .. }) => {
+                            sai_ty::typeck::literal::is_integer_primitive(typed_prim)
+                        }
+                        ExprKind::Lit(Lit::Float { .. }) => matches!(
+                            typed_prim,
+                            sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                        ),
+                        _ => false,
+                    };
+                    if !literal_compatible {
+                        continue;
+                    }
+                    let Some((repinned_family, mut repinned_diagnostics)) = str_expr_family(
+                        owner,
+                        return_ty,
+                        tail,
+                        locals,
+                        str_bindings,
+                        Some(typed_prim),
+                        type_paths,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        call_signatures,
+                    )?
+                    else {
+                        continue;
+                    };
+                    if repinned_family != typed_family {
+                        continue;
+                    }
+                    diagnostics.append(&mut repinned_diagnostics);
+                    joined_family = typed_family;
+                    mismatch = false;
+                }
+                if mismatch {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        els.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        format!("expected {then_family}, found {else_family}"),
+                        "type mismatch",
+                    )?);
+                }
+                return Ok(Some((joined_family, diagnostics)));
             }
             Ok(Some((
                 if then_family == "`!`" {
@@ -54179,7 +54623,54 @@ fn str_nested_local_compound_assignment(
             return Ok(Some(diagnostics));
         }
         if !matches!(rhs.kind, ExprKind::Path(_)) {
-            return Ok(None);
+            // Non-path right-hand sides — calls, arithmetic, method
+            // calls — carry a definite output family, so the open seed
+            // resolves against it exactly like a typed path would.
+            // Anything the family walk cannot type stays gated.
+            let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+                owner,
+                return_ty,
+                rhs,
+                locals,
+                str_bindings,
+                None,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut rhs_diagnostics);
+            let Some(rhs_prim) = str_family_prim(rhs_family) else {
+                return Ok(None);
+            };
+            let operator_accepts = if arithmetic {
+                sai_ty::typeck::literal::is_integer_primitive(rhs_prim)
+                    || matches!(
+                        rhs_prim,
+                        sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                    )
+            } else {
+                sai_ty::typeck::literal::is_integer_primitive(rhs_prim)
+            };
+            if !operator_accepts || !str_seed_accepts_family(seed.literal, rhs_family) {
+                return Ok(None);
+            }
+            str_seed_resolve(
+                owner,
+                seed,
+                rhs_family,
+                &mut diagnostics,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+            )?;
+            return Ok(Some(diagnostics));
         }
         let Some(rhs_entry) = str_binding_entry(rhs, locals, str_bindings, inputs) else {
             return Ok(None);
