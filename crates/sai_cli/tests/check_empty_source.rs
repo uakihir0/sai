@@ -49675,6 +49675,30 @@ fn primitive_methods_check_in_str_bodies() {
             "method-in-match-guard",
             "pub fn f(x: I32) -> Str {\nmatch x {\n_ if x.abs() > 3 => \"big\",\n_ => \"small\",\n}\n}\n",
         ),
+        (
+            "chained-method",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs().signum()\n\"done\"\n}\n",
+        ),
+        (
+            "triple-chain",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs().signum().abs()\n\"done\"\n}\n",
+        ),
+        (
+            "len-chain",
+            "pub fn f(s: Str) -> Str {\nvar y = s.len().pow(2)\n\"done\"\n}\n",
+        ),
+        (
+            "indexed-receiver",
+            "pub fn f(xs: Array<I32, 2>) -> Str {\nvar y = xs[0].abs()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-indexed-receiver",
+            "pub fn f(xss: Array<Array<I32, 2>, 2>) -> Str {\nvar y = xss[0][1].abs()\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-field-receiver",
+            "pub fn f(t: (I32, I32)) -> Str {\nvar y = t.0.abs()\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -49708,6 +49732,21 @@ fn primitive_methods_check_in_str_bodies() {
         (
             "count-ones-wrong-output",
             "pub fn f(x: I32) -> Str {\nvar y: I32 = x.count_ones()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "chain-inner-wrong-arg-type",
+            "pub fn f(x: I32, b: Bool) -> Str {\nvar y = x.pow(b).signum()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "chain-inner-wrong-arity",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs(1).signum()\n\"done\"\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "indexed-receiver-bad-index",
+            "pub fn f(xs: Array<I32, 2>, b: Bool) -> Str {\nvar y = xs[b].abs()\n\"done\"\n}\n",
             "TYPE_MISMATCH",
         ),
     ] {
