@@ -36493,6 +36493,7 @@ fn collect_primitive_method_receivers(
         inputs,
         symbols,
         type_paths,
+        str_bindings,
         receivers,
         &mut copies,
         scanned,
@@ -36528,6 +36529,7 @@ fn collect_primitive_method_receiver_level(
     inputs: &CurrentOwnerInputs,
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
+    str_bindings: &StrLocalBindings,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
     scanned: &mut HashSet<HirId>,
@@ -36556,6 +36558,22 @@ fn collect_primitive_method_receiver_level(
     // descent reaches each exactly once and the scanned set keeps the
     // recursion bounded on sharing.
     visit_block_expressions(block, &mut |expression| {
+        // An array `for` loop's item binding receives the iterated
+        // array's element primitive exactly like the walk-time loop
+        // walker seeds it — `for x in xs { x.abs() }` reads `xs`'s
+        // element. Range loops stay out: their item type comes from
+        // the endpoint inference the scan does not mirror.
+        if let ExprKind::Match {
+            scrutinee, arms, ..
+        } = expression.kind
+            && let Some(iterable) = str_for_loop_iterable(scrutinee)
+            && let Some((Some(item_binding), _, _)) = str_for_loop_user_body(arms)
+            && let Some(element_family) =
+                str_array_base_element_family(iterable, locals, str_bindings, inputs, None)
+            && let Some(prim) = str_family_prim(element_family)
+        {
+            receivers.insert(item_binding, prim);
+        }
         let nested = match expression.kind {
             ExprKind::Block(inner)
             | ExprKind::AsyncBlock { block: inner, .. }
@@ -36567,7 +36585,15 @@ fn collect_primitive_method_receiver_level(
         };
         if let Some(inner) = nested {
             collect_primitive_method_receiver_level(
-                inner, locals, inputs, symbols, type_paths, receivers, copies, scanned,
+                inner,
+                locals,
+                inputs,
+                symbols,
+                type_paths,
+                str_bindings,
+                receivers,
+                copies,
+                scanned,
             );
         }
     });
@@ -36594,70 +36620,127 @@ fn index_primitive_method_call_sites(
     primitive_receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
 ) {
-    visit_block_expressions(block, &mut |expression| {
-        let ExprKind::Call {
-            callee, base: None, ..
-        } = expression.kind
-        else {
-            return;
-        };
-        let ExprKind::Field {
-            base,
-            name,
-            args: None,
-        } = callee.kind
-        else {
-            return;
-        };
-        if !str_call_callee_is_method_syntax(
-            inputs.source.text(),
-            callee.span.range.end().to_usize(),
-        ) {
-            return;
-        }
-        if !matches!(base.kind, ExprKind::Path(_)) {
-            return;
-        }
-        let overlay_prim = if let ExprKind::Path(path) = base.kind {
-            resolved_plain_local_path_binding(path, locals, inputs)
-                .and_then(|binding| primitive_receivers.get(&binding).copied())
-        } else {
-            None
-        };
-        let Some(prim) = overlay_prim.or_else(|| {
-            let entry = str_binding_entry(base, locals, str_bindings, inputs)?;
-            // Literal seeds pin during the walk — the signature's
-            // output family must not guess a type the pin can still
-            // change — so only scan-time-fixed families index here.
-            if entry.literal.is_some() {
-                return None;
+    // Chain links key outward one pass at a time: `x.abs().signum()`
+    // indexes `signum` only once `abs` carries its signature, so the
+    // scan repeats until a pass adds nothing. Insertions are monotone
+    // over finitely many call sites, so the fixpoint is bounded by the
+    // longest chain in the body.
+    loop {
+        let before_pass = calls.len();
+        visit_block_expressions(block, &mut |expression| {
+            let ExprKind::Call {
+                callee, base: None, ..
+            } = expression.kind
+            else {
+                return;
+            };
+            let ExprKind::Field {
+                base,
+                name,
+                args: None,
+            } = callee.kind
+            else {
+                return;
+            };
+            if !str_call_callee_is_method_syntax(
+                inputs.source.text(),
+                callee.span.range.end().to_usize(),
+            ) {
+                return;
             }
-            str_family_prim(entry.family)
-        }) else {
-            return;
-        };
-        let Some(resolved) = symbols.resolve(name.sym).ok() else {
-            return;
-        };
-        let method = sai_syntax::normalize_identifier(resolved.as_ref());
-        let Some((parameters, output)) =
-            sai_ty::typeck::body::primitive_inherent_method_signature(prim, method.as_str())
-        else {
-            return;
-        };
-        calls
-            .entry(expression.hir_id)
-            .or_insert(sai_ty::typeck::body::PrimitiveCallSignature {
-                callee: callee.hir_id,
-                parameters: parameters
-                    .iter()
-                    .map(|parameter| {
-                        sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*parameter)
-                    })
-                    .collect(),
-                output: sai_ty::typeck::body::PrimitiveCallOutput::Primitive(output),
-            });
-    });
+            let Some(prim) = primitive_method_receiver_prim(
+                base,
+                locals,
+                str_bindings,
+                inputs,
+                primitive_receivers,
+                calls,
+            ) else {
+                return;
+            };
+            let Some(resolved) = symbols.resolve(name.sym).ok() else {
+                return;
+            };
+            let method = sai_syntax::normalize_identifier(resolved.as_ref());
+            let Some((parameters, output)) =
+                sai_ty::typeck::body::primitive_inherent_method_signature(prim, method.as_str())
+            else {
+                return;
+            };
+            calls.entry(expression.hir_id).or_insert(
+                sai_ty::typeck::body::PrimitiveCallSignature {
+                    callee: callee.hir_id,
+                    parameters: parameters
+                        .iter()
+                        .map(|parameter| {
+                            sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*parameter)
+                        })
+                        .collect(),
+                    output: sai_ty::typeck::body::PrimitiveCallOutput::Primitive(output),
+                },
+            );
+        });
+        if calls.len() == before_pass {
+            break;
+        }
+    }
+}
+
+// A primitive-method receiver's scan-time type: plain paths resolve
+// through the copy overlay or the walk-time binding families (skipping
+// literal seeds exactly like the kernel's own receiver gate), indexed
+// receivers read the array's element primitive, tuple projections read
+// the projected element, and a chain link reads the inner call's
+// signed output — `x.abs().signum()` keys `signum` off `abs`'s
+// primitive once the fixpoint signs the inner call.
+fn primitive_method_receiver_prim(
+    base: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    primitive_receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    calls: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    match base.kind {
+        ExprKind::Path(path) => {
+            let overlay_prim = resolved_plain_local_path_binding(path, locals, inputs)
+                .and_then(|binding| primitive_receivers.get(&binding).copied());
+            overlay_prim.or_else(|| {
+                let entry = str_binding_entry(base, locals, str_bindings, inputs)?;
+                // Literal seeds pin during the walk — the signature's
+                // output family must not guess a type the pin can still
+                // change — so only scan-time-fixed families index here.
+                if entry.literal.is_some() {
+                    return None;
+                }
+                str_family_prim(entry.family)
+            })
+        }
+        ExprKind::Index(array_base, _) => {
+            let element_family = str_array_base_element_family(
+                array_base,
+                locals,
+                str_bindings,
+                inputs,
+                Some(calls),
+            )?;
+            str_family_prim(element_family)
+        }
+        ExprKind::TupleField { .. } => {
+            let shape = str_tuple_projection_element_shape(base, locals, inputs, Some(calls))??;
+            match shape {
+                sai_ty::typeck::body::CompositeBindingShape::Primitive(prim) => Some(prim),
+                _ => None,
+            }
+        }
+        ExprKind::Call { base: None, .. } => {
+            match calls.get(&base.hir_id).map(|signature| &signature.output) {
+                Some(sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim)) => Some(*prim),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn is_const_scalar_expression_shape(
@@ -43502,9 +43585,41 @@ fn str_expr_family(
                     call_signatures,
                 )?
             };
-            let Some(diagnostics) = diagnostics else {
+            let Some(mut diagnostics) = diagnostics else {
                 return Ok(None);
             };
+            // A method receiver's interior validates recursively:
+            // chain links (`x.pow(b).signum()`) carry their own
+            // argument diagnostics and indexed or projected receivers
+            // (`xs[i].abs()`) their index checks. The scan already
+            // signed the outer call, so a shape the interior walk
+            // cannot evaluate adds nothing rather than gating the
+            // signed call.
+            if let ExprKind::Field {
+                base: receiver_base,
+                ..
+            } = callee.kind
+                && matches!(
+                    receiver_base.kind,
+                    ExprKind::Call { .. } | ExprKind::Index(..) | ExprKind::TupleField { .. }
+                )
+                && let Some((_, mut receiver_diagnostics)) = str_expr_family(
+                    owner,
+                    return_ty,
+                    receiver_base,
+                    locals,
+                    str_bindings,
+                    None,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    call_signatures,
+                )?
+            {
+                diagnostics.append(&mut receiver_diagnostics);
+            }
             Ok(Some((result_family, diagnostics)))
         }
         ExprKind::Block(block) => str_block_family(
