@@ -5,8 +5,14 @@ use std::io::{self, IsTerminal, Write};
 // builds keep large frames for those walkers, while Windows gives the
 // process main thread a much smaller stack than macOS and Linux. Run the
 // CLI on an explicit compiler stack so supported source shapes have the
-// same headroom on every platform.
-const COMPILER_STACK_SIZE: usize = 16 * 1024 * 1024;
+// same headroom on every platform. The `-> Str` body walker threads wide
+// argument lists through layered helpers, so a single binary-operator
+// nesting level costs close to a hundred kilobytes of debug frame space:
+// sixteen megabytes overflowed on a generated arithmetic chain of a few
+// hundred terms. Sixty-four keeps generated and handwritten programs
+// compiling on every platform; the reservation is virtual and commits
+// lazily, so smaller programs pay nothing for it.
+const COMPILER_STACK_SIZE: usize = 64 * 1024 * 1024;
 
 fn main() {
     let worker = match std::thread::Builder::new()
