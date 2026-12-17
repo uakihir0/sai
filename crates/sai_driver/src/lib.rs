@@ -36797,6 +36797,7 @@ fn collect_primitive_method_receiver_level(
                     locals,
                     str_bindings,
                     inputs,
+                    symbols,
                     receivers,
                     &HashMap::new(),
                 )
@@ -36901,6 +36902,7 @@ fn index_primitive_method_call_sites(
                 locals,
                 str_bindings,
                 inputs,
+                symbols,
                 primitive_receivers,
                 calls,
             ) else {
@@ -36946,6 +36948,7 @@ fn primitive_method_receiver_prim(
     locals: &LocalResolution,
     str_bindings: &StrLocalBindings,
     inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
     primitive_receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     calls: &HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
 ) -> Option<sai_resolve::prelude::PrimTy> {
@@ -36981,10 +36984,29 @@ fn primitive_method_receiver_prim(
                 _ => None,
             }
         }
-        ExprKind::Call { base: None, .. } => {
+        ExprKind::Call {
+            callee, base: None, ..
+        } => {
             match calls.get(&base.hir_id).map(|signature| &signature.output) {
                 Some(sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim)) => Some(*prim),
-                _ => None,
+                _ => {
+                    // A user-defined method call — `e.value().abs()` —
+                    // keys its output through the scan's nominal method
+                    // table exactly like the walk-time nominal call
+                    // validation does.
+                    str_nominal_receiver_method_signature(
+                        base,
+                        callee,
+                        locals,
+                        inputs,
+                        symbols,
+                        Some(calls),
+                    )
+                    .and_then(|(_, output, _)| match output {
+                        sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim) => Some(prim),
+                        _ => None,
+                    })
+                }
             }
         }
         _ => None,
@@ -54179,7 +54201,54 @@ fn str_nested_local_compound_assignment(
             return Ok(Some(diagnostics));
         }
         if !matches!(rhs.kind, ExprKind::Path(_)) {
-            return Ok(None);
+            // Non-path right-hand sides — calls, arithmetic, method
+            // calls — carry a definite output family, so the open seed
+            // resolves against it exactly like a typed path would.
+            // Anything the family walk cannot type stays gated.
+            let Some((rhs_family, mut rhs_diagnostics)) = str_expr_family(
+                owner,
+                return_ty,
+                rhs,
+                locals,
+                str_bindings,
+                None,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut rhs_diagnostics);
+            let Some(rhs_prim) = str_family_prim(rhs_family) else {
+                return Ok(None);
+            };
+            let operator_accepts = if arithmetic {
+                sai_ty::typeck::literal::is_integer_primitive(rhs_prim)
+                    || matches!(
+                        rhs_prim,
+                        sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                    )
+            } else {
+                sai_ty::typeck::literal::is_integer_primitive(rhs_prim)
+            };
+            if !operator_accepts || !str_seed_accepts_family(seed.literal, rhs_family) {
+                return Ok(None);
+            }
+            str_seed_resolve(
+                owner,
+                seed,
+                rhs_family,
+                &mut diagnostics,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+            )?;
+            return Ok(Some(diagnostics));
         }
         let Some(rhs_entry) = str_binding_entry(rhs, locals, str_bindings, inputs) else {
             return Ok(None);

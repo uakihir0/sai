@@ -49767,6 +49767,22 @@ fn primitive_methods_check_in_str_bodies() {
             "scrutinee-binding-guard",
             "pub fn f(x: I32) -> Str {\nmatch x {\nv if v.abs() == 5 => \"five\",\n_ => \"other\",\n}\n}\n",
         ),
+        (
+            "enum-method-primitive-chain",
+            "enum E { A(I32), B }\nimpl E {\npub fn value(self: borrow Self) -> I32 {\nmatch self {\nE.A(x) => x,\nE.B => 0,\n}\n}\n}\npub fn f(e: E) -> Str {\nvar y = e.value().abs()\n\"done\"\n}\n",
+        ),
+        (
+            "record-method-primitive-chain",
+            "type Counter { count: I32 }\nimpl Counter {\npub fn current(self: borrow Self) -> I32 {\nself.count\n}\n}\npub fn f(c: Counter) -> Str {\nvar y = c.current().abs()\n\"done\"\n}\n",
+        ),
+        (
+            "method-chain-of-chain",
+            "enum E { A(I32), B }\nimpl E {\npub fn value(self: borrow Self) -> I32 {\nmatch self {\nE.A(x) => x,\nE.B => 0,\n}\n}\n}\npub fn f(e: E) -> Str {\nvar y = e.value().abs().signum()\n\"done\"\n}\n",
+        ),
+        (
+            "method-chain-with-args",
+            "enum E { A(I32), B }\nimpl E {\npub fn scale(self: borrow Self, n: I32) -> I32 {\nmatch self {\nE.A(x) => x * n,\nE.B => 0,\n}\n}\n}\npub fn f(e: E) -> Str {\nvar y = e.scale(2).abs()\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -49800,6 +49816,11 @@ fn primitive_methods_check_in_str_bodies() {
         (
             "match-payload-output-mismatch",
             "pub fn f(x: Option<I32>) -> Str {\nmatch x {\nOption.Some(v) => {\nvar y: U32 = v.abs()\n\"some\"\n},\nOption.None => \"none\",\n}\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "method-chain-bad-inner-args",
+            "enum E { A(I32), B }\nimpl E {\npub fn scale(self: borrow Self, n: I32) -> I32 {\nmatch self {\nE.A(x) => x * n,\nE.B => 0,\n}\n}\n}\npub fn f(e: E, b: Bool) -> Str {\nvar y = e.scale(b).abs()\n\"done\"\n}\n",
             "TYPE_MISMATCH",
         ),
         (
