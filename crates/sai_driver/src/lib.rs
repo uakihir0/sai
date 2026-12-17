@@ -36490,41 +36490,55 @@ fn collect_primitive_method_receivers(
 ) {
     let mut copies = Vec::new();
     let mut scrutinee_inherits = Vec::new();
-    collect_primitive_method_receiver_level(
-        block,
-        locals,
-        inputs,
-        symbols,
-        type_paths,
-        str_bindings,
-        call_signatures,
-        receivers,
-        &mut copies,
-        &mut scrutinee_inherits,
-        scanned,
-    );
-    // Copy chains and scrutinee bindings resolve to a fixpoint: `let
-    // y = x` sees `x` whether the source is a parameter, an annotated
-    // `let`, or another copy, and `match c { v => ... }` reads the
-    // scrutinee binding only after the copy that produced it landed.
+    // The level walk, the copy/scrutinee inheritance, and initializer
+    // resolution feed each other: an initializer reading a copy —
+    // `var y = x; var z = y + 1` — only resolves once the copy chain
+    // lands, and copies of computed seeds land only after the walk
+    // keys them. Keys grow monotonically over finitely many bindings,
+    // so alternating the walk with the inheritance pass converges.
     loop {
-        let mut progress = false;
-        for (binding, source) in copies.iter().chain(scrutinee_inherits.iter()) {
-            if receivers.contains_key(binding) {
-                continue;
+        let before = receivers.len();
+        scanned.clear();
+        collect_primitive_method_receiver_level(
+            block,
+            locals,
+            inputs,
+            symbols,
+            type_paths,
+            str_bindings,
+            call_signatures,
+            receivers,
+            &mut copies,
+            &mut scrutinee_inherits,
+            scanned,
+        );
+        // Copy chains and scrutinee bindings resolve to a fixpoint:
+        // `let y = x` sees `x` whether the source is a parameter, an
+        // annotated `let`, or another copy, and `match c { v => ... }`
+        // reads the scrutinee binding only after the copy that
+        // produced it landed.
+        loop {
+            let mut progress = false;
+            for (binding, source) in copies.iter().chain(scrutinee_inherits.iter()) {
+                if receivers.contains_key(binding) {
+                    continue;
+                }
+                let inherited = receivers.get(source).copied().or_else(|| {
+                    str_bindings
+                        .get(source)
+                        .filter(|entry| entry.literal.is_none())
+                        .and_then(|entry| str_family_prim(entry.family))
+                });
+                if let Some(prim) = inherited {
+                    receivers.insert(*binding, prim);
+                    progress = true;
+                }
             }
-            let inherited = receivers.get(source).copied().or_else(|| {
-                str_bindings
-                    .get(source)
-                    .filter(|entry| entry.literal.is_none())
-                    .and_then(|entry| str_family_prim(entry.family))
-            });
-            if let Some(prim) = inherited {
-                receivers.insert(*binding, prim);
-                progress = true;
+            if !progress {
+                break;
             }
         }
-        if !progress {
+        if receivers.len() == before {
             break;
         }
     }
@@ -37048,6 +37062,13 @@ fn collect_primitive_method_receiver_level(
     if !scanned.insert(block.hir_id) {
         return;
     }
+    // Initializer resolution defers past the expression descent below:
+    // a match or if initializer's branch bodies read payload bindings
+    // the descent keys, so resolving them in statement order would miss
+    // bindings that only exist inside the initializer's own tree. The
+    // descent cannot observe the uninitialized binding itself (ids are
+    // scope-unique), so a single deferred pass converges.
+    let mut deferred_inits = Vec::new();
     for statement in block.stmts {
         if let StmtKind::Let { pat, ty, init, .. } = statement.kind {
             if let PatKind::Binding { binding, .. } = pat.kind {
@@ -37061,16 +37082,24 @@ fn collect_primitive_method_receiver_level(
                     if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
                         copies.push((binding, source));
                     }
-                } else if let Some(prim) = primitive_method_init_prim(
-                    init,
-                    locals,
-                    str_bindings,
-                    inputs,
-                    symbols,
-                    receivers,
-                    call_signatures,
-                ) {
-                    receivers.insert(binding, prim);
+                } else {
+                    // Resolve eagerly so scrutinee chains during the
+                    // descent see the seed; initializers that miss
+                    // (their own match arms key payloads only once the
+                    // descent reaches them) retry in the deferred pass.
+                    if let Some(prim) = primitive_method_init_prim(
+                        init,
+                        locals,
+                        str_bindings,
+                        inputs,
+                        symbols,
+                        receivers,
+                        call_signatures,
+                    ) {
+                        receivers.insert(binding, prim);
+                    } else {
+                        deferred_inits.push((binding, init));
+                    }
                 }
             } else if ty.is_none() {
                 // Destructuring lets bind the composite's element
@@ -37174,6 +37203,19 @@ fn collect_primitive_method_receiver_level(
             );
         }
     });
+    for (binding, init) in deferred_inits {
+        if let Some(prim) = primitive_method_init_prim(
+            init,
+            locals,
+            str_bindings,
+            inputs,
+            symbols,
+            receivers,
+            call_signatures,
+        ) {
+            receivers.insert(binding, prim);
+        }
+    }
 }
 
 // Primitive inherent method call sites — `x.abs()`, `f.round()`,

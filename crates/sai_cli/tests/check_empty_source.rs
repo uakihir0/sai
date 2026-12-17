@@ -49847,6 +49847,14 @@ fn primitive_methods_check_in_str_bodies() {
             "block-tail-seeded-receiver",
             "pub fn f(x: I32) -> Str {\nvar y = {\nx\n}\nvar z = y.abs()\n\"done\"\n}\n",
         ),
+        (
+            "match-payload-arm-seeded-receiver",
+            "pub fn f(x: Option<I32>) -> Str {\nvar y = match x {\nOption.Some(v) => v.abs(),\nOption.None => 0,\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "copy-seeded-arithmetic-receiver",
+            "pub fn f(x: I32) -> Str {\nvar y = x\nvar z = y + 1\nvar w = z.abs()\n\"done\"\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
