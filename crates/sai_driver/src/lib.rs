@@ -35909,6 +35909,27 @@ fn str_method_call_signatures(
         Some(&array_receivers),
         &mut calls,
     );
+    let mut primitive_receivers = HashMap::new();
+    let mut primitive_scanned = HashSet::new();
+    collect_primitive_method_receivers(
+        block,
+        locals,
+        inputs,
+        symbols,
+        type_paths,
+        str_bindings,
+        &mut primitive_receivers,
+        &mut primitive_scanned,
+    );
+    index_primitive_method_call_sites(
+        block,
+        str_bindings,
+        locals,
+        inputs,
+        symbols,
+        &primitive_receivers,
+        &mut calls,
+    );
     if calls.len() > before {
         Some(calls)
     } else {
@@ -36445,6 +36466,197 @@ fn index_str_method_call_sites(
                 },
             );
         }
+    });
+}
+
+// Scan-time primitive receiver discovery for method calls: annotated
+// `let x: I32` bindings key their annotation directly, and copies of an
+// already-known primitive receiver (`let y = x`) join through a small
+// fixpoint — binding ids are unique per `let` (shadowing rebinds), so
+// resolution order does not matter. Unannotated literal inits stay out
+// deliberately: their seeds pin during the walk, and a scan-time
+// signature would freeze the wrong output family.
+fn collect_primitive_method_receivers(
+    block: &HirBlock<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    str_bindings: &StrLocalBindings,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    scanned: &mut HashSet<HirId>,
+) {
+    let mut copies = Vec::new();
+    collect_primitive_method_receiver_level(
+        block,
+        locals,
+        inputs,
+        symbols,
+        type_paths,
+        receivers,
+        &mut copies,
+        scanned,
+    );
+    // Copy chains resolve to a fixpoint: `let y = x` sees `x` whether
+    // the source is a parameter, an annotated `let`, or another copy.
+    loop {
+        let mut progress = false;
+        for (binding, source) in &copies {
+            if receivers.contains_key(binding) {
+                continue;
+            }
+            let inherited = receivers.get(source).copied().or_else(|| {
+                str_bindings
+                    .get(source)
+                    .filter(|entry| entry.literal.is_none())
+                    .and_then(|entry| str_family_prim(entry.family))
+            });
+            if let Some(prim) = inherited {
+                receivers.insert(*binding, prim);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+}
+
+fn collect_primitive_method_receiver_level(
+    block: &HirBlock<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
+    scanned: &mut HashSet<HirId>,
+) {
+    if !scanned.insert(block.hir_id) {
+        return;
+    }
+    for statement in block.stmts {
+        if let StmtKind::Let { pat, ty, init, .. } = statement.kind
+            && let PatKind::Binding { binding, .. } = pat.kind
+        {
+            if let Some(ty) = ty {
+                if let Some(FunctionDirectType::Primitive(prim)) =
+                    resolve_function_direct_type(*ty, type_paths, symbols, inputs)
+                {
+                    receivers.insert(binding, prim);
+                }
+            } else if let ExprKind::Path(path) = init.kind {
+                if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
+                    copies.push((binding, source));
+                }
+            }
+        }
+    }
+    // Nested blocks hide inside expressions at any depth; the visitor
+    // descent reaches each exactly once and the scanned set keeps the
+    // recursion bounded on sharing.
+    visit_block_expressions(block, &mut |expression| {
+        let nested = match expression.kind {
+            ExprKind::Block(inner)
+            | ExprKind::AsyncBlock { block: inner, .. }
+            | ExprKind::Region { block: inner, .. } => Some(inner),
+            ExprKind::If { then, .. } => Some(then),
+            ExprKind::Loop { body, .. } => Some(body),
+            ExprKind::Closure(closure) => Some(closure.body),
+            _ => None,
+        };
+        if let Some(inner) = nested {
+            collect_primitive_method_receiver_level(
+                inner, locals, inputs, symbols, type_paths, receivers, copies, scanned,
+            );
+        }
+    });
+}
+
+// Primitive inherent method call sites — `x.abs()`, `f.round()`,
+// `b.is_ascii()` (spec §16.8): the receiver path's binding family keys
+// the same inherent-method table the primitive kernel dispatches, and
+// the synthesized signature rides the shared call validation so arity,
+// named-argument misuse, and argument types diagnose identically in
+// both checkers. Only plain-path receivers with a scan-time-fixed
+// primitive family index here: literal-seed receivers pin during the
+// walk (the signature's output family must not guess a type the pin
+// can still change), and chained or projected receivers stay gated
+// like the kernel's own receiver-interior boundaries. Methods missing
+// from the table do not index at all, so `x.nosuch()` stays gated
+// rather than admitting a mistaken signature.
+fn index_primitive_method_call_sites(
+    block: &HirBlock<'_>,
+    str_bindings: &StrLocalBindings,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    primitive_receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    calls: &mut HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>,
+) {
+    visit_block_expressions(block, &mut |expression| {
+        let ExprKind::Call {
+            callee, base: None, ..
+        } = expression.kind
+        else {
+            return;
+        };
+        let ExprKind::Field {
+            base,
+            name,
+            args: None,
+        } = callee.kind
+        else {
+            return;
+        };
+        if !str_call_callee_is_method_syntax(
+            inputs.source.text(),
+            callee.span.range.end().to_usize(),
+        ) {
+            return;
+        }
+        if !matches!(base.kind, ExprKind::Path(_)) {
+            return;
+        }
+        let overlay_prim = if let ExprKind::Path(path) = base.kind {
+            resolved_plain_local_path_binding(path, locals, inputs)
+                .and_then(|binding| primitive_receivers.get(&binding).copied())
+        } else {
+            None
+        };
+        let Some(prim) = overlay_prim.or_else(|| {
+            let entry = str_binding_entry(base, locals, str_bindings, inputs)?;
+            // Literal seeds pin during the walk — the signature's
+            // output family must not guess a type the pin can still
+            // change — so only scan-time-fixed families index here.
+            if entry.literal.is_some() {
+                return None;
+            }
+            str_family_prim(entry.family)
+        }) else {
+            return;
+        };
+        let Some(resolved) = symbols.resolve(name.sym).ok() else {
+            return;
+        };
+        let method = sai_syntax::normalize_identifier(resolved.as_ref());
+        let Some((parameters, output)) =
+            sai_ty::typeck::body::primitive_inherent_method_signature(prim, method.as_str())
+        else {
+            return;
+        };
+        calls
+            .entry(expression.hir_id)
+            .or_insert(sai_ty::typeck::body::PrimitiveCallSignature {
+                callee: callee.hir_id,
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| {
+                        sai_ty::typeck::body::PrimitiveCallParameter::Primitive(*parameter)
+                    })
+                    .collect(),
+                output: sai_ty::typeck::body::PrimitiveCallOutput::Primitive(output),
+            });
     });
 }
 
