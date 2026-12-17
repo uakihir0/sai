@@ -36918,6 +36918,51 @@ fn primitive_method_branch_outcome(
     {
         return Some(PrimitiveMethodBranch::OpenLiteral);
     }
+    // A nested if-expression — an `else if` chain — joins its own
+    // branches here so openness propagates outward: `if c { x } else
+    // if d { 1 } else { 2 }` with `x: I32` reads the chain as open
+    // literals against the typed branch exactly like the kernel's
+    // literal unification, rather than collapsing the inner all-open
+    // join into a resolution failure.
+    if let ExprKind::If {
+        then,
+        els: Some(els),
+        ..
+    } = expression.kind
+    {
+        let else_outcome = match els.kind {
+            ExprKind::Block(block) => primitive_method_branch_prim(
+                block,
+                locals,
+                str_bindings,
+                inputs,
+                symbols,
+                receivers,
+                call_signatures,
+            ),
+            _ => primitive_method_branch_outcome(
+                els,
+                locals,
+                str_bindings,
+                inputs,
+                symbols,
+                receivers,
+                call_signatures,
+            ),
+        };
+        return primitive_method_branch_outcome_join([
+            primitive_method_branch_prim(
+                then,
+                locals,
+                str_bindings,
+                inputs,
+                symbols,
+                receivers,
+                call_signatures,
+            ),
+            else_outcome,
+        ]);
+    }
     primitive_method_init_prim(
         expression,
         locals,
@@ -36928,6 +36973,30 @@ fn primitive_method_branch_outcome(
         call_signatures,
     )
     .map(PrimitiveMethodBranch::Prim)
+}
+
+// Join branch outcomes keeping openness: all-open branches join open,
+// definite primitives must agree, and any unresolvable or disagreeing
+// branch fails the join — the seed stays out of the overlay rather
+// than guessing a type the pin can still change.
+fn primitive_method_branch_outcome_join(
+    outcomes: impl IntoIterator<Item = Option<PrimitiveMethodBranch>>,
+) -> Option<PrimitiveMethodBranch> {
+    let mut pinned = None;
+    for outcome in outcomes {
+        match outcome? {
+            PrimitiveMethodBranch::OpenLiteral => {}
+            PrimitiveMethodBranch::Prim(prim) => match pinned {
+                None => pinned = Some(prim),
+                Some(existing) if existing == prim => {}
+                _ => return None,
+            },
+        }
+    }
+    Some(match pinned {
+        Some(prim) => PrimitiveMethodBranch::Prim(prim),
+        None => PrimitiveMethodBranch::OpenLiteral,
+    })
 }
 
 // Resolve one branch block's tail expression primitive — branches
@@ -42995,6 +43064,43 @@ fn str_bare_numeric_literal_tail_expr<'hir>(
     }
 }
 
+// The bare numeric literal leaves an if-expression branch bottoms out
+// at, for join reconciliation: a bare literal is its own leaf, a block
+// wraps one tail, and a nested if-expression — an `else if` chain —
+// contributes the leaves of both branches when every branch bottoms
+// out at literals. Any non-literal leaf (a computed tail, a path) ends
+// the collection so genuinely typed branches never reconcile away.
+fn str_numeric_literal_join_leaves<'hir>(
+    expr: &'hir HirExpr<'hir>,
+    leaves: &mut Vec<&'hir HirExpr<'hir>>,
+) -> bool {
+    match expr.kind {
+        ExprKind::Lit(Lit::Int { .. }) | ExprKind::Lit(Lit::Float { .. }) => {
+            leaves.push(expr);
+            true
+        }
+        ExprKind::Block(block) => {
+            block.stmts.is_empty()
+                && block
+                    .tail
+                    .is_some_and(|tail| str_numeric_literal_join_leaves(tail, leaves))
+        }
+        ExprKind::If {
+            then,
+            els: Some(els),
+            ..
+        } => {
+            let then_leaf = then.tail;
+            let Some(then_leaf) = then_leaf else {
+                return false;
+            };
+            str_numeric_literal_join_leaves(then_leaf, leaves)
+                && str_numeric_literal_join_leaves(els, leaves)
+        }
+        _ => false,
+    }
+}
+
 fn str_expr_family(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -44134,55 +44240,80 @@ fn str_expr_family(
                 // a genuine disagreement.
                 let mut mismatch = true;
                 let mut joined_family = then_family;
-                for (literal_tail, typed_family) in [
-                    (str_bare_numeric_literal_tail(then), else_family),
-                    (str_bare_numeric_literal_tail_expr(els), then_family),
+                let mut then_leaves = Vec::new();
+                let mut else_leaves = Vec::new();
+                let then_leaf_count = if then.stmts.is_empty()
+                    && then
+                        .tail
+                        .is_some_and(|tail| str_numeric_literal_join_leaves(tail, &mut then_leaves))
+                {
+                    then_leaves.len()
+                } else {
+                    0
+                };
+                let else_leaf_count = if str_numeric_literal_join_leaves(els, &mut else_leaves) {
+                    else_leaves.len()
+                } else {
+                    0
+                };
+                for (literal_leaves, typed_family) in [
+                    (&then_leaves[..then_leaf_count], else_family),
+                    (&else_leaves[..else_leaf_count], then_family),
                 ] {
                     if !mismatch {
                         break;
                     }
-                    let Some(tail) = literal_tail else {
+                    if literal_leaves.is_empty() {
                         continue;
-                    };
+                    }
                     let Some(typed_prim) = str_family_prim(typed_family) else {
                         continue;
                     };
-                    let literal_compatible = match tail.kind {
-                        ExprKind::Lit(Lit::Int { .. }) => {
-                            sai_ty::typeck::literal::is_integer_primitive(typed_prim)
+                    let mut repinned_all = true;
+                    for tail in literal_leaves {
+                        let literal_compatible = match tail.kind {
+                            ExprKind::Lit(Lit::Int { .. }) => {
+                                sai_ty::typeck::literal::is_integer_primitive(typed_prim)
+                            }
+                            ExprKind::Lit(Lit::Float { .. }) => matches!(
+                                typed_prim,
+                                sai_resolve::prelude::PrimTy::F32
+                                    | sai_resolve::prelude::PrimTy::F64
+                            ),
+                            _ => false,
+                        };
+                        if !literal_compatible {
+                            repinned_all = false;
+                            break;
                         }
-                        ExprKind::Lit(Lit::Float { .. }) => matches!(
-                            typed_prim,
-                            sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
-                        ),
-                        _ => false,
-                    };
-                    if !literal_compatible {
-                        continue;
+                        let Some((repinned_family, mut repinned_diagnostics)) = str_expr_family(
+                            owner,
+                            return_ty,
+                            tail,
+                            locals,
+                            str_bindings,
+                            Some(typed_prim),
+                            type_paths,
+                            symbols,
+                            inputs,
+                            snapshot,
+                            target_cfg,
+                            call_signatures,
+                        )?
+                        else {
+                            repinned_all = false;
+                            break;
+                        };
+                        if repinned_family != typed_family {
+                            repinned_all = false;
+                            break;
+                        }
+                        diagnostics.append(&mut repinned_diagnostics);
                     }
-                    let Some((repinned_family, mut repinned_diagnostics)) = str_expr_family(
-                        owner,
-                        return_ty,
-                        tail,
-                        locals,
-                        str_bindings,
-                        Some(typed_prim),
-                        type_paths,
-                        symbols,
-                        inputs,
-                        snapshot,
-                        target_cfg,
-                        call_signatures,
-                    )?
-                    else {
-                        continue;
-                    };
-                    if repinned_family != typed_family {
-                        continue;
+                    if repinned_all {
+                        joined_family = typed_family;
+                        mismatch = false;
                     }
-                    diagnostics.append(&mut repinned_diagnostics);
-                    joined_family = typed_family;
-                    mismatch = false;
                 }
                 if mismatch {
                     diagnostics.push(const_literal_diagnostic(

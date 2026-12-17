@@ -49828,6 +49828,18 @@ fn primitive_methods_check_in_str_bodies() {
             "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\n0\n} else {\nx\n}\n\"done\"\n}\n",
         ),
         (
+            "elseif-chain-literal-join",
+            "pub fn f(x: I32, c: Bool, d: Bool) -> Str {\nvar y = if c {\nx\n} else if d {\n1\n} else {\n2\n}\n\"done\"\n}\n",
+        ),
+        (
+            "elseif-chain-nested-literal-leaves",
+            "pub fn f(x: I32, c: Bool, d: Bool, e: Bool) -> Str {\nvar y = if c {\nx\n} else if d {\nif e {\n1\n} else {\n2\n}\n} else {\n3\n}\n\"done\"\n}\n",
+        ),
+        (
+            "elseif-chain-seeded-receiver",
+            "pub fn f(x: I32, c: Bool, d: Bool) -> Str {\nvar y = if c {\nx\n} else if d {\n1\n} else {\n2\n}\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
             "if-expression-seeded-receiver",
             "pub fn f(x: I32, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n0\n}\nvar z = y.abs()\n\"done\"\n}\n",
         ),
@@ -49898,6 +49910,11 @@ fn primitive_methods_check_in_str_bodies() {
         (
             "if-join-literal-out-of-range",
             "pub fn f(x: I8, c: Bool) -> Str {\nvar y = if c {\nx\n} else {\n300\n}\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "elseif-join-deep-literal-out-of-range",
+            "pub fn f(x: I8, c: Bool, d: Bool) -> Str {\nvar y = if c {\nx\n} else if d {\n1\n} else {\n200\n}\n\"done\"\n}\n",
             "LITERAL_OUT_OF_RANGE",
         ),
         (
