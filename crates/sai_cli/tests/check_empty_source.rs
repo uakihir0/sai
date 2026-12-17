@@ -49542,3 +49542,63 @@ fn deep_arithmetic_chains_check_in_str_bodies() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn format_strings_check_in_comparison_conditions() {
+    // A format string is a `Str` operand in equality and ordering
+    // comparisons exactly like the primitive kernel — interpolation holes
+    // stay opaque to the comparison itself, while a non-`Str` other
+    // operand still reports the checker's type mismatch.
+    for (label, source) in [
+        (
+            "eq-literal",
+            "pub fn f(x: I32) -> Str {\nif f\"{x}\" == \"1\" {\n\"one\"\n} else {\n\"other\"\n}\n}\n",
+        ),
+        (
+            "eq-format-format",
+            "pub fn f(x: I32, y: I32) -> Str {\nif f\"{x}\" == f\"{y}\" {\n\"same\"\n} else {\n\"diff\"\n}\n}\n",
+        ),
+        (
+            "neq-literal",
+            "pub fn f(x: I32) -> Str {\nif f\"{x}\" != \"1\" {\n\"not-one\"\n} else {\n\"one\"\n}\n}\n",
+        ),
+        (
+            "ordering",
+            "pub fn f(x: I32) -> Str {\nif f\"{x}\" < \"m\" {\n\"early\"\n} else {\n\"late\"\n}\n}\n",
+        ),
+        (
+            "while-condition",
+            "pub fn f(x: I32) -> Str {\nwhile f\"{x}\" == \"1\" {\nbreak\n}\n\"done\"\n}\n",
+        ),
+        (
+            "match-guard",
+            "pub fn f(x: I32) -> Str {\nmatch x {\n_ if f\"{x}\" == \"1\" => \"one\",\n_ => \"other\",\n}\n}\n",
+        ),
+        (
+            "expression-hole",
+            "pub fn f(x: I32) -> Str {\nif f\"{x + 1}\" == \"2\" {\n\"two\"\n} else {\n\"other\"\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // A format string compared against a non-`Str` scalar reports the
+    // checker's type mismatch rather than gating.
+    let output = run_check(
+        "pub fn f(x: I32) -> Str {\nif f\"{x}\" == 5 {\n\"bad\"\n} else {\n\"ok\"\n}\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success() && stdout.contains("TYPE_MISMATCH"),
+        "format string compared against an integer should diagnose: {stdout}"
+    );
+    assert!(
+        !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "should diagnose rather than gate: {stdout}"
+    );
+}
