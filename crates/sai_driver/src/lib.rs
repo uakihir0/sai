@@ -35918,6 +35918,7 @@ fn str_method_call_signatures(
         symbols,
         type_paths,
         str_bindings,
+        call_signatures,
         &mut primitive_receivers,
         &mut primitive_scanned,
     );
@@ -36483,6 +36484,7 @@ fn collect_primitive_method_receivers(
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
     str_bindings: &StrLocalBindings,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -36495,6 +36497,7 @@ fn collect_primitive_method_receivers(
         symbols,
         type_paths,
         str_bindings,
+        call_signatures,
         receivers,
         &mut copies,
         &mut scrutinee_inherits,
@@ -36628,6 +36631,132 @@ fn collect_scrutinee_binding_pattern_prims(
     }
 }
 
+// Whether a method receiver position is itself a call link worth
+// recursing into — chained calls resolve through their own output
+// tables rather than the binding overlay.
+fn init_chain_receiver(base: &HirExpr<'_>) -> bool {
+    matches!(base.kind, ExprKind::Call { base: None, .. })
+}
+
+// Resolve a let initializer's definite primitive output at scan time:
+// signed direct and primitive-method calls key their output tables,
+// user-defined method calls read the nominal method index, and
+// arithmetic on overlay-known operands carries the operand primitive.
+// Anything flow-dependent — literal-seeded arithmetic, comparisons,
+// composite projections — stays out of the overlay exactly like the
+// scan's own scalar-inference boundaries.
+fn primitive_method_init_prim(
+    init: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
+    receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_resolve::prelude::PrimTy> {
+    match init.kind {
+        ExprKind::Call {
+            callee, base: None, ..
+        } => {
+            if let Some(signature) = call_signatures.and_then(|calls| calls.get(&init.hir_id))
+                && let sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim) = signature.output
+            {
+                return Some(prim);
+            }
+            if let Some((_, output, _)) = str_nominal_receiver_method_signature(
+                init,
+                callee,
+                locals,
+                inputs,
+                symbols,
+                call_signatures,
+            ) && let sai_ty::typeck::body::PrimitiveCallOutput::Primitive(prim) = output
+            {
+                return Some(prim);
+            }
+            let ExprKind::Field {
+                base,
+                name,
+                args: None,
+            } = callee.kind
+            else {
+                return None;
+            };
+            // The receiver resolves through the overlay for paths and
+            // projections, while a chained-call receiver — `x.abs()`
+            // in `var y = x.abs().signum()` — carries its own definite
+            // method-table output.
+            let receiver_prim = if matches!(init_chain_receiver(base), true) {
+                primitive_method_init_prim(
+                    base,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                )?
+            } else {
+                primitive_method_receiver_prim(
+                    base,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    &HashMap::new(),
+                )?
+            };
+            let resolved = symbols.resolve(name.sym).ok()?;
+            let method = sai_syntax::normalize_identifier(resolved.as_ref());
+            let (_, output) = sai_ty::typeck::body::primitive_inherent_method_signature(
+                receiver_prim,
+                method.as_str(),
+            )?;
+            Some(output)
+        }
+        ExprKind::Binary(op, left, right)
+            if matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::WrapAdd
+                    | BinOp::WrapSub
+                    | BinOp::WrapMul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+            ) =>
+        {
+            let operand_prim = |operand: &HirExpr<'_>| {
+                primitive_method_receiver_prim(
+                    operand,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    &HashMap::new(),
+                )
+            };
+            // Numeric literals unify with the typed operand, so `x + 1`
+            // carries `x`'s primitive exactly like the kernel's integer
+            // inference. Two literals stay out — their type is the
+            // scan's own default-inference domain.
+            match (operand_prim(left), operand_prim(right)) {
+                (Some(left_prim), Some(right_prim)) if left_prim == right_prim => Some(left_prim),
+                (Some(prim), None) if matches!(right.kind, ExprKind::Lit(_)) => Some(prim),
+                (None, Some(prim)) if matches!(left.kind, ExprKind::Lit(_)) => Some(prim),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 // Seed primitive method receivers bound by constructor patterns —
 // `match x { Option.Some(v) => v.abs() }` — from the scan-keyed enum
 // pattern sites. The leaf payload types mirror what the arm walk seeds
@@ -36723,6 +36852,7 @@ fn collect_primitive_method_receiver_level(
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
     str_bindings: &StrLocalBindings,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
     scrutinee_inherits: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
@@ -36744,6 +36874,16 @@ fn collect_primitive_method_receiver_level(
                     if let Some(source) = resolved_plain_local_path_binding(path, locals, inputs) {
                         copies.push((binding, source));
                     }
+                } else if let Some(prim) = primitive_method_init_prim(
+                    init,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    symbols,
+                    receivers,
+                    call_signatures,
+                ) {
+                    receivers.insert(binding, prim);
                 }
             } else if ty.is_none() {
                 // Destructuring lets bind the composite's element
@@ -36839,6 +36979,7 @@ fn collect_primitive_method_receiver_level(
                 symbols,
                 type_paths,
                 str_bindings,
+                call_signatures,
                 receivers,
                 copies,
                 scrutinee_inherits,
