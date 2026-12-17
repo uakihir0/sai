@@ -17505,6 +17505,23 @@ impl<'a, 'hir> FnCtxt<'a, 'hir> {
     }
 }
 
+/// The inherent method signature the primitive body checker keys for a
+/// receiver of type `prim` — integer, float, and byte/char tables
+/// composed exactly like the checker's own dispatch (spec §16.8). The
+/// `-> Str` body mirror indexes primitive-method call sites through
+/// this table so signed-call validation validates arity, argument
+/// types, and output families identically in both checkers. Methods
+/// outside the tables — trait-provided or unimplemented inherent ones
+/// — return `None` here exactly like they miss the checker's dispatch.
+pub fn primitive_inherent_method_signature(
+    prim: PrimTy,
+    name: &str,
+) -> Option<(Vec<PrimTy>, PrimTy)> {
+    FnCtxt::integer_method_signature(prim, name)
+        .or_else(|| FnCtxt::float_method_signature(prim, name))
+        .or_else(|| FnCtxt::byte_char_method_signature(prim, name))
+}
+
 fn collect_primitive_expression_nodes<'hir>(
     expression: &'hir Expr<'hir>,
     nodes: &mut HashMap<HirId, Expr<'hir>>,

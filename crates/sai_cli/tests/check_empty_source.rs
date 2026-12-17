@@ -49602,3 +49602,124 @@ fn format_strings_check_in_comparison_conditions() {
         "should diagnose rather than gate: {stdout}"
     );
 }
+
+#[test]
+fn primitive_methods_check_in_str_bodies() {
+    // Primitive inherent methods — `x.abs()`, `f.sqrt()`,
+    // `b.is_ascii()` — key the same method table the primitive kernel
+    // dispatches, on parameter, annotated-let, and copy-chain receivers
+    // alike. Arity, argument types, and output families validate
+    // identically in both checkers.
+    for (label, source) in [
+        (
+            "int-abs-param",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "int-signum-comparison",
+            "pub fn f(x: I32) -> Str {\nif x.signum() == 1 {\n\"pos\"\n} else {\n\"other\"\n}\n}\n",
+        ),
+        (
+            "int-pow-with-arg",
+            "pub fn f(x: I32) -> Str {\nvar y = x.pow(2)\n\"done\"\n}\n",
+        ),
+        (
+            "wrapping-add",
+            "pub fn f(x: I32, y: I32) -> Str {\nvar z = x.wrapping_add(y)\n\"done\"\n}\n",
+        ),
+        (
+            "float-sqrt",
+            "pub fn f(x: F64) -> Str {\nvar y = x.sqrt()\n\"done\"\n}\n",
+        ),
+        (
+            "float-is-nan-condition",
+            "pub fn f(x: F64) -> Str {\nif x.is_nan() {\n\"nan\"\n} else {\n\"number\"\n}\n}\n",
+        ),
+        (
+            "byte-is-ascii",
+            "pub fn f(b: Byte) -> Str {\nif b.is_ascii() {\n\"ascii\"\n} else {\n\"other\"\n}\n}\n",
+        ),
+        (
+            "char-len-utf8",
+            "pub fn f(c: Char) -> Str {\nvar n: USize = c.len_utf8()\n\"done\"\n}\n",
+        ),
+        (
+            "count-ones-u32-output",
+            "pub fn f(x: I32) -> Str {\nvar y: U32 = x.count_ones()\n\"done\"\n}\n",
+        ),
+        (
+            "unsigned-abs-output",
+            "pub fn f(x: I32) -> Str {\nvar y: U32 = x.unsigned_abs()\n\"done\"\n}\n",
+        ),
+        (
+            "annotated-let-receiver",
+            "pub fn f() -> Str {\nvar x: I32 = -5\nvar y = x.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "copy-chain-receiver",
+            "pub fn f(p: I32) -> Str {\nvar x = p\nvar y = x\nvar z = y.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-block-receiver",
+            "pub fn f(c: Bool) -> Str {\nif c {\nvar x: I32 = -5\nvar y = x.abs()\n}\n\"done\"\n}\n",
+        ),
+        (
+            "method-in-arithmetic",
+            "pub fn f(x: I32) -> Str {\nvar y = x.pow(2) + x.pow(3)\n\"done\"\n}\n",
+        ),
+        (
+            "method-as-argument",
+            "pub fn takes(n: I32) -> Str {\n\"got\"\n}\npub fn f(x: I32) -> Str {\ntakes(x.abs())\n}\n",
+        ),
+        (
+            "method-in-match-guard",
+            "pub fn f(x: I32) -> Str {\nmatch x {\n_ if x.abs() > 3 => \"big\",\n_ => \"small\",\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Misuse diagnoses exactly like the primitive kernel: wrong arity,
+    // wrong argument types, and output mismatches are errors rather
+    // than gates.
+    for (label, source, expected) in [
+        (
+            "pow-missing-arg",
+            "pub fn f(x: I32) -> Str {\nvar y = x.pow()\n\"done\"\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "abs-extra-arg",
+            "pub fn f(x: I32) -> Str {\nvar y = x.abs(1)\n\"done\"\n}\n",
+            "WRONG_ARGUMENT_COUNT",
+        ),
+        (
+            "pow-wrong-arg-type",
+            "pub fn f(x: I32, b: Bool) -> Str {\nvar y = x.pow(b)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "output-type-mismatch",
+            "pub fn f(x: I32) -> Str {\nvar y: Str = x.abs()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "count-ones-wrong-output",
+            "pub fn f(x: I32) -> Str {\nvar y: I32 = x.count_ones()\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains(expected),
+            "{label} should diagnose {expected}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+}
