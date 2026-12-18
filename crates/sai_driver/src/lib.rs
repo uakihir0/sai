@@ -8986,6 +8986,7 @@ fn check_function_body_shape_dispatch(
                     inputs,
                     symbols,
                     type_paths,
+                    target_cfg,
                 );
                 let Some(diagnostics) = check_function_str_local_block(
                     owner,
@@ -9123,6 +9124,7 @@ fn check_function_body_shape_dispatch(
                 inputs,
                 symbols,
                 type_paths,
+                target_cfg,
             );
             let Some(diagnostics) = check_function_str_local_block(
                 owner,
@@ -9426,6 +9428,7 @@ fn check_function_body_shape_dispatch(
                 inputs,
                 symbols,
                 type_paths,
+                target_cfg,
             );
             let Some(diagnostics) = check_function_str_local_block(
                 owner,
@@ -9746,6 +9749,7 @@ fn check_function_body_shape_dispatch(
                     inputs,
                     symbols,
                     type_paths,
+                    target_cfg,
                 );
                 let Some(diagnostics) = check_function_str_local_block(
                     owner,
@@ -11740,6 +11744,7 @@ fn check_inherent_method_body_type<'a>(
             inputs,
             symbols,
             type_paths,
+            target_cfg,
         );
         let walk = check_function_str_local_block(
             method_owner,
@@ -35851,6 +35856,7 @@ fn str_method_call_signatures(
     inputs: &CurrentOwnerInputs,
     symbols: &Interner,
     type_paths: Option<&TypeOwnerPathResolution>,
+    target_cfg: &TargetCfg,
 ) -> Option<HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>> {
     let mut calls = call_signatures.cloned().unwrap_or_default();
     let before = calls.len();
@@ -35919,6 +35925,7 @@ fn str_method_call_signatures(
         type_paths,
         str_bindings,
         call_signatures,
+        target_cfg,
         &mut primitive_receivers,
         &mut primitive_scanned,
     );
@@ -36485,6 +36492,7 @@ fn collect_primitive_method_receivers(
     type_paths: Option<&TypeOwnerPathResolution>,
     str_bindings: &StrLocalBindings,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    target_cfg: &TargetCfg,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     scanned: &mut HashSet<HirId>,
 ) {
@@ -36507,6 +36515,7 @@ fn collect_primitive_method_receivers(
             type_paths,
             str_bindings,
             call_signatures,
+            target_cfg,
             receivers,
             &mut copies,
             &mut scrutinee_inherits,
@@ -37159,6 +37168,7 @@ fn collect_payload_pattern_receiver_prims(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_primitive_method_receiver_level(
     block: &HirBlock<'_>,
     locals: &LocalResolution,
@@ -37167,6 +37177,7 @@ fn collect_primitive_method_receiver_level(
     type_paths: Option<&TypeOwnerPathResolution>,
     str_bindings: &StrLocalBindings,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    target_cfg: &TargetCfg,
     receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
     copies: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
     scrutinee_inherits: &mut Vec<(sai_hir::BindingId, sai_hir::BindingId)>,
@@ -37214,12 +37225,21 @@ fn collect_primitive_method_receiver_level(
                         deferred_inits.push((binding, init));
                     }
                 }
-            } else if ty.is_none() {
+            } else {
                 // Destructuring lets bind the composite's element
                 // primitives positionally — `let (a, b) = pair` reads
                 // the tuple shape exactly like the `pair.0` projection
-                // the receiver resolver already understands.
-                if let Some(shape) = str_composite_expression_shape(init, locals, inputs, None) {
+                // the receiver resolver already understands. Annotated
+                // destructurings key the shape from the annotation like
+                // the walk-time mirror; unannotated ones project the
+                // initializer expression.
+                let shape = match ty {
+                    Some(ty) => resolve_composite_binding_shape(
+                        *ty, type_paths, symbols, inputs, target_cfg,
+                    ),
+                    None => str_composite_expression_shape(init, locals, inputs, None),
+                };
+                if let Some(shape) = shape {
                     collect_destructured_receiver_prims(pat, &shape, receivers);
                 }
             }
@@ -37309,6 +37329,7 @@ fn collect_primitive_method_receiver_level(
                 type_paths,
                 str_bindings,
                 call_signatures,
+                target_cfg,
                 receivers,
                 copies,
                 scrutinee_inherits,
@@ -49307,14 +49328,18 @@ fn check_function_str_local_block(
         if let PatKind::Tuple(patterns) = pat.kind {
             let Some(mut tuple_diagnostics) = str_tuple_let_statement(
                 owner,
+                return_ty,
                 pat,
                 patterns,
                 ty,
                 init,
                 locals,
                 str_bindings,
+                type_paths,
+                symbols,
                 inputs,
                 snapshot,
+                target_cfg,
                 call_signatures,
             )?
             else {
@@ -49331,6 +49356,7 @@ fn check_function_str_local_block(
         {
             let Some(mut slice_diagnostics) = str_slice_let_statement(
                 owner,
+                return_ty,
                 pat,
                 before,
                 &rest,
@@ -49339,8 +49365,11 @@ fn check_function_str_local_block(
                 init,
                 locals,
                 str_bindings,
+                type_paths,
+                symbols,
                 inputs,
                 snapshot,
+                target_cfg,
                 call_signatures,
             )?
             else {
@@ -51050,8 +51079,10 @@ fn str_seed_tuple_pattern_element(
 // element shape through the shared tuple-pattern seeding helper; named
 // rests (`rest @ ..`) stay gated with the length arithmetic they need,
 // and annotated destructurings gate for their own slice.
+#[allow(clippy::too_many_arguments)]
 fn str_slice_let_statement(
     owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
     pat: &sai_hir::patterns::Pat<'_>,
     before: &[sai_hir::patterns::Pat<'_>],
     rest: &Option<Option<&sai_hir::patterns::Pat<'_>>>,
@@ -51060,19 +51091,58 @@ fn str_slice_let_statement(
     init: &HirExpr<'_>,
     locals: &LocalResolution,
     str_bindings: &mut StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    if matches!(rest, Some(Some(_))) || ty.is_some() {
+    if matches!(rest, Some(Some(_))) {
         return Ok(None);
     }
-    let Some(sai_ty::typeck::body::CompositeBindingShape::Array { elem, len }) =
-        str_composite_expression_shape(init, locals, inputs, call_signatures)
-    else {
-        return Ok(None);
+    let (elem, len) = if let Some(ty) = ty {
+        // Annotated slice destructuring keys the exact array shape from
+        // the annotation and validates the initializer against it
+        // element-wise, mirroring the annotated tuple path.
+        let Some(sai_ty::typeck::body::CompositeBindingShape::Array { elem, len }) =
+            resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg)
+        else {
+            return Ok(None);
+        };
+        (elem, len)
+    } else {
+        let Some(sai_ty::typeck::body::CompositeBindingShape::Array { elem, len }) =
+            str_composite_expression_shape(init, locals, inputs, call_signatures)
+        else {
+            return Ok(None);
+        };
+        (elem, len)
     };
     let mut diagnostics = Vec::new();
+    if ty.is_some() {
+        let Some(mut init_diagnostics) = str_tuple_literal_element_diagnostics(
+            owner,
+            return_ty,
+            init,
+            &sai_ty::typeck::body::CompositeBindingShape::Array {
+                elem: elem.clone(),
+                len,
+            },
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut init_diagnostics);
+    }
     let total = before.len() + after.len();
     let len = len as usize;
     let arity_bad = if rest.is_some() {
@@ -51106,28 +51176,65 @@ fn str_slice_let_statement(
 // diagnoses PATTERN_ARITY_MISMATCH like the kernel and recovers the
 // shared prefix; element patterns seed scalar families or exact
 // composite shapes so destructured bindings check like any other local.
-// Annotated destructurings stay gated for their own slice.
+// Annotated destructurings key the tuple shape from the annotation and
+// validate the initializer against it element-wise.
+#[allow(clippy::too_many_arguments)]
 fn str_tuple_let_statement(
     owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
     pat: &sai_hir::patterns::Pat<'_>,
     patterns: &[sai_hir::patterns::Pat<'_>],
     ty: Option<&Ty<'_>>,
     init: &HirExpr<'_>,
     locals: &LocalResolution,
     str_bindings: &mut StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
-    if ty.is_some() {
-        return Ok(None);
-    }
-    let Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements)) =
-        str_composite_expression_shape(init, locals, inputs, call_signatures)
-    else {
-        return Ok(None);
+    let elements = if let Some(ty) = ty {
+        // An annotated destructuring keys its exact tuple shape from the
+        // annotation like the kernel; the initializer then validates
+        // against that shape element-wise, so literal initializers check
+        // without any scan-side inference of their own.
+        let Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements)) =
+            resolve_composite_binding_shape(*ty, type_paths, symbols, inputs, target_cfg)
+        else {
+            return Ok(None);
+        };
+        elements
+    } else {
+        let Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(elements)) =
+            str_composite_expression_shape(init, locals, inputs, call_signatures)
+        else {
+            return Ok(None);
+        };
+        elements
     };
     let mut diagnostics = Vec::new();
+    if ty.is_some() {
+        let Some(mut init_diagnostics) = str_tuple_literal_element_diagnostics(
+            owner,
+            return_ty,
+            init,
+            &sai_ty::typeck::body::CompositeBindingShape::Tuple(elements.clone()),
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut init_diagnostics);
+    }
     if elements.len() != patterns.len() {
         diagnostics.push(const_literal_diagnostic(
             owner.id,
@@ -55154,14 +55261,18 @@ fn str_stmt_block_unit_with_bindings(
                 if let PatKind::Tuple(patterns) = pat.kind {
                     let Some(mut tuple_diagnostics) = str_tuple_let_statement(
                         owner,
+                        return_ty,
                         pat,
                         patterns,
                         ty,
                         init,
                         locals,
                         &mut inner_bindings,
+                        type_paths,
+                        symbols,
                         inputs,
                         snapshot,
+                        target_cfg,
                         call_signatures,
                     )?
                     else {
@@ -55178,6 +55289,7 @@ fn str_stmt_block_unit_with_bindings(
                 {
                     let Some(mut slice_diagnostics) = str_slice_let_statement(
                         owner,
+                        return_ty,
                         pat,
                         before,
                         &rest,
@@ -55186,8 +55298,11 @@ fn str_stmt_block_unit_with_bindings(
                         init,
                         locals,
                         &mut inner_bindings,
+                        type_paths,
+                        symbols,
                         inputs,
                         snapshot,
+                        target_cfg,
                         call_signatures,
                     )?
                     else {
