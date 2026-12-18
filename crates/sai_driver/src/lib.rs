@@ -40466,6 +40466,42 @@ fn str_exact_composite_literal_element_diagnostics(
                 )?]));
             }
         }
+        // Literals, unary, and binary expressions are certainly scalar —
+        // no inference can ever unify them with a tuple, array, or
+        // nominal leaf — so they diagnose the mismatch exactly like the
+        // kernel rather than falling through to the scalar family walk,
+        // which would seed them as if the composite annotation were not
+        // there. Calls whose scan-keyed signature yields a primitive,
+        // `Str`, or unit output are certain scalars too; only composite
+        // or unknown outputs stay unresolved here.
+        let certain_scalar = matches!(
+            element.kind,
+            ExprKind::Lit(_) | ExprKind::Unary { .. } | ExprKind::Binary { .. }
+        ) || (matches!(element.kind, ExprKind::Call { .. })
+            && call_signatures
+                .and_then(|signatures| signatures.get(&element.hir_id))
+                .is_some_and(|signature| {
+                    matches!(
+                        signature.output,
+                        sai_ty::typeck::body::PrimitiveCallOutput::Primitive(_)
+                            | sai_ty::typeck::body::PrimitiveCallOutput::Str
+                            | sai_ty::typeck::body::PrimitiveCallOutput::Unit
+                    )
+                }));
+        if certain_scalar {
+            return Ok(Some(vec![const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                element.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!(
+                    "expected `{}`, found scalar",
+                    composite_assignment_shape_display(expected_shape, inputs),
+                ),
+                "type mismatch",
+            )?]));
+        }
         return Ok(None);
     };
     let Some(mut diagnostics) = str_indexed_place_index_diagnostics(
@@ -40697,6 +40733,111 @@ fn str_composite_if_expression_diagnostics(
     Ok(Some(diagnostics))
 }
 
+// Validate an enum-scrutinee `match` whose arms yield composite values
+// against the exact expected shape. The scalar composite match walker
+// keys everything off the scrutinee's primitive family, so enum
+// scrutinees need this parallel composition: scrutinee nominal
+// validation, constructor pattern diagnostics (coverage, reachability,
+// arity), payload seeding, and guard validation all mirror the scalar
+// enum match walker, while each arm body validates element-wise against
+// the expected composite shape exactly like a tuple literal in a plain
+// annotated initializer.
+#[allow(clippy::too_many_arguments)]
+fn str_composite_enum_match_expression_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expression: &HirExpr<'_>,
+    expected_shape: &sai_ty::typeck::body::CompositeBindingShape,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Match {
+        scrutinee,
+        arms,
+        source,
+    } = expression.kind
+    else {
+        return Ok(None);
+    };
+    if source != MatchSource::Normal || arms.is_empty() {
+        return Ok(None);
+    }
+    let Some(enum_def) = str_enum_match_scrutinee_def(scrutinee, locals, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    let mut diagnostics = str_exact_composite_literal_element_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        &sai_ty::typeck::body::CompositeBindingShape::Nominal(enum_def),
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    .unwrap_or_default();
+    let Some(mut pattern_diagnostics) = str_enum_match_pattern_diagnostics(
+        owner, scrutinee, arms, enum_def, symbols, inputs, snapshot, target_cfg,
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostics.append(&mut pattern_diagnostics);
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        str_seed_enum_pattern_payloads(&arm.pat, enum_def, inputs, &mut arm_bindings);
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        let Some(mut arm_diagnostics) = str_tuple_literal_element_diagnostics(
+            owner,
+            return_ty,
+            arm.body,
+            expected_shape,
+            locals,
+            &arm_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut arm_diagnostics);
+    }
+    Ok(Some(diagnostics))
+}
+
 // Validate a composite-valued `match` expression arm-wise against the
 // surrounding exact shape. The scrutinee, patterns, guards, reachability,
 // and exhaustiveness rules mirror the scalar match walker; the arm bodies
@@ -40727,6 +40868,22 @@ fn str_composite_match_expression_diagnostics(
     };
     if source != MatchSource::Normal || arms.is_empty() {
         return Ok(None);
+    }
+    if str_enum_match_scrutinee_def(scrutinee, locals, inputs, call_signatures).is_some() {
+        return str_composite_enum_match_expression_diagnostics(
+            owner,
+            return_ty,
+            expression,
+            expected_shape,
+            locals,
+            str_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        );
     }
     let mut diagnostics = Vec::new();
     let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {

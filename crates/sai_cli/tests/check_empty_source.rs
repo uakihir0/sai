@@ -45825,17 +45825,23 @@ fn annotated_array_literals_check_in_str_bodies() {
         "length and element diagnostics should both surface: {stdout}"
     );
 
-    for (output, context) in [(
-        run_check(
-            "pub fn f() -> Str {\nlet items: Array<I32, 2> = 1\n\"done\"\n}\n",
-            "",
-            &[],
-            &[],
-        ),
-        "non-literal initializers never fall through an array annotation as scalars",
-    )] {
-        assert_check_stays_gated_without_syntax_errors(&output, context);
-    }
+    // A scalar initializer can never unify with an array annotation —
+    // the mirror diagnoses the certain mismatch exactly like the
+    // primitive kernel rather than gating or silently seeding the
+    // scalar.
+    let scalar = run_check(
+        "pub fn f() -> Str {\nlet items: Array<I32, 2> = 1\n\"done\"\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&scalar.stdout);
+    assert!(
+        !scalar.status.success()
+            && stdout.contains("TYPE_MISMATCH")
+            && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "scalar initializers diagnose a certain mismatch against array annotations: {stdout}"
+    );
 }
 
 #[test]
@@ -49601,6 +49607,176 @@ fn format_strings_check_in_comparison_conditions() {
         !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
         "should diagnose rather than gate: {stdout}"
     );
+}
+
+#[test]
+fn enum_scrutinee_matches_yield_composite_values_in_str_bodies() {
+    // An enum-scrutinee `match` in an annotated composite initializer —
+    // `var pair: (I32, I32) = match input { .. }` — validates the
+    // scrutinee interior, constructor patterns, coverage, reachability,
+    // and payload seeding like the scalar enum match walker, while each
+    // arm body validates element-wise against the exact composite shape.
+    for (label, source) in [
+        (
+            "option-tuple-literal-arms",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (I32, I32) = match input {\nOption.Some(v) => (v, 1),\nOption.None => (0, 0),\n}\n\"done\"\n}\n",
+        ),
+        (
+            "payload-methods-in-arms",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (I32, I32) = match input {\nOption.Some(v) => (v.abs(), 1),\nOption.None => (0, 0),\n}\nvar z = pair.0.signum()\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-destructured-from-match",
+            "pub fn f(input: Option<I32>) -> Str {\nlet (lo, hi): (I32, I32) = match input {\nOption.Some(v) => (v, 1),\nOption.None => (0, 0),\n}\nvar z = lo.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "guarded-arms",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (I32, I32) = match input {\nOption.Some(v) if v.abs() > 2 => (v, 1),\nOption.Some(v) => (v, 2),\nOption.None => (0, 0),\n}\n\"done\"\n}\n",
+        ),
+        (
+            "array-yielding-arms",
+            "pub fn f(input: Option<I32>) -> Str {\nvar arr: Array<I32, 2> = match input {\nOption.Some(v) => [v, 1],\nOption.None => [0, 0],\n}\nvar z = arr[0].abs()\n\"done\"\n}\n",
+        ),
+        (
+            "custom-enum-mixed-leaves",
+            "enum E { A(I32), B(F64), C }\npub fn f(x: E) -> Str {\nvar pair: (I32, Str) = match x {\nE.A(v) => (v.abs(), \"a\"),\nE.B(f) => (0, \"b\"),\nE.C => (1, \"c\"),\n}\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-arms",
+            "pub fn f(input: Option<I32>) -> Str {\nvar nested: (I32, (I32, I32)) = match input {\nOption.Some(v) => (v, (1, 2)),\nOption.None => (0, (0, 0)),\n}\nvar z = nested.1.0.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "result-payload-arms",
+            "pub fn f(input: Result<I32, Str>) -> Str {\nvar pair: (I32, I32) = match input {\nResult.Ok(v) => (v, 1),\nResult.Err(e) => (0, 0),\n}\nvar z = pair.0.abs()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Arm leaf mismatches, exhaustiveness gaps, and out-of-range arm
+    // literals diagnose exactly like the primitive kernel.
+    for (label, source, expected) in [
+        (
+            "arm-leaf-mismatch",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (I32, I32) = match input {\nOption.Some(v) => (v, \"x\"),\nOption.None => (0, 0),\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "scalar-arm-against-tuple",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (I32, I32) = match input {\nOption.Some(v) => 5,\nOption.None => (0, 0),\n}\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "non-exhaustive-arms",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (I32, I32) = match input {\nOption.Some(v) => (v, 1),\n}\n\"done\"\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "arm-literal-out-of-range",
+            "pub fn f(input: Option<I32>) -> Str {\nvar pair: (U8, U8) = match input {\nOption.Some(v) => (1, 2),\nOption.None => (0, 256),\n}\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains(expected),
+            "{label} should diagnose {expected}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn scalar_initializers_against_composite_annotations_diagnose_mismatch() {
+    // A literal, arithmetic, unary, comparison, or scalar-returning call
+    // initializer can never unify with a tuple, array, or nominal
+    // annotation — the mirror diagnoses the certain mismatch exactly
+    // like the primitive kernel instead of silently seeding the scalar
+    // as though the composite annotation were absent.
+    for (label, source) in [
+        (
+            "integer-literal",
+            "pub fn f() -> Str {\nvar pair: (I32, I32) = 5\n\"done\"\n}\n",
+        ),
+        (
+            "str-literal",
+            "pub fn f() -> Str {\nvar pair: (I32, I32) = \"x\"\n\"done\"\n}\n",
+        ),
+        (
+            "bool-literal",
+            "pub fn f() -> Str {\nvar pair: (I32, I32) = true\n\"done\"\n}\n",
+        ),
+        (
+            "unary-negative",
+            "pub fn f() -> Str {\nvar pair: (I32, I32) = -5\n\"done\"\n}\n",
+        ),
+        (
+            "arithmetic",
+            "pub fn f(x: I32) -> Str {\nvar pair: (I32, I32) = x + 1\n\"done\"\n}\n",
+        ),
+        (
+            "comparison",
+            "pub fn f(x: I32) -> Str {\nvar pair: (I32, I32) = x == 1\n\"done\"\n}\n",
+        ),
+        (
+            "method-call",
+            "pub fn f(x: I32) -> Str {\nvar pair: (I32, I32) = x.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "scalar-returning-call",
+            "pub fn g() -> I32 {\n1\n}\npub fn f() -> Str {\nvar pair: (I32, I32) = g()\n\"done\"\n}\n",
+        ),
+        (
+            "array-annotation",
+            "pub fn f() -> Str {\nvar arr: Array<I32, 2> = 5\n\"done\"\n}\n",
+        ),
+        (
+            "nominal-annotation",
+            "pub type Point {\nx: I32,\n}\npub fn f() -> Str {\nvar p: Point = 5\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+
+    // Composite-typed initializers still validate exactly: tuples,
+    // arrays, constructors, and composite-returning calls all check.
+    for (label, source) in [
+        (
+            "tuple-literal",
+            "pub fn f() -> Str {\nvar pair: (I32, I32) = (1, 2)\nvar z = pair.0.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "array-literal",
+            "pub fn f() -> Str {\nvar arr: Array<I32, 2> = [1, 2]\nvar z = arr[0].abs()\n\"done\"\n}\n",
+        ),
+        (
+            "composite-returning-call",
+            "pub fn make() -> (I32, I32) {\n(1, 2)\n}\npub fn f() -> Str {\nvar pair: (I32, I32) = make()\nvar z = pair.0.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "record-constructor",
+            "pub type Point {\nx: I32,\n}\npub fn f() -> Str {\nvar p: Point = Point(x: 1)\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
 }
 
 #[test]
