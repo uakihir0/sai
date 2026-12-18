@@ -49604,6 +49604,110 @@ fn format_strings_check_in_comparison_conditions() {
 }
 
 #[test]
+fn annotated_tuple_destructuring_checks_in_str_bodies() {
+    // Annotated tuple destructuring — `let (lo, hi): (I32, I32) = (0, 100)` —
+    // keys the exact tuple shape from the annotation like the kernel and
+    // validates the initializer element-wise against it, so literal, path,
+    // nested, and branching initializers all check; destructured bindings
+    // seed primitive method receivers, scalar families, and copy chains
+    // exactly like their unannotated counterparts.
+    for (label, source) in [
+        (
+            "literal-initializer",
+            "pub fn f() -> Str {\nlet (lo, hi): (I32, I32) = (0, 100)\n\"done\"\n}\n",
+        ),
+        (
+            "destructured-method-receiver",
+            "pub fn f() -> Str {\nlet (lo, hi): (I32, I32) = (0, 100)\nvar z = lo.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "path-elements",
+            "pub fn f(x: I32, y: I32) -> Str {\nlet (lo, hi): (I32, I32) = (x, y)\nvar z = lo.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "nested-tuple-pattern",
+            "pub fn f() -> Str {\nlet (lo, (mid, hi)): (I32, (I32, I32)) = (0, (1, 2))\nvar z = mid.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "width-correct-methods",
+            "pub fn f() -> Str {\nlet (lo, hi): (U32, U64) = (0, 100)\nvar z = lo.count_ones()\nvar w = hi.rotate_left(1)\n\"done\"\n}\n",
+        ),
+        (
+            "wildcard-element",
+            "pub fn f() -> Str {\nlet (_, hi): (I32, I32) = (0, 100)\nvar z = hi.signum()\n\"done\"\n}\n",
+        ),
+        (
+            "mixed-str-elements",
+            "pub fn f() -> Str {\nlet (n, s): (I32, Str) = (1, \"x\")\ns\n}\n",
+        ),
+        (
+            "copy-chain-receiver",
+            "pub fn f() -> Str {\nlet (lo, hi): (I32, I32) = (0, 100)\nvar c = lo\nvar z = c.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "arithmetic-use",
+            "pub fn f() -> Str {\nlet (lo, hi): (I32, I32) = (0, 100)\nvar z = lo + hi\n\"done\"\n}\n",
+        ),
+        (
+            "if-expression-initializer",
+            "pub fn f(c: Bool) -> Str {\nlet (lo, hi): (I32, I32) = if c {\n(1, 2)\n} else {\n(3, 4)\n}\nvar z = lo.abs()\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    // Misuse diagnoses exactly like the primitive kernel: initializer
+    // arity and leaf mismatches are type errors, out-of-range literals
+    // keep their width precision, and pattern-versus-annotation arity
+    // mismatches diagnose PATTERN_ARITY_MISMATCH — never a gate.
+    for (label, source, expected) in [
+        (
+            "initializer-arity-mismatch",
+            "pub fn f() -> Str {\nlet (lo, hi): (I32, I32) = (1, 2, 3)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "leaf-type-mismatch",
+            "pub fn f() -> Str {\nlet (lo, hi): (I32, I32) = (1, \"x\")\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "nested-leaf-mismatch",
+            "pub fn f() -> Str {\nlet (lo, (mid, hi)): (I32, (I32, I32)) = (0, (1, \"x\"))\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "literal-out-of-range",
+            "pub fn f() -> Str {\nlet (lo, hi): (U8, U8) = (256, 2)\n\"done\"\n}\n",
+            "LITERAL_OUT_OF_RANGE",
+        ),
+        (
+            "pattern-arity-mismatch",
+            "pub fn f() -> Str {\nlet (lo, hi, extra): (I32, I32) = (1, 2)\n\"done\"\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "wrong-width-method-arg",
+            "pub fn f(x: U64) -> Str {\nlet (lo, hi): (U32, U32) = (0, 100)\nvar z = lo.rotate_left(x)\n\"done\"\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains(expected),
+            "{label} should diagnose {expected}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn primitive_methods_check_in_str_bodies() {
     // Primitive inherent methods — `x.abs()`, `f.sqrt()`,
     // `b.is_ascii()` — key the same method table the primitive kernel
