@@ -49753,6 +49753,78 @@ fn scalar_initializers_against_composite_annotations_diagnose_mismatch() {
         );
     }
 
+    // The mirror image diagnoses too: a tuple or array literal can
+    // never unify with a scalar annotation, so `var n: I32 = (1, 2)`
+    // reports the kernel's exact TYPE_MISMATCH wording rather than the
+    // scan's former gate.
+    for (label, source, message) in [
+        (
+            "tuple-against-scalar-annotation",
+            "pub fn f() -> Str {\nvar n: I32 = (1, 2)\n\"done\"\n}\n",
+            "found a tuple",
+        ),
+        (
+            "array-against-scalar-annotation",
+            "pub fn f() -> Str {\nvar n: I32 = [1, 2]\n\"done\"\n}\n",
+            "found an array",
+        ),
+        (
+            "single-element-tuple",
+            "pub fn f() -> Str {\nvar n: I32 = (1,)\n\"done\"\n}\n",
+            "found a tuple",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success()
+                && stdout.contains("TYPE_MISMATCH")
+                && stdout.contains(message),
+            "{label} should diagnose {message}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+
+    // Composite assignment places diagnose the same certain mismatches:
+    // `xs = 5` against an array-typed `xs` is exactly the kernel's
+    // TYPE_MISMATCH rather than the scan's former gate.
+    for (label, source) in [
+        (
+            "array-place-scalar",
+            "pub fn f() -> Str {\nvar xs: Array<I32, 2> = [1, 2]\nxs = 5\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-place-scalar",
+            "pub fn f() -> Str {\nvar pair: (I32, I32) = (1, 2)\npair = 5\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-place-arithmetic",
+            "pub fn f(x: I32) -> Str {\nvar pair: (I32, I32) = (1, 2)\npair = x + 1\n\"done\"\n}\n",
+        ),
+        (
+            "tuple-place-method-call",
+            "pub fn f(x: I32) -> Str {\nvar pair: (I32, I32) = (1, 2)\npair = x.abs()\n\"done\"\n}\n",
+        ),
+        (
+            "element-place-scalar",
+            "pub fn f() -> Str {\nvar m: Array<Array<I32, 2>, 2> = [[1, 2], [3, 4]]\nm[0] = 5\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && stdout.contains("TYPE_MISMATCH"),
+            "{label} should diagnose TYPE_MISMATCH: {stdout}"
+        );
+        assert!(
+            !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose rather than gate: {stdout}"
+        );
+    }
+
     // Composite-typed initializers still validate exactly: tuples,
     // arrays, constructors, and composite-returning calls all check.
     for (label, source) in [
