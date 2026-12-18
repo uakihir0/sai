@@ -50,3 +50,31 @@
   `'outer: loop` with a colon, mutable bindings use `var`, records are
   `type P { x: I32 }` with `P(x: 1)` construction, methods need explicit
   receivers (`self: borrow Self`).
+
+## Remaining scan-mirror gaps (verified kernel-passing, scan-gated)
+
+- **Tuple-scrutinee `match` in `-> Str` bodies** — `match pair { (a, b) => .., _ => .. }`
+  gates scan-side while the kernel accepts it. Verified kernel semantics: tuples
+  effectively require an unguarded catch-all arm — even exhaustive bool-tuple
+  literal coverage diagnoses NON_EXHAUSTIVE_MATCH, so exhaustiveness validation
+  is trivial. Implementation plan (est. multi-hour, all machinery exists):
+  statement + scalar-value positions need parallel walkers keyed off
+  `str_composite_expression_shape(scrutinee) == Tuple(elements)`; per-arm pattern
+  validation is positional (arity + leaf-wise literal validation, nested tuples
+  recurse); binding seeding reuses `str_seed_tuple_pattern_element` walk-time and
+  `collect_destructured_receiver_prims` scan-time (the match-arm receiver
+  collection needs a tuple-pattern arm); arm bodies validate through the ordinary
+  scalar/composite machinery per position.
+- Unannotated composite literals with method-call/arithmetic elements
+  (`var ys = [a.abs(), 2]` unannotated) and unannotated tuple-literal
+  destructuring (`let (a, b) = (x, 1)`) — both need scan-side element inference
+  (the constraint fixpoint does not propagate INTO composite shapes). Annotated
+  forms fully work.
+- Scan-side inference for mutated literal seeds (`var total = 0.0` accumulated
+  then method-called) — needs the deep literal-pin machinery in
+  `str_seed_resolve`/`str_default_unresolved_literals`.
+- METHOD_NOT_FOUND precision: scan gates unknown-method calls where the kernel
+  diagnoses. Evaluated and deferred as low ROI (complex diagnostic emission path).
+- Assignment positions with composite/composite mismatches validate exactly, but
+  kernel-gated shapes (match/if yielding composites against scalar expectations)
+  gate in both checkers — verified parity, do not "fix".
