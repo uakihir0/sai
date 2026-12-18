@@ -40242,6 +40242,31 @@ fn str_unannotated_enum_constructor_init(
     )
 }
 
+// Whether an expression is certainly scalar scan-side: literals, unary
+// and binary expressions always are, and a call whose scan-keyed
+// signature yields a primitive, `Str`, or unit output is too. Composite
+// or unknown outputs stay undecided — the caller keeps those behind the
+// gate rather than risking a false mismatch.
+fn certain_scalar_expression(
+    expression: &HirExpr<'_>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> bool {
+    matches!(
+        expression.kind,
+        ExprKind::Lit(_) | ExprKind::Unary { .. } | ExprKind::Binary { .. }
+    ) || (matches!(expression.kind, ExprKind::Call { .. })
+        && call_signatures
+            .and_then(|signatures| signatures.get(&expression.hir_id))
+            .is_some_and(|signature| {
+                matches!(
+                    signature.output,
+                    sai_ty::typeck::body::PrimitiveCallOutput::Primitive(_)
+                        | sai_ty::typeck::body::PrimitiveCallOutput::Str
+                        | sai_ty::typeck::body::PrimitiveCallOutput::Unit
+                )
+            }))
+}
+
 // Validate a composite expression used as one tuple-literal element.
 // Tuple literals themselves are handled leaf-wise by the recursive
 // caller; paths, projections, and direct composite-output calls already
@@ -40474,21 +40499,7 @@ fn str_exact_composite_literal_element_diagnostics(
         // there. Calls whose scan-keyed signature yields a primitive,
         // `Str`, or unit output are certain scalars too; only composite
         // or unknown outputs stay unresolved here.
-        let certain_scalar = matches!(
-            element.kind,
-            ExprKind::Lit(_) | ExprKind::Unary { .. } | ExprKind::Binary { .. }
-        ) || (matches!(element.kind, ExprKind::Call { .. })
-            && call_signatures
-                .and_then(|signatures| signatures.get(&element.hir_id))
-                .is_some_and(|signature| {
-                    matches!(
-                        signature.output,
-                        sai_ty::typeck::body::PrimitiveCallOutput::Primitive(_)
-                            | sai_ty::typeck::body::PrimitiveCallOutput::Str
-                            | sai_ty::typeck::body::PrimitiveCallOutput::Unit
-                    )
-                }));
-        if certain_scalar {
+        if certain_scalar_expression(element, call_signatures) {
             return Ok(Some(vec![const_literal_diagnostic(
                 owner.id,
                 inputs,
@@ -54325,6 +54336,28 @@ fn str_composite_scalar_expectation_diagnostics(
     target_cfg: &TargetCfg,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    // A tuple or array literal is certainly composite — no inference can
+    // ever unify it with the scalar expectation — so it diagnoses the
+    // mismatch exactly like the kernel even though the literal carries
+    // no scan-side shape of its own.
+    let literal_composite = match expression.kind {
+        // The empty tuple is the unit literal — scalar-like, never a
+        // composite — and stays on the kernel's own gate path.
+        ExprKind::Tuple(elements) if !elements.is_empty() => Some("a tuple"),
+        ExprKind::Array(_) => Some("an array"),
+        _ => None,
+    };
+    if let Some(found) = literal_composite {
+        return Ok(Some(vec![const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            expression.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!("expected {expected_family}, found {found}"),
+            "type mismatch",
+        )?]));
+    }
     let Some(shape) = str_composite_expression_shape(expression, locals, inputs, call_signatures)
     else {
         return Ok(None);
@@ -54463,6 +54496,24 @@ fn str_exact_composite_assignment_diagnostics(
             };
             diagnostics.append(&mut literal_diagnostics);
             expected_shape.clone()
+        } else if certain_scalar_expression(rhs, call_signatures) {
+            // A scalar right-hand side can never unify with the exact
+            // composite assignment place — diagnose the certain mismatch
+            // exactly like the primitive kernel rather than falling back
+            // to the gate.
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                rhs.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!(
+                    "expected `{}`, found scalar",
+                    composite_assignment_shape_display(&expected_shape, inputs),
+                ),
+                "type mismatch",
+            )?);
+            return Ok(Some(diagnostics));
         } else {
             return Ok(None);
         };
