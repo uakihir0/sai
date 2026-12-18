@@ -36804,6 +36804,50 @@ fn primitive_method_init_prim(
             receivers,
             &HashMap::new(),
         ),
+        ExprKind::Loop { body, .. } => {
+            // A loop's value is the join of its break values exactly
+            // like the kernel: `var y = loop { break x }` reads `x`'s
+            // primitive. Any nested loop or closure fails the
+            // collection since which loop an unlabeled break binds
+            // stops being trivially attributable — missing a value
+            // would join the wrong type — and a labeled break anywhere
+            // fails it too since the label could target this loop from
+            // a nesting the scan-time walk cannot attribute. With no
+            // nesting present every unlabeled break in the tree binds
+            // this loop, so the loop's own label is irrelevant.
+            let mut sound = true;
+            let mut outcomes = Vec::new();
+            visit_block_expressions(body, &mut |expression| match expression.kind {
+                ExprKind::Loop { .. } | ExprKind::Closure(_) => sound = false,
+                ExprKind::Break {
+                    label: break_label,
+                    value,
+                } => {
+                    if break_label.is_some() {
+                        sound = false;
+                    } else if let Some(value) = value {
+                        outcomes.push(primitive_method_branch_outcome(
+                            value,
+                            locals,
+                            str_bindings,
+                            inputs,
+                            symbols,
+                            receivers,
+                            call_signatures,
+                        ));
+                    }
+                }
+                _ => {}
+            });
+            if !sound || outcomes.is_empty() {
+                return None;
+            }
+            let outcome = primitive_method_branch_outcome_join(outcomes)?;
+            match outcome {
+                PrimitiveMethodBranch::Prim(prim) => Some(prim),
+                PrimitiveMethodBranch::OpenLiteral => None,
+            }
+        }
         ExprKind::If { then, els, .. } => {
             // Branch outcomes join exactly like the kernel's literal
             // unification: typed branches must agree and numeric
