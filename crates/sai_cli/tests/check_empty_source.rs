@@ -42889,6 +42889,189 @@ fn tuple_match_inline_scrutinee_checks() {
 }
 
 #[test]
+fn tuple_match_in_str_bodies_check() {
+    // Tuple/array-scrutinee matches in `-> Str` bodies mirror the kernel's
+    // positional leaf typing scan-side: statement arms, direct tails,
+    // scalar and composite value positions, constructor payload leaves,
+    // slices, inline scrutinees, and loop-level breaks all admit through
+    // the same shapes a primitive-returning body uses.
+    for (label, source) in [
+        (
+            "direct-tail",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    match pair {\n        (n, true) => \"yes\",\n        _ => \"other\",\n    }\n}\n",
+        ),
+        (
+            "statement-method-guard",
+            "pub fn f(pair: (I32, Bool)) -> Str {\n    match pair {\n        (n, true) if n.abs() > 0 => {}\n        _ => {}\n    }\n    \"done\"\n}\n",
+        ),
+        (
+            "scalar-value-inference",
+            "pub fn f(pair: (I32, Bool)) -> Str {\n    let n = match pair {\n        (a, true) if a.abs() > 0 => a,\n        _ => 0,\n    }\n    if n > 0 { \"yes\" } else { \"no\" }\n}\n",
+        ),
+        (
+            "composite-value-expectation",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    let out: (Str, Bool) = (match pair {\n        (n, true) => \"true\",\n        _ => \"other\",\n    }, true)\n    out.0\n}\n",
+        ),
+        (
+            "payload-method-guard",
+            "pub fn f(pair: (Option<I32>, Bool)) -> Str {\n    match pair {\n        (Some(n), true) if n.abs() > 0 => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "nested-array-slice",
+            "pub fn f(pair: (Array<I32, 3>, Bool)) -> Str {\n    match pair {\n        ([first, .., last], true) if first.abs() > last => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-scrutinee",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "mutable-binding",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    match pair {\n        (var a, true) => {\n            a = a + 1\n        }\n        _ => {}\n    }\n    \"done\"\n}\n",
+        ),
+        (
+            "loop-level-break",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    let label = loop {\n        match pair {\n            (a, true) => { break \"yes\" }\n            _ => { break \"no\" }\n        }\n    }\n    label\n}\n",
+        ),
+        (
+            "primitive-loop-value",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    let n: U32 = loop {\n        match pair {\n            (a, true) => { break a }\n            _ => { break 0 }\n        }\n    }\n    if n > 0 { \"yes\" } else { \"no\" }\n}\n",
+        ),
+        (
+            "enum-array-binding",
+            "enum D {\n    Up\n    Down\n}\npub fn f(pair: (Array<D, 1>, Bool)) -> Str {\n    match pair {\n        ([d], true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "record-leaf-swapped-puns",
+            "enum E {\n    V(x: U32, y: Bool)\n    W\n}\npub fn f(pair: (E, Bool)) -> Str {\n    match pair {\n        (E.V(y, x), true) if y and x == 1 => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "numeric-literal-leaf-inference",
+            "pub fn f() -> Str {\n    let pair = (1, true)\n    match pair {\n        (x, true) => {\n            let n: U32 = x\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "numeric-leaf-peer-inference",
+            "pub fn f(u: U32) -> Str {\n    let pair = (1, true)\n    match pair {\n        (x, true) if x == u => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+    // A foreign enum identity is enough for opaque tuple-element
+    // bindings even before the scan can resolve that enum's qualified
+    // constructor leaves.
+    let output = run_check(
+        "use acme:empty/util\npub fn f(pair: (util.D, Bool)) -> Str {\n    match pair {\n        (d, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        "",
+        &[("src/util.sai", "pub enum D {\n    Up\n    Down\n}\n")],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "foreign enum tuple element should check: {stdout}"
+    );
+}
+
+#[test]
+fn tuple_match_in_str_body_errors_are_exact() {
+    // Tuple-pattern failures in `-> Str` bodies surface the same
+    // positional diagnostics as the kernel instead of falling back to
+    // the conservative stage gate.
+    for (label, source, expected_code) in [
+        (
+            "tuple-arity",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    match pair {\n        (a, b, c) => \"bad\",\n        _ => \"other\",\n    }\n}\n",
+            "PATTERN_ARITY_MISMATCH",
+        ),
+        (
+            "literal-leaf-type",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    match pair {\n        (true, b) => \"bad\",\n        _ => \"other\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "non-exhaustive",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    match pair {\n        (a, true) => \"yes\",\n    }\n}\n",
+            "NON_EXHAUSTIVE_MATCH",
+        ),
+        (
+            "composite-arm-mismatch",
+            "pub fn f(pair: (U32, Bool)) -> Str {\n    let out: (Str, Bool) = (match pair {\n        (n, true) => 1,\n        _ => \"other\",\n    }, true)\n    out.0\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "numeric-leaf-conflict",
+            "pub fn f() -> Str {\n    let pair = (1, true)\n    match pair {\n        (x, true) => {\n            let n: U32 = x\n            let m: I64 = x\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{label} must fail");
+        assert!(
+            stdout.contains(format!("\"code\":\"{expected_code}\"").as_str())
+                && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+            "{label} must report {expected_code} without a gate: {stdout}"
+        );
+    }
+    // Value-position coverage uses the kernel's scrutinee span and
+    // wording rather than the scalar match walker's whole-expression
+    // recovery span.
+    let source = "pub fn f(pair: (U32, Bool)) -> Str {\n    let n: U32 = match pair {\n        (a, true) => a,\n    }\n    if n > 0 { \"yes\" } else { \"no\" }\n}\n";
+    let output = run_check(source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "value-position match must fail");
+    assert_json_diagnostic_primary_span(
+        &stdout,
+        "NON_EXHAUSTIVE_MATCH",
+        "match does not cover every value",
+        60,
+        64,
+    );
+
+    // Reachability is a warning in Sai, so an irrefutable tuple arm
+    // followed by a catch-all still checks while surfacing the exact
+    // reachability diagnostic.
+    let output = run_check(
+        "pub fn f(pair: (U32, Bool)) -> Str {\n    match pair {\n        (a, b) => \"first\",\n        _ => \"unreachable\",\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "unreachable warning should not fail: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"code\":\"UNREACHABLE_PATTERN\"")
+            && !stdout.contains("\"code\":\"FEATURE_NOT_IMPLEMENTED\""),
+        "unreachable arm must report exactly without a gate: {stdout}"
+    );
+}
+
+#[test]
+fn tuple_match_record_elements_stay_gated() {
+    // Record nominals are outside the kernel's tuple-composite match
+    // slice even as opaque bindings, whether they appear directly or
+    // inside another composite element. The `Str` scan mirror must not
+    // admit them ahead of the kernel.
+    for (label, source) in [
+        (
+            "direct-element",
+            "pub type P {\n    pub id: U32\n}\npub fn f(pair: (P, Bool)) -> Str {\n    match pair {\n        (p, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "array-element",
+            "pub type P {\n    pub id: U32\n}\npub fn f(pair: (Array<P, 1>, Bool)) -> Str {\n    match pair {\n        ([p], true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_check_stays_gated_without_syntax_errors(&output, label);
+    }
+}
+
+#[test]
 fn tuple_projection_method_receivers_check() {
     // Builtin method receivers admit tuple projections exactly like
     // indexed walks: `t.0.abs()` types the receiver through the
