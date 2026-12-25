@@ -48931,6 +48931,69 @@ fn composite_output_methods_check_in_str_bodies() {
 }
 
 #[test]
+fn method_call_composite_literal_elements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "primitive-method-array-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [a.abs(), 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-method-tuple-element",
+            "pub fn f(a: I32) -> Str {\nvar pair = (a.abs(), \"x\")\nvar n: I32 = pair.0\npair.1\n}\n",
+        ),
+        (
+            "builtin-method-array-element",
+            "pub fn f(xs: Array<I32, 2>) -> Str {\nvar ys = [xs.len(), 2]\nvar n: USize = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "nominal-method-array-element",
+            "type P { x: I32 }\nimpl P {\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f(p: P) -> Str {\nvar ys = [p.get(), 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "primitive-method-chain-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [a.abs().signum(), 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "str-method-array-element",
+            "pub fn f(s: Str) -> Str {\nvar ys = [s.is_empty(), true]\nvar b: Bool = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "nominal-method-chain-element",
+            "type P { x: I32 }\nimpl P {\npub fn dup(self: borrow Self) -> P { P(x: self.x) }\npub fn get(self: borrow Self) -> I32 { self.x }\n}\npub fn f(p: P) -> Str {\nvar ys = [p.dup().get(), 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "method-element-mismatch",
+            "pub fn f(a: I32) -> Str {\nvar ys = [a.abs(), true]\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "method-wrong-arity",
+            "pub fn f(a: I32) -> Str {\nvar ys = [a.abs(1), 2]\n\"done\"\n}\n",
+            "function expects 0 arguments but found 1",
+        ),
+        (
+            "str-method-element-mismatch",
+            "pub fn f(s: Str) -> Str {\nvar ys = [s.is_empty(), 1]\n\"done\"\n}\n",
+            "expected `Bool`, found an integer literal",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn default_numeric_composites_check_in_str_bodies() {
     for (label, source) in [
         (

@@ -22721,8 +22721,9 @@ fn check_function_body_primitive_local_block(
                             init_expr,
                             locals,
                             inputs,
+                            symbols,
                             &concrete_inferred_binding_shapes,
-                            direct_call_signatures,
+                            Some(&receiver_augmented_signatures),
                             &constructor_tables,
                         );
                         apply_numeric_composite_constraints(
@@ -22836,8 +22837,9 @@ fn check_function_body_primitive_local_block(
                             init_expr,
                             locals,
                             inputs,
+                            symbols,
                             &concrete_inferred_binding_shapes,
-                            direct_call_signatures,
+                            Some(&receiver_augmented_signatures),
                             &constructor_tables,
                         );
                         apply_numeric_composite_constraints(
@@ -65363,13 +65365,16 @@ fn partial_array_element_shape(elements: Vec<PartialCompositeShape>) -> PartialC
 /// Concrete leaves are exact; bare integer and floating-point literals are
 /// numeric holes whose type is constraint-dependent. Paths read through the
 /// scan-local exact binding table, so concrete copies and annotated scalars
-/// can serve as composite literal leaves. For an array whose later elements
+/// can serve as composite literal leaves. Method outputs are exact when the
+/// receiver itself is already concrete or the scan-augmented call table has
+/// signed a user-defined receiver method. For an array whose later elements
 /// are inconsistent, the first concrete leaf is still a sound recovery
 /// expectation — the element-wise validator reports the mismatch.
 fn partial_concrete_literal_composite_shape(
     expression: &HirExpr<'_>,
     locals: &LocalResolution,
     inputs: &CurrentOwnerInputs,
+    symbols: &Interner,
     binding_shapes: &HashMap<sai_hir::BindingId, sai_ty::typeck::body::CompositeBindingShape>,
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
     constructor_tables: &ConcreteInferenceConstructorTables<'_>,
@@ -65410,7 +65415,55 @@ fn partial_concrete_literal_composite_shape(
             .get(&expression.hir_id)
             .map(|def| PartialCompositeShape::Nominal(*def))
             .unwrap_or(PartialCompositeShape::Unknown),
-        ExprKind::Call { .. } => {
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Field {
+                base,
+                name,
+                args: None,
+            } = callee.kind
+                && str_call_callee_is_method_syntax(
+                    inputs.source.text(),
+                    callee.span.range.end().to_usize(),
+                )
+                && let Ok(method_spelling) = symbols.resolve(name.sym)
+            {
+                let method = sai_syntax::normalize_identifier(
+                    method_spelling
+                        .strip_prefix("r#")
+                        .unwrap_or(method_spelling.as_ref()),
+                );
+                let receiver = partial_concrete_literal_composite_shape(
+                    base,
+                    locals,
+                    inputs,
+                    symbols,
+                    binding_shapes,
+                    call_signatures,
+                    constructor_tables,
+                );
+                if let PartialCompositeShape::Primitive(primitive) = receiver
+                    && let Some((_, output)) =
+                        sai_ty::typeck::body::primitive_inherent_method_signature(
+                            primitive,
+                            method.as_str(),
+                        )
+                {
+                    return PartialCompositeShape::Primitive(output);
+                }
+                match (method.as_str(), receiver) {
+                    ("len", PartialCompositeShape::Str | PartialCompositeShape::Array { .. }) => {
+                        return PartialCompositeShape::Primitive(
+                            sai_resolve::prelude::PrimTy::USize,
+                        );
+                    }
+                    ("is_empty", PartialCompositeShape::Str) => {
+                        return PartialCompositeShape::Primitive(
+                            sai_resolve::prelude::PrimTy::Bool,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let constructed_def = constructor_tables
                 .record_sites
                 .get(&expression.hir_id)
@@ -65430,9 +65483,12 @@ fn partial_concrete_literal_composite_shape(
             if let Some(def) = constructed_def {
                 PartialCompositeShape::Nominal(def)
             } else {
-                call_signatures
+                let output = call_signatures
                     .and_then(|signatures| signatures.get(&expression.hir_id))
-                    .and_then(|signature| match &signature.output {
+                    .map(|signature| signature.output.clone());
+                output
+                    .as_ref()
+                    .and_then(|output| match output {
                         sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive) => {
                             Some(PartialCompositeShape::Primitive(*primitive))
                         }
@@ -65458,6 +65514,7 @@ fn partial_concrete_literal_composite_shape(
                         element,
                         locals,
                         inputs,
+                        symbols,
                         binding_shapes,
                         call_signatures,
                         constructor_tables,
@@ -65473,6 +65530,7 @@ fn partial_concrete_literal_composite_shape(
                         element,
                         locals,
                         inputs,
+                        symbols,
                         binding_shapes,
                         call_signatures,
                         constructor_tables,
