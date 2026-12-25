@@ -68,10 +68,10 @@
   shorthand (`Shape.Circle(x @ _, y)`): the kernel accepts it when `x` is
   unused, while the scan mirror still reports UNKNOWN_FIELD because payload
   leaf resolution only handles plain `sub: None` binding puns.
-- Enum constructor payload mutable bindings (`E.V(var x)`, including
-  record-variant fields) are an inverse parity hole: the scan mirror accepts
-  them while the primitive checker gates. Tuple-scrutinee mutable bindings are
-  a separate supported slice and do work in both checkers.
+- Enum constructor payload mutable bindings now follow the kernel's
+  context-sensitive boundary: direct enum matches admit only value bindings,
+  while tuple-scrutinee constructor leaves also admit `var` bindings. Borrow
+  bindings gate in both positions.
 - Unannotated composite literals with method-call/arithmetic elements
   (`var ys = [a.abs(), 2]` unannotated) and unannotated tuple-literal
   destructuring (`let (a, b) = (x, 1)`) — both need scan-side element inference

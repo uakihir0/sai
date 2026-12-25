@@ -46120,6 +46120,7 @@ fn str_validate_tuple_match_pattern(
                 owner,
                 pattern,
                 *enum_def,
+                true,
                 symbols,
                 inputs,
                 snapshot,
@@ -46493,6 +46494,7 @@ fn str_validate_enum_payload_pattern(
     owner: &HirOwner<'_>,
     pattern: &sai_hir::patterns::Pat<'_>,
     leaf: &sai_ty::typeck::body::ConstructorFieldType,
+    allow_var_bindings: bool,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
@@ -46500,17 +46502,32 @@ fn str_validate_enum_payload_pattern(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool, OwnerControlFlowResolutionError> {
     match pattern.kind {
-        PatKind::Binding { sub: Some(sub), .. } => str_validate_enum_payload_pattern(
-            owner,
-            sub,
-            leaf,
-            symbols,
-            inputs,
-            snapshot,
-            target_cfg,
-            diagnostics,
-        ),
-        PatKind::Wild | PatKind::Binding { .. } => Ok(true),
+        PatKind::Binding { mode, sub, .. } => {
+            let mode_supported = match mode {
+                sai_hir::patterns::BindingMode::Value => true,
+                sai_hir::patterns::BindingMode::Var => allow_var_bindings,
+                _ => false,
+            };
+            if !mode_supported {
+                return Ok(false);
+            }
+            if let Some(sub) = sub {
+                str_validate_enum_payload_pattern(
+                    owner,
+                    sub,
+                    leaf,
+                    allow_var_bindings,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    diagnostics,
+                )
+            } else {
+                Ok(true)
+            }
+        }
+        PatKind::Wild => Ok(true),
         PatKind::Lit(literal) => match leaf {
             sai_ty::typeck::body::ConstructorFieldType::Primitive(primitive) => {
                 if str_scalar_family_name(literal).is_none() {
@@ -46572,6 +46589,7 @@ fn str_validate_enum_payload_pattern(
                     owner,
                     alternative,
                     leaf,
+                    allow_var_bindings,
                     symbols,
                     inputs,
                     snapshot,
@@ -46637,6 +46655,7 @@ fn str_validate_enum_pattern(
     owner: &HirOwner<'_>,
     pattern: &sai_hir::patterns::Pat<'_>,
     enum_def: sai_hir::DefId,
+    allow_var_payload_bindings: bool,
     symbols: &Interner,
     inputs: &CurrentOwnerInputs,
     snapshot: &WorkspaceSnapshot,
@@ -46644,17 +46663,28 @@ fn str_validate_enum_pattern(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<bool, OwnerControlFlowResolutionError> {
     match pattern.kind {
-        PatKind::Wild | PatKind::Binding { sub: None, .. } => Ok(true),
-        PatKind::Binding { sub: Some(sub), .. } => str_validate_enum_pattern(
+        PatKind::Wild => Ok(true),
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value,
+            sub: None,
+            ..
+        } => Ok(true),
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value,
+            sub: Some(sub),
+            ..
+        } => str_validate_enum_pattern(
             owner,
             sub,
             enum_def,
+            allow_var_payload_bindings,
             symbols,
             inputs,
             snapshot,
             target_cfg,
             diagnostics,
         ),
+        PatKind::Binding { .. } => Ok(false),
         PatKind::Or(alternatives) => {
             if alternatives.is_empty() {
                 return Ok(false);
@@ -46671,6 +46701,7 @@ fn str_validate_enum_pattern(
                     owner,
                     alternative,
                     enum_def,
+                    allow_var_payload_bindings,
                     symbols,
                     inputs,
                     snapshot,
@@ -46910,6 +46941,7 @@ fn str_validate_enum_pattern(
                         owner,
                         argument.pat,
                         leaf,
+                        allow_var_payload_bindings,
                         symbols,
                         inputs,
                         snapshot,
@@ -46938,6 +46970,7 @@ fn str_validate_enum_pattern(
                         owner,
                         argument.pat,
                         leaf,
+                        allow_var_payload_bindings,
                         symbols,
                         inputs,
                         snapshot,
@@ -47215,6 +47248,7 @@ fn str_enum_match_pattern_diagnostics(
             owner,
             &arm.pat,
             enum_def,
+            false,
             symbols,
             inputs,
             snapshot,
