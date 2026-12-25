@@ -78,11 +78,14 @@
   context-sensitive boundary: direct enum matches admit only value bindings,
   while tuple-scrutinee constructor leaves also admit `var` bindings. Borrow
   bindings gate in both positions.
-- Unannotated composite literals with method-call/arithmetic elements
-  (`var ys = [a.abs(), 2]` unannotated) and unannotated tuple-literal
-  destructuring (`let (a, b) = (x, 1)`) — both need scan-side element inference
-  (the constraint fixpoint does not propagate INTO these composite shapes).
-  Annotated forms fully work.
+- Unannotated composite literals with arithmetic elements
+  (`var ys = [a + 1, 2]` unannotated), exact composite-projection elements
+  (`var ys = [pair.0, 2]`), and unannotated tuple-literal destructuring
+  (`let (a, b) = (x, 1)`) still need scan-side element inference. Method-call
+  leaves with concrete simple or chained receivers infer; projected receivers
+  remain gated because numeric holes in inferred source composites need
+  provenance-aware constraint propagation rather than an early `I64`/`F64`
+  default. Annotated forms fully work.
 - Scan-side inference for mutated literal seeds (`var total = 0.0` accumulated
   then method-called) — needs the deep literal-pin machinery in
   `str_seed_resolve`/`str_default_unresolved_literals`.
