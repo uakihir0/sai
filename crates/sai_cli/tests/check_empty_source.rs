@@ -42961,6 +42961,46 @@ fn tuple_match_in_str_bodies_check() {
             "pub fn f(a: I32, b: Bool) -> Str {\n    match (a.abs(), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
         (
+            "inline-arithmetic-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a + 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-comparison-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a > 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-nested-operator-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ((a + 1) > 2, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-composite-comparison-element",
+            "pub fn f(x: (U32, Bool), y: (U32, Bool), b: Bool) -> Str {\n    match (x == y, b) {\n        (same, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-logical-element",
+            "pub fn f(a: Bool, b: Bool) -> Str {\n    match (a and b, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-unary-element",
+            "pub fn f(a: Bool, b: Bool) -> Str {\n    match (not a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-signed-negation-element",
+            "pub fn f(a: I32, b: Bool) -> Str {\n    match (-a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-bitwise-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a & 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-shift-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a << 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-inferred-literal-operand",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    var n = 1\n    match (a + n, b) {\n        (x, true) => {\n            let v: U32 = n\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
             "record-leaf-identity",
             "pub type P {\n    pub id: U32\n}\nfn g(p: P) -> Str {\n    \"yes\"\n}\npub fn f(pair: (P, Bool)) -> Str {\n    match pair {\n        (p, true) => g(p),\n        _ => \"no\",\n    }\n}\n",
         ),
@@ -43000,6 +43040,31 @@ fn tuple_match_in_str_bodies_check() {
         &output,
         "borrow constructor payload binding in a tuple leaf",
     );
+
+    // Pure literal operator subtrees still need constraint propagation
+    // through the operator tree. They must remain gated rather than
+    // inventing the default integer family and reporting false mismatches.
+    for (label, source) in [
+        (
+            "nested pure arithmetic in arithmetic",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ((1 + 2) + a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "nested pure arithmetic in comparison",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a > (1 + 2), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "nested pure arithmetic in shift amount",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a << (1 + 2), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "shapeless shift result",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (1 << a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_check_stays_gated_without_syntax_errors(&output, label);
+    }
 }
 
 #[test]
@@ -43039,6 +43104,26 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "TYPE_MISMATCH",
         ),
         (
+            "inline-arithmetic-operand-type",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a + b, true) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "inline-negation-operand-type",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (not a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "inline-unsigned-negation",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (-a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "OPERATOR_NOT_SUPPORTED",
+        ),
+        (
+            "inline-mixed-comparison",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a == b, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
             "nested-record-variant-missing-field",
             "enum Shape {\n    Circle(x: U32, y: U32)\n    Point\n}\npub fn f(pair: (Shape, Bool)) -> Str {\n    match pair {\n        (Shape.Circle(x), true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
             "MISSING_FIELD",
@@ -43058,6 +43143,44 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "{label} must report {expected_code} without a gate: {stdout}"
         );
     }
+    // Operator-element failures also keep the kernel's operand spans and
+    // messages once the inline scrutinee shape is known.
+    for (source, code, message, start, end) in [
+        (
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a + b, true) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `Bool`",
+            50,
+            51,
+        ),
+        (
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (not a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+            "expected `Bool`, found `U32`",
+            50,
+            51,
+        ),
+        (
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (-a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "OPERATOR_NOT_SUPPORTED",
+            "operator `-` has no `Neg` implementation for `U32`",
+            46,
+            48,
+        ),
+        (
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a == b, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `Bool`",
+            51,
+            52,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{message} must fail");
+        assert_json_diagnostic_primary_span(&stdout, code, message, start, end);
+    }
+
     // Value-position coverage uses the kernel's scrutinee span and
     // wording rather than the scalar match walker's whole-expression
     // recovery span.

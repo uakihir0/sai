@@ -57,11 +57,15 @@
   path-scrutinee composite slice and inline tuples with definite element
   shapes, positional tuple/slice patterns, primitive literal leaves, enum
   constructor leaves, and statement/scalar/composite/loop positions. Inline
-  scrutinee elements that need general expression or composite inference
-  (`match (a + 1, b)`, `[a, a]`, bare numeric literals) still gate scan-side
-  although the kernel accepts them. Record nominal tuple elements participate
-  as opaque identities in both checkers; direct field projection from a
-  destructured record leaf remains outside both checkers' tuple-match slice.
+  scrutinee elements that need composite inference or unconstrained numeric
+  inference (`[a, a]`, bare numeric literals, pure-literal arithmetic, and
+  shapeless shift results) still gate scan-side although the kernel accepts
+  them. Operator elements with a
+  definite operand (`a + 1`, comparisons, logical operators, unary operators)
+  now infer and diagnose exactly in both checkers. Record nominal tuple
+  elements participate as opaque identities in both checkers; direct field
+  projection from a destructured record leaf remains outside both checkers'
+  tuple-match slice.
 - Record-shaped enum constructor patterns now mirror MISSING_FIELD,
   DUPLICATE_FIELD, RECORD_FIELD_NEEDS_NAME, and unknown/named-field wording
   and spans scan-side. One remaining structural hole is binding-with-subpattern

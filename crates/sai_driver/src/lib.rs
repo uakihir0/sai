@@ -45639,6 +45639,115 @@ fn str_tuple_match_inline_element_shape(
         ExprKind::Lit(Lit::Byte(_)) => Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Byte)),
         ExprKind::Lit(Lit::Char(_)) => Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Char)),
         ExprKind::Lit(Lit::Str(_)) => Some(Shape::Str),
+        ExprKind::Unary(operator, operand) => {
+            if operator == UnOp::Not {
+                // Logical negation always yields `Bool`; operand validation
+                // happens against that definite scrutinee shape below.
+                return Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Bool));
+            }
+            match str_tuple_match_inline_element_shape(
+                operand,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+            ) {
+                Some(Shape::Primitive(primitive)) => Some(Shape::Primitive(primitive)),
+                _ => None,
+            }
+        }
+        ExprKind::Binary(operator, lhs, rhs) => {
+            let lhs_shape = str_tuple_match_inline_element_shape(
+                lhs,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+            );
+            let rhs_shape = str_tuple_match_inline_element_shape(
+                rhs,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+            );
+            let lhs_unresolved_operator = lhs_shape.is_none()
+                && matches!(lhs.kind, ExprKind::Binary(..) | ExprKind::Unary(..));
+            let rhs_unresolved_operator = rhs_shape.is_none()
+                && matches!(rhs.kind, ExprKind::Binary(..) | ExprKind::Unary(..));
+            if matches!(
+                operator,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+            ) {
+                // Comparisons and logical operators always yield `Bool`.
+                // Operand mismatch diagnostics come from the scalar
+                // expression walker once the scrutinee shape is known.
+                if lhs_unresolved_operator || rhs_unresolved_operator {
+                    return None;
+                }
+                return Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Bool));
+            }
+            let primitive = |shape: Option<Shape>| match shape {
+                Some(Shape::Primitive(primitive)) => Some(primitive),
+                _ => None,
+            };
+            // Numeric literals and unresolved literal variables stay
+            // shapeless until a peer fixes them. The concrete operand is
+            // therefore enough to determine the result of arithmetic,
+            // remainder/wrapping, and bitwise operators; when both
+            // operands are concrete, the left operand is the kernel's
+            // expectation side for any mismatch diagnostic. An entirely
+            // unresolved operator subtree is different: the scalar walker
+            // cannot yet propagate the outer peer into that tree, so using
+            // the peer here would replace the conservative gate with false
+            // type mismatches for `(1 + 2) + a` and `a + (1 + 2)`.
+            let lhs_primitive = primitive(lhs_shape);
+            let rhs_primitive = primitive(rhs_shape);
+            if matches!(operator, BinOp::Shl | BinOp::Shr) {
+                // Shift amounts are fixed-width operands, but the result
+                // type comes only from the left side. A shapeless numeric
+                // left side therefore remains constraint-dependent rather
+                // than borrowing `U32` from the amount.
+                if rhs_unresolved_operator {
+                    return None;
+                }
+                return lhs_primitive.map(Shape::Primitive);
+            }
+            if let Some(primitive) = lhs_primitive {
+                if rhs_unresolved_operator {
+                    return None;
+                }
+                return Some(Shape::Primitive(primitive));
+            }
+            if lhs_unresolved_operator {
+                return None;
+            }
+            let rhs_can_fix_numeric_literal = rhs_primitive.is_some_and(|primitive| {
+                let integer = sai_ty::typeck::literal::is_integer_primitive(primitive);
+                let float = matches!(
+                    primitive,
+                    sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                );
+                match operator {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => integer || float,
+                    BinOp::Rem | BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul => integer,
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => integer,
+                    _ => false,
+                }
+            });
+            if rhs_can_fix_numeric_literal {
+                rhs_primitive.map(Shape::Primitive)
+            } else {
+                None
+            }
+        }
         ExprKind::Path(_) => {
             let entry = str_binding_entry(element, locals, str_bindings, inputs)?;
             let resolved = entry.literal.as_ref().and_then(str_seed_resolved);
