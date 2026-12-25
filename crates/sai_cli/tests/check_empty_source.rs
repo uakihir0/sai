@@ -48994,6 +48994,111 @@ fn method_call_composite_literal_elements_check_in_str_bodies() {
 }
 
 #[test]
+fn operator_composite_literal_elements_check_in_str_bodies() {
+    for (label, source) in [
+        (
+            "left-operand-array-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [a + 1, 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "right-operand-array-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [1 + a, 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "concrete-peer-array-element",
+            "pub fn f(a: I32, b: I32) -> Str {\nvar ys = [a + b, 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "pure-literal-array-element",
+            "pub fn f() -> Str {\nvar ys = [1 + 2, 3]\nvar n: I64 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "comparison-tuple-element",
+            "pub fn f(a: I32) -> Str {\nvar pair = (a > 1, \"x\")\nvar b: Bool = pair.0\npair.1\n}\n",
+        ),
+        (
+            "logical-tuple-element",
+            "pub fn f(a: I32, c: Bool) -> Str {\nvar pair = (a > 1 and c, \"x\")\nvar b: Bool = pair.0\npair.1\n}\n",
+        ),
+        (
+            "not-tuple-element",
+            "pub fn f(c: Bool) -> Str {\nvar pair = (not c, \"x\")\nvar b: Bool = pair.0\npair.1\n}\n",
+        ),
+        (
+            "negation-array-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [-a, 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "bitnot-array-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [~a, 2]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+        (
+            "shift-array-element",
+            "pub fn f(a: I32) -> Str {\nvar ys = [a << 2, 3]\nvar n: I32 = ys[0]\n\"done\"\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
+    }
+
+    for (label, source, expected) in [
+        (
+            "operator-element-mismatch",
+            "pub fn f(a: I32, b: Bool) -> Str {\nvar ys = [a + b, 2]\n\"done\"\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "comparison-element-mismatch",
+            "pub fn f(a: I32, b: Bool) -> Str {\nvar pair = (a == b, \"x\")\npair.1\n}\n",
+            "expected `I32`, found `Bool`",
+        ),
+        (
+            "unsigned-negation",
+            "pub fn f(a: U32) -> Str {\nvar ys = [-a, 2]\n\"done\"\n}\n",
+            "operator `-` has no `Neg` implementation for `U32`",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected) && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should diagnose without a gate: {stdout}"
+        );
+    }
+
+    // Nested peer-free operator trees and literal-only comparisons remain
+    // conservative: the kernel accepts some of the nested arithmetic forms,
+    // but scan-side validation cannot propagate expectations into them yet,
+    // and the kernel itself gates the literal-only comparison forms.
+    for (label, source) in [
+        (
+            "nested-pure-arithmetic",
+            "pub fn f() -> Str {\nvar ys = [(1 + 2) + 3, 4]\n\"done\"\n}\n",
+        ),
+        (
+            "pure-literal-comparison",
+            "pub fn f() -> Str {\nvar pair = (1 < 2, \"x\")\npair.1\n}\n",
+        ),
+        (
+            "pure-float-arithmetic",
+            "pub fn f() -> Str {\nvar ys = [1.5 + 2.5, 3.0]\n\"done\"\n}\n",
+        ),
+        (
+            "composite-literal-comparison",
+            "pub fn f(pair: (Bool, Bool)) -> Str {\nvar out = ((true, true) == pair, \"x\")\nout.1\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+            "{label} should stay conservatively gated: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn default_numeric_composites_check_in_str_bodies() {
     for (label, source) in [
         (
