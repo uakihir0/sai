@@ -51,25 +51,26 @@
   `type P { x: I32 }` with `P(x: 1)` construction, methods need explicit
   receivers (`self: borrow Self`).
 
-## Remaining scan-mirror gaps (verified kernel-passing, scan-gated)
+## Remaining scan-mirror gaps and parity holes
 
-- **Tuple-scrutinee `match` in `-> Str` bodies** — `match pair { (a, b) => .., _ => .. }`
-  gates scan-side while the kernel accepts it. Verified kernel semantics: tuples
-  effectively require an unguarded catch-all arm — even exhaustive bool-tuple
-  literal coverage diagnoses NON_EXHAUSTIVE_MATCH, so exhaustiveness validation
-  is trivial. Implementation plan (est. multi-hour, all machinery exists):
-  statement + scalar-value positions need parallel walkers keyed off
-  `str_composite_expression_shape(scrutinee) == Tuple(elements)`; per-arm pattern
-  validation is positional (arity + leaf-wise literal validation, nested tuples
-  recurse); binding seeding reuses `str_seed_tuple_pattern_element` walk-time and
-  `collect_destructured_receiver_prims` scan-time (the match-arm receiver
-  collection needs a tuple-pattern arm); arm bodies validate through the ordinary
-  scalar/composite machinery per position.
+- Tuple-scrutinee `match` in `-> Str` bodies now covers the kernel's
+  path-scrutinee composite slice and inline tuples with definite element
+  shapes, positional tuple/slice patterns, primitive literal leaves, enum
+  constructor leaves, and statement/scalar/composite/loop positions. Inline
+  scrutinee elements that need general expression or composite inference
+  (`match (a + 1, b)`, `[a, a]`, bare numeric literals) still gate scan-side
+  although the kernel accepts them. Record nominal tuple elements participate
+  as opaque identities in both checkers; direct field projection from a
+  destructured record leaf remains outside both checkers' tuple-match slice.
+- Record-shaped enum constructor patterns have an inverse parity hole: the
+  `-> Str` scan mirror accepts a pattern missing a declared field
+  (`Shape.Circle(x)` when `y` exists) while the primitive checker reports
+  MISSING_FIELD. Unknown fields already diagnose scan-side.
 - Unannotated composite literals with method-call/arithmetic elements
   (`var ys = [a.abs(), 2]` unannotated) and unannotated tuple-literal
   destructuring (`let (a, b) = (x, 1)`) — both need scan-side element inference
-  (the constraint fixpoint does not propagate INTO composite shapes). Annotated
-  forms fully work.
+  (the constraint fixpoint does not propagate INTO these composite shapes).
+  Annotated forms fully work.
 - Scan-side inference for mutated literal seeds (`var total = 0.0` accumulated
   then method-called) — needs the deep literal-pin machinery in
   `str_seed_resolve`/`str_default_unresolved_literals`.

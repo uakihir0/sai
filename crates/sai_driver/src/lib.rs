@@ -21641,6 +21641,12 @@ fn check_function_body_primitive_local_block(
                         call_callee_ids.insert(callee.hir_id);
                     }
                 });
+                collect_tuple_match_numeric_projection_edges(
+                    body_block,
+                    locals,
+                    inputs,
+                    &mut numeric_projection_copy_edges,
+                );
                 loop {
                     let entries_before = merged_fields.len()
                         + merged_nominal_fields.len()
@@ -37080,6 +37086,33 @@ fn primitive_method_branch_prim(
     )
 }
 
+// Resolve one constructor-pattern argument to its payload leaf exactly
+// like the kernel's `pattern_payload_leaf`: record-shaped variants key
+// explicit names and positional binding puns by field name rather than
+// by position; tuple variants use their position.
+fn str_enum_pattern_payload_leaf<'a>(
+    site: &'a sai_ty::typeck::body::EnumPatternSite,
+    index: usize,
+    argument: &sai_hir::patterns::PatArg<'_>,
+) -> Option<&'a sai_ty::typeck::body::ConstructorFieldType> {
+    if let Some(record) = site.record.as_ref() {
+        let sym = argument
+            .name
+            .map(|name| name.sym)
+            .or_else(|| match argument.pat.kind {
+                PatKind::Binding {
+                    name, sub: None, ..
+                } => Some(name.sym),
+                _ => None,
+            })?;
+        return record
+            .iter()
+            .find(|(field, _)| *field == sym)
+            .map(|(_, leaf)| leaf);
+    }
+    site.payload.get(index)
+}
+
 // Seed primitive method receivers bound by constructor patterns —
 // `match x { Option.Some(v) => v.abs() }` — from the scan-keyed enum
 // pattern sites. The leaf payload types mirror what the arm walk seeds
@@ -37103,25 +37136,11 @@ fn collect_constructor_pattern_receiver_prims(
             else {
                 return;
             };
-            if let Some(record) = site.record.as_ref() {
-                for (position, argument) in args.iter().enumerate() {
-                    let field = argument
-                        .name
-                        .and_then(|name| {
-                            record
-                                .iter()
-                                .find(|(field_name, _)| *field_name == name.sym)
-                        })
-                        .or_else(|| record.get(position));
-                    let Some((_, leaf)) = field else {
-                        continue;
-                    };
-                    collect_payload_pattern_receiver_prims(argument.pat, leaf, inputs, receivers);
-                }
-            } else {
-                for (argument, leaf) in args.iter().zip(site.payload.iter()) {
-                    collect_payload_pattern_receiver_prims(argument.pat, leaf, inputs, receivers);
-                }
+            for (position, argument) in args.iter().enumerate() {
+                let Some(leaf) = str_enum_pattern_payload_leaf(&site, position, argument) else {
+                    continue;
+                };
+                collect_payload_pattern_receiver_prims(argument.pat, leaf, inputs, receivers);
             }
         }
         PatKind::Or(alternatives) => {
@@ -37293,8 +37312,19 @@ fn collect_primitive_method_receiver_level(
             } else {
                 None
             };
+            let tuple_scrutinee_shape = str_scan_tuple_match_scrutinee_shape(
+                scrutinee,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+                receivers,
+            );
             for arm in arms.iter() {
                 collect_constructor_pattern_receiver_prims(arm.pat, inputs, receivers);
+                if let Some(shape) = tuple_scrutinee_shape.as_ref() {
+                    collect_tuple_match_pattern_receiver_prims(arm.pat, shape, inputs, receivers);
+                }
                 if let Some(prim) = scrutinee_prim {
                     collect_scrutinee_binding_pattern_prims(arm.pat, prim, receivers);
                 }
@@ -40896,6 +40926,22 @@ fn str_composite_match_expression_diagnostics(
             call_signatures,
         );
     }
+    if let Some(diagnostics) = str_composite_tuple_match_expression_diagnostics(
+        owner,
+        return_ty,
+        expression,
+        expected_shape,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        return Ok(Some(diagnostics));
+    }
     let mut diagnostics = Vec::new();
     let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
         Some("`Str`")
@@ -41080,6 +41126,137 @@ fn str_composite_match_expression_diagnostics(
             expression.span,
             sai_diagnostics::Code::NonExhaustiveMatch,
             "match is not exhaustive".to_owned(),
+            "non-exhaustive match",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
+// Validate a tuple/array-scrutinee `match` whose result must satisfy an
+// exact composite expectation. Pattern destructuring is positional; arm
+// bodies validate through the ordinary composite element walker against
+// that expectation.
+#[allow(clippy::too_many_arguments)]
+fn str_composite_tuple_match_expression_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    expression: &HirExpr<'_>,
+    expected_shape: &sai_ty::typeck::body::CompositeBindingShape,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let ExprKind::Match {
+        scrutinee,
+        arms,
+        source,
+    } = expression.kind
+    else {
+        return Ok(None);
+    };
+    if source != MatchSource::Normal || arms.is_empty() {
+        return Ok(None);
+    }
+    let Some((shape, mut diagnostics)) = str_tuple_match_scrutinee_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut exhaustive = false;
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        if exhaustive && !arm.synthesized {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.pat.span,
+                sai_diagnostics::Code::UnreachablePattern,
+                "arm can never match".to_owned(),
+                "unreachable pattern",
+            )?);
+        }
+        if !str_validate_tuple_match_pattern(
+            owner,
+            &arm.pat,
+            &shape,
+            false,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            &mut diagnostics,
+        )? {
+            return Ok(None);
+        }
+        if !str_seed_tuple_match_pattern(&arm.pat, &shape, inputs, &mut arm_bindings) {
+            return Ok(None);
+        }
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        let Some(mut arm_diagnostics) = str_tuple_literal_element_diagnostics(
+            owner,
+            return_ty,
+            arm.body,
+            expected_shape,
+            locals,
+            &arm_bindings,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut arm_diagnostics);
+        if arm.guard.is_none() && str_tuple_arm_pattern_irrefutable(&arm.pat) {
+            exhaustive = true;
+        }
+    }
+    if !exhaustive {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            scrutinee.span,
+            sai_diagnostics::Code::NonExhaustiveMatch,
+            "match does not cover every value".to_owned(),
             "non-exhaustive match",
         )?);
     }
@@ -45323,25 +45500,11 @@ fn str_seed_enum_pattern_payloads(
             let Some(args) = args else {
                 return;
             };
-            if let Some(record) = site.record.as_ref() {
-                for (position, argument) in args.iter().enumerate() {
-                    let field = argument
-                        .name
-                        .and_then(|name| {
-                            record
-                                .iter()
-                                .find(|(field_name, _)| *field_name == name.sym)
-                        })
-                        .or_else(|| record.get(position));
-                    let Some((_, leaf)) = field else {
-                        continue;
-                    };
-                    str_seed_enum_payload_pattern(argument.pat, leaf, inputs, arm_bindings);
-                }
-            } else {
-                for (argument, leaf) in args.iter().zip(site.payload.iter()) {
-                    str_seed_enum_payload_pattern(argument.pat, leaf, inputs, arm_bindings);
-                }
+            for (position, argument) in args.iter().enumerate() {
+                let Some(leaf) = str_enum_pattern_payload_leaf(&site, position, argument) else {
+                    continue;
+                };
+                str_seed_enum_payload_pattern(argument.pat, leaf, inputs, arm_bindings);
             }
         }
         PatKind::Or(alternatives) => {
@@ -45369,6 +45532,867 @@ fn str_seed_enum_pattern_payloads(
             if let Some(sub) = sub {
                 str_seed_enum_pattern_payloads(sub, enum_def, inputs, arm_bindings);
             }
+        }
+        _ => {}
+    }
+}
+
+// Exact composite scrutinee detection and validation for tuple/array
+// matches. The primitive kernel admits a composite scrutinee only at a
+// local path or an inline tuple construction, so the scan mirror keeps
+// the same boundary even though exact-shape projection machinery can
+// type more places. Inline elements admit only definite shapes here:
+// numeric literal inference inside an unbound tuple remains with the
+// composite inference slice rather than guessing a default too early.
+fn str_tuple_match_inline_element_shape(
+    element: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    if let Some(shape) = str_composite_expression_shape(element, locals, inputs, call_signatures) {
+        return Some(shape);
+    }
+    match element.kind {
+        ExprKind::Tuple(elements) => {
+            let shapes = elements
+                .iter()
+                .map(|element| {
+                    str_tuple_match_inline_element_shape(
+                        element,
+                        locals,
+                        str_bindings,
+                        inputs,
+                        call_signatures,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(Shape::Tuple(shapes))
+        }
+        // Bool, Byte, Char, and Str literals are definite without the
+        // numeric inference variables integer and float literals need.
+        ExprKind::Lit(Lit::Bool(_)) => Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Bool)),
+        ExprKind::Lit(Lit::Byte(_)) => Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Byte)),
+        ExprKind::Lit(Lit::Char(_)) => Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Char)),
+        ExprKind::Lit(Lit::Str(_)) => Some(Shape::Str),
+        ExprKind::Path(_) => {
+            let entry = str_binding_entry(element, locals, str_bindings, inputs)?;
+            let resolved = entry.literal.as_ref().and_then(str_seed_resolved);
+            // An unresolved numeric literal variable is not a definite
+            // element shape: arm bodies can still constrain it, and
+            // freezing `I64`/`F64` here would invent a mismatch.
+            if entry.literal.is_some() && resolved.is_none() {
+                return None;
+            }
+            let family = resolved.unwrap_or(entry.family);
+            if family == "`Str`" {
+                return Some(Shape::Str);
+            }
+            str_family_prim(family).map(Shape::Primitive)
+        }
+        ExprKind::Call { .. } => {
+            let output = call_signatures
+                .and_then(|signatures| signatures.get(&element.hir_id))
+                .map(|signature| signature.output.clone())
+                .or_else(|| {
+                    inputs
+                        .receiver_call_signatures
+                        .borrow()
+                        .as_ref()
+                        .and_then(|signatures| signatures.get(&element.hir_id))
+                        .map(|signature| signature.output.clone())
+                })?;
+            match output {
+                sai_ty::typeck::body::PrimitiveCallOutput::Primitive(primitive) => {
+                    Some(Shape::Primitive(primitive))
+                }
+                sai_ty::typeck::body::PrimitiveCallOutput::Str => Some(Shape::Str),
+                sai_ty::typeck::body::PrimitiveCallOutput::Record(def) => Some(Shape::Nominal(def)),
+                sai_ty::typeck::body::PrimitiveCallOutput::Composite(shape) => Some(shape),
+                sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// The exact composite shape of a kernel-admitted tuple/array match
+// scrutinee. Paths read the scan's binding shape; inline tuple
+// constructions synthesize element shapes recursively.
+fn str_tuple_match_scrutinee_shape(
+    scrutinee: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match scrutinee.kind {
+        ExprKind::Path(_) => {
+            str_composite_expression_shape(scrutinee, locals, inputs, call_signatures)
+                .filter(|shape| matches!(shape, Shape::Tuple(_) | Shape::Array { .. }))
+        }
+        ExprKind::Tuple(elements) => {
+            let shapes = elements
+                .iter()
+                .map(|element| {
+                    str_tuple_match_inline_element_shape(
+                        element,
+                        locals,
+                        str_bindings,
+                        inputs,
+                        call_signatures,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(Shape::Tuple(shapes))
+        }
+        _ => None,
+    }
+}
+
+// Validate the scrutinee interior once for every tuple-match walker.
+// A path scrutinee has no interior; an inline tuple validates each
+// element against the definite shape just synthesized, which is what
+// validates constructor and call arguments without constraining
+// numeric inference beyond shapes that were already definite.
+#[allow(clippy::too_many_arguments)]
+fn str_tuple_match_scrutinee_diagnostics(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<
+    Option<(sai_ty::typeck::body::CompositeBindingShape, Vec<Diagnostic>)>,
+    OwnerControlFlowResolutionError,
+> {
+    let Some(shape) =
+        str_tuple_match_scrutinee_shape(scrutinee, locals, str_bindings, inputs, call_signatures)
+    else {
+        return Ok(None);
+    };
+    let mut diagnostics = Vec::new();
+    if let ExprKind::Tuple(elements) = scrutinee.kind {
+        let sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes) = &shape else {
+            return Ok(None);
+        };
+        if elements.len() != shapes.len() {
+            return Ok(None);
+        }
+        for (element, element_shape) in elements.iter().zip(shapes.iter()) {
+            let Some(mut element_diagnostics) = str_tuple_literal_element_diagnostics(
+                owner,
+                return_ty,
+                element,
+                element_shape,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut element_diagnostics);
+        }
+    }
+    Ok(Some((shape, diagnostics)))
+}
+
+// Display a composite shape as the `found` operand of a destructuring
+// pattern mismatch. Scalar and nominal operands carry backticks like the
+// kernel's composite-mismatch rendering; composite trees render their
+// exact tuple/array shape.
+fn str_tuple_pattern_found_display(
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+) -> String {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match shape {
+        Shape::Primitive(primitive) => format!("`{}`", const_primitive_name(*primitive)),
+        Shape::Str => "`Str`".to_owned(),
+        Shape::Nominal(_) | Shape::Tuple(_) | Shape::Array { .. } => {
+            format!("`{}`", composite_assignment_shape_display(shape, inputs))
+        }
+    }
+}
+
+// Validate one literal leaf in a tuple/array destructuring pattern
+// against the element primitive exactly like the kernel's
+// `check_match_literal_pattern`: scalar kind mismatches and range
+// errors are diagnostics, while `Str` and byte-string literals are
+// certain mismatches rather than gates.
+#[allow(clippy::too_many_arguments)]
+fn str_validate_tuple_literal_pattern(
+    owner: &HirOwner<'_>,
+    pattern: &sai_hir::patterns::Pat<'_>,
+    literal: Lit<'_>,
+    primitive: sai_resolve::prelude::PrimTy,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), OwnerControlFlowResolutionError> {
+    if matches!(literal, Lit::Str(_) | Lit::ByteStr(_)) {
+        let found = if matches!(literal, Lit::Str(_)) {
+            "a string literal"
+        } else {
+            "a byte string literal"
+        };
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            pattern.span,
+            sai_diagnostics::Code::TypeMismatch,
+            format!(
+                "expected `{}`, found {found}",
+                const_primitive_name(primitive)
+            ),
+            "type mismatch",
+        )?);
+        return Ok(());
+    }
+    match sai_ty::typeck::literal::check_primitive_literal(
+        primitive,
+        literal,
+        symbols,
+        target_cfg.pointer_width(),
+    ) {
+        sai_ty::typeck::literal::PrimitiveLiteralResult::Match => {}
+        sai_ty::typeck::literal::PrimitiveLiteralResult::TypeMismatch => {
+            let Some(found) = str_pattern_literal_name(literal) else {
+                return Ok(());
+            };
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                pattern.span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!(
+                    "expected `{}`, found {found}",
+                    const_primitive_name(primitive)
+                ),
+                "type mismatch",
+            )?);
+        }
+        sai_ty::typeck::literal::PrimitiveLiteralResult::OutOfRange => {
+            let label = if matches!(literal, Lit::Int { .. }) {
+                "integer"
+            } else {
+                "floating-point"
+            };
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                pattern.span,
+                sai_diagnostics::Code::LiteralOutOfRange,
+                format!(
+                    "{label} literal is out of range for `{}`",
+                    const_primitive_name(primitive)
+                ),
+                "literal out of range",
+            )?);
+        }
+    }
+    Ok(())
+}
+
+// Whether a constructor leaf inside a tuple/array pattern stays within
+// the kernel's nested-constructor slice. Unlike a top-level enum arm,
+// payload positions there admit only wildcards and plain value/var
+// bindings; the payload leaf itself must be primitive, `Str`, or a
+// nominal record identity. Arity mistakes remain supported because the
+// kernel diagnoses them and recovers.
+fn str_tuple_constructor_leaf_kernel_supported(
+    site: &sai_ty::typeck::body::EnumPatternSite,
+    args: Option<&[sai_hir::patterns::PatArg<'_>]>,
+) -> bool {
+    let Some(args) = args else {
+        // A bare record-shaped variant constructor is outside the
+        // kernel's tuple-leaf walk; a bare tuple/unit constructor is
+        // admitted so its payload arity can diagnose.
+        return site.record.is_none();
+    };
+    for (index, argument) in args.iter().enumerate() {
+        if matches!(argument.pat.kind, PatKind::Wild) {
+            continue;
+        }
+        let leaf = str_enum_pattern_payload_leaf(site, index, argument);
+        // Out-of-range positions already contributed the arity
+        // diagnostic and are skipped for recovery by the kernel.
+        let Some(leaf) = leaf else {
+            continue;
+        };
+        if !matches!(
+            leaf,
+            sai_ty::typeck::body::ConstructorFieldType::Primitive(_)
+                | sai_ty::typeck::body::ConstructorFieldType::Str
+                | sai_ty::typeck::body::ConstructorFieldType::Record(_)
+        ) {
+            return false;
+        }
+        if !matches!(
+            argument.pat.kind,
+            PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                sub: None,
+                ..
+            }
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// Validate one tuple/array match pattern positionally against the exact
+// composite shape. Tuple and slice patterns recurse leaf-wise, literal
+// leaves check against primitive elements, and constructor leaves use
+// the scan's enum sites after the kernel's narrower nested-constructor
+// admission. Recognized mismatches diagnose and recover; shapes outside
+// the kernel slice return `false` so the caller keeps its conservative
+// gate. `nested` selects the kernel's nested-element mismatch wording.
+#[allow(clippy::too_many_arguments)]
+fn str_validate_tuple_match_pattern(
+    owner: &HirOwner<'_>,
+    pattern: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    nested: bool,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<bool, OwnerControlFlowResolutionError> {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match pattern.kind {
+        PatKind::Wild => Ok(true),
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            sub: None,
+            ..
+        } => Ok(true),
+        PatKind::Tuple(patterns) => {
+            let Shape::Tuple(elements) = shape else {
+                if nested {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        pattern.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        "tuple pattern requires a tuple type".to_owned(),
+                        "not a tuple",
+                    )?);
+                } else {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        pattern.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        format!(
+                            "expected a tuple, found {}",
+                            str_tuple_pattern_found_display(shape, inputs)
+                        ),
+                        "type mismatch",
+                    )?);
+                }
+                return Ok(true);
+            };
+            if patterns.len() != elements.len() {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    pattern.span,
+                    sai_diagnostics::Code::PatternArityMismatch,
+                    format!(
+                        "tuple pattern has {} element(s) but the type has arity {}",
+                        patterns.len(),
+                        elements.len()
+                    ),
+                    "pattern arity mismatch",
+                )?);
+            }
+            let mut supported = true;
+            for (element_pattern, element_shape) in patterns.iter().zip(elements.iter()) {
+                supported &= str_validate_tuple_match_pattern(
+                    owner,
+                    element_pattern,
+                    element_shape,
+                    true,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    diagnostics,
+                )?;
+            }
+            Ok(supported)
+        }
+        PatKind::Slice {
+            before,
+            rest,
+            after,
+        } => {
+            if matches!(rest, Some(Some(_))) {
+                return Ok(false);
+            }
+            let Shape::Array { elem, len } = shape else {
+                if nested {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        pattern.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        "slice pattern requires an array type".to_owned(),
+                        "not an array",
+                    )?);
+                } else {
+                    diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        pattern.span,
+                        sai_diagnostics::Code::TypeMismatch,
+                        format!(
+                            "expected an array, found {}",
+                            str_tuple_pattern_found_display(shape, inputs)
+                        ),
+                        "type mismatch",
+                    )?);
+                }
+                return Ok(true);
+            };
+            let exact = before.len() + after.len();
+            let mismatched = if rest.is_some() {
+                exact > *len
+            } else {
+                exact != *len
+            };
+            if mismatched {
+                diagnostics.push(const_literal_diagnostic(
+                    owner.id,
+                    inputs,
+                    snapshot,
+                    pattern.span,
+                    sai_diagnostics::Code::PatternArityMismatch,
+                    format!("tuple pattern has {exact} element(s) but the type has arity {len}"),
+                    "pattern arity mismatch",
+                )?);
+            }
+            let mut supported = true;
+            for element_pattern in before.iter().chain(after.iter()) {
+                supported &= str_validate_tuple_match_pattern(
+                    owner,
+                    element_pattern,
+                    elem,
+                    true,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    diagnostics,
+                )?;
+            }
+            Ok(supported)
+        }
+        PatKind::Lit(literal) => {
+            let Shape::Primitive(primitive) = shape else {
+                return Ok(false);
+            };
+            str_validate_tuple_literal_pattern(
+                owner,
+                pattern,
+                literal,
+                *primitive,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                diagnostics,
+            )?;
+            Ok(true)
+        }
+        PatKind::Ctor { args, .. } => {
+            let Shape::Nominal(enum_def) = shape else {
+                return Ok(false);
+            };
+            let Some(site) = inputs
+                .enum_pattern_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+            else {
+                return Ok(false);
+            };
+            // Wrong-enum and unknown-variant constructor leaves gate in
+            // the kernel's tuple walk rather than producing the richer
+            // top-level enum-arm mismatch diagnostics.
+            if site.def != *enum_def || site.variant == usize::MAX {
+                return Ok(false);
+            }
+            if !str_tuple_constructor_leaf_kernel_supported(&site, args) {
+                return Ok(false);
+            }
+            str_validate_enum_pattern(
+                owner,
+                pattern,
+                *enum_def,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                diagnostics,
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+// Whether every leaf of a tuple/array destructuring pattern is
+// irrefutable, mirrored from the kernel. Literal and constructor leaves
+// narrow the value domain, so they never make their arm a catch-all;
+// fixed-length slice patterns remain irrefutable when their leaves are.
+fn str_tuple_arm_pattern_irrefutable(pattern: &sai_hir::patterns::Pat<'_>) -> bool {
+    match pattern.kind {
+        PatKind::Wild
+        | PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            sub: None,
+            ..
+        } => true,
+        PatKind::Tuple(nested) => nested.iter().all(str_tuple_arm_pattern_irrefutable),
+        PatKind::Slice { before, after, .. } => before
+            .iter()
+            .chain(after.iter())
+            .all(str_tuple_arm_pattern_irrefutable),
+        _ => false,
+    }
+}
+
+// Insert an exact composite binding shape, creating the scan table when
+// an inline tuple is the first composite value the owner produces.
+// Binding ids are scope-unique, so an arm-local fact cannot leak into a
+// sibling scope even though the table itself is owner-wide.
+fn str_insert_tuple_match_composite_shape(
+    inputs: &CurrentOwnerInputs,
+    binding: sai_hir::BindingId,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+) -> bool {
+    let mut borrowed = inputs.composite_binding_shapes.borrow_mut();
+    if borrowed.is_none() {
+        *borrowed = Some(HashMap::new());
+    }
+    let Some(shapes) = borrowed.as_mut() else {
+        return false;
+    };
+    shapes.entry(binding).or_insert_with(|| shape.clone());
+    true
+}
+
+// Seed every binding a tuple/array match pattern introduces. Scalar
+// leaves join the scalar family map; composite leaves key their exact
+// shapes for projection, equality, and nested matches. Constructor
+// payload positions reuse the enum-pattern seeding machinery. Seeding
+// is best-effort after validation: mismatched patterns recover without
+// bindings exactly like the kernel's error-typed recovery.
+fn str_seed_tuple_match_pattern(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+    arm_bindings: &mut StrLocalBindings,
+) -> bool {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match (pattern.kind, shape) {
+        (PatKind::Wild, _) | (PatKind::Lit(_), _) => true,
+        (
+            PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub: None,
+                ..
+            },
+            _,
+        ) => {
+            match shape {
+                Shape::Primitive(primitive) => {
+                    let Some(family) = str_prim_family_name(*primitive) else {
+                        return false;
+                    };
+                    arm_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family,
+                            literal: None,
+                        },
+                    );
+                }
+                Shape::Str => {
+                    arm_bindings.insert(
+                        binding,
+                        StrLocalEntry {
+                            family: "`Str`",
+                            literal: None,
+                        },
+                    );
+                }
+                Shape::Nominal(_) | Shape::Tuple(_) | Shape::Array { .. } => {
+                    if !str_insert_tuple_match_composite_shape(inputs, binding, shape) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        (PatKind::Tuple(patterns), Shape::Tuple(elements)) => {
+            for (element_pattern, element_shape) in patterns.iter().zip(elements.iter()) {
+                if !str_seed_tuple_match_pattern(
+                    element_pattern,
+                    element_shape,
+                    inputs,
+                    arm_bindings,
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+        (
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+            },
+            Shape::Array { elem, .. },
+        ) => {
+            if matches!(rest, Some(Some(_))) {
+                return false;
+            }
+            for element_pattern in before.iter().chain(after.iter()) {
+                if !str_seed_tuple_match_pattern(element_pattern, elem, inputs, arm_bindings) {
+                    return false;
+                }
+            }
+            true
+        }
+        (PatKind::Ctor { .. }, Shape::Nominal(enum_def)) => {
+            str_seed_enum_pattern_payloads(pattern, *enum_def, inputs, arm_bindings);
+            true
+        }
+        // A cross-kind pattern already produced its type-mismatch
+        // diagnostic. Its bindings are error-typed in the kernel, so the
+        // scan simply leaves them unbound for recovery.
+        (PatKind::Tuple(_), _) | (PatKind::Slice { .. }, _) | (PatKind::Ctor { .. }, _) => true,
+        _ => false,
+    }
+}
+
+// Structural admission for the pure family walker. It mirrors the
+// kernel's pattern shapes without needing the diagnostic context:
+// cross-kind tuple/slice patterns still admit because they are certain
+// diagnostics rather than gates, while wrong or unsupported constructor
+// leaves stay outside exactly like the validating walker.
+fn str_tuple_match_pattern_supported(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+) -> bool {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match pattern.kind {
+        PatKind::Wild => true,
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            sub: None,
+            ..
+        } => true,
+        PatKind::Tuple(patterns) => {
+            let Shape::Tuple(elements) = shape else {
+                return true;
+            };
+            patterns
+                .iter()
+                .zip(elements.iter())
+                .all(|(pattern, shape)| str_tuple_match_pattern_supported(pattern, shape, inputs))
+        }
+        PatKind::Slice {
+            before,
+            rest,
+            after,
+        } => {
+            if matches!(rest, Some(Some(_))) {
+                return false;
+            }
+            let Shape::Array { elem, .. } = shape else {
+                return true;
+            };
+            before
+                .iter()
+                .chain(after.iter())
+                .all(|pattern| str_tuple_match_pattern_supported(pattern, elem, inputs))
+        }
+        PatKind::Lit(_) => matches!(shape, Shape::Primitive(_)),
+        PatKind::Ctor { args, .. } => {
+            let Shape::Nominal(enum_def) = shape else {
+                return false;
+            };
+            let Some(site) = inputs
+                .enum_pattern_sites
+                .borrow()
+                .as_ref()
+                .and_then(|sites| sites.get(&pattern.hir_id).cloned())
+            else {
+                return false;
+            };
+            site.def == *enum_def
+                && site.variant != usize::MAX
+                && str_tuple_constructor_leaf_kernel_supported(&site, args)
+        }
+        _ => false,
+    }
+}
+
+// Scan-time tuple scrutinee shape resolution. The receiver overlay knows
+// annotated local primitives before the walk-time `Str` binding map does,
+// so an inline tuple element path can read that overlay first; everything
+// else uses the walk-time shape synthesis unchanged.
+fn str_scan_tuple_match_inline_element_shape(
+    element: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    if let ExprKind::Path(path) = element.kind
+        && let Some(binding) = resolved_plain_local_path_binding(path, locals, inputs)
+        && let Some(primitive) = receivers.get(&binding)
+    {
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Primitive(
+            *primitive,
+        ));
+    }
+    if let ExprKind::Tuple(elements) = element.kind {
+        let shapes = elements
+            .iter()
+            .map(|element| {
+                str_scan_tuple_match_inline_element_shape(
+                    element,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    call_signatures,
+                    receivers,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes));
+    }
+    str_tuple_match_inline_element_shape(element, locals, str_bindings, inputs, call_signatures)
+}
+
+fn str_scan_tuple_match_scrutinee_shape(
+    scrutinee: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+    receivers: &HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) -> Option<sai_ty::typeck::body::CompositeBindingShape> {
+    if let ExprKind::Tuple(elements) = scrutinee.kind {
+        let shapes = elements
+            .iter()
+            .map(|element| {
+                str_scan_tuple_match_inline_element_shape(
+                    element,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    call_signatures,
+                    receivers,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes));
+    }
+    str_tuple_match_scrutinee_shape(scrutinee, locals, str_bindings, inputs, call_signatures)
+}
+
+// Scan-time primitive receiver discovery for destructured tuple/array
+// match elements. This is the method-call counterpart of the walk-time
+// seeding helper: `(a, b) => a.abs()` can only type when the scan keys
+// `a`'s primitive before method-signature indexing runs.
+fn collect_tuple_match_pattern_receiver_prims(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    shape: &sai_ty::typeck::body::CompositeBindingShape,
+    inputs: &CurrentOwnerInputs,
+    receivers: &mut HashMap<sai_hir::BindingId, sai_resolve::prelude::PrimTy>,
+) {
+    use sai_ty::typeck::body::CompositeBindingShape as Shape;
+    match (pattern.kind, shape) {
+        (
+            PatKind::Binding {
+                mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+                binding,
+                sub,
+                ..
+            },
+            Shape::Primitive(primitive),
+        ) => {
+            receivers.insert(binding, *primitive);
+            if let Some(sub) = sub {
+                collect_tuple_match_pattern_receiver_prims(sub, shape, inputs, receivers);
+            }
+        }
+        (PatKind::Binding { sub: Some(sub), .. }, _) => {
+            collect_tuple_match_pattern_receiver_prims(sub, shape, inputs, receivers);
+        }
+        (PatKind::Tuple(patterns), Shape::Tuple(elements)) => {
+            for (pattern, element_shape) in patterns.iter().zip(elements.iter()) {
+                collect_tuple_match_pattern_receiver_prims(
+                    pattern,
+                    element_shape,
+                    inputs,
+                    receivers,
+                );
+            }
+        }
+        (
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+            },
+            Shape::Array { elem, .. },
+        ) => {
+            for pattern in before.iter().chain(after.iter()) {
+                collect_tuple_match_pattern_receiver_prims(pattern, elem, inputs, receivers);
+            }
+            if let Some(Some(rest)) = rest {
+                collect_tuple_match_pattern_receiver_prims(rest, shape, inputs, receivers);
+            }
+        }
+        (PatKind::Ctor { .. }, Shape::Nominal(_)) => {
+            collect_constructor_pattern_receiver_prims(pattern, inputs, receivers);
         }
         _ => {}
     }
@@ -45532,22 +46556,8 @@ fn str_enum_ctor_pattern_binding_types(
         }
     };
     if let Some(args) = args {
-        if let Some(record) = site.record.as_ref() {
-            for (position, argument) in args.iter().enumerate() {
-                let field = argument
-                    .name
-                    .and_then(|name| {
-                        record
-                            .iter()
-                            .find(|(field_name, _)| *field_name == name.sym)
-                    })
-                    .or_else(|| record.get(position));
-                if let Some((_, leaf)) = field {
-                    collect(argument.pat, leaf, &mut bindings);
-                }
-            }
-        } else {
-            for (argument, leaf) in args.iter().zip(site.payload.iter()) {
+        for (position, argument) in args.iter().enumerate() {
+            if let Some(leaf) = str_enum_pattern_payload_leaf(&site, position, argument) {
                 collect(argument.pat, leaf, &mut bindings);
             }
         }
@@ -45723,17 +46733,10 @@ fn str_validate_enum_pattern(
                 return Ok(true);
             };
             let mut supported = true;
-            if let Some(record) = site.record.as_ref() {
+            if site.record.is_some() {
                 for (position, argument) in args.iter().enumerate() {
-                    let field = argument
-                        .name
-                        .and_then(|name| {
-                            record
-                                .iter()
-                                .find(|(field_name, _)| *field_name == name.sym)
-                        })
-                        .or_else(|| record.get(position));
-                    let Some((_, leaf)) = field else {
+                    let Some(leaf) = str_enum_pattern_payload_leaf(&site, position, argument)
+                    else {
                         diagnostics.push(const_literal_diagnostic(
                             owner.id,
                             inputs,
@@ -45832,19 +46835,7 @@ fn str_enum_ctor_coverage(
     let mut lit_checks: Vec<(usize, Lit<'_>)> = Vec::new();
     if let Some(args) = args {
         for (index, argument) in args.iter().enumerate() {
-            let leaf = if let Some(record) = site.record.as_ref() {
-                argument
-                    .name
-                    .and_then(|name| {
-                        record
-                            .iter()
-                            .find(|(field_name, _)| *field_name == name.sym)
-                    })
-                    .or_else(|| record.get(index))
-                    .map(|(_, leaf)| leaf)
-            } else {
-                site.payload.get(index)
-            };
+            let leaf = str_enum_pattern_payload_leaf(&site, index, argument);
             let Some(leaf) = leaf else {
                 continue;
             };
@@ -46252,6 +47243,177 @@ fn str_enum_match_family(
     Ok(Some((family.unwrap_or("`!`"), diagnostics)))
 }
 
+// Validate a tuple/array-scrutinee `match` in scalar value position.
+// Pattern structure is positional exactly like the kernel; arm bodies
+// join through the ordinary scalar family walk so literal pins and the
+// annotation expectation behave like they do for scalar scrutinees.
+#[allow(clippy::too_many_arguments)]
+fn str_tuple_match_family(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    source: MatchSource,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    expected: Option<sai_resolve::prelude::PrimTy>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<(&'static str, Vec<Diagnostic>)>, OwnerControlFlowResolutionError> {
+    if !matches!(
+        source,
+        MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+    ) {
+        return Ok(None);
+    }
+    let Some((shape, mut diagnostics)) = str_tuple_match_scrutinee_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut family: Option<&'static str> = expected.and_then(str_prim_family_name);
+    let mut exhaustive = false;
+    let mut arm_families = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        if exhaustive && !arm.synthesized {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.pat.span,
+                sai_diagnostics::Code::UnreachablePattern,
+                "arm can never match".to_owned(),
+                "unreachable pattern",
+            )?);
+        }
+        if !str_validate_tuple_match_pattern(
+            owner,
+            &arm.pat,
+            &shape,
+            false,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            &mut diagnostics,
+        )? {
+            return Ok(None);
+        }
+        if !str_seed_tuple_match_pattern(&arm.pat, &shape, inputs, &mut arm_bindings) {
+            return Ok(None);
+        }
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        let Some((arm_family, mut arm_diagnostics)) = str_expr_family(
+            owner,
+            return_ty,
+            arm.body,
+            locals,
+            &arm_bindings,
+            expected,
+            type_paths,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            call_signatures,
+        )?
+        else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut arm_diagnostics);
+        arm_families.push((Some(arm_family), Some(arm.body), arm.body.span));
+        if arm.guard.is_none() && str_tuple_arm_pattern_irrefutable(&arm.pat) {
+            exhaustive = true;
+        }
+    }
+    if arms.iter().any(|arm| {
+        arm.synthesized && matches!(arm.body.kind, ExprKind::Tuple(elements) if elements.is_empty())
+    }) {
+        return Ok(Some(("`()`", diagnostics)));
+    }
+    str_fold_literal_contributions(
+        owner,
+        &mut arm_families,
+        locals,
+        str_bindings,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        &mut diagnostics,
+    )?;
+    for (arm_family, _, arm_span) in arm_families {
+        let Some(arm_family) = arm_family else {
+            continue;
+        };
+        if arm_family == "`!`" {
+            continue;
+        }
+        match family {
+            Some(first) if first != arm_family => diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm_span,
+                sai_diagnostics::Code::TypeMismatch,
+                format!("expected {first}, found {arm_family}"),
+                "type mismatch",
+            )?),
+            None => family = Some(arm_family),
+            _ => {}
+        }
+    }
+    if !exhaustive {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            scrutinee.span,
+            sai_diagnostics::Code::NonExhaustiveMatch,
+            "match does not cover every value".to_owned(),
+            "non-exhaustive match",
+        )?);
+    }
+    Ok(Some((family.unwrap_or("`!`"), diagnostics)))
+}
+
 fn str_match_family(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -46286,6 +47448,24 @@ fn str_match_family(
         call_signatures,
     )? {
         return Ok(Some(enum_match));
+    }
+    if let Some(tuple_match) = str_tuple_match_family(
+        owner,
+        return_ty,
+        scrutinee,
+        arms,
+        source,
+        locals,
+        str_bindings,
+        expected,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )? {
+        return Ok(Some(tuple_match));
     }
     let mut diagnostics = Vec::new();
     // The scrutinee walks like the checker's: locals and literals first,
@@ -52015,6 +53195,218 @@ fn str_enum_match_statement(
     Ok(Some(diagnostics))
 }
 
+// Validate a tuple/array-scrutinee `match` in statement position. Arm
+// bodies follow the same statement-only shape as the scalar and enum
+// statement walkers; destructured bindings are arm-local and receive
+// their positional leaf shapes.
+#[allow(clippy::too_many_arguments)]
+fn str_tuple_match_statement(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    expected: Option<sai_resolve::prelude::PrimTy>,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    break_ctx: bool,
+    frame: StrStmtLoopFrame,
+    frame_label: Option<sai_hir::Symbol>,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    let Some((shape, mut diagnostics)) = str_tuple_match_scrutinee_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut exhaustive = false;
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        if exhaustive && !arm.synthesized {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.pat.span,
+                sai_diagnostics::Code::UnreachablePattern,
+                "arm can never match".to_owned(),
+                "unreachable pattern",
+            )?);
+        }
+        if !str_validate_tuple_match_pattern(
+            owner,
+            &arm.pat,
+            &shape,
+            false,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            &mut diagnostics,
+        )? {
+            return Ok(None);
+        }
+        if !str_seed_tuple_match_pattern(&arm.pat, &shape, inputs, &mut arm_bindings) {
+            return Ok(None);
+        }
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        let body_diagnostics = match arm.body.kind {
+            ExprKind::Block(block) => str_stmt_block_unit(
+                owner,
+                return_ty,
+                block,
+                locals,
+                &arm_bindings,
+                expected,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                frame_label,
+                call_signatures,
+            )?,
+            _ if arm.synthesized => match arm.body.kind {
+                ExprKind::Tuple(elements) if elements.is_empty() => Some(Vec::new()),
+                ExprKind::Break {
+                    label: None,
+                    value: None,
+                } => Some(Vec::new()),
+                ExprKind::If { .. } | ExprKind::Match { .. } => str_stmt_expr_unit(
+                    owner,
+                    return_ty,
+                    arm.body,
+                    locals,
+                    &arm_bindings,
+                    expected,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                    break_ctx,
+                    frame,
+                    frame_label,
+                    call_signatures,
+                )?,
+                _ => None,
+            },
+            ExprKind::Return(_)
+            | ExprKind::Break { .. }
+            | ExprKind::Continue { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Loop { .. } => str_stmt_expr_unit(
+                owner,
+                return_ty,
+                arm.body,
+                locals,
+                &arm_bindings,
+                expected,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                frame_label,
+                call_signatures,
+            )?,
+            ExprKind::Lit(literal) if matches!(literal, Lit::Int { .. } | Lit::Float { .. }) => {
+                let primitive = if matches!(literal, Lit::Int { .. }) {
+                    sai_resolve::prelude::PrimTy::I64
+                } else {
+                    sai_resolve::prelude::PrimTy::F64
+                };
+                check_const_literal_against_type(
+                    owner.id,
+                    ConstLiteralType::Primitive(primitive),
+                    arm.body,
+                    symbols,
+                    inputs,
+                    snapshot,
+                    target_cfg,
+                )?
+            }
+            _ => match str_expr_family(
+                owner,
+                return_ty,
+                arm.body,
+                locals,
+                &arm_bindings,
+                None,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                Some((_, expr_diagnostics)) => Some(expr_diagnostics),
+                None => None,
+            },
+        };
+        let Some(mut body_diagnostics) = body_diagnostics else {
+            return Ok(None);
+        };
+        diagnostics.append(&mut body_diagnostics);
+        if arm.guard.is_none() && str_tuple_arm_pattern_irrefutable(&arm.pat) {
+            exhaustive = true;
+        }
+    }
+    if !exhaustive {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            scrutinee.span,
+            sai_diagnostics::Code::NonExhaustiveMatch,
+            "match does not cover every value".to_owned(),
+            "non-exhaustive match",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 // Statement-position expressions inside a `Str` body admit unit-shaped
 // control flow and emit the checker's recoverable diagnostics:
 // `str_condition`/`str_assert_msg` condition and message mismatches,
@@ -52527,6 +53919,26 @@ fn str_stmt_expr_unit(
                 return Ok(None);
             }
             if let Some(diagnostics) = str_enum_match_statement(
+                owner,
+                return_ty,
+                scrutinee,
+                arms,
+                locals,
+                str_bindings,
+                expected,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                frame_label,
+                call_signatures,
+            )? {
+                return Ok(Some(diagnostics));
+            }
+            if let Some(diagnostics) = str_tuple_match_statement(
                 owner,
                 return_ty,
                 scrutinee,
@@ -53739,6 +55151,92 @@ fn str_pure_match_family(
 
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Option<&'static str> {
+    if matches!(
+        source,
+        MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+    ) && let Some(shape) =
+        str_tuple_match_scrutinee_shape(scrutinee, locals, str_bindings, inputs, call_signatures)
+    {
+        if arms.is_empty() {
+            return None;
+        }
+        let mut arm_families: Vec<(Option<&'static str>, Option<&HirExpr<'_>>, sai_hir::Span)> =
+            Vec::with_capacity(arms.len());
+        for arm in arms {
+            if !str_tuple_match_pattern_supported(&arm.pat, &shape, inputs) {
+                return None;
+            }
+            let mut arm_bindings = str_bindings.clone();
+            if !str_seed_tuple_match_pattern(&arm.pat, &shape, inputs, &mut arm_bindings) {
+                return None;
+            }
+            if let Some(guard) = arm.guard
+                && !str_pure_condition(
+                    guard,
+                    locals,
+                    &arm_bindings,
+                    type_paths,
+                    symbols,
+                    inputs,
+                    call_signatures,
+                )
+            {
+                return None;
+            }
+            let arm_family = str_pure_init_family(
+                arm.body,
+                locals,
+                &arm_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                call_signatures,
+            )?;
+            arm_families.push((Some(arm_family), Some(arm.body), arm.body.span));
+        }
+        if arms.iter().any(|arm| {
+            arm.synthesized
+                && matches!(arm.body.kind, ExprKind::Tuple(elements) if elements.is_empty())
+        }) {
+            return Some("`()`");
+        }
+        let mut prims: Vec<_> = arm_families
+            .iter()
+            .filter(|(_, value, _)| str_literal_contribution(*value).is_none())
+            .filter_map(|contribution| contribution.0)
+            .filter(|family| {
+                *family != "`!`"
+                    && *family != "`()`"
+                    && primitive_method_field_type(family.trim_matches('`')).is_some()
+            })
+            .collect();
+        prims.sort_unstable();
+        prims.dedup();
+        if let [prim] = prims.as_slice() {
+            for (family, value, _) in arm_families.iter_mut() {
+                if matches!(*family, Some("`I64`") | Some("`F64`"))
+                    && str_literal_contribution(*value).is_some()
+                {
+                    *family = Some(*prim);
+                }
+            }
+        }
+        let mut family: Option<&'static str> = None;
+        for (arm_family, _, _) in arm_families {
+            let Some(arm_family) = arm_family else {
+                continue;
+            };
+            if arm_family == "`!`" {
+                continue;
+            }
+            match family {
+                Some(first) if first != arm_family => return None,
+                None => family = Some(arm_family),
+                _ => {}
+            }
+        }
+        return Some(family.unwrap_or("`!`"));
+    }
     let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
         Some("`Str`")
     } else if let Some(family) = str_self_field_projected_family(scrutinee, inputs)
@@ -54130,9 +55628,19 @@ fn str_stmt_break_families_expr<'h>(
                 str_self_field_projected_family(scrutinee, inputs)
                     .or_else(|| str_binding_family(scrutinee, locals, str_bindings, inputs))
             };
+            let tuple_shape = str_tuple_match_scrutinee_shape(
+                scrutinee,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+            );
             for arm in arms {
                 let mut arm_bindings = str_bindings.clone();
-                if let Some(family) = scrutinee_family
+                if let Some(shape) = tuple_shape.as_ref() {
+                    let _ =
+                        str_seed_tuple_match_pattern(&arm.pat, shape, inputs, &mut arm_bindings);
+                } else if let Some(family) = scrutinee_family
                     && let PatKind::Binding {
                         mode:
                             sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
@@ -57103,6 +58611,141 @@ fn str_loop_level_expr(
             ) {
                 return Ok(None);
             }
+            if let Some((shape, mut tuple_diagnostics)) = str_tuple_match_scrutinee_diagnostics(
+                owner,
+                return_ty,
+                scrutinee,
+                locals,
+                str_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                call_signatures,
+            )? {
+                if arms.is_empty() {
+                    return Ok(None);
+                }
+                let mut exhaustive = false;
+                let mut clean = false;
+                let mut broken = false;
+                for arm in arms {
+                    let mut arm_bindings = str_bindings.clone();
+                    if exhaustive && !arm.synthesized {
+                        tuple_diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            arm.pat.span,
+                            sai_diagnostics::Code::UnreachablePattern,
+                            "arm can never match".to_owned(),
+                            "unreachable pattern",
+                        )?);
+                    }
+                    if !str_validate_tuple_match_pattern(
+                        owner,
+                        &arm.pat,
+                        &shape,
+                        false,
+                        symbols,
+                        inputs,
+                        snapshot,
+                        target_cfg,
+                        &mut tuple_diagnostics,
+                    )? {
+                        return Ok(None);
+                    }
+                    if !str_seed_tuple_match_pattern(&arm.pat, &shape, inputs, &mut arm_bindings) {
+                        return Ok(None);
+                    }
+                    if let Some(guard) = arm.guard {
+                        let Some(mut guard_diagnostics) = str_condition(
+                            owner,
+                            guard,
+                            locals,
+                            &arm_bindings,
+                            inputs,
+                            snapshot,
+                            symbols,
+                            target_cfg,
+                            return_ty,
+                            type_paths,
+                            call_signatures,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        tuple_diagnostics.append(&mut guard_diagnostics);
+                    }
+                    let (arm_clean, arm_broken, mut arm_diagnostics) = match arm.body.kind {
+                        ExprKind::Block(block) => {
+                            let Some(t) = str_loop_level_block(
+                                owner,
+                                return_ty,
+                                block,
+                                &mut arm_bindings,
+                                locals,
+                                type_paths,
+                                symbols,
+                                inputs,
+                                snapshot,
+                                target_cfg,
+                                frame_label,
+                                call_signatures,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            t
+                        }
+                        ExprKind::Tuple(elements) if arm.synthesized && elements.is_empty() => {
+                            (false, false, Vec::new())
+                        }
+                        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Break { .. }
+                            if arm.synthesized =>
+                        {
+                            let Some(t) = str_loop_level_expr(
+                                owner,
+                                return_ty,
+                                arm.body,
+                                &mut arm_bindings,
+                                locals,
+                                type_paths,
+                                symbols,
+                                inputs,
+                                snapshot,
+                                target_cfg,
+                                frame_label,
+                                call_signatures,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            t
+                        }
+                        _ => return Ok(None),
+                    };
+                    clean = clean || arm_clean;
+                    broken = broken || arm_broken;
+                    tuple_diagnostics.append(&mut arm_diagnostics);
+                    if arm.guard.is_none() && str_tuple_arm_pattern_irrefutable(&arm.pat) {
+                        exhaustive = true;
+                    }
+                }
+                if !exhaustive {
+                    tuple_diagnostics.push(const_literal_diagnostic(
+                        owner.id,
+                        inputs,
+                        snapshot,
+                        scrutinee.span,
+                        sai_diagnostics::Code::NonExhaustiveMatch,
+                        "match does not cover every value".to_owned(),
+                        "non-exhaustive match",
+                    )?);
+                }
+                return Ok(Some((clean, broken, tuple_diagnostics)));
+            }
             let mut scrutinee_diagnostics = Vec::new();
             let scrutinee_family = if matches!(scrutinee.kind, ExprKind::Lit(Lit::Str(_))) {
                 Some("`Str`")
@@ -57600,11 +59243,21 @@ fn str_outer_breaks_in_expr(
             };
             let mut clean = false;
             let mut found = false;
+            let tuple_shape = str_tuple_match_scrutinee_shape(
+                scrutinee,
+                locals,
+                str_bindings,
+                inputs,
+                call_signatures,
+            );
             for arm in arms {
                 // A binding pattern types its variable as the
                 // scrutinee — `match s { other => break 'l other }`.
                 let mut arm_bindings = str_bindings.clone();
-                if let Some(scrutinee_family) = scrutinee_family
+                if let Some(shape) = tuple_shape.as_ref() {
+                    let _ =
+                        str_seed_tuple_match_pattern(&arm.pat, shape, inputs, &mut arm_bindings);
+                } else if let Some(scrutinee_family) = scrutinee_family
                     && let PatKind::Binding { binding, .. } = arm.pat.kind
                 {
                     arm_bindings.insert(
@@ -58330,6 +59983,153 @@ fn check_function_str_enum_match(
     Ok(Some(diagnostics))
 }
 
+// Validate a tuple/array-scrutinee `match` whose result must be `Str`.
+// Pattern structure and coverage mirror the kernel's composite-match
+// checker; arm bodies use the ordinary `Str` tail walk with destructured
+// leaf bindings seeded for their arm.
+#[allow(clippy::too_many_arguments)]
+fn check_function_str_tuple_match(
+    owner: &HirOwner<'_>,
+    return_ty: Ty<'_>,
+    scrutinee: &HirExpr<'_>,
+    arms: &[sai_hir::expressions::Arm<'_>],
+    source: MatchSource,
+    str_bindings: &StrLocalBindings,
+    locals: &LocalResolution,
+    type_paths: Option<&TypeOwnerPathResolution>,
+    symbols: &Interner,
+    inputs: &CurrentOwnerInputs,
+    snapshot: &WorkspaceSnapshot,
+    target_cfg: &TargetCfg,
+    break_ctx: bool,
+    frame: StrStmtLoopFrame,
+    call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
+) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
+    if !matches!(
+        source,
+        MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+    ) {
+        return Ok(None);
+    }
+    let Some((shape, mut diagnostics)) = str_tuple_match_scrutinee_diagnostics(
+        owner,
+        return_ty,
+        scrutinee,
+        locals,
+        str_bindings,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        call_signatures,
+    )?
+    else {
+        return Ok(None);
+    };
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut exhaustive = false;
+    for arm in arms {
+        let mut arm_bindings = str_bindings.clone();
+        if exhaustive && !arm.synthesized {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.pat.span,
+                sai_diagnostics::Code::UnreachablePattern,
+                "arm can never match".to_owned(),
+                "unreachable pattern",
+            )?);
+        }
+        if !str_validate_tuple_match_pattern(
+            owner,
+            &arm.pat,
+            &shape,
+            false,
+            symbols,
+            inputs,
+            snapshot,
+            target_cfg,
+            &mut diagnostics,
+        )? {
+            return Ok(None);
+        }
+        if !str_seed_tuple_match_pattern(&arm.pat, &shape, inputs, &mut arm_bindings) {
+            return Ok(None);
+        }
+        if let Some(guard) = arm.guard {
+            let Some(mut guard_diagnostics) = str_condition(
+                owner,
+                guard,
+                locals,
+                &arm_bindings,
+                inputs,
+                snapshot,
+                symbols,
+                target_cfg,
+                return_ty,
+                type_paths,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut guard_diagnostics);
+        }
+        if arm.synthesized
+            && matches!(arm.body.kind, ExprKind::Tuple(elements) if elements.is_empty())
+        {
+            diagnostics.push(const_literal_diagnostic(
+                owner.id,
+                inputs,
+                snapshot,
+                arm.body.span,
+                sai_diagnostics::Code::TypeMismatch,
+                "expected `Str`, found `()`".to_owned(),
+                "type mismatch",
+            )?);
+        } else {
+            let Some(mut arm_diagnostics) = check_function_str_tail(
+                owner,
+                return_ty,
+                arm.body,
+                locals,
+                &arm_bindings,
+                type_paths,
+                symbols,
+                inputs,
+                snapshot,
+                target_cfg,
+                break_ctx,
+                frame,
+                call_signatures,
+            )?
+            else {
+                return Ok(None);
+            };
+            diagnostics.append(&mut arm_diagnostics);
+        }
+        if arm.guard.is_none() && str_tuple_arm_pattern_irrefutable(&arm.pat) {
+            exhaustive = true;
+        }
+    }
+    if !exhaustive {
+        diagnostics.push(const_literal_diagnostic(
+            owner.id,
+            inputs,
+            snapshot,
+            scrutinee.span,
+            sai_diagnostics::Code::NonExhaustiveMatch,
+            "match does not cover every value".to_owned(),
+            "non-exhaustive match",
+        )?);
+    }
+    Ok(Some(diagnostics))
+}
+
 fn check_function_str_match(
     owner: &HirOwner<'_>,
     return_ty: Ty<'_>,
@@ -58349,6 +60149,25 @@ fn check_function_str_match(
     call_signatures: Option<&HashMap<HirId, sai_ty::typeck::body::PrimitiveCallSignature>>,
 ) -> Result<Option<Vec<Diagnostic>>, OwnerControlFlowResolutionError> {
     if let Some(diagnostics) = check_function_str_enum_match(
+        owner,
+        return_ty,
+        scrutinee,
+        arms,
+        source,
+        str_bindings,
+        locals,
+        type_paths,
+        symbols,
+        inputs,
+        snapshot,
+        target_cfg,
+        break_ctx,
+        frame,
+        call_signatures,
+    )? {
+        return Ok(Some(diagnostics));
+    }
+    if let Some(diagnostics) = check_function_str_tuple_match(
         owner,
         return_ty,
         scrutinee,
@@ -63286,6 +65105,96 @@ fn partial_concrete_literal_composite_shape(
 enum CompositeAccessStep {
     Tuple(usize),
     ArrayElement,
+}
+
+// Tuple and slice match patterns are projection copies for numeric
+// composite inference: `(x, true) = pair` makes every use of `x` a use of
+// `pair.0`, exactly like `let x = pair.0` does. Keying those edges before
+// the constraint pass keeps a numeric literal element open instead of
+// freezing it to the language default before the arm body is seen.
+fn collect_tuple_match_pattern_numeric_projection_edges(
+    pattern: &sai_hir::patterns::Pat<'_>,
+    source: sai_hir::BindingId,
+    path: &[CompositeAccessStep],
+    edges: &mut Vec<(
+        sai_hir::BindingId,
+        sai_hir::BindingId,
+        Vec<CompositeAccessStep>,
+    )>,
+) {
+    match pattern.kind {
+        PatKind::Binding {
+            mode: sai_hir::patterns::BindingMode::Value | sai_hir::patterns::BindingMode::Var,
+            binding,
+            sub: None,
+            ..
+        } => edges.push((binding, source, path.to_vec())),
+        PatKind::Tuple(patterns) => {
+            for (index, element) in patterns.iter().enumerate() {
+                let mut element_path = path.to_vec();
+                element_path.push(CompositeAccessStep::Tuple(index));
+                collect_tuple_match_pattern_numeric_projection_edges(
+                    element,
+                    source,
+                    &element_path,
+                    edges,
+                );
+            }
+        }
+        PatKind::Slice { before, after, .. } => {
+            for element in before.iter().chain(after.iter()) {
+                let mut element_path = path.to_vec();
+                element_path.push(CompositeAccessStep::ArrayElement);
+                collect_tuple_match_pattern_numeric_projection_edges(
+                    element,
+                    source,
+                    &element_path,
+                    edges,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_tuple_match_numeric_projection_edges(
+    block: &HirBlock<'_>,
+    locals: &LocalResolution,
+    inputs: &CurrentOwnerInputs,
+    edges: &mut Vec<(
+        sai_hir::BindingId,
+        sai_hir::BindingId,
+        Vec<CompositeAccessStep>,
+    )>,
+) {
+    visit_block_expressions(block, &mut |expression| {
+        let ExprKind::Match {
+            scrutinee,
+            arms,
+            source,
+        } = expression.kind
+        else {
+            return;
+        };
+        if !matches!(
+            source,
+            MatchSource::Normal | MatchSource::IfLet | MatchSource::WhileLet
+        ) {
+            return;
+        }
+        let Some((source_binding, source_path)) = composite_access_path(scrutinee, locals, inputs)
+        else {
+            return;
+        };
+        for arm in arms {
+            collect_tuple_match_pattern_numeric_projection_edges(
+                &arm.pat,
+                source_binding,
+                &source_path,
+                edges,
+            );
+        }
+    });
 }
 
 fn composite_access_path(
