@@ -42977,6 +42977,26 @@ fn tuple_match_in_str_bodies_check() {
             "pub fn f(x: (U32, Bool), y: (U32, Bool), b: Bool) -> Str {\n    match (x == y, b) {\n        (same, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
         (
+            "inline-array-elements",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([a, a], b) {\n        ([x, y], true) if x == y => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-array-literal-elements",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([1, a], b) {\n        ([x, y], true) if x == y => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-array-literal-seed-elements",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    var n = 1\n    match ([n, a], b) {\n        (xs, true) => {\n            let v: U32 = n\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-array-operator-elements",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([a + 1, a + 2], b) {\n        ([x, y], true) if x < y => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-nested-array-elements",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([[a, a], [a, a]], b) {\n        (rows, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
             "inline-logical-element",
             "pub fn f(a: Bool, b: Bool) -> Str {\n    match (a and b, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
@@ -43061,6 +43081,18 @@ fn tuple_match_in_str_bodies_check() {
             "shapeless shift result",
             "pub fn f(a: U32, b: Bool) -> Str {\n    match (1 << a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
+        (
+            "nominal array literal elements",
+            "pub type P {\n    pub id: U32\n}\npub fn f(x: P, y: P, b: Bool) -> Str {\n    match ([x, y], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "pure numeric array literal",
+            "pub fn f(b: Bool) -> Str {\n    match ([1, 2], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "nested pure arithmetic array element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([a, 1 + 2], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         assert_check_stays_gated_without_syntax_errors(&output, label);
@@ -43124,6 +43156,16 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "TYPE_MISMATCH",
         ),
         (
+            "inline-array-element-type",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([a, true], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "inline-array-literal-element-type",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([true, 1], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
+        (
             "nested-record-variant-missing-field",
             "enum Shape {\n    Circle(x: U32, y: U32)\n    Point\n}\npub fn f(pair: (Shape, Bool)) -> Str {\n    match pair {\n        (Shape.Circle(x), true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
             "MISSING_FIELD",
@@ -43173,6 +43215,20 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "expected `U32`, found `Bool`",
             51,
             52,
+        ),
+        (
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([a, true], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+            "expected `U32`, found `Bool`",
+            50,
+            54,
+        ),
+        (
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ([true, 1], b) {\n        (xs, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+            "expected `Bool`, found an integer literal",
+            53,
+            54,
         ),
     ] {
         let output = run_check(source, "", &[], &[]);

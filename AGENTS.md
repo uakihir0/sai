@@ -57,10 +57,12 @@
   path-scrutinee composite slice and inline tuples with definite element
   shapes, positional tuple/slice patterns, primitive literal leaves, enum
   constructor leaves, and statement/scalar/composite/loop positions. Inline
-  scrutinee elements that need composite inference or unconstrained numeric
-  inference (`[a, a]`, bare numeric literals, pure-literal arithmetic, and
-  shapeless shift results) still gate scan-side although the kernel accepts
-  them. Operator elements with a
+  scrutinee elements that need unconstrained numeric inference (bare numeric
+  literals, pure-literal arithmetic, and shapeless shift results) still gate
+  scan-side although the kernel accepts them. Inline array literals now infer
+  definite element shapes, including numeric literals and seeds constrained
+  by a peer, while all-numeric arrays and nominal-element arrays remain
+  gated. Operator elements with a
   definite operand (`a + 1`, comparisons, logical operators, unary operators)
   now infer and diagnose exactly in both checkers. Record nominal tuple
   elements participate as opaque identities in both checkers; direct field

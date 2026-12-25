@@ -45603,9 +45603,35 @@ fn str_seed_enum_pattern_payloads(
 // matches. The primitive kernel admits a composite scrutinee only at a
 // local path or an inline tuple construction, so the scan mirror keeps
 // the same boundary even though exact-shape projection machinery can
-// type more places. Inline elements admit only definite shapes here:
-// numeric literal inference inside an unbound tuple remains with the
-// composite inference slice rather than guessing a default too early.
+// type more places. Inline elements admit shapes that are definite
+// directly or through a concrete operator/array peer; numeric inference
+// that still has no peer remains with the composite inference slice
+// rather than guessing a default too early.
+fn str_unresolved_numeric_literal_is_float(
+    element: &HirExpr<'_>,
+    locals: &LocalResolution,
+    str_bindings: &StrLocalBindings,
+    inputs: &CurrentOwnerInputs,
+) -> Option<bool> {
+    match element.kind {
+        ExprKind::Lit(Lit::Int { .. }) => Some(false),
+        ExprKind::Lit(Lit::Float { .. }) => Some(true),
+        ExprKind::Path(_) => {
+            let entry = str_binding_entry(element, locals, str_bindings, inputs)?;
+            let seed = entry.literal.as_ref()?;
+            if str_seed_resolved(seed).is_some() {
+                return None;
+            }
+            match seed.literal {
+                Lit::Int { .. } => Some(false),
+                Lit::Float { .. } => Some(true),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn str_tuple_match_inline_element_shape(
     element: &HirExpr<'_>,
     locals: &LocalResolution,
@@ -45632,6 +45658,65 @@ fn str_tuple_match_inline_element_shape(
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(Shape::Tuple(shapes))
+        }
+        ExprKind::Array(elements) => {
+            if elements.is_empty() {
+                return None;
+            }
+            let mut elem_shape: Option<Shape> = None;
+            let mut leading_literal_kinds = Vec::new();
+            for element in elements {
+                let shape = str_tuple_match_inline_element_shape(
+                    element,
+                    locals,
+                    str_bindings,
+                    inputs,
+                    call_signatures,
+                );
+                if shape.is_none() {
+                    let Some(is_float) = str_unresolved_numeric_literal_is_float(
+                        element,
+                        locals,
+                        str_bindings,
+                        inputs,
+                    ) else {
+                        return None;
+                    };
+                    if elem_shape.is_none() {
+                        leading_literal_kinds.push(is_float);
+                    }
+                }
+                if elem_shape.is_none()
+                    && let Some(shape) = shape
+                {
+                    if matches!(shape, Shape::Nominal(_)) {
+                        return None;
+                    }
+                    let accepts_leading_literals = leading_literal_kinds.iter().all(|is_float| {
+                        let Shape::Primitive(primitive) = shape else {
+                            return false;
+                        };
+                        if *is_float {
+                            matches!(
+                                primitive,
+                                sai_resolve::prelude::PrimTy::F32
+                                    | sai_resolve::prelude::PrimTy::F64
+                            )
+                        } else {
+                            sai_ty::typeck::literal::is_integer_primitive(primitive)
+                        }
+                    });
+                    if !accepts_leading_literals {
+                        return None;
+                    }
+                    elem_shape = Some(shape);
+                }
+            }
+            let elem = elem_shape?;
+            Some(Shape::Array {
+                elem: Box::new(elem),
+                len: elements.len(),
+            })
         }
         // Bool, Byte, Char, and Str literals are definite without the
         // numeric inference variables integer and float literals need.
