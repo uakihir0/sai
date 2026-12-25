@@ -58,10 +58,10 @@
   shapes, positional tuple/slice patterns, primitive literal leaves, enum
   constructor leaves, and statement/scalar/composite/loop positions. Inline
   scrutinee elements that need general expression or composite inference
-  (`match (a + 1, b)`, `[a, a]`, bare numeric literals, method-call elements)
-  still gate scan-side although the kernel accepts them. Record nominal tuple
-  elements gate in both checkers — verified parity, do not "fix" scan-side
-  without kernel support.
+  (`match (a + 1, b)`, `[a, a]`, bare numeric literals) still gate scan-side
+  although the kernel accepts them. Record nominal tuple elements participate
+  as opaque identities in both checkers; direct field projection from a
+  destructured record leaf remains outside both checkers' tuple-match slice.
 - Record-shaped enum constructor patterns have an inverse parity hole: the
   `-> Str` scan mirror accepts a pattern missing a declared field
   (`Shape.Circle(x)` when `y` exists) while the primitive checker reports

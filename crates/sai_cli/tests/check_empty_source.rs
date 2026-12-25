@@ -42952,6 +42952,18 @@ fn tuple_match_in_str_bodies_check() {
             "numeric-leaf-peer-inference",
             "pub fn f(u: U32) -> Str {\n    let pair = (1, true)\n    match pair {\n        (x, true) if x == u => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
+        (
+            "inline-method-element",
+            "pub fn f(a: I32, b: Bool) -> Str {\n    match (a.abs(), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "record-leaf-identity",
+            "pub type P {\n    pub id: U32\n}\nfn g(p: P) -> Str {\n    \"yes\"\n}\npub fn f(pair: (P, Bool)) -> Str {\n    match pair {\n        (p, true) => g(p),\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-record-leaf",
+            "pub type P {\n    pub id: U32\n}\npub fn f(b: Bool) -> Str {\n    match (P(id: 1), b) {\n        (p, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -43004,6 +43016,11 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "pub fn f() -> Str {\n    let pair = (1, true)\n    match pair {\n        (x, true) => {\n            let n: U32 = x\n            let m: I64 = x\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
             "TYPE_MISMATCH",
         ),
+        (
+            "inline-record-leaf-type",
+            "pub type P {\n    pub id: U32\n}\npub fn f(b: Bool) -> Str {\n    match (P(id: true), b) {\n        (p, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "TYPE_MISMATCH",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -43051,11 +43068,11 @@ fn tuple_match_in_str_body_errors_are_exact() {
 }
 
 #[test]
-fn tuple_match_record_elements_stay_gated() {
-    // Record nominals are outside the kernel's tuple-composite match
-    // slice even as opaque bindings, whether they appear directly or
-    // inside another composite element. The `Str` scan mirror must not
-    // admit them ahead of the kernel.
+fn tuple_match_record_elements_check_as_opaque_identities() {
+    // Record nominals participate in tuple-composite matches as opaque
+    // identities, whether they appear directly or inside another
+    // composite element. Field projection from those destructured leaves
+    // is a separate checker frontier.
     for (label, source) in [
         (
             "direct-element",
@@ -43067,7 +43084,8 @@ fn tuple_match_record_elements_stay_gated() {
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
-        assert_check_stays_gated_without_syntax_errors(&output, label);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{label} should check: {stdout}");
     }
 }
 

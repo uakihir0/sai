@@ -45618,37 +45618,6 @@ fn str_tuple_match_inline_element_shape(
     }
 }
 
-// Whether a tuple/array scrutinee shape stays inside the kernel's
-// composite-match slice. Nominal elements admit enums, whose payloads
-// and constructor leaves the tuple binder understands; record nominals
-// remain outside the kernel's tuple-composite inference even though the
-// scan can project them elsewhere.
-fn str_tuple_match_shape_kernel_supported(
-    shape: &sai_ty::typeck::body::CompositeBindingShape,
-    inputs: &CurrentOwnerInputs,
-) -> bool {
-    use sai_ty::typeck::body::CompositeBindingShape as Shape;
-    match shape {
-        Shape::Primitive(_) | Shape::Str => true,
-        Shape::Nominal(def) => {
-            inputs
-                .enum_variant_counts
-                .borrow()
-                .as_ref()
-                .is_some_and(|counts| counts.contains_key(def))
-                || inputs
-                    .foreign_enum_scans
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|scans| scans.contains_key(def))
-        }
-        Shape::Tuple(elements) => elements
-            .iter()
-            .all(|element| str_tuple_match_shape_kernel_supported(element, inputs)),
-        Shape::Array { elem, .. } => str_tuple_match_shape_kernel_supported(elem, inputs),
-    }
-}
-
 // The exact composite shape of a kernel-admitted tuple/array match
 // scrutinee. Paths read the scan's binding shape; inline tuple
 // constructions synthesize element shapes recursively.
@@ -45664,7 +45633,6 @@ fn str_tuple_match_scrutinee_shape(
         ExprKind::Path(_) => {
             str_composite_expression_shape(scrutinee, locals, inputs, call_signatures)
                 .filter(|shape| matches!(shape, Shape::Tuple(_) | Shape::Array { .. }))
-                .filter(|shape| str_tuple_match_shape_kernel_supported(shape, inputs))
         }
         ExprKind::Tuple(elements) => {
             let shapes = elements
@@ -45679,8 +45647,7 @@ fn str_tuple_match_scrutinee_shape(
                     )
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let shape = Shape::Tuple(shapes);
-            str_tuple_match_shape_kernel_supported(&shape, inputs).then_some(shape)
+            Some(Shape::Tuple(shapes))
         }
         _ => None,
     }
@@ -46365,8 +46332,7 @@ fn str_scan_tuple_match_scrutinee_shape(
                 )
             })
             .collect::<Option<Vec<_>>>()?;
-        let shape = sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes);
-        return str_tuple_match_shape_kernel_supported(&shape, inputs).then_some(shape);
+        return Some(sai_ty::typeck::body::CompositeBindingShape::Tuple(shapes));
     }
     str_tuple_match_scrutinee_shape(scrutinee, locals, str_bindings, inputs, call_signatures)
 }
