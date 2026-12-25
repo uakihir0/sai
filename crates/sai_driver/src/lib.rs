@@ -37154,6 +37154,27 @@ fn str_enum_pattern_payload_leaf<'a>(
     site.payload.get(index)
 }
 
+// The field identity a record-constructor pattern argument writes:
+// either its explicit `name:` label or a binding shorthand. The span is
+// the field spelling itself, matching the kernel's structural
+// diagnostics rather than the nested value pattern's span.
+fn str_enum_pattern_record_field(
+    argument: &sai_hir::patterns::PatArg<'_>,
+    symbols: &Interner,
+) -> Option<(sai_hir::Symbol, sai_hir::Span, String)> {
+    let (sym, span) = if let Some(name) = argument.name {
+        (name.sym, name.span)
+    } else if let PatKind::Binding { name, .. } = argument.pat.kind {
+        (name.sym, name.span)
+    } else {
+        return None;
+    };
+    let spelling = symbols.resolve(sym).ok()?;
+    let normalized =
+        sai_syntax::normalize_identifier(spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()));
+    Some((sym, span, normalized))
+}
+
 // Seed primitive method receivers bound by constructor patterns —
 // `match x { Option.Some(v) => v.abs() }` — from the scan-keyed enum
 // pattern sites. The leaf payload types mirror what the arm walk seeds
@@ -46770,31 +46791,24 @@ fn str_validate_enum_pattern(
                     "pattern arity mismatch",
                 )?);
             }
-            if site.record.is_some() && !has_rest {
-                let declared_fields = inputs
+            let declared_record_fields = if site.record.is_some() {
+                inputs
                     .enum_record_variant_field_names
                     .borrow()
                     .as_ref()
-                    .and_then(|fields| fields.get(&(site.def, site.variant)).cloned());
-                if let Some(declared_fields) = declared_fields {
+                    .and_then(|fields| fields.get(&(site.def, site.variant)).cloned())
+            } else {
+                None
+            };
+            if site.record.is_some() && !has_rest {
+                if let Some(declared_fields) = declared_record_fields.as_ref() {
                     let mut initialized = HashSet::new();
                     for argument in args.unwrap_or(&[]) {
-                        let field_sym = if let Some(name) = argument.name {
-                            Some(name.sym)
-                        } else if let PatKind::Binding { name, .. } = argument.pat.kind {
-                            Some(name.sym)
-                        } else {
-                            None
-                        };
-                        let Some(field_sym) = field_sym else {
+                        let Some((_, _, normalized_field)) =
+                            str_enum_pattern_record_field(argument, symbols)
+                        else {
                             continue;
                         };
-                        let Ok(spelling) = symbols.resolve(field_sym) else {
-                            continue;
-                        };
-                        let normalized_field = sai_syntax::normalize_identifier(
-                            spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
-                        );
                         if declared_fields
                             .iter()
                             .any(|field_name| *field_name == normalized_field)
@@ -46825,7 +46839,60 @@ fn str_validate_enum_pattern(
             };
             let mut supported = true;
             if site.record.is_some() {
+                let mut seen_fields = HashSet::new();
                 for (position, argument) in args.iter().enumerate() {
+                    let has_field_name = argument.name.is_some()
+                        || matches!(argument.pat.kind, PatKind::Binding { .. });
+                    if !has_field_name {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            argument.pat.span,
+                            sai_diagnostics::Code::RecordFieldNeedsName,
+                            "record pattern arguments must name a field".to_owned(),
+                            "record field needs a name",
+                        )?);
+                        continue;
+                    }
+                    let Some((field_sym, field_span, normalized_field)) =
+                        str_enum_pattern_record_field(argument, symbols)
+                    else {
+                        continue;
+                    };
+                    if !seen_fields.insert(field_sym) {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            field_span,
+                            sai_diagnostics::Code::DuplicateField,
+                            "field is initialized more than once".to_owned(),
+                            "duplicate field",
+                        )?);
+                    }
+                    let known_field = if let Some(declared_fields) = declared_record_fields.as_ref()
+                    {
+                        declared_fields
+                            .iter()
+                            .any(|field_name| *field_name == normalized_field)
+                    } else {
+                        site.record.as_ref().is_some_and(|record| {
+                            record.iter().any(|(field, _)| *field == field_sym)
+                        })
+                    };
+                    if !known_field {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            field_span,
+                            sai_diagnostics::Code::UnknownField,
+                            "unknown record field".to_owned(),
+                            "unknown field",
+                        )?);
+                        continue;
+                    }
                     let Some(leaf) = str_enum_pattern_payload_leaf(&site, position, argument)
                     else {
                         diagnostics.push(const_literal_diagnostic(
@@ -46852,14 +46919,14 @@ fn str_validate_enum_pattern(
                 }
             } else {
                 for (position, argument) in args.iter().enumerate() {
-                    if argument.name.is_some() {
+                    if let Some(name) = argument.name {
                         diagnostics.push(const_literal_diagnostic(
                             owner.id,
                             inputs,
                             snapshot,
-                            argument.pat.span,
+                            name.span,
                             sai_diagnostics::Code::UnknownField,
-                            "unknown field".to_owned(),
+                            "tuple variant fields are positional".to_owned(),
                             "unknown field",
                         )?);
                         continue;
@@ -64607,7 +64674,7 @@ struct CurrentOwnerInputs {
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
     // Full record-variant field names in declaration order, keyed by
     // enum and variant. `EnumPatternSite::record` intentionally carries
-    // only the fields present in one pattern, so missing-field
+    // only the fields present in one pattern, so structural pattern
     // validation needs this separate declaration-side fact.
     enum_record_variant_field_names:
         std::cell::RefCell<Option<HashMap<(DefId, usize), Vec<String>>>>,

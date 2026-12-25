@@ -43026,6 +43026,11 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "enum Shape {\n    Circle(x: U32, y: U32)\n    Point\n}\npub fn f(pair: (Shape, Bool)) -> Str {\n    match pair {\n        (Shape.Circle(x), true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
             "MISSING_FIELD",
         ),
+        (
+            "nested-record-variant-duplicate-field",
+            "enum Shape {\n    Circle(x: U32, y: U32)\n    Point\n}\npub fn f(pair: (Shape, Bool)) -> Str {\n    match pair {\n        (Shape.Circle(x: a, x: b), true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "DUPLICATE_FIELD",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48909,6 +48914,16 @@ fn enum_matches_check_in_str_bodies() {
             "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
             "MISSING_FIELD",
         ),
+        (
+            "record-variant-duplicate-field",
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(x: a, x: b) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "DUPLICATE_FIELD",
+        ),
+        (
+            "record-variant-unnamed-field",
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(_, y) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "RECORD_FIELD_NEEDS_NAME",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48922,6 +48937,43 @@ fn enum_matches_check_in_str_bodies() {
     let output = run_check(missing_source, "", &[], &[]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_json_diagnostic_primary_span(&stdout, "MISSING_FIELD", "missing fields `y`", 91, 106);
+
+    // Structural constructor-field diagnostics keep the kernel's exact
+    // wording and field-span anchors scan-side.
+    for (source, code, message, start, end) in [
+        (
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(x: a, x: b) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "DUPLICATE_FIELD",
+            "field is initialized more than once",
+            110,
+            111,
+        ),
+        (
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(_, y) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "RECORD_FIELD_NEEDS_NAME",
+            "record pattern arguments must name a field",
+            104,
+            105,
+        ),
+        (
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(z: a) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "UNKNOWN_FIELD",
+            "unknown record field",
+            104,
+            105,
+        ),
+        (
+            "enum E { V(U32), W }\npub fn f(e: E) -> Str {\nmatch e {\nE.V(x: a) => \"v\",\nE.W => \"w\",\n}\n}\n",
+            "UNKNOWN_FIELD",
+            "tuple variant fields are positional",
+            59,
+            60,
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_json_diagnostic_primary_span(&stdout, code, message, start, end);
+    }
 
     // Imported enum declarations key the same field-name scan by the
     // enum's identity, so unqualified record-variant patterns diagnose
