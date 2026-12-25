@@ -43021,6 +43021,11 @@ fn tuple_match_in_str_body_errors_are_exact() {
             "pub type P {\n    pub id: U32\n}\npub fn f(b: Bool) -> Str {\n    match (P(id: true), b) {\n        (p, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
             "TYPE_MISMATCH",
         ),
+        (
+            "nested-record-variant-missing-field",
+            "enum Shape {\n    Circle(x: U32, y: U32)\n    Point\n}\npub fn f(pair: (Shape, Bool)) -> Str {\n    match pair {\n        (Shape.Circle(x), true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+            "MISSING_FIELD",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48843,6 +48848,10 @@ fn enum_matches_check_in_str_bodies() {
             "bool-at-binding-domain",
             "enum E { A(Bool), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(x @ true) => \"t\",\nE.A(x @ false) => \"f\",\nE.B => \"b\",\n}\n}\n",
         ),
+        (
+            "record-variant-rest-marker",
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(x, ..) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48890,6 +48899,16 @@ fn enum_matches_check_in_str_bodies() {
             "enum E { A(I32), B }\npub fn f(e: E) -> Str {\nmatch e {\nE.A(1) => \"one\",\nE.B => \"b\",\n}\n}\n",
             "NON_EXHAUSTIVE_MATCH",
         ),
+        (
+            "record-variant-missing-field",
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(x) => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "MISSING_FIELD",
+        ),
+        (
+            "record-variant-bare-missing-fields",
+            "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle => \"circle\",\nShape.Point => \"point\",\n}\n}\n",
+            "MISSING_FIELD",
+        ),
     ] {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -48898,6 +48917,29 @@ fn enum_matches_check_in_str_bodies() {
             "{label} should diagnose {expected} without a gate: {stdout}"
         );
     }
+
+    let missing_source = "enum Shape { Circle(x: U32, y: U32), Point }\npub fn f(shape: Shape) -> Str {\nmatch shape {\nShape.Circle(x) => \"circle\",\nShape.Point => \"point\",\n}\n}\n";
+    let output = run_check(missing_source, "", &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_json_diagnostic_primary_span(&stdout, "MISSING_FIELD", "missing fields `y`", 91, 106);
+
+    // Imported enum declarations key the same field-name scan by the
+    // enum's identity, so unqualified record-variant patterns diagnose
+    // missing fields through the foreign scan too.
+    let output = run_check(
+        "use acme:empty/util.{Shape}\npub fn f(shape: Shape) -> Str {\n    match shape {\n        Shape.Circle(x) => \"circle\",\n        Shape.Point => \"point\",\n    }\n}\n",
+        "",
+        &[(
+            "src/util.sai",
+            "pub enum Shape {\n    Circle(x: U32, y: U32)\n    Point\n}\n",
+        )],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("MISSING_FIELD") && !stdout.contains("FEATURE_NOT_IMPLEMENTED"),
+        "foreign record-variant missing field should diagnose without a gate: {stdout}"
+    );
 }
 
 #[test]

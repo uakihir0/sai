@@ -62,10 +62,11 @@
   although the kernel accepts them. Record nominal tuple elements participate
   as opaque identities in both checkers; direct field projection from a
   destructured record leaf remains outside both checkers' tuple-match slice.
-- Record-shaped enum constructor patterns have an inverse parity hole: the
-  `-> Str` scan mirror accepts a pattern missing a declared field
-  (`Shape.Circle(x)` when `y` exists) while the primitive checker reports
-  MISSING_FIELD. Unknown fields already diagnose scan-side.
+- Record-shaped enum constructor patterns now mirror MISSING_FIELD scan-side.
+  Their remaining exactness gaps are structural: positional non-pun arguments
+  report UNKNOWN_FIELD instead of RECORD_FIELD_NEEDS_NAME, unknown/named-field
+  messages differ from the kernel's wording, and duplicate-field facts disappear
+  behind the shared unsupported-binding gate.
 - Unannotated composite literals with method-call/arithmetic elements
   (`var ys = [a.abs(), 2]` unannotated) and unannotated tuple-literal
   destructuring (`let (a, b) = (x, 1)`) — both need scan-side element inference
