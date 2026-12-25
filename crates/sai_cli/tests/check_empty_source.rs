@@ -42989,6 +42989,14 @@ fn tuple_match_in_str_bodies_check() {
             "pub fn f(a: I32, b: Bool) -> Str {\n    match (-a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
         (
+            "inline-bitwise-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a & 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "inline-shift-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a << 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
             "inline-inferred-literal-operand",
             "pub fn f(a: U32, b: Bool) -> Str {\n    var n = 1\n    match (a + n, b) {\n        (x, true) => {\n            let v: U32 = n\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
         ),
@@ -43048,6 +43056,10 @@ fn tuple_match_in_str_bodies_check() {
         (
             "nested pure arithmetic in shift amount",
             "pub fn f(a: U32, b: Bool) -> Str {\n    match (a << (1 + 2), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "shapeless shift result",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (1 << a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
     ] {
         let output = run_check(source, "", &[], &[]);
