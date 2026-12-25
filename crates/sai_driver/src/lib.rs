@@ -17336,6 +17336,7 @@ fn check_function_body_primitive_local_block(
     let mut enum_variant_sites: HashMap<HirId, sai_hir::DefId> = HashMap::new();
     let mut enum_pattern_sites: HashMap<HirId, sai_ty::typeck::body::EnumPatternSite> =
         HashMap::new();
+    let mut enum_record_variant_field_names: HashMap<(DefId, usize), Vec<String>> = HashMap::new();
     let mut enum_variant_counts: HashMap<sai_hir::DefId, usize> = HashMap::new();
     let mut enum_tuple_variant_sites: HashMap<
         HirId,
@@ -18469,6 +18470,17 @@ fn check_function_body_primitive_local_block(
                             .and_then(|defs| defs.get(normalized_enum.as_str()).copied())
                         {
                             enum_variant_counts.insert(def, variant_order.len());
+                            for (variant_index, variant_name) in variant_order.iter().enumerate() {
+                                if let Some(fields) = record_variants.get(variant_name) {
+                                    enum_record_variant_field_names.insert(
+                                        (def, variant_index),
+                                        fields
+                                            .iter()
+                                            .map(|(field_name, _)| field_name.clone())
+                                            .collect(),
+                                    );
+                                }
+                            }
                         }
                         enum_variant_order.insert(normalized_enum.clone(), variant_order);
                         enum_unit_variants.insert(normalized_enum.clone(), unit_variants);
@@ -19236,6 +19248,29 @@ fn check_function_body_primitive_local_block(
                         }
                         if !scan.record_variants.is_empty() {
                             enum_record_variants.insert(name.clone(), scan.record_variants.clone());
+                        }
+                        for (variant_index, variant_name) in scan.variant_order.iter().enumerate() {
+                            let names = scan
+                                .record_variants
+                                .get(variant_name)
+                                .map(|fields| {
+                                    fields
+                                        .iter()
+                                        .map(|(field_name, _)| field_name.clone())
+                                        .collect::<Vec<_>>()
+                                })
+                                .or_else(|| {
+                                    scan.param_record_variants.get(variant_name).map(|fields| {
+                                        fields
+                                            .iter()
+                                            .map(|(field_name, _)| field_name.clone())
+                                            .collect::<Vec<_>>()
+                                    })
+                                });
+                            if let Some(names) = names {
+                                enum_record_variant_field_names
+                                    .insert((*def, variant_index), names);
+                            }
                         }
                         // Generic foreign enums: parameter-carrying
                         // variants substitute through this body's
@@ -24096,6 +24131,12 @@ fn check_function_body_primitive_local_block(
     } else {
         Some(enum_pattern_sites.clone())
     };
+    *inputs.enum_record_variant_field_names.borrow_mut() =
+        if enum_record_variant_field_names.is_empty() {
+            None
+        } else {
+            Some(enum_record_variant_field_names.clone())
+        };
     *inputs.enum_variant_counts.borrow_mut() = if enum_variant_counts.is_empty() {
         None
     } else {
@@ -46729,6 +46770,56 @@ fn str_validate_enum_pattern(
                     "pattern arity mismatch",
                 )?);
             }
+            if site.record.is_some() && !has_rest {
+                let declared_fields = inputs
+                    .enum_record_variant_field_names
+                    .borrow()
+                    .as_ref()
+                    .and_then(|fields| fields.get(&(site.def, site.variant)).cloned());
+                if let Some(declared_fields) = declared_fields {
+                    let mut initialized = HashSet::new();
+                    for argument in args.unwrap_or(&[]) {
+                        let field_sym = if let Some(name) = argument.name {
+                            Some(name.sym)
+                        } else if let PatKind::Binding { name, .. } = argument.pat.kind {
+                            Some(name.sym)
+                        } else {
+                            None
+                        };
+                        let Some(field_sym) = field_sym else {
+                            continue;
+                        };
+                        let Ok(spelling) = symbols.resolve(field_sym) else {
+                            continue;
+                        };
+                        let normalized_field = sai_syntax::normalize_identifier(
+                            spelling.strip_prefix("r#").unwrap_or(spelling.as_ref()),
+                        );
+                        if declared_fields
+                            .iter()
+                            .any(|field_name| *field_name == normalized_field)
+                        {
+                            initialized.insert(normalized_field);
+                        }
+                    }
+                    let missing: Vec<String> = declared_fields
+                        .iter()
+                        .filter(|field_name| !initialized.contains(*field_name))
+                        .map(|field_name| format!("`{field_name}`"))
+                        .collect();
+                    if !missing.is_empty() {
+                        diagnostics.push(const_literal_diagnostic(
+                            owner.id,
+                            inputs,
+                            snapshot,
+                            pattern.span,
+                            sai_diagnostics::Code::MissingField,
+                            format!("missing fields {}", missing.join(", ")),
+                            "missing record field",
+                        )?);
+                    }
+                }
+            }
             let Some(args) = args else {
                 return Ok(true);
             };
@@ -64514,6 +64605,12 @@ struct CurrentOwnerInputs {
     >,
     enum_pattern_sites:
         std::cell::RefCell<Option<HashMap<HirId, sai_ty::typeck::body::EnumPatternSite>>>,
+    // Full record-variant field names in declaration order, keyed by
+    // enum and variant. `EnumPatternSite::record` intentionally carries
+    // only the fields present in one pattern, so missing-field
+    // validation needs this separate declaration-side fact.
+    enum_record_variant_field_names:
+        std::cell::RefCell<Option<HashMap<(DefId, usize), Vec<String>>>>,
     enum_variant_counts: std::cell::RefCell<Option<HashMap<DefId, usize>>>,
     nominal_field_projections: std::cell::RefCell<Option<HashMap<HirId, DefId>>>,
     array_field_projections: std::cell::RefCell<
@@ -73660,6 +73757,7 @@ impl RootDatabase {
             enum_tuple_variant_sites: std::cell::RefCell::new(None),
             enum_record_variant_sites: std::cell::RefCell::new(None),
             enum_pattern_sites: std::cell::RefCell::new(None),
+            enum_record_variant_field_names: std::cell::RefCell::new(None),
             enum_variant_counts: std::cell::RefCell::new(None),
             nominal_field_projections: std::cell::RefCell::new(None),
             array_field_projections: std::cell::RefCell::new(None),
