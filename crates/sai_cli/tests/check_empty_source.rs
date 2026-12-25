@@ -42917,6 +42917,10 @@ fn tuple_match_in_str_bodies_check() {
             "pub fn f(pair: (Option<I32>, Bool)) -> Str {\n    match pair {\n        (Some(n), true) if n.abs() > 0 => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
         (
+            "constructor-payload-var-binding",
+            "enum E {\n    V(U32)\n    W\n}\npub fn f(pair: (E, Bool)) -> Str {\n    match pair {\n        (E.V(var x), true) => {\n            x = x + 1\n            \"yes\"\n        }\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
             "nested-array-slice",
             "pub fn f(pair: (Array<I32, 3>, Bool)) -> Str {\n    match pair {\n        ([first, .., last], true) if first.abs() > last => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
@@ -42982,6 +42986,19 @@ fn tuple_match_in_str_bodies_check() {
     assert!(
         output.status.success(),
         "foreign enum tuple element should check: {stdout}"
+    );
+
+    // Borrow bindings remain outside even the tuple-scrutinee
+    // constructor-leaf slice that admits `var`.
+    let output = run_check(
+        "enum E {\n    V(U32)\n    W\n}\npub fn f(pair: (E, Bool)) -> Str {\n    match pair {\n        (E.V(borrow x), true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        "",
+        &[],
+        &[],
+    );
+    assert_check_stays_gated_without_syntax_errors(
+        &output,
+        "borrow constructor payload binding in a tuple leaf",
     );
 }
 
@@ -48973,6 +48990,31 @@ fn enum_matches_check_in_str_bodies() {
         let output = run_check(source, "", &[], &[]);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_json_diagnostic_primary_span(&stdout, code, message, start, end);
+    }
+
+    // Direct enum matches keep the kernel's narrower payload-binding
+    // boundary: mutable and borrow bindings are outside that slice even
+    // though tuple-scrutinee constructor leaves support `var`.
+    for (label, source) in [
+        (
+            "var-payload-binding",
+            "enum E { V(U32), W }\npub fn f(e: E) -> Str {\nmatch e {\nE.V(var x) => \"v\",\nE.W => \"w\",\n}\n}\n",
+        ),
+        (
+            "borrow-payload-binding",
+            "enum E { V(U32), W }\npub fn f(e: E) -> Str {\nmatch e {\nE.V(borrow x) => \"v\",\nE.W => \"w\",\n}\n}\n",
+        ),
+        (
+            "var-scrutinee-binding",
+            "enum E { V(U32), W }\npub fn f(e: E) -> Str {\nmatch e {\nvar x => \"v\",\n}\n}\n",
+        ),
+        (
+            "borrow-scrutinee-binding",
+            "enum E { V(U32), W }\npub fn f(e: E) -> Str {\nmatch e {\nborrow x => \"v\",\n}\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_check_stays_gated_without_syntax_errors(&output, label);
     }
 
     // Imported enum declarations key the same field-name scan by the
