@@ -45707,6 +45707,13 @@ fn str_tuple_match_inline_element_shape(
             // type mismatches for `(1 + 2) + a` and `a + (1 + 2)`.
             let lhs_primitive = primitive(lhs_shape);
             let rhs_primitive = primitive(rhs_shape);
+            if matches!(operator, BinOp::Shl | BinOp::Shr) {
+                // Shift amounts are fixed-width operands, but the result
+                // type comes only from the left side. A shapeless numeric
+                // left side therefore remains constraint-dependent rather
+                // than borrowing `U32` from the amount.
+                return lhs_primitive.map(Shape::Primitive);
+            }
             if let Some(primitive) = lhs_primitive {
                 if rhs_unresolved_operator {
                     return None;
@@ -45716,7 +45723,24 @@ fn str_tuple_match_inline_element_shape(
             if lhs_unresolved_operator {
                 return None;
             }
-            rhs_primitive.map(Shape::Primitive)
+            let rhs_can_fix_numeric_literal = rhs_primitive.is_some_and(|primitive| {
+                let integer = sai_ty::typeck::literal::is_integer_primitive(primitive);
+                let float = matches!(
+                    primitive,
+                    sai_resolve::prelude::PrimTy::F32 | sai_resolve::prelude::PrimTy::F64
+                );
+                match operator {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => integer || float,
+                    BinOp::Rem | BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul => integer,
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => integer,
+                    _ => false,
+                }
+            });
+            if rhs_can_fix_numeric_literal {
+                rhs_primitive.map(Shape::Primitive)
+            } else {
+                None
+            }
         }
         ExprKind::Path(_) => {
             let entry = str_binding_entry(element, locals, str_bindings, inputs)?;
