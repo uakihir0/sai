@@ -65361,6 +65361,67 @@ fn partial_array_element_shape(elements: Vec<PartialCompositeShape>) -> PartialC
     first
 }
 
+/// Whether a numeric hole came from an operator tree rather than directly
+/// from a literal. Nested pure-literal operator trees still need expectation
+/// propagation the scalar walker does not have, so parent operators keep
+/// them shapeless instead of inventing a type that would validate falsely.
+fn partial_numeric_operator_subtree(
+    shape: &PartialCompositeShape,
+    expression: &HirExpr<'_>,
+) -> bool {
+    matches!(shape, PartialCompositeShape::Numeric(_))
+        && matches!(expression.kind, ExprKind::Unary(..) | ExprKind::Binary(..))
+}
+
+/// Numeric literals must fit their primitive peer even when the operator's
+/// result type is already known. Keeping incompatible literal families
+/// shapeless preserves the conservative gate instead of defaulting them to
+/// `I64`/`F64` and losing the kernel's literal wording in diagnostics.
+fn partial_numeric_operands_compatible(
+    left: &PartialCompositeShape,
+    right: &PartialCompositeShape,
+) -> bool {
+    match (left, right) {
+        (PartialCompositeShape::Numeric(kind), PartialCompositeShape::Primitive(primitive))
+        | (PartialCompositeShape::Primitive(primitive), PartialCompositeShape::Numeric(kind)) => {
+            kind.fits_primitive(*primitive)
+        }
+        (PartialCompositeShape::Numeric(left), PartialCompositeShape::Numeric(right)) => {
+            left == right
+        }
+        _ => true,
+    }
+}
+
+/// Kernel comparison inference needs a non-literal peer for every scalar
+/// literal family except `Str`. Composite literals and format strings are
+/// outside its comparison slice entirely, even when a peer is present.
+fn partial_comparison_literal_boundary(left: &HirExpr<'_>, right: &HirExpr<'_>) -> bool {
+    if matches!(left.kind, ExprKind::Tuple(_) | ExprKind::Array(_))
+        || matches!(right.kind, ExprKind::Tuple(_) | ExprKind::Array(_))
+        || matches!(left.kind, ExprKind::FormatString(_))
+        || matches!(right.kind, ExprKind::FormatString(_))
+    {
+        return true;
+    }
+    match (left.kind, right.kind) {
+        (ExprKind::Lit(Lit::Str(_)), ExprKind::Lit(Lit::Str(_))) => false,
+        (ExprKind::Lit(_), ExprKind::Lit(_)) => true,
+        _ => false,
+    }
+}
+
+/// Unknown operator operands are only useful when they are simple paths
+/// whose literal seeds the scalar walker can still pin. An unknown operator
+/// subtree usually means the kernel's operator slice gates it too, so
+/// admitting a result here would invert that boundary.
+fn partial_unknown_operator_operand_is_path(
+    shape: &PartialCompositeShape,
+    expression: &HirExpr<'_>,
+) -> bool {
+    !matches!(shape, PartialCompositeShape::Unknown) || matches!(expression.kind, ExprKind::Path(_))
+}
+
 /// The scan-local composite shape of an unannotated concrete expression.
 /// Concrete leaves are exact; bare integer and floating-point literals are
 /// numeric holes whose type is constraint-dependent. Paths read through the
@@ -65504,6 +65565,116 @@ fn partial_concrete_literal_composite_shape(
                         sai_ty::typeck::body::PrimitiveCallOutput::Unit => None,
                     })
                     .unwrap_or(PartialCompositeShape::Unknown)
+            }
+        }
+        ExprKind::Unary(operator, operand) => {
+            let operand_shape = partial_concrete_literal_composite_shape(
+                operand,
+                locals,
+                inputs,
+                symbols,
+                binding_shapes,
+                call_signatures,
+                constructor_tables,
+            );
+            match operator {
+                UnOp::Not => {
+                    if matches!(operand_shape, PartialCompositeShape::Numeric(_))
+                        || !partial_unknown_operator_operand_is_path(&operand_shape, operand)
+                    {
+                        PartialCompositeShape::Unknown
+                    } else {
+                        PartialCompositeShape::Primitive(sai_resolve::prelude::PrimTy::Bool)
+                    }
+                }
+                UnOp::Neg | UnOp::BitNot => match operand_shape {
+                    shape @ PartialCompositeShape::Primitive(_) => shape,
+                    shape @ PartialCompositeShape::Numeric(_)
+                        if !partial_numeric_operator_subtree(&shape, operand) =>
+                    {
+                        shape
+                    }
+                    _ => PartialCompositeShape::Unknown,
+                },
+                UnOp::Deref => PartialCompositeShape::Unknown,
+            }
+        }
+        ExprKind::Binary(operator, left, right) => {
+            let left_shape = partial_concrete_literal_composite_shape(
+                left,
+                locals,
+                inputs,
+                symbols,
+                binding_shapes,
+                call_signatures,
+                constructor_tables,
+            );
+            let right_shape = partial_concrete_literal_composite_shape(
+                right,
+                locals,
+                inputs,
+                symbols,
+                binding_shapes,
+                call_signatures,
+                constructor_tables,
+            );
+            let unresolved_operator_leaf = partial_numeric_operator_subtree(&left_shape, left)
+                || partial_numeric_operator_subtree(&right_shape, right);
+            if matches!(
+                operator,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+            ) {
+                let numeric_operand = matches!(left_shape, PartialCompositeShape::Numeric(_))
+                    || matches!(right_shape, PartialCompositeShape::Numeric(_));
+                if unresolved_operator_leaf
+                    || (matches!(operator, BinOp::And | BinOp::Or) && numeric_operand)
+                    || (matches!(operator, BinOp::And | BinOp::Or)
+                        && (!partial_unknown_operator_operand_is_path(&left_shape, left)
+                            || !partial_unknown_operator_operand_is_path(&right_shape, right)))
+                    || (!matches!(operator, BinOp::And | BinOp::Or)
+                        && (!partial_numeric_operands_compatible(&left_shape, &right_shape)
+                            || partial_comparison_literal_boundary(left, right)
+                            || !partial_unknown_operator_operand_is_path(&left_shape, left)
+                            || !partial_unknown_operator_operand_is_path(&right_shape, right)))
+                {
+                    PartialCompositeShape::Unknown
+                } else {
+                    PartialCompositeShape::Primitive(sai_resolve::prelude::PrimTy::Bool)
+                }
+            } else if matches!(operator, BinOp::Shl | BinOp::Shr) {
+                if unresolved_operator_leaf {
+                    PartialCompositeShape::Unknown
+                } else {
+                    left_shape
+                }
+            } else if homogeneous_operand_constraint_binop(operator) {
+                if unresolved_operator_leaf {
+                    return PartialCompositeShape::Unknown;
+                }
+                if !partial_numeric_operands_compatible(&left_shape, &right_shape) {
+                    return PartialCompositeShape::Unknown;
+                }
+                match (left_shape, right_shape) {
+                    (shape @ PartialCompositeShape::Primitive(_), _) => shape,
+                    (
+                        PartialCompositeShape::Numeric(_),
+                        shape @ PartialCompositeShape::Primitive(_),
+                    ) => shape,
+                    (
+                        PartialCompositeShape::Numeric(NumericCompositeLiteralKind::Integer),
+                        PartialCompositeShape::Numeric(NumericCompositeLiteralKind::Integer),
+                    ) => PartialCompositeShape::Numeric(NumericCompositeLiteralKind::Integer),
+                    _ => PartialCompositeShape::Unknown,
+                }
+            } else {
+                PartialCompositeShape::Unknown
             }
         }
         ExprKind::Tuple(elements) if !elements.is_empty() => PartialCompositeShape::Tuple(
