@@ -42969,6 +42969,10 @@ fn tuple_match_in_str_bodies_check() {
             "pub fn f(a: U32, b: Bool) -> Str {\n    match (a > 1, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
         (
+            "inline-nested-operator-element",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ((a + 1) > 2, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
             "inline-composite-comparison-element",
             "pub fn f(x: (U32, Bool), y: (U32, Bool), b: Bool) -> Str {\n    match (x == y, b) {\n        (same, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
         ),
@@ -43028,6 +43032,27 @@ fn tuple_match_in_str_bodies_check() {
         &output,
         "borrow constructor payload binding in a tuple leaf",
     );
+
+    // Pure literal operator subtrees still need constraint propagation
+    // through the operator tree. They must remain gated rather than
+    // inventing the default integer family and reporting false mismatches.
+    for (label, source) in [
+        (
+            "nested pure arithmetic in arithmetic",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match ((1 + 2) + a, b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "nested pure arithmetic in comparison",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a > (1 + 2), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+        (
+            "nested pure arithmetic in shift amount",
+            "pub fn f(a: U32, b: Bool) -> Str {\n    match (a << (1 + 2), b) {\n        (x, true) => \"yes\",\n        _ => \"no\",\n    }\n}\n",
+        ),
+    ] {
+        let output = run_check(source, "", &[], &[]);
+        assert_check_stays_gated_without_syntax_errors(&output, label);
+    }
 }
 
 #[test]

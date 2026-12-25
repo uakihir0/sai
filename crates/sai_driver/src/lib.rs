@@ -45657,22 +45657,6 @@ fn str_tuple_match_inline_element_shape(
             }
         }
         ExprKind::Binary(operator, lhs, rhs) => {
-            if matches!(
-                operator,
-                BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or
-            ) {
-                // Comparisons and logical operators always yield `Bool`.
-                // Operand mismatch diagnostics come from the scalar
-                // expression walker once the scrutinee shape is known.
-                return Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Bool));
-            }
             let lhs_shape = str_tuple_match_inline_element_shape(
                 lhs,
                 locals,
@@ -45691,6 +45675,25 @@ fn str_tuple_match_inline_element_shape(
                 && matches!(lhs.kind, ExprKind::Binary(..) | ExprKind::Unary(..));
             let rhs_unresolved_operator = rhs_shape.is_none()
                 && matches!(rhs.kind, ExprKind::Binary(..) | ExprKind::Unary(..));
+            if matches!(
+                operator,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+            ) {
+                // Comparisons and logical operators always yield `Bool`.
+                // Operand mismatch diagnostics come from the scalar
+                // expression walker once the scrutinee shape is known.
+                if lhs_unresolved_operator || rhs_unresolved_operator {
+                    return None;
+                }
+                return Some(Shape::Primitive(sai_resolve::prelude::PrimTy::Bool));
+            }
             let primitive = |shape: Option<Shape>| match shape {
                 Some(Shape::Primitive(primitive)) => Some(primitive),
                 _ => None,
@@ -45698,7 +45701,7 @@ fn str_tuple_match_inline_element_shape(
             // Numeric literals and unresolved literal variables stay
             // shapeless until a peer fixes them. The concrete operand is
             // therefore enough to determine the result of arithmetic,
-            // remainder/wrapping, bitwise, and shift operators; when both
+            // remainder/wrapping, and bitwise operators; when both
             // operands are concrete, the left operand is the kernel's
             // expectation side for any mismatch diagnostic. An entirely
             // unresolved operator subtree is different: the scalar walker
@@ -45712,6 +45715,9 @@ fn str_tuple_match_inline_element_shape(
                 // type comes only from the left side. A shapeless numeric
                 // left side therefore remains constraint-dependent rather
                 // than borrowing `U32` from the amount.
+                if rhs_unresolved_operator {
+                    return None;
+                }
                 return lhs_primitive.map(Shape::Primitive);
             }
             if let Some(primitive) = lhs_primitive {
